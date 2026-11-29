@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 
 import prefill_thrash_replay_harness as replay_harness
 import proxy.measured_prefill as measured_prefill
@@ -45,7 +46,12 @@ import proxy.provider as provider
 import proxy.router_helpers as router_helpers
 import proxy.session as session_registry
 import pytest
+import yaml
 from proxy.measured_prefill import MeasuredPrefill
+
+#: The operator's shipped config — the tenancy hold tests resolve from here, so
+#: they assert the *shipped* hold rather than a value the test chose itself.
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
 
 # The 2026-10-24 divergence fixture: a 49,103-token prompt whose slot reported
 # n_past=738 (≈1.5 % reusable) while the sidecar prediction said 0.99.
@@ -754,17 +760,29 @@ def test_tenancy_same_session_reentry_allowed():
     assert decision.reason is None
 
 
-def test_tenancy_idle_lapsed_resident_is_not_counted():
-    """A resident whose tenancy idle-lapsed no longer blocks a newcomer."""
+@pytest.mark.parametrize("idle_seconds", [30.0, 180.0])
+def test_tenancy_idle_lapsed_resident_is_not_counted(idle_seconds):
+    """A resident whose tenancy idle-lapsed no longer blocks a newcomer.
+
+    LP-0MW3GKVKG000X1YZ: exercised at both the old 30 s hold and the new 180 s
+    hold — the lapse fires one second past whichever hold is in force, and the
+    resident is *still* counted one second before it.
+    """
     now = 1000.0
     srv = _SrvStub()
     srv.record("sess-a", now=now)
     srv.record("sess-b", now=now)
 
+    still_held = router_helpers.evaluate_session_tenancy(
+        srv, "sess-c", tenants=2, idle_seconds=idle_seconds,
+        now=now + idle_seconds - 1.0,
+    )
     decision = router_helpers.evaluate_session_tenancy(
-        srv, "sess-c", tenants=2, idle_seconds=30.0, now=now + 31.0
+        srv, "sess-c", tenants=2, idle_seconds=idle_seconds,
+        now=now + idle_seconds + 1.0,
     )
 
+    assert still_held.admitted is False
     assert decision.admitted is True
 
 
@@ -835,6 +853,140 @@ def test_silent_drop_bounded_by_no_progress_window(monkeypatch):
 
     assert within.admitted is False
     assert after.admitted is True
+
+
+# ---------------------------------------------------------------------------
+# AC1 — the tenancy hold covers a think-gap (LP-0MW3GKVKG000X1YZ)
+# ---------------------------------------------------------------------------
+
+def _shipped_server_config() -> dict:
+    """The ``server:`` block of the shipped config (what an operator runs)."""
+    with open(CONFIG_PATH) as handle:
+        return (yaml.safe_load(handle) or {}).get("server", {})
+
+
+def _shipped_tenancy_idle_seconds() -> float:
+    """The idle hold the reader resolves from the *shipped* config."""
+    return router_helpers.resolve_tenancy_idle_seconds(
+        {"server": _shipped_server_config()}
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
+        "(the config slice removes this marker)"
+    ),
+)
+def test_tenancy_think_gap_keeps_the_resident_tenancy(monkeypatch, caplog):
+    """A > 30 s and < 180 s pause keeps the tenant's slot and its residency.
+
+    The hold is resolved from the *shipped* config — never passed in — so this
+    pins the producer-confirmed 180 s that covers an agent think-gap. A
+    resident silent for 120 s is still an occupant: its own re-entry is
+    admitted, a third session is refused, and the resident's measured prefix
+    is untouched (no eviction event).
+    """
+    import logging
+
+    idle = _shipped_tenancy_idle_seconds()
+    # The shipped hold is the 180 s this slice pins (red at the old 30 s).
+    assert idle == 180.0
+
+    now = 1000.0
+    srv = _SrvStub()
+    srv.record("sess-a", now=now)
+    srv.record("sess-b", now=now)
+    owners = {("", 0): "sess-a", ("", 1): "sess-b"}
+    view = _view(
+        slots=[
+            _slot(0, EST_TOKENS, processing=False),
+            _slot(1, EST_TOKENS, processing=False),
+        ],
+        owners=owners,
+        monkeypatch=monkeypatch,
+    )
+
+    # 120 s since the last observed activity: longer than the old 30 s hold,
+    # shorter than the new 180 s one.
+    gap = now + 120.0
+    with caplog.at_level(logging.ERROR, logger="llama-proxy"):
+        resident = router_helpers.evaluate_session_tenancy(
+            srv, "sess-a", tenants=2, idle_seconds=idle, now=gap, view=view
+        )
+        newcomer = router_helpers.evaluate_session_tenancy(
+            srv, "sess-c", tenants=2, idle_seconds=idle, now=gap, view=view
+        )
+
+    # The resident's own next turn is admitted; a third session is not.
+    assert resident.admitted is True
+    assert newcomer.admitted is False
+    assert newcomer.reason == SKIP_TENANT_LIMIT
+    # The prefix is still measured resident inside the gap.
+    assert view.context_tokens_for_session("sess-a") == EST_TOKENS
+    assert view.owner_of_slot(0) == "sess-a"
+    # The hold keeps a lease, it never triggers an eviction.
+    assert not [r for r in caplog.records if "local_eviction" in r.getMessage()]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
+        "(the config slice removes this marker)"
+    ),
+)
+def test_tenancy_lapse_past_the_hold_admits_a_newcomer(caplog):
+    """At the shipped 180 s hold the tenancy lapses and the pool frees up.
+
+    The lapse path is still reachable: the residents stop counting as occupants
+    exactly at the hold, a newcomer is admitted, and ``tenancy_lease_expired``
+    remains a live eviction reason for the watchdog that reclaims the lease.
+    """
+    import logging
+
+    from proxy import admission_events
+
+    idle = _shipped_tenancy_idle_seconds()
+    assert idle == 180.0
+
+    now = 1000.0
+    srv = _SrvStub()
+    srv.record("sess-a", now=now)
+    srv.record("sess-b", now=now)
+
+    within = router_helpers.evaluate_session_tenancy(
+        srv, "sess-c", tenants=2, idle_seconds=idle, now=now + idle - 1.0
+    )
+    at_lapse = router_helpers.evaluate_session_tenancy(
+        srv, "sess-c", tenants=2, idle_seconds=idle, now=now + idle
+    )
+
+    assert within.admitted is False
+    assert at_lapse.admitted is True
+
+    # The eviction cause the watchdog emits for a lapsed tenancy stays
+    # reachable: it is part of the closed vocabulary and still logged through
+    # the shared eviction chokepoint.
+    assert (
+        admission_events.EVICTION_TENANCY_LEASE_EXPIRED
+        in admission_events.EVICTION_REASONS
+    )
+    logging_srv = _LoggingSrvStub()
+    with caplog.at_level(logging.ERROR, logger="llama-proxy"):
+        router_helpers._record_local_eviction(
+            logging_srv,
+            "sess-a",
+            reason=admission_events.EVICTION_TENANCY_LEASE_EXPIRED,
+        )
+    events = [
+        r
+        for r in caplog.records
+        if "local_eviction" in r.getMessage()
+        and getattr(r, "reason", None) == admission_events.EVICTION_TENANCY_LEASE_EXPIRED
+    ]
+    assert events, "the tenancy_lease_expired eviction event must still be emitted"
 
 
 def test_reserve_prices_from_live_residency(monkeypatch):
@@ -1186,6 +1338,15 @@ def test_tenancy_config_resolution():
         )
         == 45.0
     )
+    # LP-0MW3GKVKG000X1YZ: the think-gap hold (180 s) resolves unchanged, so
+    # the reader honours the value the config slice will ship. The shipped
+    # 180 s itself is asserted in the config-docs drift test.
+    assert (
+        router_helpers.resolve_tenancy_idle_seconds(
+            {"server": {"local_session_tenancy_idle_seconds": 180}}
+        )
+        == 180.0
+    )
     # A zero would lapse tenancies instantly: fall back to the default.
     assert (
         router_helpers.resolve_tenancy_idle_seconds(
@@ -1359,10 +1520,20 @@ def test_tenancy_idle_bound_stays_inside_the_lease_ceiling():
     srv.config = {"server": {}}
 
     ceiling = router_helpers._get_max_prefill_seconds(srv)
+    watchdog = router_helpers._get_no_progress_timeout_seconds(srv)
 
-    assert router_helpers.DEFAULT_TENANCY_IDLE_SECONDS <= 180.0
+    assert router_helpers.DEFAULT_TENANCY_IDLE_SECONDS <= watchdog
+    assert watchdog == 180.0
     if ceiling > 0:
         assert router_helpers.DEFAULT_TENANCY_IDLE_SECONDS < ceiling
+
+    # LP-0MW3GKVKG000X1YZ: the *shipped* hold obeys the same bounds — it never
+    # outlives the 180 s no-progress watchdog and stays far inside the 900 s
+    # lifetime ceiling. (The hold's target value is pinned in the config-docs
+    # test so this stays a pure bounds check.)
+    shipped = _shipped_tenancy_idle_seconds()
+    assert shipped <= watchdog
+    assert shipped * 2 <= ceiling
 
 
 # ---------------------------------------------------------------------------

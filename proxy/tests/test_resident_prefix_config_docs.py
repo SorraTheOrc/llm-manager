@@ -156,6 +156,56 @@ def test_tenancy_idle_default_is_the_dispatch_lease():
 
 
 # ---------------------------------------------------------------------------
+# The tenancy hold covers a think-gap (LP-0MW3GKVKG000X1YZ, parent AC1)
+# ---------------------------------------------------------------------------
+
+class _ConfigOnlyServer:
+    """Minimal ``srv`` for the bound readers (they only read ``.config``)."""
+
+    def __init__(self, server: dict):
+        self.config = {"server": server}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
+        "(the config slice removes this marker)"
+    ),
+)
+def test_tenancy_idle_hold_covers_a_think_gap_and_stays_bounded():
+    """AC1/AC3 (LP-0MW3GKVKG000X1YZ): the shipped hold is 180 s and bounded.
+
+    The hold must be the producer-confirmed **180 s**: long enough to cover a
+    typical agent think-gap (the old 30 s lost the resident prefix) yet never
+    outliving the 180 s ``local_dispatch_no_progress_timeout_seconds`` watchdog
+    and staying far inside the 900 s lifetime ceiling. The reader and its
+    fallback default must agree with the shipped value, so a missing or renamed
+    key cannot silently fall back to the old 30 s.
+    """
+    from proxy import router_helpers as rh
+
+    server = _server_config()
+    hold = float(server["local_session_tenancy_idle_seconds"])
+
+    assert hold == 180.0
+    # The reader agrees with the shipped value (no silent defaulting).
+    assert resolve_tenancy_idle_seconds({"server": server}) == pytest.approx(hold)
+    # The fallback constant matches the shipped behaviour too.
+    assert DEFAULT_TENANCY_IDLE_SECONDS == pytest.approx(hold)
+
+    srv = _ConfigOnlyServer(server)
+    watchdog = rh._get_no_progress_timeout_seconds(srv)
+    ceiling = rh._get_max_prefill_seconds(srv)
+
+    # Never outlives the no-progress watchdog that reclaims a wedged lease.
+    assert hold <= watchdog
+    assert watchdog == 180.0
+    # Stays far inside the 900 s hard lifetime ceiling.
+    assert hold * 2 <= ceiling
+
+
+# ---------------------------------------------------------------------------
 # Design docs describe the shipped ladder
 # ---------------------------------------------------------------------------
 
