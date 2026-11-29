@@ -38,6 +38,7 @@ import aggregation  # noqa: E402
 import bucketing  # noqa: E402
 import log_parser  # noqa: E402
 import reporting  # noqa: E402
+import residency_baseline  # noqa: E402
 
 from tests import residency_retention_baseline as baseline  # noqa: E402
 
@@ -309,3 +310,28 @@ def test_summary_json_key_set_is_additive():
             f"pre-change key {key!r} was retyped: "
             f"expected {expected_type}, got {type(payload[key]).__name__}"
         )
+
+
+def test_reference_doc_carries_the_measurement_provenance_baseline():
+    """AC3: REFERENCE.md interprets the 0.7 % measured-ratio baseline.
+
+    The reference document is where an operator reads what a 0.7 % share
+    means, so it must name the figure, its provenance (93 of 14,043
+    decisions) and its cause (no_slot / stale_view dominate pre-change). The
+    figure must agree with the pinned baseline ``residency_baseline`` ships.
+    """
+    reference = (Path(__file__).resolve().parents[1] / "REFERENCE.md").read_text(
+        encoding="utf-8"
+    )
+    assert baseline.SECTION_HEADING in reference
+    section = reference.split(baseline.SECTION_HEADING, 1)[1]
+    section = section.split("\n## ", 1)[0]
+
+    for needle in ("0.7 %", "14,043", "no_slot", "stale_view"):
+        assert needle in section, (
+            f"REFERENCE.md effectiveness section must interpret {needle!r}"
+        )
+    # The figure stays in step with the frozen baseline the renderer ships.
+    pinned = residency_baseline.BASELINE_VALUES["measured_ratio_share"]
+    assert f"{pinned * 100:.1f} %" in section
+

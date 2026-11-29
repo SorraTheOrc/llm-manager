@@ -3223,10 +3223,24 @@ server:
   # Circuit breaker: after this many consecutive save/restore failures for
   # a slot, stop issuing persistence calls for that slot until the cooldown
   # expires. Prevents piling doomed KV-cache copies onto a wedged GPU.
+  # - Shipped value **3** (LP-0MW3GKZDW000WSKV): three consecutive failures
+  #   before the breaker engages, so a single transient error cannot silence
+  #   persistence for a busy session.
+  # - Missing or zero values fall back to the 3-failure default (reader
+  #   `or 3` semantics), so a `0` does NOT disable the breaker — it silently
+  #   keeps the shipped default, and an operator cannot "turn the breaker
+  #   off" by zeroing this key.
   session_slot_max_consecutive_failures: 3
   # Cooldown duration (seconds) after the circuit breaker trips for a slot.
   # Persistence resumes for the slot after this interval expires. 300s
   # (5 min) gives the GPU time to recover from a wedge before retrying.
+  # - Shipped value **300** s (LP-0MW3GKZDW000WSKV): long enough for the GPU
+  #   to recover from a wedge before the next save/restore attempt, short
+  #   enough that a recovered slot resumes persistence within the same
+  #   session's lifetime.
+  # - Missing or zero values fall back to the 300 s default (reader
+  #   `or 300.0` semantics); there is no documented way to disable the
+  #   cooldown entirely.
   session_slot_failure_cooldown_seconds: 300
   slot_unavailable_retry_after: 5
   session_guardrail_max_runtime_seconds: 1800

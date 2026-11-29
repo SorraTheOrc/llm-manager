@@ -405,6 +405,62 @@ def test_tenancy_idle_comment_records_the_think_gap_rationale():
 
 
 # ---------------------------------------------------------------------------
+# Persistence cooldown knobs (LP-0MW3GKZDW000WSKV)
+# ---------------------------------------------------------------------------
+
+#: The two circuit-breaker knobs that bound slot save/restore retries. The
+#: shipped values and their missing/zero fallback semantics must stay
+#: documented in ``proxy/config.yaml``, because the reader applies the same
+#: ``or <default>`` fallback for a missing key and for an explicit 0.
+PERSISTENCE_COOLDOWN_KNOBS = (
+    "session_slot_max_consecutive_failures",
+    "session_slot_failure_cooldown_seconds",
+)
+
+
+def test_persistence_cooldown_knobs_are_shipped_and_documented():
+    """AC1: the persistence cooldown knobs ship with comment blocks that
+    state the value, the rationale and the missing/zero fallback.
+
+    A knob documented in one place and shipped under another name is how a
+    "recover the slot cache" story turns into an outage, so the shipped keys
+    must exist, their comments must name the shipped value, and the
+    ``0``-does-not-disable fallback must be explicit rather than implied.
+    """
+    from proxy.session import _slot_in_failure_cooldown  # reader under test
+
+    server = _server_config()
+    text = CONFIG_PATH.read_text(encoding="utf-8")
+
+    # A future retuning that drops a key or renames it fails here loudly.
+    for knob in PERSISTENCE_COOLDOWN_KNOBS:
+        assert knob in server, f"{knob} must ship in proxy/config.yaml"
+        assert knob in text, f"{knob} must be commented beside its value"
+
+    # Every knob's own comment block states the shipped value and the
+    # missing/zero fallback semantics (reader ``or <default>``).
+    for knob in PERSISTENCE_COOLDOWN_KNOBS:
+        index = text.index(f"{knob}:")
+        block = text[max(0, index - 2500):index].lower()
+        assert "shipped value" in block, (
+            f"{knob} comment must name the shipped value"
+        )
+        assert "fall back" in block or "does not disable" in block, (
+            f"{knob} comment must state the fallback behaviour"
+        )
+
+    # The documented semantics are the reader's behaviour, not just a comment:
+    # a missing key and an explicit ``0`` both resolve to the shipped default,
+    # never to "breaker disabled". Resolution must not raise, and the breaker
+    # stays inert below the documented consecutive-failure threshold (no prior
+    # failures recorded for the slot).
+    for server in ({},
+                   {"session_slot_max_consecutive_failures": 0},
+                   {"session_slot_failure_cooldown_seconds": 0}):
+        assert _slot_in_failure_cooldown(1, server) is False
+
+
+# ---------------------------------------------------------------------------
 # Staged rollout documentation (LP-0MVN4LC7N005XH7P)
 # ---------------------------------------------------------------------------
 

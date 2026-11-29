@@ -267,3 +267,35 @@ def test_live_memavailable_floor_headroom():
         f"< required {floor:.0f} MiB headroom (12% host-pressure floor, "
         f"stricter than the legacy reserve {reserve:.0f} MiB)"
     )
+
+
+# --- models.ini comment block carries the derivation record (AC2) ------------
+
+def test_models_ini_comment_records_the_geometry_floor_and_fallback():
+    """AC2 (LP-0MW3GKYAN009PQGV): the models.ini comment block itself records
+    the re-derived geometry, the MemAvailable floor and the slot-count
+    fallback, with work-item references, in the existing comment style.
+
+    The comment is the operator's in-place record of *why* ``cache-ram`` is
+    40,960 MiB. A future value change that updates the number but drops the
+    record (geometry, floor rule, fallback trigger) fails loudly here instead
+    of silently orphaning the derivation.
+    """
+    text = MODELS_INI.read_text(encoding="utf-8")
+    block = text.split("cache-ram =", 1)[0]  # the comment block above the key
+
+    # Geometry terms, in the checkpoint + weights form the derivation uses.
+    for token in ("62.813", "2,010", "checkpoint", "weights"):
+        assert token in block, f"models.ini comment must record {token!r}"
+    # The MemAvailable floor rule and its fallback trigger.
+    for token in (
+        "MemAvailable floor",
+        "reduce the",
+        "slot count",
+        "cap concurrent prompts",
+        "12%",
+        "MEM_AVAILABLE_WARN_FRACTION",
+    ):
+        assert token in block, f"models.ini comment must record {token!r}"
+    # Tracked to the re-derivation item, in the file's reference style.
+    assert "LP-0MW3GKYAN009PQGV" in block

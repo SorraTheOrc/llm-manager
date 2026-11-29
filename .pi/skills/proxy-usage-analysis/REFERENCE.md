@@ -1235,6 +1235,17 @@ One table row per field:
 | Local tokens processed | `summary.token_by_model` summed over the `provider="local"` row (by-provider attribution) | measured local input + output; the throughput the retention change must not regress |
 | GPU busy | `gpu_busy.busy_pct` (power-based hardware telemetry) | hardware activity share, **not** the log-derived `local_busy` figure; `n/a` when no GPU result was collected |
 
+**Measurement-provenance baseline.** The frozen measured-ratio share is
+**0.7 %** (93 of 14,043 residency decisions in the reference window), its
+**cause** being capture coverage, not retention health: pre-change the
+measurement ladder was not yet the dominant source, so the unmeasured
+remainder splits 8,090 `unavailable:no_slot` (58.0 %) and 5,469
+`unavailable:stale_view` (39.2 %) — overwhelmingly genuine non-residency plus
+an occasionally stale `/slots` view, not an unrecorded field. The interpretation
+column reads a *rising* share as the measurement ladder (and the retention
+change itself) working; the baseline's low value is expected and does not by
+itself signal a regression.
+
 Below the field table, a **Post-acceptance evictions by cause** table lists
 **every baseline cause** (`prefill_deadline`, `measured_cache_deficit`,
 `no_progress_watchdog`, `idle_timeout`, `lease_evicted`) with its window count
