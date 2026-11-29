@@ -82,7 +82,12 @@ def test_config_declares_every_new_knob():
     server = _server_config()
 
     assert isinstance(server["local_resident_prefix_min_ratio"], (int, float))
-    assert isinstance(server["local_session_tenants"], int)
+    # ``local_session_tenants`` ships **absent** on purpose: the bound is
+    # derived from the resolved slot pool (LP-0MW3GKX7F006VSJ0), so it cannot
+    # drift. An explicit override is still honoured by the reader, but the
+    # shipped file must not carry a literal that a pool change would leave
+    # behind.
+    assert "local_session_tenants" not in server
     assert isinstance(server["local_session_tenancy_idle_seconds"], (int, float))
 
 
@@ -151,10 +156,27 @@ def test_tenant_bound_cannot_drift_from_the_slot_pool():
     pool = int(server["session_slot_pool_size"])
 
     assert resolve_session_tenants({"server": server}) == pool
+    text = CONFIG_PATH.read_text(encoding="utf-8")
     if "local_session_tenants" in server:
         assert int(server["local_session_tenants"]) == pool, (
             "local_session_tenants must equal session_slot_pool_size "
             "(\"N tenants, N slots\")"
+        )
+    else:
+        # The shipped fix: the key is gone and the bound resolves to the pool.
+        # The commented override that stays in the file is documentation; keep
+        # *it* equal to the pool too, so an operator who uncomments the example
+        # cannot pin a stale bound after a slot-count change.
+        example = re.search(
+            r"^\s*#\s*local_session_tenants:\s*(\d+)\s*$", text, re.MULTILINE
+        )
+        assert example is not None, (
+            "config.yaml must keep a commented `# local_session_tenants: N` "
+            "override example beside the derived default"
+        )
+        assert int(example.group(1)) == pool, (
+            "the commented local_session_tenants example must equal "
+            "session_slot_pool_size (\"N tenants, N slots\")"
         )
 
 

@@ -47,7 +47,7 @@ slot)
 
 ### 1.1 Headline counts
 
-The inventory has **41 rows**: **17 auto-adjust** (`derived-auto`), **5 are
+The inventory has **41 rows**: **18 auto-adjust** (`derived-auto`), **4 are
 static and need a manual change** (`static-needs-manual-change`) and **19 are
 not affected by the slot count at all** (`not-applicable` — their value is
 identical at both geometries **by design**, which for the cold threshold and
@@ -57,13 +57,13 @@ The short answer: **nothing on the routing path silently keeps two-slot
 behaviour.** Every routing *threshold* and every *concurrency* bound is either
 re-derived from `session_slot_pool_size` at request time or is a static
 constant that does not interact with the slot count. What does **not** follow
-the slot count is the small set of constants in §1.3 — and one of them
-(`local_session_tenants`) is an explicit value whose own documented default
-would have followed.
+the slot count is the small set of constants in §1.3. The large-prompt tenancy
+bound is **not** among them: it derives from the pool (LP-0MW3GKX7F006VSJ0), so
+a switch to one slot moves it to one tenant with no manual edit.
 
 ### 1.2 The items that stay static
 
-Five rows are `static-needs-manual-change`; four are config keys and one is a
+Four rows are `static-needs-manual-change`; three are config keys and one is a
 code literal:
 
 1. `session_slot_pool_size` — the switch itself (`proxy/config.yaml:1704`).
@@ -71,16 +71,7 @@ code literal:
    (`proxy/config.yaml:1410`).
 3. `local_large_context_warm_cache_threshold` — the absolute warm cap
    (`proxy/config.yaml:1332`).
-4. `local_session_tenants` — the large-prompt tenancy bound
-   (`proxy/config.yaml:1386`). **This is the finding worth acting on:** the
-   key is an *explicit* `2`, and an explicit value bypasses the "N tenants, N
-   slots" default (`proxy/proxy/router_helpers.py:3112`-`3134`), so it does
-   **not** follow a switch to one slot. Left at `2`, two sessions could each
-   hold a large-prompt reservation in a one-slot pool and evict one another.
-   This key is absent from the A/B arm table
-   (`docs/dev/slot-geometry-ab.md:116`-`121`), which is why it is called out
-   here.
-5. `handlers.py`'s fail-open pool literal of **3 slots**
+4. `handlers.py`'s fail-open pool literal of **3 slots**
    (`proxy/proxy/handlers.py:683`, `:729`, `:859`). Three call sites read
    `server_cfg.get("session_slot_pool_size", 3) or 3`, so the stale `3` is used
    only when the key is entirely absent — but then `/llama/local/status`
@@ -88,6 +79,11 @@ code literal:
    whenever the key is present, so this is a latent defect rather than a live
    one; it is listed because a single-slot switch makes a 3-slot advertisement
    more wrong, not less.
+
+> The former fourth entry, `local_session_tenants`, is now `derived-auto`: the
+> shipped config omits the key, so the bound is the resolved pool size
+> (LP-0MW3GKX7F006VSJ0). An explicit value still overrides it, which is why the
+> row stays in the inventory (§3 row 11).
 
 Everything else is either derived (§3, `derived-auto`) or provably
 slot-invariant (§3, `not-applicable`).
@@ -98,7 +94,6 @@ slot-invariant (§3, `not-applicable`).
 session_slot_pool_size:                      2      -> 1
 local_large_context_economic_ceiling_ratio:  0.4578 -> 0.9844
 local_large_context_warm_cache_threshold:    120000 -> 258048
-local_session_tenants:                       2      -> 1
 ```
 
 Confirmed **unchanged** (and they must stay unchanged):
@@ -109,13 +104,14 @@ local_model_ctx_size:                        262144 -> 262144
 ```
 
 The first three keys are the A/B arm table's patch list
-(`docs/dev/slot-geometry-ab.md:116`-`121`). The fourth is this report's
-addition: `local_session_tenants: 2` (`proxy/config.yaml:1386`) is explicit, so
-it does not track the pool the way its documented default would. The cold
-threshold stays at 38,000 because it is an economic **new-token** threshold whose
-only requirement is to stay below the warm ceiling, so the `(cold, warm]` band
-in which the cached-ratio check operates never collapses
-(`proxy/proxy/provider.py:2036`; LP-0MSI2M5BT004BCDP).
+(`docs/dev/slot-geometry-ab.md:116`-`121`). `local_session_tenants` needs no
+entry: the shipped config omits it, so the "N tenants, N slots" derivation
+takes the bound to one tenant automatically (LP-0MW3GKX7F006VSJ0). An operator
+who has pinned an explicit bound still has to edit it, and the row in §3 records
+that override. The cold threshold stays at 38,000 because it is an economic
+**new-token** threshold whose only requirement is to stay below the warm
+ceiling, so the `(cold, warm]` band in which the cached-ratio check operates
+never collapses (`proxy/proxy/provider.py:2036`; LP-0MSI2M5BT004BCDP).
 
 Note that the ratio and the warm cap are a **co-change**: the absolute warm
 value is only an upper bound on `round(ratio × local_model_ctx_size)`, so
@@ -204,7 +200,7 @@ Pinned by: `TestSingleSlotThresholdDerivations::test_four_derivations_pinned_per
 
 | # | Mechanism / metric | Value @ 2 slots | Value @ 1 slot | Classification | Evidence |
 |---|---|---|---|---|---|
-| 11 | `local_session_tenants` — large-prompt tenancy bound (explicit value overrides the slot-count default) | 2 | 2 (stays 2 — must be edited) | `static-needs-manual-change` | `proxy/config.yaml:1386`; default path `proxy/proxy/router_helpers.py:3112`-`3134` |
+| 11 | `local_session_tenants` — large-prompt tenancy bound (derived from the slot pool; an explicit value overrides the derivation) | 2 | 1 (follows the pool) | `derived-auto` | `proxy/config.yaml:1583`-`1600` (comment; key absent); default path `proxy/proxy/router_helpers.py:4465` (`_default_tenants`) |
 | 12 | Dispatch lease pool `max_local` — concurrent local dispatch leases | 2 | 1 | `derived-auto` | `proxy/proxy/provider.py:6542` (`_get_local_concurrency_info`) |
 | 13 | Local concurrency limit read by the router | 2 | 1 | `derived-auto` | `proxy/proxy/router.py:215`-`233` (`_get_local_max_concurrent_queries`) |
 | 14 | Capacity-admission slot-pool sizing helper | 2 | 1 | `derived-auto` | `proxy/proxy/capacity_admission.py:124`-`130` (`_slots`) |
@@ -585,13 +581,13 @@ manual change in §1.3:
 |---|---|
 | the effective warm ceiling rises to `258,048`, so ceiling diverts become admissible (E2, E4) | `local_large_context_economic_ceiling_ratio: 0.4578 -> 0.9844` **and** `local_large_context_warm_cache_threshold: 120000 -> 258048`, applied together |
 | the extra per-slot context routes nothing extra on its own (E2 no-co-change case) | `session_slot_pool_size: 2 -> 1` applied **alone**, leaving the ceiling at `120,000` |
-| two sessions can hold large-prompt reservations in one pool (E6, E7 pressure) | `local_session_tenants: 2 -> 1` |
+| two sessions can hold large-prompt reservations in one pool (E6, E7 pressure) | `session_slot_pool_size: 2 -> 1` applied **alone** — the derived tenancy bound follows it to 1 tenant without a manual edit |
 | the `(cold, warm]` cached-ratio band stays non-empty | `local_large_context_cold_cache_threshold` **stays** `38000` (unchanged) |
 | the per-slot clamp doubles to `258,048` and the ceiling can reach it | `local_model_ctx_size` **stays** `262144` — the switch changes the split, not the total context |
 
 The stale `3`-slot literal in `proxy/proxy/handlers.py` is not an input to any
 prediction: it is a latent observability defect that would advertise three slots
-at either geometry when the key is absent (§1.2 item 5, and the metrics-gap
+at either geometry when the key is absent (§1.2 item 4, and the metrics-gap
 slice). Everything else in the prediction rides on `derived-auto` or
 `not-applicable` rows, which need no manual change (§3).
 
@@ -730,7 +726,7 @@ Code and config (`proxy/` relative to the repository root):
 |---|---|
 | `proxy/config.yaml:1297` | `local_large_context_cold_cache_threshold: 38000` |
 | `proxy/config.yaml:1332` | `local_large_context_warm_cache_threshold: 120000` |
-| `proxy/config.yaml:1386` | `local_session_tenants: 2` (explicit) |
+| `proxy/config.yaml:1591` | `local_session_tenants: 2` (commented override; the shipped bound is derived from the pool) |
 | `proxy/config.yaml:1410` | `local_large_context_economic_ceiling_ratio: 0.4578` |
 | `proxy/config.yaml:1412`-`1414` | hard-routing cap ratio keys retired |
 | `proxy/config.yaml:1261`-`1262` | slot-exhaustion retries 2 / 0.1 s |

@@ -4443,6 +4443,9 @@ class TenancyDecision:
 def resolve_session_tenants(config: dict | None, max_local: int | None = None) -> int:
     """Resolve ``server.local_session_tenants`` (default: the slot count).
 
+    The shipped config omits the key, so the bound *is* the resolved slot
+    count ("N tenants, N slots") and cannot drift from it
+    (LP-0MW3GKX7F006VSJ0); an explicit value still overrides the derivation.
     ``0`` disables the bound (unlimited tenants), matching the
     "0 disables" convention of the other admission knobs. Malformed values
     fall back to the slot count so a typo can never widen the bound silently.
@@ -4460,7 +4463,12 @@ def resolve_session_tenants(config: dict | None, max_local: int | None = None) -
 
 
 def _default_tenants(server_cfg: dict, max_local: int | None) -> int:
-    """Slot count used as the tenancy default ("N tenants, N slots")."""
+    """Slot count used as the tenancy default ("N tenants, N slots").
+
+    This is the shipped path: ``proxy/config.yaml`` deliberately omits
+    ``local_session_tenants`` so the bound follows ``session_slot_pool_size``
+    (LP-0MW3GKX7F006VSJ0).
+    """
     slots = max_local
     if slots is None:
         try:

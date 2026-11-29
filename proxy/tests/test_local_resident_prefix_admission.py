@@ -1439,20 +1439,13 @@ def test_tenant_bound_equals_the_shipped_slot_pool():
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red until LP-0MW3GKX7F006VSJ0 derives the tenant bound from the pool "
-        "(the implementation slice removes this marker)"
-    ),
-)
 def test_tenant_bound_tracks_a_future_slot_pool_change():
     """A future slot-count change keeps the bound equal instead of drifting.
 
-    The shipped config hard-codes ``local_session_tenants: 2`` today, so raising
-    ``session_slot_pool_size`` alone leaves the bound behind (a silent drift
-    that would keep newcomers out of a larger pool). The intended fix derives
-    the bound from the resolved pool; this test pins that behaviour so the two
+    The shipped config omits ``local_session_tenants`` (LP-0MW3GKX7F006VSJ0),
+    so raising ``session_slot_pool_size`` alone moves the bound with it; an
+    explicit value would have left the bound behind and silently kept
+    newcomers out of a larger pool. This test pins that derivation so the two
     numbers cannot diverge.
     """
     server = dict(_shipped_server_config())
@@ -1460,6 +1453,20 @@ def test_tenant_bound_tracks_a_future_slot_pool_change():
     server["session_slot_pool_size"] = pool + 2
 
     assert router_helpers.resolve_session_tenants({"server": server}) == pool + 2
+
+
+def test_tenant_bound_tracks_a_smaller_slot_pool():
+    """The same derivation shrinks the bound when the pool shrinks.
+
+    Larger and smaller pools are the same property from opposite directions,
+    so a one-way assertion could pass on a bound that only clamps upwards.
+    """
+    server = dict(_shipped_server_config())
+    pool = int(server["session_slot_pool_size"])
+    assert pool > 1
+    server["session_slot_pool_size"] = pool - 1
+
+    assert router_helpers.resolve_session_tenants({"server": server}) == pool - 1
 
 
 def test_bound_is_saturated_exactly_at_the_pool_size():

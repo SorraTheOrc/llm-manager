@@ -1581,14 +1581,17 @@ server:
   # (skip reason `tenant_limit`) instead of evicting a resident.
   #
   # - Default: the resolved slot count (`session_slot_pool_size`, i.e. 2), so
-  #   "N tenants, N slots".
+  #   "N tenants, N slots". The key ships **absent** rather than as a literal
+  #   `2`, so the bound tracks the pool instead of drifting from it after a
+  #   slot-count change (LP-0MW3GKX7F006VSJ0); an explicit value still
+  #   overrides the derivation. Uncomment the last line to pin a bound.
   # - `0` disables the bound (unlimited tenants).
   # - Same-session re-entry is always allowed: a session's own next turn is
   #   never blocked by the bound, only *new* sessions are.
   # - Occupancy is read from the existing dispatch records plus the residency
   #   view (a session whose slot is `is_processing` is holding its prefix).
   #   No new lifecycle machinery, no `/slots` call.
-  local_session_tenants: 2
+  # local_session_tenants: 2
 
   # Idle-lapse for a session tenancy (seconds, LP-0MVN1IQTF0037WTG AC2/AC6).
   # A tenancy is a lease, not a lock: once a resident session has shown no
