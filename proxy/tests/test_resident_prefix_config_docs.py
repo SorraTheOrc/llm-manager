@@ -138,6 +138,26 @@ def test_tenancy_default_is_the_shipped_slot_count():
     assert resolve_session_tenants({"server": {"local_session_tenants": 0}}) == 0
 
 
+def test_tenant_bound_cannot_drift_from_the_slot_pool():
+    """Parent AC2: the shipped bound can never diverge from the pool.
+
+    If the config still spells out an explicit tenant count, it must equal
+    ``session_slot_pool_size``; a future slot-count change that forgets to
+    update it then fails here loudly instead of silently shrinking the bound.
+    Once the config derives the bound from the pool (the preferred fix) the
+    explicit key is gone and only the resolved-equality assertion remains.
+    """
+    server = _server_config()
+    pool = int(server["session_slot_pool_size"])
+
+    assert resolve_session_tenants({"server": server}) == pool
+    if "local_session_tenants" in server:
+        assert int(server["local_session_tenants"]) == pool, (
+            "local_session_tenants must equal session_slot_pool_size "
+            "(\"N tenants, N slots\")"
+        )
+
+
 def test_tenancy_idle_reader_agrees_with_the_shipped_value():
     server = _server_config()
 

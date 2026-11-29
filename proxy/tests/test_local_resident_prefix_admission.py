@@ -689,6 +689,73 @@ def test_resident_prefix_denial_is_idle_overridable(monkeypatch):
     assert "context_too_large" not in provider.IDLE_OVERRIDABLE_SKIP_REASONS
 
 
+@pytest.fixture
+def _idle_gpu(monkeypatch):
+    """Put the local backend into the idle-and-healthy state the override needs."""
+    import proxy.server as server
+
+    from proxy import contention_queue, local_activity, prefill_eta
+
+    local_activity.reset_local_activity()
+    prefill_eta.reset()
+    contention_queue.reset()
+    monkeypatch.setattr(server, "backend_ready", True, raising=False)
+    monkeypatch.setattr(server, "llama_process", object(), raising=False)
+    monkeypatch.setattr(server, "local_active_queries", 0, raising=False)
+    monkeypatch.setattr(server, "local_generating_queries", 0, raising=False)
+    monkeypatch.setattr(server, "local_prefill_in_flight", {}, raising=False)
+    monkeypatch.setattr(server, "model_switch_refcount", 0, raising=False)
+    monkeypatch.setattr(server, "background_loads", {}, raising=False)
+    monkeypatch.setattr(
+        server, "backend_recovery_state", {"in_progress": False}, raising=False
+    )
+    yield local_activity
+    local_activity.reset_local_activity()
+    prefill_eta.reset()
+    contention_queue.reset()
+
+
+def test_idle_admission_override_still_overrides_a_residency_denial(
+    monkeypatch, _idle_gpu
+):
+    """AC6: an idle GPU still overrides the residency gate, end to end.
+
+    The router applies ``_evaluate_idle_admission_override`` **after** the
+    ladder for any reason in ``IDLE_OVERRIDABLE_SKIP_REASONS``. This test
+    exercises both halves at the real seam: the residency denial is produced by
+    the ladder, and the override then admits the same request once the GPU is
+    idle — so the gate cannot silently disable the idle rung.
+    """
+    view = _view(
+        slots=[_slot(0, EST_TOKENS)],
+        owners={("", 0): "sess-other"},
+        monkeypatch=monkeypatch,
+    )
+
+    skip, reason = _gate(view=view, monkeypatch=monkeypatch)
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    assert reason in provider.IDLE_OVERRIDABLE_SKIP_REASONS
+
+    # Apply the override exactly as the router does once the GPU is idle.
+    _idle_gpu.record_local_activity("dispatch", now=time.monotonic() - 600.0)
+    config = {
+        "server": {
+            "local_idle_admit_enabled": True,
+            "local_idle_admit_seconds": 60,
+        }
+    }
+    provider_cfg = {"name": "local-qwen3", "type": "local", "llama_model": MODEL}
+
+    decision = provider._evaluate_idle_admission_override(
+        config, provider_cfg, EST_TOKENS
+    )
+
+    assert decision is not None, "an idle GPU must not leave the denial standing"
+    assert decision["admitted"] is True
+    assert decision["reason"] == provider.IDLE_ADMIT_REASON
+
+
 # ---------------------------------------------------------------------------
 # AC2 — session tenancy bound
 # ---------------------------------------------------------------------------
@@ -1370,6 +1437,181 @@ def test_tenancy_fails_open_when_registry_is_unreadable(monkeypatch):
 
     assert decision.admitted is True
     assert decision.reason is None
+
+
+# ---------------------------------------------------------------------------
+# AC2 — the tenant bound tracks the slot pool (LP-0MW3GKX7F006VSJ0)
+# ---------------------------------------------------------------------------
+
+def test_tenant_bound_equals_the_shipped_slot_pool():
+    """Parent AC2: the shipped bound is the shipped pool ("N tenants, N slots")."""
+    server = _shipped_server_config()
+
+    assert router_helpers.resolve_session_tenants({"server": server}) == int(
+        server["session_slot_pool_size"]
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red until LP-0MW3GKX7F006VSJ0 derives the tenant bound from the pool "
+        "(the implementation slice removes this marker)"
+    ),
+)
+def test_tenant_bound_tracks_a_future_slot_pool_change():
+    """A future slot-count change keeps the bound equal instead of drifting.
+
+    The shipped config hard-codes ``local_session_tenants: 2`` today, so raising
+    ``session_slot_pool_size`` alone leaves the bound behind (a silent drift
+    that would keep newcomers out of a larger pool). The intended fix derives
+    the bound from the resolved pool; this test pins that behaviour so the two
+    numbers cannot diverge.
+    """
+    server = dict(_shipped_server_config())
+    pool = int(server["session_slot_pool_size"])
+    server["session_slot_pool_size"] = pool + 2
+
+    assert router_helpers.resolve_session_tenants({"server": server}) == pool + 2
+
+
+def test_bound_is_saturated_exactly_at_the_pool_size():
+    """At the bound a newcomer is refused and a tenant's re-entry is not.
+
+    The bound used is the one resolved from the *shipped* config, so this pins
+    the boundary at the real pool size rather than a test-chosen number.
+    """
+    server = _shipped_server_config()
+    bound = router_helpers.resolve_session_tenants({"server": server})
+    assert bound == int(server["session_slot_pool_size"])
+
+    now = 1000.0
+    srv = _SrvStub()
+    for name in ("sess-a", "sess-b"):
+        srv.record(name, now=now)
+
+    newcomer = router_helpers.evaluate_session_tenancy(
+        srv, "sess-c", tenants=bound, idle_seconds=180.0, now=now
+    )
+    reentry = router_helpers.evaluate_session_tenancy(
+        srv, "sess-a", tenants=bound, idle_seconds=180.0, now=now
+    )
+
+    assert newcomer.admitted is False
+    assert newcomer.reason == SKIP_TENANT_LIMIT
+    assert len(newcomer.occupants) == bound
+    assert reentry.admitted is True
+    assert reentry.reason is None
+
+
+def test_over_bound_newcomer_is_refused_without_evicting_a_resident(
+    monkeypatch, caplog
+):
+    """AC2: a ``tenant_limit`` refusal takes no residency/eviction path.
+
+    A newcomer is refused by the bound; the residents' slot ownership, their
+    measured prefix and the shared eviction chokepoint all stay untouched. This
+    is the property that makes refusal cheaper than eviction: the newcomer pays
+    a remote fallback while the resident keeps its KV prefix.
+    """
+    import logging
+
+    import proxy.session as session_mod
+
+    evictions: list = []
+    saves: list = []
+    plans: list = []
+    monkeypatch.setattr(
+        router_helpers,
+        "_record_local_eviction",
+        lambda *a, **k: evictions.append((a, k)) or False,
+    )
+
+    async def _fake_save(*a, **k):
+        saves.append((a, k))
+        return True
+
+    monkeypatch.setattr(session_mod, "_save_slot_snapshot", _fake_save)
+    monkeypatch.setattr(
+        session_mod,
+        "plan_eviction_snapshot",
+        lambda *a, **k: plans.append((a, k)) or None,
+    )
+
+    _install_tenancy(["sess-a", "sess-b"])
+    view = _view(
+        slots=[
+            _slot(0, EST_TOKENS),
+            _slot(1, EST_TOKENS),
+            _slot(2, EST_TOKENS, processing=False),
+        ],
+        owners={
+            ("", 0): "sess-a",
+            ("", 1): "sess-b",
+            ("", 2): "sess-c",
+        },
+        monkeypatch=monkeypatch,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="llama-proxy"):
+        skip, reason = _gate_with_tenancy(
+            session_id="sess-c", view=view, monkeypatch=monkeypatch
+        )
+
+    assert (skip, reason) == (True, SKIP_TENANT_LIMIT)
+    # No eviction path ran: no shared event, no snapshot plan, no slot save.
+    assert evictions == []
+    assert plans == []
+    assert saves == []
+    assert not [r for r in caplog.records if "local_eviction" in r.getMessage()]
+    # The residents keep their slots and their measured prefixes.
+    assert session_registry._slot_owners[("", 0)] == "sess-a"
+    assert session_registry._slot_owners[("", 1)] == "sess-b"
+    assert view.context_tokens_for_session("sess-a") == EST_TOKENS
+    assert view.context_tokens_for_session("sess-b") == EST_TOKENS
+
+
+# ---------------------------------------------------------------------------
+# AC6 — the fail-open ladder degrades, never a hard local outage
+# ---------------------------------------------------------------------------
+
+def test_fail_open_ladder_never_becomes_a_hard_local_outage(monkeypatch):
+    """AC6: stale/missing snapshots and a slot-less session all degrade safely.
+
+    Three shapes are pinned together because they are the documented
+    degradation rungs: a stale snapshot still falls open to the authoritative
+    ownership registry, while a missing snapshot (unmeasured) and a fresh view
+    showing no slot (measured zero) follow the remote chain with an explicit
+    reason. None of them may raise or refuse local as if the backend were down.
+    """
+    from proxy.residency import RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS
+
+    # Stale snapshot, but the session still owns its slot ⇒ admitted.
+    stale_owned = _view(
+        slots=[_slot(0, N_PAST_COLD)],
+        owners={("", 0): "sess-a"},
+        age=RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS + 1.0,
+        monkeypatch=monkeypatch,
+    )
+    assert _gate(view=stale_owned, monkeypatch=monkeypatch) == (False, None)
+
+    # Missing snapshot and no ownership ⇒ unmeasured-cold, remote fallback.
+    missing = _view(slots=[], owners={}, monkeypatch=monkeypatch)
+    assert _gate(view=missing, monkeypatch=monkeypatch) == (
+        True,
+        provider.SKIP_REASON_UNMEASURED_COLD,
+    )
+
+    # Fresh snapshot showing the session owns no slot ⇒ measured zero prefix.
+    no_slot = _view(
+        slots=[_slot(0, EST_TOKENS)],
+        owners={("", 0): "sess-other"},
+        monkeypatch=monkeypatch,
+    )
+    assert _gate(view=no_slot, monkeypatch=monkeypatch) == (
+        True,
+        SKIP_RESIDENT_PREFIX,
+    )
 
 
 # ---------------------------------------------------------------------------
