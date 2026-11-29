@@ -74,8 +74,12 @@ half of the parent's AC3, reported separately from the share:
 
 - ``count`` — accepted dispatches that expired their lease (post-acceptance
   evictions) with no ``prefill_progress_measured`` for their session inside
-  the dispatch window, whose dispatch start still falls inside an abandoned
-  window on the verdict basis;
+  the dispatch window, whose **own session's** abandoned window was still open
+  at the expiry instant (LP-0MX1T8X72005F4TO: ``definition =
+  "same_session_drain_active_at_expiry"``). The looser definitions —
+  session-scoped dispatch start (``dispatch_start_count``) and any-session
+  dispatch start (``any_session_dispatch_start_count``, the value this key
+  emitted before the scoping change) — stay reported beside it;
 - ``total`` — all post-acceptance lease expiries in the window;
 - ``basis`` — the basis the count uses.
 
@@ -100,9 +104,12 @@ Fixture ground truth (window 2026-02-01 00:00:00 → 00:10:00):
 +-----+-----------+---------------------+--------------------+---------+-----------------+------------------------------------------+
 
 Measured overlap count 1/4 (W4 only); legacy overlap count 3/4 (W4, W3, W2);
-``zero_progress_while_draining.count == 1`` (only W4's dispatch starts inside
-W1's *measured* window). The two bases deliberately disagree on W3, so AC3's
-dual-basis reporting is observable, not a tautology.
+``zero_progress_while_draining.dispatch_start_count == 1`` (only W4's dispatch
+starts inside W1's *measured* window) while its AC3 ``count`` is **0** — W4
+starts inside the 16 s drain but expires at 00:02:05, 109 s after it stopped
+(LP-0MX1T8X72005F4TO: the draining metric is session-scoped and requires the
+drain to still be running at the expiry). The two bases deliberately disagree
+on W3, so AC3's dual-basis reporting is observable, not a tautology.
 
 No live ``llama-server``, no GPU, no network and no ``/var/log`` access are
 needed: the tests read only the two fixture files through the analyser's
@@ -378,13 +385,24 @@ def test_retry_after_the_observed_stop_is_not_counted_as_starved(report):
 
 
 def test_zero_progress_lease_inside_a_window_is_counted(report):
-    """AC5: of the four zero-progress lease expiries, exactly one (W4, whose
-    dispatch starts inside W1's measured window) is a starvation; the count is
-    reported separately from the overlap share."""
+    """AC5/LP-0MX1T8X72005F4TO: of the four zero-progress lease expiries, one
+    (W4) starts inside W1's measured window — but only as a dispatch-start
+    overlap. It expires at 00:02:05, long after the drain stopped at 00:00:16,
+    so the AC3 'expired while the slot drains' shape is 0 and the looser
+    definitions report 1. Nothing is dropped: both are on the report."""
     draining = report["attribution"]["zero_progress_while_draining"]
     assert draining["basis"] == "measured_stop"
     assert draining["total"] == 4
-    assert draining["count"] == 1
+    # AC3 shape: own session's drain still active at the expiry instant.
+    assert draining["definition"] == "same_session_drain_active_at_expiry"
+    assert draining["count"] == 0
+    assert draining["events"] == []
+    # Looser definitions, both preserved on the report surface.
+    assert draining["dispatch_start_count"] == 1
+    assert [row["ts"] for row in draining["dispatch_start_events"]] == [
+        "2026-02-01 00:02:05"
+    ]
+    assert draining["any_session_dispatch_start_count"] == 1
 
     # Nothing in the fixture reports measured progress at all.
     assert all("prefill_progress_measured" not in line for line in PROXY_FIXTURE.read_text().splitlines())

@@ -36,7 +36,7 @@ window, not certified if occupancy-attributed ≥ 25 % or capacity-attributed
 | capacity guard (< 50 %) | 13.3 % (8/60) | 16.7 % (6/36) | 34.3 % (23/67) | guard passes |
 | abandoned-window share, **measured** basis (≤ 20 % target) | 3.3 % (2/60) | **2.8 % (1/36)** | **1.5 % (1/67)** | target met |
 | abandoned-window share, **legacy** basis | 96.7 % (58/60) | 75.0 % (27/36) | 68.7 % (46/67) | target **not** met on this basis |
-| zero-progress starvations while draining | not measured (pre-capture) | **1 of 80** | **1 of 122** | target zero → **missed by 1**, listed in §5 |
+| zero-progress starvations while draining, AC3 shape (own session, drain active at expiry) | not measured (pre-capture) | **0 of 80** | **0 of 122** | target zero → **met**; the looser dispatch-start overlap is 1 per window and is triaged in §5 |
 | warm-path / throughput (AC5) | no regression on p50, throughput and < 10 s share; **p90 rises in absolute terms**, explained in §6 | | | see §6 |
 
 Reading it in one line: the mechanism this epic fixed is now **rare on the
@@ -252,16 +252,36 @@ asserts the basis is 250 tok/s rather than the naive all-lines median of
 Target: **zero** such dispatches. Occurrences are listed individually so they
 can be triaged.
 
-The analyser reports one such event in each post-change window. The two flags
-are produced by the per-window log-order join (the backend log carries no
-wall-clock timestamps, so releases are joined to backend task segments in log
-order, and the abandoned window bounds therefore shift slightly between
-windows). The raw records behind both flags are:
+**Definition under test** (parent AC3 second half, scoped by child
+`LP-0MX1T8X72005F4TO`): an accepted dispatch that expired its lease with no
+`prefill_progress_measured` **while its own session's abandoned work was still
+draining at the expiry instant**. The join is by session, never by slot
+(production eviction lines carry `slot_id=unknown`), and the drain must be open
+*when the lease expires* — a retry that started inside a 6.6 s drain and expired
+172 s later was not starved by that drain.
 
-| Time (UTC) | Session | Reason | Prompt / priced new tokens | `elapsed_s` | Overlap residual | `slot_id` |
-|---|---|---|---|---|---|---|
-| `2026-11-06 19:42:25` | `herdr-1793993268-934013-4929` | `prefill_deadline` | 71 071 / 2 538 | 180.7 | 3.7 s from that session's own `measured_cache_deficit` release at `19:39:19` | `unknown` |
-| `2026-11-07 11:21:40` | `herdr-1794049759-1173564-12330` | `prefill_deadline` | 79 597 / 489 | 180.8 | 7.0 s from that session's own `prefill_deadline` release at `11:15:19` | `unknown` |
+`attribution.zero_progress_while_draining` reports three definitions side by
+side: `count` (`definition=same_session_drain_active_at_expiry`, the AC3 shape),
+`dispatch_start_count` (same session, dispatch start inside the window) and
+`any_session_dispatch_start_count` (the value this figure carried before the
+scoping change):
+
+| Window | AC3 shape (`count`) | Same-session dispatch-start | Any-session dispatch-start | Target (zero) |
+|---|---|---|---|---|
+| 24 h post-change | **0 of 80** | 1 of 80 | 1 of 80 | **met** |
+| 44.73 h post-change | **0 of 122** | 1 of 122 | 1 of 122 | **met** |
+
+The two dispatch-start flags are the events below — kept listed, never dropped.
+Both have the same shape: the dispatch started 3.7 s / 7.0 s inside its own
+session's drain and **expired 180 s later**, ~172 s after the drain had stopped,
+so neither expired "while the slot drains". The window bounds come from the
+per-window log-order join (the backend log carries no wall-clock timestamps), so
+they shift slightly between windows.
+
+| Time (UTC) | Session | Reason | Prompt / priced new tokens | `elapsed_s` | Drain start → observed stop | Expiry − drain stop | `slot_id` |
+|---|---|---|---|---|---|---|---|
+| `2026-11-06 19:42:25` | `herdr-1793993268-934013-4929` | `prefill_deadline` | 71 071 / 2 538 | 180.7 | `19:39:19` → +3.7 s | +171.3 s | `unknown` |
+| `2026-11-07 11:21:40` | `herdr-1794049759-1173564-12330` | `prefill_deadline` | 79 597 / 489 | 180.8 | `11:15:19` → +7.0 s | +172.8 s | `unknown` |
 
 Attribution for both is **predicted-warmth** (`backend_progress_observed=false`,
 priced ratio ≤ 10 % of the prompt), not occupancy: the abandoned residual is a
@@ -271,13 +291,47 @@ own admission ETA was ≈ 166 s. `slot_id=unknown` is the documented
 post-F4 production limitation (no slot id on eviction lines), recorded rather
 than guessed.
 
-Reproduce the raw lines:
+**The deferral gate is live, and it explains why an admission is still
+possible.** `_local_dispatch_gate` refuses local dispatch while the session
+holds a live **real-slot** abandoned entry
+(`routing_skip_local … reason=abandoned_slot_drain`). Over the restart-free
+`2026-11-28 00:00 → 2026-11-29 00:00` window it refused **129** local
+dispatches against **274** `abandoned_slot_recorded` lines — of which **84** are
+`slot_source=assignment` (deferrable) and **187** `slot_source=endpoint_wide`
+(not deferrable: an endpoint-wide ghost cannot name the slot the retry would
+land on). A retry admitted behind an endpoint-wide ghost is therefore possible;
+that, not a missing gate, is the residual this section triages.
+
+**Fresh-window numbers are not usable, and none are quoted.** The analyser was
+re-run over that 24 h window with an updated definition, but the
+release↔backend-segment join is **log-order only** (neither `llama_task_id` nor
+`slot_id` is on production eviction lines) and the day's backend log holds
+3 231 task segments against 86 proxy releases (coverage verdict `mismatch`), so
+its abandoned-window column is indicative: it produced 7 "drain active at
+expiry" rows whose window ends sit a uniform +8 s after the eviction — the
+pairing, not a drain. No dataset is committed for that window and no figure in
+this document uses it. A valid fresh number needs a backend log covering exactly
+its window (one task per release), which the retained logs do not provide over a
+≥ 24 h span; the definition is instead pinned hermetically by
+`proxy/tests/test_abandoned_drain_scope.py`.
+
+Reproduce the raw lines (the proxy log segments survive; the backend segments
+behind the 2026-11-06/07 windows rotated away):
 
 ```bash
 zcat -f /var/log/llama-proxy/proxy.log* \
   | grep local_eviction_after_acceptance \
   | grep -E "session=herdr-1793993268-934013-4929|session=herdr-1794049759-1173564-12330" \
   | grep -E "reason=(prefill_deadline|measured_cache_deficit)"
+```
+
+Rebuild the metric for a window whose backend log covers it exactly:
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py \
+  --start 'YYYY-MM-DD HH:MM:SS' --end 'YYYY-MM-DD HH:MM:SS' \
+  --llama-log /var/log/llama-proxy/llama-server.log-<day> --json \
+  | jq '.attribution.zero_progress_while_draining'
 ```
 
 Per-event attribution of the 36 `prefill_deadline` events in the 24 h window:

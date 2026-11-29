@@ -307,6 +307,12 @@ ABANDONED_PREFILL_RATE_TOK_S = 43.1
 #: the same retry burst (the router retries immediately after the 503).
 BACKLOG_START_SLACK_SECONDS = 5.0
 
+#: Tolerance on a window's re-parsed end when asking whether a drain was still
+#: running at a lease expiry (LP-0MX1T8X72005F4TO). Window rows are written at
+#: second resolution, so a stop at ``…:16.4`` re-parses as ``…:16``; one second
+#: keeps the comparison from turning a 0.4 s drain into "stopped before expiry".
+DRAIN_EXPIRY_TOLERANCE_SECONDS = 1.0
+
 #: How far back a same-prompt measurement is borrowed as cluster evidence.
 CLUSTER_HORIZON_SECONDS = 900.0
 
@@ -2038,6 +2044,11 @@ def abandoned_prefill_windows(
     ``end``/``duration_s``/``bounded``/``basis``/``estimated``/``tokens``/
     ``measured_stop_s``/``legacy_duration_s`` plus the release's
     ``reason``/``session`` for the overlap accounting.
+
+    ``session`` is the finest identity the corpus supports: production
+    eviction lines carry ``slot_id=unknown``, so a window is joined to a
+    dispatch **by session**, never by slot id
+    (LP-0MX1T8X72005F4TO).
     """
     order = sorted(log.evictions, key=lambda e: (e.ts, e.session))
     paired = paired if paired is not None else [None] * len(order)
@@ -2107,14 +2118,51 @@ def _basis_rows(window_rows, basis: str) -> list[tuple[datetime, datetime, str, 
     return out
 
 
-def _windows_covering(windows, event: EvictionEvent) -> list[tuple[datetime, str, int, str]]:
-    """Windows whose span contains *event*'s dispatch start (same slack rule)."""
+def _windows_covering(
+    windows, event: EvictionEvent, *, same_session: bool = False
+) -> list[tuple[datetime, str, int, str]]:
+    """Windows whose span contains *event*'s dispatch start (same slack rule).
+
+    With ``same_session=True`` only windows opened by *event*'s own session are
+    considered (LP-0MX1T8X72005F4TO). The session is the finest join key the
+    corpus supports: production eviction lines carry ``slot_id=unknown``, so a
+    release can be attributed to the session that abandoned the work, never to
+    a slot id. A time-only join would let one session's drain explain another
+    session's dispatch.
+    """
     start = event.dispatch_start
     return [
         (end, reason, tokens, session)
         for begin, end, reason, tokens, session in windows
-        if begin <= _seconds_after(start, BACKLOG_START_SLACK_SECONDS) and end >= start
+        if (not same_session or session == event.session)
+        and begin <= _seconds_after(start, BACKLOG_START_SLACK_SECONDS)
+        and end >= start
     ]
+
+
+def _own_drain_active_at_expiry(
+    windows, event: EvictionEvent
+) -> tuple[datetime, str, int, str] | None:
+    """The event's **own session's** window still open when it expired.
+
+    This is the parent AC3 shape — "expires its lease with zero progress while
+    its session's slot is still draining an abandoned task" — so the drain must
+    still be running at the expiry instant, not merely at the dispatch start.
+    A retry that started inside its own 16 s drain but expired 109 s later was
+    not starved by that drain (LP-0MX1T8X72005F4TO).
+    """
+    for begin, end, reason, tokens, session in windows:
+        if session != event.session:
+            continue
+        # ``begin`` is the release that opened the window; the releasing
+        # dispatch itself expires at that instant, so it can never be starved
+        # by its own release — require the drain to have opened strictly
+        # before the expiry under test.
+        if begin >= event.ts:
+            continue
+        if begin <= event.ts <= _seconds_after(end, DRAIN_EXPIRY_TOLERANCE_SECONDS):
+            return (end, reason, tokens, session)
+    return None
 
 
 def _dual_basis_overlap(window_rows, deadline_events, measured_available: bool) -> dict:
@@ -2154,16 +2202,68 @@ def _dual_basis_overlap(window_rows, deadline_events, measured_available: bool) 
 
 def _zero_progress_while_draining(log: WindowLog, window_rows, verdict_basis: str) -> dict:
     """Accepted dispatches that expired their lease with no measured progress
-    while their dispatch started inside an abandoned window (parent AC3 second
-    half), reported separately from the overlap share."""
+    while their **own session's** abandoned work was still draining (parent AC3
+    second half), reported separately from the overlap share.
+
+    Three definitions are reported side by side so the narrowing is visible
+    rather than a silent redefinition (LP-0MX1T8X72005F4TO):
+
+    - ``count``/``events`` — session-scoped **and** the drain still active at
+      the expiry instant: the AC3 shape;
+    - ``dispatch_start_count``/``dispatch_start_events`` — session-scoped, the
+      dispatch start inside the window (the pre-scoping definition);
+    - ``any_session_dispatch_start_count`` — no session scope, exactly the
+      value this key emitted before the scoping change, so older datasets stay
+      comparable.
+    """
     windows = _basis_rows(window_rows, verdict_basis)
-    count = 0
+    expired_while_draining: list[dict] = []
+    dispatch_start_events: list[dict] = []
+    any_session_start_count = 0
     for event in log.evictions:
         if log.measurements_for(event.session, event.dispatch_start, event.ts):
             continue
+        own = _own_drain_active_at_expiry(windows, event)
+        if own is not None:
+            expired_while_draining.append(
+                {
+                    "ts": event.ts.isoformat(sep=" ", timespec="seconds"),
+                    "session": event.session,
+                    "reason": event.reason,
+                    "window_end": own[0].isoformat(sep=" ", timespec="seconds"),
+                }
+            )
+        covering = _windows_covering(windows, event, same_session=True)
+        if covering:
+            dispatch_start_events.append(
+                {
+                    "ts": event.ts.isoformat(sep=" ", timespec="seconds"),
+                    "session": event.session,
+                    "reason": event.reason,
+                    "window_end": covering[0][0].isoformat(
+                        sep=" ", timespec="seconds"
+                    ),
+                }
+            )
         if _windows_covering(windows, event):
-            count += 1
-    return {"count": count, "total": len(log.evictions), "basis": verdict_basis}
+            any_session_start_count += 1
+    return {
+        "definition": "same_session_drain_active_at_expiry",
+        "count": len(expired_while_draining),
+        "events": expired_while_draining,
+        "dispatch_start_definition": "same_session_dispatch_start",
+        "dispatch_start_count": len(dispatch_start_events),
+        "dispatch_start_events": dispatch_start_events,
+        "any_session_dispatch_start_definition": "any_session_dispatch_start",
+        "any_session_dispatch_start_count": any_session_start_count,
+        "total": len(log.evictions),
+        "basis": verdict_basis,
+        "note": (
+            "count is session-scoped and requires the drain to be active at the "
+            "expiry instant; slot ids are unknown on production eviction lines, "
+            "so the session is the finest join key the corpus supports"
+        ),
+    }
 
 
 def _seconds_before(ts: datetime, seconds: float) -> datetime:
@@ -2800,7 +2900,14 @@ def _text_summary(report: dict) -> str:
     if resting:
         lines.append(
             f"Zero-progress lease expiries inside an abandoned window: "
-            f"{resting['count']}/{resting['total']} (basis={resting['basis']})"
+            f"{resting['count']}/{resting['total']} "
+            f"(basis={resting['basis']}, "
+            f"definition={resting.get('definition', 'dispatch_start')}; "
+            f"same-session dispatch-start: "
+            f"{resting.get('dispatch_start_count', resting['count'])}/{resting['total']}; "
+            f"any-session dispatch-start: "
+            f"{resting.get('any_session_dispatch_start_count', resting['count'])}"
+            f"/{resting['total']})"
         )
     restarts = report["source"].get("restarts_in_window") or []
     if restarts:

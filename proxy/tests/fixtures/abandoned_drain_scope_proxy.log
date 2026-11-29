@@ -1,0 +1,33 @@
+# Hermetic proxy-log slice for the session-scoped abandoned-drain metrics
+# (LP-0MX1T8X72005F4TO). Covers the same fake window as
+# abandoned_drain_scope_llama.log (2026-03-01 00:00:00 -> 00:10:00).
+#
+# Line shape copied from /var/log/llama-proxy/proxy.log (production eviction
+# lines carry slot_id=unknown: the analyser can join a release to its SESSION,
+# never to a slot id).
+#
+# Ground truth. Only the user-a release at 00:00:00 is bounded (its backend
+# task 51 was cancelled and stopped 16.0 s later, see the llama fixture), so
+# the measured abandoned window is [00:00:00, 00:00:16].
+#
+#   R1 user-a 00:00:00  release (elapsed 120.1 s => dispatch_start 23:57:59.9)
+#   R2 user-a 00:00:10  elapsed 5 s   => dispatch_start 00:00:05, EXPIRY 00:00:10
+#                       the retry of the SAME session, expiring while its own
+#                       drain is still running => the AC3 starvation shape.
+#   R3 user-b 00:00:10  elapsed 5 s   => dispatch_start 00:00:05, EXPIRY 00:00:10
+#                       a DIFFERENT session, expiring inside user-a's drain:
+#                       counted by a time-only join, never by a session join.
+#   R4 user-a 00:02:05  elapsed 120 s => dispatch_start 00:00:05, EXPIRY 00:02:05
+#                       start inside its own window, but the drain stopped
+#                       109 s before it expired => dispatch-start only.
+#   R5 user-b 00:02:05  elapsed 120 s => dispatch_start 00:00:05, EXPIRY 00:02:05
+#                       same shape, other session.
+#
+# No `prefill_progress_measured` line exists in this fixture, so every lease
+# expiry is a zero-progress expiry: the only variable under test is the
+# session / expiry-time scoping of the abandoned-drain join.
+2026-03-01 00:00:00,000 - ERROR - local_eviction_after_acceptance session=user-a reason=prefill_deadline estimated_tokens=56000 new_tokens=5120 eta_prefill_s=13.8 elapsed_s=120.1 slot_id=unknown llama_task_id=unknown endpoint=http://localhost:8080
+2026-03-01 00:00:10,000 - ERROR - local_eviction_after_acceptance session=user-a reason=prefill_deadline estimated_tokens=30000 new_tokens=30000 eta_prefill_s=24.2 elapsed_s=5.0 slot_id=unknown llama_task_id=unknown endpoint=http://localhost:8080
+2026-03-01 00:00:10,000 - ERROR - local_eviction_after_acceptance session=user-b reason=prefill_deadline estimated_tokens=30000 new_tokens=30000 eta_prefill_s=24.2 elapsed_s=5.0 slot_id=unknown llama_task_id=unknown endpoint=http://localhost:8080
+2026-03-01 00:02:05,000 - ERROR - local_eviction_after_acceptance session=user-a reason=prefill_deadline estimated_tokens=30000 new_tokens=30000 eta_prefill_s=24.2 elapsed_s=120.0 slot_id=unknown llama_task_id=unknown endpoint=http://localhost:8080
+2026-03-01 00:02:05,000 - ERROR - local_eviction_after_acceptance session=user-b reason=prefill_deadline estimated_tokens=30000 new_tokens=30000 eta_prefill_s=24.2 elapsed_s=120.0 slot_id=unknown llama_task_id=unknown endpoint=http://localhost:8080
