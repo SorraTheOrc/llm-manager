@@ -318,9 +318,35 @@ CONSERVATISM_FACTOR = 1.2
 
 # Clamps applied to fitted coefficients (fail-safe against outliers).
 MIN_CODED_MS_PER_TOKEN = 0.05
-MAX_CODED_MS_PER_TOKEN = 3.0
+#: Cached-token rate ceiling, revised by LP-0MWLZGHN50003SKC. Once the
+#: regression carries a per-request fixed overhead (``base_prefill_ms``), a
+#: fitted cached rate above the cheap default (0.5 ms/token) means the window
+#: cannot separate cached service from overhead — the intercept now owns that
+#: term. The pre-change ceiling (3.0 ms/token, ~77 % of the cold rate) let warm
+#: samples push the cached coefficient towards the cold rate, which is what
+#: mis-priced a 99 %-cached follow-up at 22.6 s. Cached service is near-instant
+#: (< 0.1 ms/token measured), so 0.5 ms/token is still a conservative cap.
+MAX_CODED_MS_PER_TOKEN = 0.5
 MIN_PREFILL_MS_PER_TOKEN = 1.0
 MAX_PREFILL_MS_PER_TOKEN = 30.0
+
+# Per-request fixed prefill overhead (milliseconds), the intercept of the
+# per-``(model, bucket)`` regression (LP-0MWLZGHN50003SKC).
+#
+# Process/queue/hand-off cost is paid once per dispatch, independent of prompt
+# size; without an intercept term it is absorbed into the cached per-token rate
+# and a warm (99 %-cached) follow-up inherits a near-cold price. The intercept
+# is fitted when the window can identify it (see :func:`_fit`); a window whose
+# centred token columns are collinear cannot, and falls back to the legacy
+# two-coefficient through-origin fit (``base_prefill_ms == 0.0``, the structural
+# value of the no-intercept model, whose slopes absorb the overhead exactly as
+# before — this keeps cold pricing and uncalibrated buckets byte-for-byte
+# unchanged). ``DEFAULT_BASE_PREFILL_MS`` is the sane fallback for an otherwise
+# identifiable fit whose intercept is numerically unusable: never a fabricated
+# 0.
+DEFAULT_BASE_PREFILL_MS = 150.0
+MIN_BASE_PREFILL_MS = 0.0
+MAX_BASE_PREFILL_MS = 2_000.0
 
 # Default local-prefill deadline (seconds).  0 disables the bound.
 #: When the projected first-byte ETA is >= this value the guard refuses
@@ -1124,6 +1150,11 @@ class Coefficients:
     prefill_ms_per_token: float
     samples: int
     calibrated: bool
+    #: Per-request fixed prefill overhead (milliseconds), the regression
+    #: intercept (LP-0MWLZGHN50003SKC). Paid once per dispatch regardless of
+    #: prompt size; ``0.0`` on the legacy two-coefficient fallback (its slopes
+    #: absorb the overhead, exactly as before this coefficient existed).
+    base_prefill_ms: float = 0.0
     eta_percentile: float = 0.0
     percentile_ms: float | None = None
     floor_ms: float | None = None
@@ -1156,28 +1187,90 @@ def _solve(
     return a, b
 
 
-def _fit(samples: list[tuple[int, int, float]]) -> tuple[float | None, float | None] | None:
-    """Fit ``(coded_ms, prefill_ms)`` from *samples*, or None when impossible.
+def _fit(
+    samples: list[tuple[int, int, float]],
+) -> tuple[float | None, float | None, float | None] | None:
+    """Fit per-bucket prefill coefficients from *samples*.
 
-    A coefficient that the window cannot identify (every sample cache-cold, or
-    every sample fully cache-warm) is returned as ``None`` so the caller keeps
-    the sane default *unscaled* for it.
+    Model (LP-0MWLZGHN50003SKC)::
+
+        eta_ms = base_prefill_ms
+               + coded_tokens * coded_ms_per_token
+               + new_tokens   * prefill_ms_per_token
+
+    Least squares on the normal equations. The intercept is identified by
+    **centring** the token columns: with ``c' = c - mean(c)`` and
+    ``n' = n - mean(n)`` the intercept column is orthogonal to both, so
+    ``base = mean(ms) - a*mean(c) - b*mean(n)`` and ``(a, b)`` solve the 2x2
+    centred system. Centring also keeps the normal matrix well conditioned for
+    token counts that span four orders of magnitude (the raw intercept column
+    would mix scales of 1 and 1e10).
+
+    A window whose centred token columns are collinear — an all-cold window
+    (``coded == 0``), an all-warm window (``new == 0``), or varying cache
+    ratios at one fixed prompt size — cannot identify the intercept. It falls
+    back to the legacy two-coefficient through-origin fit with
+    ``base_prefill_ms == 0.0``: the structural value of the no-intercept model,
+    whose slopes absorb the overhead exactly as before this change. That keeps
+    cold and identical-size windows byte-for-byte unchanged.
+
+    Returns ``(coded_ms, prefill_ms, base_prefill_ms)``; a coefficient the
+    window cannot identify is returned as ``None`` so the caller keeps the sane
+    default *unscaled* for it. ``base_prefill_ms`` is ``0.0`` on the legacy
+    two-coefficient fallback (its structural intercept) and ``None`` when an
+    otherwise identifiable solve produced a numerically unusable intercept, so
+    the caller can keep ``DEFAULT_BASE_PREFILL_MS`` rather than a fabricated 0.
+    Returns ``None`` when nothing is identifiable.
     """
+    count = len(samples)
+    if count == 0:
+        return None
+    sum_c = sum_n = sum_m = 0.0
     sum_cc = sum_cn = sum_nn = sum_cm = sum_nm = 0.0
     for coded, new, ms in samples:
+        sum_c += coded
+        sum_n += new
+        sum_m += ms
         sum_cc += coded * coded
         sum_cn += coded * new
         sum_nn += new * new
         sum_cm += coded * ms
         sum_nm += new * ms
+    # Three-coefficient fit in centred coordinates (the intercept column is
+    # then orthogonal to both token columns).
+    mean_c = sum_c / count
+    mean_n = sum_n / count
+    mean_m = sum_m / count
+    centred_cc = centred_nn = centred_cn = 0.0
+    centred_cm = centred_nm = 0.0
+    for coded, new, ms in samples:
+        dc = coded - mean_c
+        dn = new - mean_n
+        dm = ms - mean_m
+        centred_cc += dc * dc
+        centred_nn += dn * dn
+        centred_cn += dc * dn
+        centred_cm += dc * dm
+        centred_nm += dn * dm
+    det = centred_cc * centred_nn - centred_cn * centred_cn
+    scale = max(centred_cc * centred_nn, 1e-9)
+    if abs(det) > 1e-6 * scale:
+        a = (centred_cm * centred_nn - centred_nm * centred_cn) / det
+        b = (centred_cc * centred_nm - centred_cm * centred_cn) / det
+        if math.isfinite(a) and math.isfinite(b):
+            base = mean_m - a * mean_c - b * mean_n
+            # ``None`` when the intercept is numerically unusable: the caller
+            # substitutes DEFAULT_BASE_PREFILL_MS (never a fabricated 0).
+            return a, b, (base if math.isfinite(base) else None)
+    # Degenerate window: only the legacy two-coefficient model is identified.
+    # Its intercept is structurally absent (0.0), never a fabricated estimate.
     solved = _solve(sum_cc, sum_cn, sum_nn, sum_cm, sum_nm)
     if solved is not None:
-        return solved
-    # Degenerate window: only one coefficient is identifiable.
+        return solved[0], solved[1], 0.0
     if sum_nn > 0 and sum_cc <= 0:
-        return (None, sum_nm / sum_nn)
+        return (None, sum_nm / sum_nn, 0.0)
     if sum_cc > 0 and sum_nn <= 0:
-        return (sum_cm / sum_cc, None)
+        return (sum_cm / sum_cc, None, 0.0)
     return None
 
 
@@ -1223,9 +1316,13 @@ def _fit_coefficients_from_samples(
     count for diagnosis (Q410), independent of ``rate_bucket``.
     """
     if len(samples) < guard_cfg.min_samples:
+        # Uncalibrated bucket: the legacy defaults model has no intercept term,
+        # so this path is byte-for-byte the pre-change estimate (the item's
+        # "uncalibrated buckets preserved byte-for-byte" constraint).
         return Coefficients(
             coded_ms_per_token=DEFAULT_CODED_MS_PER_TOKEN,
             prefill_ms_per_token=DEFAULT_PREFILL_MS_PER_TOKEN,
+            base_prefill_ms=0.0,
             samples=len(samples),
             calibrated=False,
             eta_percentile=guard_cfg.eta_percentile,
@@ -1238,6 +1335,7 @@ def _fit_coefficients_from_samples(
         return Coefficients(
             coded_ms_per_token=DEFAULT_CODED_MS_PER_TOKEN,
             prefill_ms_per_token=DEFAULT_PREFILL_MS_PER_TOKEN,
+            base_prefill_ms=0.0,
             samples=len(samples),
             calibrated=False,
             eta_percentile=guard_cfg.eta_percentile,
@@ -1245,7 +1343,7 @@ def _fit_coefficients_from_samples(
             contended_samples=contended_samples,
             cold_samples=cold_samples,
         )
-    fitted_coded, fitted_prefill = fitted
+    fitted_coded, fitted_prefill, fitted_base = fitted
     coded_ms = (
         fitted_coded * CONSERVATISM_FACTOR
         if fitted_coded is not None
@@ -1255,6 +1353,16 @@ def _fit_coefficients_from_samples(
         fitted_prefill * CONSERVATISM_FACTOR
         if fitted_prefill is not None
         else DEFAULT_PREFILL_MS_PER_TOKEN
+    )
+    # The intercept is scaled by the same conservatism factor as the token
+    # terms (an over-estimate is the safe direction). ``fitted_base`` is 0.0 on
+    # the legacy two-coefficient fallback, so that path stays byte-for-byte; an
+    # identifiable solve whose intercept is numerically unusable keeps the sane
+    # default (never a fabricated 0).
+    base_ms = (
+        fitted_base * CONSERVATISM_FACTOR
+        if fitted_base is not None
+        else DEFAULT_BASE_PREFILL_MS * CONSERVATISM_FACTOR
     )
     coded_ms = _clamp(
         coded_ms,
@@ -1266,6 +1374,11 @@ def _fit_coefficients_from_samples(
         MIN_PREFILL_MS_PER_TOKEN,
         MAX_PREFILL_MS_PER_TOKEN,
     )
+    base_ms = _clamp(
+        base_ms,
+        MIN_BASE_PREFILL_MS,
+        MAX_BASE_PREFILL_MS,
+    )
     # Conservative pricing for large prompts (LP-0MVKUKF65008D5UN): cost the
     # projected prefill from a conservative percentile of the observed
     # first-byte times rather than the optimistic point estimate. The uplift is
@@ -1274,6 +1387,11 @@ def _fit_coefficients_from_samples(
     # and a prompt at that size never prices below the window's p50. An
     # identical-sample window (p50 == p75 == point estimate) yields uplift 1.0,
     # so calibration windows without variance are byte-for-byte unchanged.
+    #
+    # The uplift scales the TOKEN terms only (LP-0MWLZGHN50003SKC): the
+    # per-request fixed overhead is paid once and is never part of a per-token
+    # conservative inflation, so a warm prompt at the percentile floor cannot
+    # be re-inflated by the intercept.
     percentile_ms = None
     floor_ms = None
     uplift = 1.0
@@ -1283,13 +1401,16 @@ def _fit_coefficients_from_samples(
     ):
         ref_coded = _median([float(c) for c, _, _ in samples])
         ref_new = _median([float(n) for _, n, _ in samples])
-        pred_ref_ms = ref_coded * coded_ms + ref_new * prefill_ms
+        token_ms = ref_coded * coded_ms + ref_new * prefill_ms
+        pred_ref_ms = base_ms + token_ms
         service = sorted(float(ms) for _, _, ms in samples)
         percentile_ms = _percentile(service, guard_cfg.eta_percentile)
         floor_ms = _percentile(service, 50.0)
         target_ms = max(percentile_ms, floor_ms)
-        if pred_ref_ms > 0.0 and target_ms > pred_ref_ms:
-            uplift = target_ms / pred_ref_ms
+        if token_ms > 0.0 and target_ms > pred_ref_ms:
+            # Scale the token terms so ``base + token_ms*uplift == target``;
+            # the intercept itself is added once and never inflated.
+            uplift = (target_ms - base_ms) / token_ms
             coded_ms *= uplift
             prefill_ms *= uplift
             coded_ms = _clamp(
@@ -1307,6 +1428,7 @@ def _fit_coefficients_from_samples(
         prefill_ms_per_token=prefill_ms,
         samples=len(samples),
         calibrated=True,
+        base_prefill_ms=base_ms,
         eta_percentile=guard_cfg.eta_percentile,
         percentile_ms=percentile_ms,
         floor_ms=floor_ms,
@@ -1509,10 +1631,13 @@ def estimate_prefill_seconds(
 
     Returns ``(seconds, coefficients)``. Coefficients come from the rolling
     per-``(model, bucket)`` calibration when available, otherwise from the
-    defaults (``coefficients.calibrated is False``). For large prompts the
-    estimate is priced conservatively (see :func:`coefficients`): at or above
-    the configured percentile of observed first-byte times, and never below
-    the window's p50 (LP-0MVKUKF65008D5UN).
+    defaults (``coefficients.calibrated is False``). The price is the fitted
+    per-request fixed overhead plus the two per-token terms
+    (``base_prefill_ms + coded*coded_ms_per_token + new*prefill_ms_per_token``);
+    ``base_prefill_ms`` is ``0.0`` on the legacy two-coefficient fallback. For
+    large prompts the estimate is priced conservatively (see
+    :func:`coefficients`): at or above the configured percentile of observed
+    first-byte times, and never below the window's p50 (LP-0MVKUKF65008D5UN).
 
     *contended* (LP-0MVS9Y76R004B5M8) prices from the contended co-residency
     window when it is calibrated; it is threaded through to
@@ -1530,8 +1655,13 @@ def estimate_prefill_seconds(
     coeffs = coefficients(model, tokens, config, contended=contended, cached_ratio=ratio)
     coded = tokens * ratio
     new = tokens - coded
+    # The per-request fixed overhead is paid once and added to the two
+    # per-token terms (LP-0MWLZGHN50003SKC). ``base_prefill_ms`` is 0.0 on the
+    # legacy two-coefficient fallback, so cold pricing is byte-for-byte.
     seconds = (
-        coded * coeffs.coded_ms_per_token + new * coeffs.prefill_ms_per_token
+        coeffs.base_prefill_ms
+        + coded * coeffs.coded_ms_per_token
+        + new * coeffs.prefill_ms_per_token
     ) / 1000.0
     return max(0.0, seconds), coeffs
 
@@ -1609,6 +1739,10 @@ def projected_wait_seconds(
     the solitary window. Warm prompts (``cached_ratio >= WARM_CACHE_RATIO``)
     are always priced on the solitary path so their pricing is unchanged by
     co-residency (parent scope guardrail).
+
+    ``own_prefill_seconds`` includes the fitted per-request fixed overhead
+    (``base_prefill_ms``, LP-0MWLZGHN50003SKC), so the projected wait and the
+    admission verdict count it exactly once alongside the per-token terms.
     """
     try:
         ratio_float = min(1.0, max(0.0, float(cached_ratio or 0.0)))
@@ -1735,6 +1869,11 @@ class AdmissionDecision:
     #: reads this so the dispatch record's ``cached_ratio`` / ``new_tokens``
     #: match the price ``prefill_eta_accuracy`` scores.
     eta_pricing_ratio: float | None = None
+    #: Per-request fixed prefill overhead (milliseconds) the own-prefill price
+    #: included (LP-0MWLZGHN50003SKC). ``0.0`` on the legacy two-coefficient
+    #: fallback and on inert decisions that never costed the prompt, so a
+    #: reconciliation of the priced terms never invents an overhead.
+    base_prefill_ms: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -1999,6 +2138,9 @@ def evaluate_admission(
             ),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            base_prefill_ms=(
+                adjudicated.base_prefill_ms if adjudicated else 0.0
+            ),
             deadline_capacity_tokens=capacity.tokens,
             deadline_capacity_calibrated=capacity.calibrated,
             cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2230,6 +2372,7 @@ def evaluate_admission(
         occupant_hold_seconds=projected.measured_occupancy_seconds,
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
+        base_prefill_ms=coeffs.base_prefill_ms,
         deadline_capacity_tokens=capacity.tokens,
         deadline_capacity_calibrated=capacity.calibrated,
         cold_ms_per_token=capacity.cold_ms_per_token,

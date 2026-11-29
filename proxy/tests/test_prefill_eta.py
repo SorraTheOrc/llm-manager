@@ -337,6 +337,9 @@ def test_estimate_uses_both_coefficient_terms():
 def test_estimate_without_samples_uses_defaults():
     eta, coeffs = prefill_eta.estimate_prefill_seconds("Qwen3", 10_000, 0.0, _cfg())
     assert coeffs.calibrated is False
+    # An uncalibrated bucket keeps the legacy defaults model byte-for-byte: it
+    # has no intercept term, so the price is unchanged (LP-0MWLZGHN50003SKC).
+    assert coeffs.base_prefill_ms == 0.0
     assert eta == pytest.approx(
         10_000 * prefill_eta.DEFAULT_PREFILL_MS_PER_TOKEN / 1000.0
     )
