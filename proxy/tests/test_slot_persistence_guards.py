@@ -20,8 +20,8 @@ expiry-driven retry restore, success-driven reset) and the cooldown *skip* is
 proved observable — the existing ``slot persistence disabled`` warning plus a
 counted ``llama_slot_persistence_cooldown_skips_total{slot}`` increment — so a
 degradation to full cold re-prefill can never be silent or mistaken for a
-successful save. The counter assertions are ``xfail(strict=True)`` red tests
-until the implementation slice (LP-0MW3GKZDW000WSKV) lands.
+successful save. The counter assertions were ``xfail(strict=True)`` red tests
+until the implementation slice (LP-0MW3GKZDW000WSKV) landed.
 """
 
 import asyncio
@@ -550,13 +550,6 @@ def _counter_value(name: str, **labels) -> float:
 
 
 class TestCooldownSkipObservability:
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red until LP-0MW3GKZDW000WSKV records "
-            "llama_slot_persistence_cooldown_skips_total"
-        ),
-    )
     def test_cooldown_skip_increments_its_counter(self):
         """Each gated save/restore decision in cooldown counts one skip."""
         config = _make_config()
@@ -573,13 +566,6 @@ class TestCooldownSkipObservability:
         assert gated_slot is None
         assert _counter_value(COOLDOWN_SKIPS_TOTAL, slot=str(slot_id)) == before + 1
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "red until LP-0MW3GKZDW000WSKV records attempt outcomes so a "
-            "cooldown skip is distinguishable from a successful save"
-        ),
-    )
     def test_cooldown_skip_is_distinguishable_from_a_successful_save(self, caplog):
         """A skip produces no success attempt and no success debug line."""
         caplog.set_level(logging.DEBUG)

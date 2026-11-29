@@ -775,6 +775,7 @@ async def _update_session_and_slot(
                 slot_timeout,
                 model=slot_model_payload,
                 endpoint=endpoint,
+                session_id=session_id,
             )
             if saved:
                 srv.logger.info(
@@ -1990,6 +1991,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             slot_timeout,
                             model=slot_model_payload,
                             endpoint=endpoint,
+                            session_id=session_id,
                         )
 
                         if restored:
@@ -4020,6 +4022,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             model=slot_model_payload,
                             endpoint=endpoint,
                             source="router",
+                            session_id=session_id,
                         )
 
                         if restored:

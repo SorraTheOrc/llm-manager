@@ -98,6 +98,20 @@ E6 of LP-0MVTV6GA8002P7QU):
 - proxy_contention_queue_loss_total{reason="..."} (counter) — requests the
   queue dropped (depth cap / wait-budget expiry) by canonical fall-through
   reason (``fallback_after_queue`` / ``local_lease_active``)
+
+Extended by LP-0MW3GKZDW000WSKV (surface and bound slot save/restore
+failures, AC5 of LP-0MVZ9TQX4000DPTS): a failed ``slot_save``/``slot_restore``
+must never silently degrade into a full cold re-prefill, so the failure is
+counted — not only logged:
+- llama_slot_persistence_attempts_total{action="save|restore",outcome="success|failure"} (counter)
+  — one increment per slot save/restore HTTP attempt actually issued
+- llama_slot_persistence_failures_total{action="save|restore",cause="..."} (counter)
+  — failures by the cause the failure log line already carries: the exception
+  class name (``ReadTimeout``, ``PoolTimeout``, ...) or ``http_<status>``
+- llama_slot_persistence_cooldown_skips_total{slot="<id>"} (counter) — one
+  increment per save/restore suppressed by the per-slot failure circuit
+  breaker, so a slot stuck in cooldown is visible without raising the log
+  level
 """
 
 from collections.abc import Iterable
@@ -178,6 +192,16 @@ llama_prefix_cache_reuse_total = None
 # path already uses. Together with the reuse counter this separates "more
 # re-prefill because of thrash" from "more re-prefill because prompts grew".
 llama_slot_steal_total = None
+# Slot persistence attempts/failures/cooldown skips (LP-0MW3GKZDW000WSKV):
+# the save/restore failure surface. Attempts carry the outcome so a success is
+# distinguishable from a failure; failures carry the cause the log line already
+# uses (exception class name or ``http_<status>``); cooldown skips count each
+# save/restore suppressed by the per-slot circuit breaker so a degradation to
+# full cold re-prefill is measurable on /metrics, not only visible in a
+# warning line.
+llama_slot_persistence_attempts_total = None
+llama_slot_persistence_failures_total = None
+llama_slot_persistence_cooldown_skips_total = None
 # Remote-stream watchdog terminations (LP-0MSVP7ZML003XZTJ): a remote
 # stream terminated by the max-duration or activity-timeout watchdog (a
 # "connected but idle" upstream that never goes silent). Counts by reason
@@ -391,6 +415,30 @@ if _enabled:
             'slot changes hands, by the eviction reason the save/restore path '
             'uses',
             ['reason'],
+        )
+        # Slot persistence failure surface (LP-0MW3GKZDW000WSKV). Defined next
+        # to the steal counter on purpose: the same save/restore lifecycle
+        # owns both. ``action`` stays a closed "save|restore" vocabulary while
+        # the failure ``cause`` is open (exception class name or
+        # ``http_<status>``), matching the failure log line exactly so the
+        # counter and the log speak the same language.
+        llama_slot_persistence_attempts_total = Counter(
+            'llama_slot_persistence_attempts_total',
+            'Slot save/restore HTTP attempts by action and outcome (success/'
+            'failure)',
+            ['action', 'outcome'],
+        )
+        llama_slot_persistence_failures_total = Counter(
+            'llama_slot_persistence_failures_total',
+            'Slot save/restore failures by action and cause (exception class '
+            'name or http_<status>)',
+            ['action', 'cause'],
+        )
+        llama_slot_persistence_cooldown_skips_total = Counter(
+            'llama_slot_persistence_cooldown_skips_total',
+            'Slot save/restore calls suppressed by the per-slot failure '
+            'circuit breaker cooldown, by slot',
+            ['slot'],
         )
         llama_remote_stream_terminated_total = Counter(
             'llama_remote_stream_terminated_total',
@@ -851,6 +899,73 @@ def record_slot_steal(reason: str) -> None:
         llama_slot_steal_total.labels(reason=label).inc()
     except Exception:
         pass
+
+
+SLOT_PERSISTENCE_OUTCOME_SUCCESS = "success"
+"""The ``outcome`` label value for a completed save/restore HTTP call."""
+
+SLOT_PERSISTENCE_OUTCOME_FAILURE = "failure"
+"""The ``outcome`` label value for a failed save/restore HTTP call."""
+
+
+def record_slot_persistence_attempt(action: str, outcome: str) -> None:
+    """Count one slot save/restore HTTP attempt by ``action`` and ``outcome``.
+
+    Recorded from the single live chokepoint that actually issues the call
+    (``session._call_slot_endpoint``), so every save/restore attempt issued
+    by the router or the eviction path is counted once — never only from
+    tests. Best-effort no-op when prometheus_client is unavailable; a
+    non-canonical ``action``/``outcome`` is recorded verbatim so a caller bug
+    is visible rather than dropped.
+    """
+    if not _enabled or llama_slot_persistence_attempts_total is None:
+        return
+    try:
+        llama_slot_persistence_attempts_total.labels(
+            action=str(action), outcome=str(outcome)
+        ).inc()
+    except Exception:
+        pass
+
+
+def record_slot_persistence_failure(action: str, cause: str) -> None:
+    """Count one slot save/restore failure by ``action`` and ``cause``.
+
+    ``cause`` is exactly what the failure log line already carries: the
+    exception class name for a raised exception (``ReadTimeout``,
+    ``PoolTimeout``, ...) or ``http_<status>`` for a non-200 response. Keeping
+    the counter's cause identical to the log's cause means the two evidence
+    sources line up without a translation layer. Best-effort no-op when
+    prometheus_client is unavailable.
+    """
+    if not _enabled or llama_slot_persistence_failures_total is None:
+        return
+    try:
+        llama_slot_persistence_failures_total.labels(
+            action=str(action), cause=str(cause)
+        ).inc()
+    except Exception:
+        pass
+
+
+def record_slot_persistence_cooldown_skip(slot_id: int) -> None:
+    """Count one save/restore suppressed by the per-slot circuit breaker.
+
+    Recorded from ``session._slot_in_failure_cooldown`` when it returns True,
+    i.e. the single gate every save/restore decision passes through, so a
+    slot stuck in cooldown is visible in /metrics (a rising per-slot counter)
+    without raising the log level. Best-effort no-op when prometheus_client
+    is unavailable.
+    """
+    if not _enabled or llama_slot_persistence_cooldown_skips_total is None:
+        return
+    try:
+        llama_slot_persistence_cooldown_skips_total.labels(
+            slot=str(int(slot_id))
+        ).inc()
+    except Exception:
+        pass
+
 
 
 

@@ -228,7 +228,7 @@ class TestCitationsStillResolve:
         # 7 — persistence on/off gate + eviction planner
         ("proxy/proxy/session.py", 488, "def _slot_persistence_enabled"),
         ("proxy/proxy/session.py", 1604, "session_slot_pool_size"),
-        ("proxy/proxy/session.py", 848, "def plan_eviction_snapshot"),
+        ("proxy/proxy/session.py", 956, "def plan_eviction_snapshot"),
         # 8 — tenancy default
         ("proxy/proxy/router_helpers.py", 4453, "def _default_tenants"),
         ("proxy/config.yaml", 1583, "session_slot_pool_size"),

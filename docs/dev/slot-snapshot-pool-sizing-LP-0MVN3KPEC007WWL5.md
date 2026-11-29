@@ -31,7 +31,7 @@ match llama-server's `--parallel` (`proxy/config.yaml:1897-1925`).
 | 4 | **Persistence context cap** — a request larger than the clamp never attempts save/restore, so router and persistence agree | `session_slot_max_prompt_tokens` falls back to `compute_hard_routing_cap` and then to `effective_per_slot_threshold(ctx, slots)` | `proxy/proxy/session.py:1576-1652`, `proxy/proxy/provider.py:2715` (`compute_hard_routing_cap`) |
 | 5 | **Dispatch-lease concurrency cap** — how many sessions may hold a local lease at once | `max_local = session_slot_pool_size`, passed into the lease acquire, with the cold-start cap applied on top | `proxy/proxy/router.py:240-259` (`_get_local_max_concurrent_queries`), `router.py:1674` (call site), `proxy/proxy/router_helpers.py:4901` (`_try_acquire_local_dispatch`), `provider.py:8311` (`_get_local_concurrency_info` — `max_local` for the saturation view) |
 | 6 | **Slot-ID space** — the numeric range a session may be assigned, and pool exhaustion | `_slot_id_for_session` returns the lowest free id in `[0, pool_size)`, `None` when the pool is full | `proxy/proxy/session.py:1210-1236` |
-| 7 | **Persistence on/off gate (global)** — pool size 0 disables all snapshotting | `_slot_persistence_enabled(slot_path, pool) = bool(slot_path and pool > 0)` | `proxy/proxy/session.py:490`, gate applied in `_build_slot_context` at `session.py:1604` and in the eviction-save planner `session.py:897-920` |
+| 7 | **Persistence on/off gate (global)** — pool size 0 disables all snapshotting | `_slot_persistence_enabled(slot_path, pool) = bool(slot_path and pool > 0)` | `proxy/proxy/session.py:490`, gate applied in `_build_slot_context` at `session.py:1664` and in the eviction-save planner `session.py:956-993` |
 | 8 | **Tenancy default ("N tenants, N slots")** — the number of distinct sessions allowed to hold a large-prompt local reservation | `_default_tenants` uses the pool size when `local_session_tenants` is unset (the shipped config omits it, so the bound follows the pool) | `proxy/proxy/router_helpers.py:4465-4474`; config comment `proxy/config.yaml:1583` (commented override `proxy/config.yaml:1594` = 2) |
 | 9 | **Capacity-admission slot count** and **status-endpoint fail-open total** | utilisation/admission accounting reads the pool; the `/status` handler reports the pool as `total_slots` when no model is loaded | `proxy/proxy/capacity_admission.py:124-129`; `proxy/proxy/handlers.py:481` (docstring), `:839`, `:891`, `:1084` |
 
@@ -109,14 +109,14 @@ parent AC it violates or satisfies, and the item that owns it.
   size (default 4) governing how many sessions may hold a **retained** snapshot/restore
   reservation, with explicit eviction: least-recently-active slot assignment is freed and
   its `slot_<session>.bin` is saved before reuse
-  (`proxy/proxy/session.py:897-920` `plan_eviction_snapshot` /
+  (`proxy/proxy/session.py:956-993` `plan_eviction_snapshot` /
   `save_evicted_session_snapshot`, already gated by every existing safeguard).
 - **Live slots:** unchanged at **2**. **Per-slot ctx:** unchanged at **126,976**.
 - **Snapshots retained:** 4 (bounded, with LRU eviction and the existing disk cap).
 - **Consequence:** more sessions keep a restorable prefix without shrinking context. The
   cost is restore latency on every swap (measured in `LP-0MVOG8TK6002EWZU`) and the
   exposure to `session_slot_skip_when_busy` / circuit-breaker suppression
-  (`proxy/proxy/session.py:667-692`, `:562-580`) when the other live slot is streaming.
+  (`proxy/proxy/session.py:680-705`, `:564-591`) when the other live slot is streaming.
 - **Parent ACs:** **satisfies AC5** (no change to live slot count or per-slot ctx),
   **satisfies AC3** (explicit retention/eviction semantics for 4 snapshots), and is the
   only candidate that answers AC2's question ("does a wider *snapshot* pool raise reuse?")
@@ -189,8 +189,8 @@ a separate geometry experiment (see `docs/dev/slot-geometry-ab.md` for that shap
 |---|---|---|
 | **Reuse uplift (primary)** | aggregate `cached_tokens / estimated_tokens` over the window, and the **median per-prompt reuse for prompts >20 k tokens**, each reported for Arm 0 and Arm 1, with the delta and a paired comparison over the same sessions | proxy log `dispatch_first_byte_ms` / `slot_ratio_restored` / `usage` blocks, via `scripts/analyse_slot_ratio_restore.py` |
 | **Restore-success rate (primary)** | `slot_restore` successes / attempts, split by `cache_state` (`cold`/`warm`/`restored`) | `scripts/slot_persistence_harness.py` `slot_restore_events` |
-| **`skip_when_busy` exclusions** | count of save/restore decisions suppressed by the load-aware gate (per arm), as a share of attempted persistence decisions | `proxy/proxy/session.py:667-692`; counted as persistence-skip reasons in `scripts/slot_persistence_harness.py` `skip_events` |
-| **Circuit-breaker cooldown exclusions** | count of decisions suppressed by the per-slot failure cooldown, per slot id | `proxy/proxy/session.py:562-580`; `slot persistence disabled slot=… cooldown_remaining=…` log line |
+| **`skip_when_busy` exclusions** | count of save/restore decisions suppressed by the load-aware gate (per arm), as a share of attempted persistence decisions | `proxy/proxy/session.py:680-705`; counted as persistence-skip reasons in `scripts/slot_persistence_harness.py` `skip_events` |
+| **Circuit-breaker cooldown exclusions** | count of decisions suppressed by the per-slot failure cooldown, per slot id | `proxy/proxy/session.py:564-591`; `slot persistence disabled slot=… cooldown_remaining=…` log line |
 | **Save cost / restore cost per band** | wall-clock p50/p90 per band (10 k / 25 k / 40 k / 60 k+), saved bytes, and the adaptive-timeout model `min(3.0 + 0.0015 × tokens, 60)` for comparison | `LP-0MVOG8TK6002EWZU` (C3), `proxy/benchmarks/slot_snapshot_benchmark.py` |
 | **Disk footprint** | total `session_slot_save_path` bytes and file count per arm, plus bytes per retained snapshot | `scripts/slot-persistence-harness.py` `slot_cache_inventory`; `scripts/cleanup-slot-cache.sh --dry-run` |
 | **Deadline cancellations** | `prefill_deadline_exceeded` count and modelled wasted prefill tokens per arm (baseline 125 / 778,863) | the fixture totals above, re-counted per arm |

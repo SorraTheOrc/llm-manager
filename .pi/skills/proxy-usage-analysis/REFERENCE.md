@@ -1925,6 +1925,58 @@ the two figures can always be cross-checked against the series.
 a pool-of-one window of at least 24 h exists. It cannot be produced from the
 shipped two-slot geometry, where a steal is structurally rare.
 
+## Slot save/restore persistence series (LP-0MW3GKZDW000WSKV)
+
+The failure *cause* of a lost warm prefix is split between the steal half above
+(who evicted it and why) and this half: did the save/restore itself fail, and
+was it actually attempted? Before this change a failing
+`slot_save`/`slot_restore` degraded silently into a full cold re-prefill — the
+only evidence was a WARNING log line that a nightly report might fold into an
+aggregate. The proxy now counts the persistence failure surface from the real
+save/restore paths (`proxy/proxy/session.py`: `_call_slot_endpoint` records
+every issued attempt and every failure; `_slot_in_failure_cooldown` records
+each circuit-breaker skip), from `proxy/proxy/metrics.py`:
+
+| Series | Type | Meaning |
+|---|---|---|
+| `llama_slot_persistence_attempts_total{action,outcome}` | counter | slot save/restore HTTP attempts actually issued, by `action` (`save`/`restore`) and `outcome` (`success`/`failure`) |
+| `llama_slot_persistence_failures_total{action,cause}` | counter | failed save/restore calls by `action` and `cause` — the exception class name (`ReadTimeout`, `PoolTimeout`, ...) or `http_<status>` for a non-200 response, exactly the cause the failure log line already carries |
+| `llama_slot_persistence_cooldown_skips_total{slot}` | counter | save/restore calls suppressed by the per-slot circuit breaker (`session_slot_max_consecutive_failures` / `session_slot_failure_cooldown_seconds`), by slot — so a slot stuck in cooldown is visible in `/metrics` without raising the log level |
+
+Reading the surface together:
+
+- a **rising `cooldown_skips_total{slot}`** means the breaker is protecting a
+  wedged slot — persistence is deliberately off for that slot until the
+  cooldown lapses; it is not a per-request failure, but it *is* the only signal
+  that requests are re-prefilling cold while the slot recovers;
+- a **rising `failures_total{action,cause}` with no matching cooldown skips**
+  means the same cause keeps failing without tripping the breaker (below
+  `session_slot_max_consecutive_failures` consecutive failures, or failures
+  spread across slots), i.e. the GPU is degrading, not wedged;
+- `attempts_total{outcome="failure"}` never exceeds
+  `attempts_total{outcome="success"} + attempts_total{outcome="failure"}`
+  summed with the skips' complement — an attempt that never happened is a
+  cooldown skip, never a "phantom failure".
+
+The counters are only created when `prometheus_client` is available; a missing
+series reads as no persistence activity. Per-slot `cooldown_skips_total{slot}`
+has one series per slot id that actually tripped — the slot pool is small and
+bounded, so cardinality stays flat.
+
+Example PromQL (24 h window):
+
+```promql
+# Save failure rate by cause over the window.
+sum(rate(llama_slot_persistence_failures_total{action="save"}[24h])) by (cause)
+
+# Share of save attempts that failed (per-slot cooldown aside).
+sum(rate(llama_slot_persistence_failures_total[24h]))
+  / clamp_min(sum(rate(llama_slot_persistence_attempts_total[24h])), 1)
+
+# Slots currently suppressing persistence (circuit breaker engaged).
+sum(increase(llama_slot_persistence_cooldown_skips_total[10m])) by (slot) > 0
+```
+
 ## Legacy reason normalisation
 
 The parser maps legacy reason spellings to their current names so historical and
