@@ -3433,6 +3433,27 @@ def _fmt_duration(seconds: float) -> str:
     return f"{s}s"
 
 
+# A window-edge hour bucket shorter than this gets no row of its own
+# (LP-0MX1QGIMP008RTS6): its start and end render to the same ``HH:MM`` label
+# (the daily ``05:00:01 -> 05:00:01`` window leaves a one-second trailing
+# bucket, rendered ``05:00-05:00``), so the row can only ever read as a
+# meaningless ``0 %`` hour and skews any average a reader takes over the rows.
+# Its activity is still accumulated into the ``Totals`` row and the
+# window-level state, so no window figure is lost.
+HOUR_ROW_MIN_SECONDS = 60
+
+
+def _is_degenerate_hour_row(start: datetime, end: datetime) -> bool:
+    """True for a sub-minute hour bucket whose ``HH:MM-HH:MM`` label collapses.
+
+    Only a window-edge bucket can be this short (the absolute-hour buckets in
+    between are a full hour), and such a sliver renders a label whose start
+    and end are the same minute — e.g. ``05:00-05:00`` for the one-second tail
+    of the daily ``05:00:01 -> 05:00:01`` window (LP-0MX1QGIMP008RTS6).
+    """
+    return (end - start).total_seconds() < HOUR_ROW_MIN_SECONDS
+
+
 def _busy_cell(busy: float, window: float) -> str:
     return f"{_fmt_duration(busy)} ({busy / window * 100:.1f}%)" if window else f"{_fmt_duration(busy)}"
 
@@ -3545,7 +3566,11 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
     ``Local-skip`` (``routing_skip_local`` events). ``Local dispatch`` (every
     ``[local] POST`` attempt to llama-server, LP-0MVKUKG3F0035I85) and
     ``Lease denials`` (``local_dispatch_denied`` refusals) were added so the
-    ``State`` column's verdict is auditable from the row itself. A **State**
+    ``State`` column's verdict is auditable from the row itself. A window-edge
+    bucket shorter than a minute renders no row — its ``HH:MM-HH:MM`` label
+    would collapse (``05:00-05:00``) and read as a meaningless ``0 %`` hour
+    (LP-0MX1QGIMP008RTS6) — but its activity still counts in the ``Totals``
+    row and the window-level state. A **State**
     column (LP-0MVKUKG3F0035I85) sits next to ``Hour``, carrying the
     availability classification (``serving`` / ``prefill-only-no-decode`` /
     ``lease-blocked`` / ``idle``, ``+``-joined when several apply) so an hour
@@ -3597,7 +3622,6 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
             bucket_key = cursor.replace(minute=0, second=0, microsecond=0)
             bucket_end = min(bucket_key + timedelta(hours=1), end)
             counts = summary.hourly_activity.get(bucket_key, Counter())
-            state = aggregation.hour_availability(bucket_key, counts).label
             for key in aggregation.AVAILABILITY_COUNTERS:
                 window_evidence[key] += counts.get(key, 0)
             cells = []
@@ -3605,6 +3629,14 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
                 value = counts.get(key, 0)
                 activity_totals[key] += value
                 cells.append(str(value))
+            if _is_degenerate_hour_row(cursor, bucket_end):
+                # Sub-minute edge sliver: no row (its label would collapse),
+                # but its activity stays in ``activity_totals`` above and its
+                # evidence in ``window_evidence``, so ``Totals`` and the
+                # window state remain complete (LP-0MX1QGIMP008RTS6).
+                cursor = bucket_end
+                continue
+            state = aggregation.hour_availability(bucket_key, counts).label
             gpu_cell = _hourly_attributable_cell(
                 attributable_by_hour.get(int(bucket_key.timestamp()))
             )
@@ -3641,7 +3673,11 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
         "is the same measure as the scorecard's `gpu_busy` row, bucketed per "
         "hour, so the two tables cannot disagree. An hour with no observed "
         "instants reads `unknown` (never a fabricated `0 %`), and the "
-        "`Totals` cell is the window-level attributable share. The `State` "
+        "`Totals` cell is the window-level attributable share. A window-edge "
+        "sliver shorter than a minute is not given a row of its own — its "
+        "`HH:MM-HH:MM` label would collapse (e.g. `05:00-05:00`) and read as a "
+        "meaningless `0 %` hour — but its activity is still included in "
+        "`Totals` and in the window-level state. The `State` "
         "column and the activity columns remain log-derived from proxy events; "
         "the log-derived `local_busy` (`dispatch → finish`) capacity figure is "
         "reported in the Local model utilization section, not here."

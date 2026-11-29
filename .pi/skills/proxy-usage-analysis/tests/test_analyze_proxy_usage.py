@@ -4755,6 +4755,104 @@ class TestHourlyRollingWindow:
         assert len(busy_durations) == len(set(busy_durations))
 
 
+class TestSummaryByHourEdgeSliver:
+    """A sub-minute window-edge bucket renders no row (LP-0MX1QGIMP008RTS6).
+
+    The daily 05:00 report's window is ``05:00:01 -> 05:00:01`` in practice, so
+    its trailing bucket spans a single second: the row's ``HH:MM-HH:MM`` label
+    collapses to ``05:00-05:00`` and always reads a meaningless ``0.0%`` (the
+    hourly GPU share of one instant), which skews any average taken over the
+    rows. Such a sliver is dropped from the rows while its activity is still
+    counted in ``Totals`` and the window-level state, so the window figures
+    stay complete.
+    """
+
+    WINDOW_START = datetime(2026, 11, 27, 5, 0, 1)
+    WINDOW_END = datetime(2026, 11, 28, 5, 0, 1)
+
+    def _lines(self) -> list[str]:
+        # One remote request inside a normal hour, one inside the one-second
+        # trailing sliver (2026-11-28 05:00:00 -> 05:00:01).
+        return [
+            "2026-11-27 06:10:00,000 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=m1 request=[]",
+            "2026-11-27 06:10:10,000 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=m1 provider=opencode-go model=deepseek-v4-flash request=[]",
+            "2026-11-28 05:00:00,300 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=edge request=[]",
+            "2026-11-28 05:00:00,900 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=edge provider=opencode-go model=deepseek-v4-flash request=[]",
+        ]
+
+    def _summary(self):
+        return aggregation.aggregate(
+            _events(self._lines()), self.WINDOW_START, self.WINDOW_END, _schedule()
+        )
+
+    def _rows(self) -> dict[str, list[str]]:
+        md = reporting.build_report(self._summary(), None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        rows: dict[str, list[str]] = {}
+        for line in section.splitlines():
+            if not line.startswith("| ") or "---" in line:
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if cells[0] == "Hour":
+                continue
+            rows[cells[0]] = cells
+        return rows
+
+    def test_no_degenerate_hour_row(self):
+        # The 05:00-05:00 sliver row is gone, and no surviving row has a
+        # label whose start and end collapse onto the same ``HH:MM``.
+        rows = self._rows()
+        assert "05:00-05:00" not in rows
+        for label in rows:
+            if label == "Totals":
+                continue
+            start, _, end = label.partition("-")
+            assert start != end, label
+
+    def test_sliver_activity_still_counted_in_totals(self):
+        # 24 real hour rows plus Totals: the sliver's single request is not
+        # lost, it appears in the Totals row only (no row claims it).
+        rows = self._rows()
+        assert len(rows) == 25
+        assert rows["Totals"][3:10] == ["2", "0", "0", "0", "0", "0", "0"]
+        assert rows["06:00-07:00"][3] == "1"
+        assert rows["04:00-05:00"][3] == "0"
+        assert rows["Totals"][1] == "idle"  # window state unchanged by the sliver
+
+    def test_leading_sliver_is_dropped_too(self):
+        # A window starting at 04:59:59 opens with a one-second partial; the
+        # symmetric bug would render ``04:59-04:59``. It is dropped, and the
+        # request inside it still counts in Totals.
+        lines = [
+            "2026-11-27 04:59:59,500 - INFO - Stream started: provider=local model=Qwen3 session=lead request=[]",
+            "2026-11-27 04:59:59,900 - INFO - Stream finished: reason=stop tokens=100/10/110 session=lead provider=local model=Qwen3 request=[]",
+            "2026-11-27 06:10:00,000 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=m2 request=[]",
+            "2026-11-27 06:10:10,000 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=m2 provider=opencode-go model=deepseek-v4-flash request=[]",
+        ]
+        start = datetime(2026, 11, 27, 4, 59, 59)
+        end = datetime(2026, 11, 28, 4, 59, 59)
+        summary = aggregation.aggregate(_events(lines), start, end, _schedule())
+        md = reporting.build_report(summary, None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        assert "04:59-04:59" not in section
+        assert "| 05:00-06:00 | idle | unknown | 0 | 0 | 0 | 0 | 0 | 0 | 0 |" in section
+        assert "| Totals | serving | unknown | 2 | 1 | 1 | 0 | 0 | 0 | 0 |" in section
+
+    def test_multi_minute_edge_partial_still_rendered(self):
+        # A 4-minute leading partial (11:56-12:00) is a meaningful row and
+        # must survive the suppression.
+        lines = [
+            "2026-09-11 11:58:00,000 - INFO - Stream started: provider=local model=Qwen3 session=p1 request=[]",
+            "2026-09-11 11:58:10,000 - INFO - Stream finished: reason=stop tokens=100/10/110 session=p1 provider=local model=Qwen3 request=[]",
+        ]
+        start = datetime(2026, 9, 11, 11, 56, 0)
+        end = datetime(2026, 9, 12, 11, 56, 0)
+        summary = aggregation.aggregate(_events(lines), start, end, _schedule())
+        md = reporting.build_report(summary, None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        assert "| 11:56-12:00 | serving | unknown | 1 | 1 | 1 | 0 | 0 | 0 | 0 |" in section
+
+
 class TestIterEventsMargin:
     def test_margin_yields_events_just_outside_window(self, tmp_path):
         log_dir = tmp_path / "logs"

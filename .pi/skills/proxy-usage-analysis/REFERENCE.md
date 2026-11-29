@@ -407,7 +407,11 @@ Outputs written to:
   `provider=local`), `Fallbacks` (`Fallback triggered` events), and
   `Local-skip` (`routing_skip_local` events); a **Totals** row gives the
   window-level attributable share plus the sum of each activity column over
-  the window.
+  the window. A window-edge bucket shorter than a minute renders **no row**
+  — its `HH:MM-HH:MM` label would collapse (e.g. `05:00-05:00` for the
+  one-second tail of the daily `05:00:01 → 05:00:01` window) and read as a
+  meaningless `0 %` hour — but its activity is still counted in the **Totals**
+  row and the window-level state (LP-0MX1QGIMP008RTS6).
   **Chain-hold de-duplication (LP-0MUIEO6IP0030CT3):** the `Local-skip`
   columns count only genuine demand — a held request re-emitted across
   chain-hold cycles (`chain_hold_cycle>0`, LP-0MU5AIAAY003KVM0) is counted
