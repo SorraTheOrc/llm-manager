@@ -106,3 +106,36 @@ def test_relabelled_entry_keeps_its_figures_and_records_the_correction(dataset):
     assert corrected["window"]["until"] == "2026-11-06 14:15:56"
     assert corrected["local_completions"]["per_hour"] == pytest.approx(62.585)
     assert corrected["large_warm"]["service_ms"]["p90"] == pytest.approx(45066.3)
+
+
+# ---------------------------------------------------------------------------
+# AC4 — the producer's AC4 basis decision is recorded as decided, not pending
+# ---------------------------------------------------------------------------
+
+POSTCHANGE_DOC = REPO_ROOT / "docs/dev/prefill-deadline-residual-postchange.md"
+P90_FOLLOW_UP = "LP-0MX1UEHSH00163KH"
+
+
+def test_ac4_basis_decision_is_recorded_as_decided():
+    """LP-0MX1XNDSW002GOGB: the record must state the producer's decision (option
+    A: load-normalised assessment, absolute p90 a known trade-off), so an audit
+    reads a verdict rather than a proposal waiting on someone."""
+    text = POSTCHANGE_DOC.read_text(encoding="utf-8")
+    assert "Producer decision (2026-11-29, option A)" in text
+    assert "load-normalised" in text
+    assert "known, attributed trade-off" in text
+    assert P90_FOLLOW_UP in text
+    # No stale "still waiting" wording: the decision is no longer outstanding.
+    assert "proposed AC4 amendment" not in text
+    assert "producer's\ncall, not this document's" not in text
+    assert "Producer decision requested" not in text
+
+
+def test_ac4_summary_row_states_the_decided_verdict():
+    """The result-at-a-glance row must agree with §6.1 and keep both windows."""
+    text = POSTCHANGE_DOC.read_text(encoding="utf-8")
+    row = [line for line in text.splitlines() if line.startswith("| warm-path / throughput (AC5) |")]
+    assert len(row) == 1
+    assert "**met** on the load-normalised basis" in row[0]
+    assert "27 819.5" in row[0] and "38 863.0" in row[0]
+    assert P90_FOLLOW_UP in row[0]

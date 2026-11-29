@@ -37,7 +37,7 @@ window, not certified if occupancy-attributed ≥ 25 % or capacity-attributed
 | abandoned-window share, **measured** basis (≤ 20 % target) | 3.3 % (2/60) | **2.8 % (1/36)** | **1.5 % (1/67)** | target met |
 | abandoned-window share, **legacy** basis | 96.7 % (58/60) | 75.0 % (27/36) | 68.7 % (46/67) | target **not** met on this basis |
 | zero-progress starvations while draining, AC3 shape (own session, drain active at expiry) | not measured (pre-capture) | **0 of 80** | **0 of 122** | target zero → **met**; the looser dispatch-start overlap is 1 per window and is triaged in §5 |
-| warm-path / throughput (AC5) | p50 **met** (4 585.1 → 3 967.5 ms), throughput **met** (+346 %), < 10 s share **met** (+3.0 pp), deficit releases/h **met** (−91.6 %); **absolute p90 NOT met** (27 819.5 → 38 863.0 ms, +39.7 %) — see §6 | | | **partly met**: the load-normalised indicators all moved the required way; the absolute p90 half is adverse and cannot be re-measured like-for-like (raw segments rotated away). Producer decision requested; tail tracked by `LP-0MX1UEHSH00163KH` |
+| warm-path / throughput (AC5) | p50 **met** (4 585.1 → 3 967.5 ms), throughput **met** (+346 %), < 10 s share **met** (+3.0 pp), deficit releases/h **met** (−91.6 %); warm/cold p50 ratio **met** (0.142 → 0.072) | | | **met** on the load-normalised basis (producer decision 2026-11-29); the absolute p90 delta (27 819.5 → 38 863.0 ms, +39.7 %) is a reported, owned trade-off (`LP-0MX1UEHSH00163KH`) — see §6.1 |
 
 Reading it in one line: the mechanism this epic fixed is now **rare on the
 measured basis** (2.8 % → 1.5 % of `prefill_deadline` events start inside an
@@ -355,8 +355,9 @@ longer window — worth watching, but it does not trip the guard.
 ## 6. No warm-path or throughput regression, with deltas (AC5)
 
 Directions AC4 requires: local completions per hour **up or flat**, large-warm
-completion latency **flat or down**, `measured_cache_deficit` releases per hour
-**down**.
+completion latency **p50 flat or down** (the absolute p90 is reported as a known
+trade-off, not gated — producer decision 2026-11-29, §6.1), `measured_cache_deficit`
+releases per hour **down**.
 
 Both windows of each pair start at the same clock time, one week apart:
 
@@ -406,33 +407,43 @@ So AC5's deltas are produced and the required direction is met on throughput,
 warm p50, the fast share and the deficit-releases-per-hour; the **absolute warm
 p90 delta is adverse** and is reported as such.
 
-### 6.1 AC4 verdict, stated rather than implied (LP-0MX1T8XTE008UVY6)
+### 6.1 AC4 verdict — decided on the load-normalised basis (producer, 2026-11-29)
 
-Under the AC's own wording — "large-warm completion latency (p50/p90) are *not
-reduced*" — the honest position is:
+**Producer decision (2026-11-29, option A):** AC4 is assessed on the
+**load-normalised** basis — warm p50, throughput, first-byte < 10 s share and
+the warm/cold p50 ratio — and the **absolute large-warm p90 delta is reported
+as a known, attributed trade-off rather than a gate**. The epic's AC4 text was
+amended accordingly; this section records the numbers that verdict rests on.
 
-- **p50 half: met** (4 585.1 → 3 967.5 ms, −13.5 %).
-- **p90 half: NOT met on the absolute basis** (27 819.5 → 38 863.0 ms,
-  +11 043.5 ms, +39.7 %).
-- **Load-normalised indicators: all improved** — throughput +346 %,
-  warm/cold p50 ratio 0.142 → 0.072, first-byte < 10 s share +3.03 pp,
-  `measured_cache_deficit` releases/h −91.6 %; the same-window large-**cold**
-  control moved +71 % on p50 (same GPU, untouched by this epic).
-- **A like-for-like p90 comparison does not exist.** The pre-change raw segments
-  rotated away (§7) and the committed warm-path dataset carries percentile
-  summaries only, with no per-dispatch samples to re-band. No matched number is
-  reconstructed or estimated here.
+| AC4 half | Required direction | Measured (matched pair) | Verdict |
+|---|---|---|---|
+| local completions / hour | up or flat | 25.708 → 114.625 (+346 %) | met |
+| large-warm service p50 | flat or down | 4 585.1 → 3 967.5 ms (−13.5 %) | met |
+| first byte < 10 s share | up or flat | 70.79 → 73.82 % (+3.03 pp) | met |
+| `measured_cache_deficit` releases / hour | down | 19.875 → 1.667 (−91.6 %) | met |
+| warm/cold p50 ratio (load-normalised) | flat or down | 0.142 → 0.072 | met |
+| large-warm service **p90** (absolute) | reported, not gated | 27 819.5 → 38 863.0 ms (**+11 043.5 ms, +39.7 %**) | **known trade-off** |
 
-Two consequences are recorded rather than left implicit:
+Why the absolute p90 delta is reported rather than gated:
 
-1. The epic carries **`needsProducerReview`** with a proposed AC4 amendment —
-   assess the latency half on the load-normalised basis and report the absolute
-   p90 delta as a known trade-off — because AC4 as written cannot be satisfied
-   by any measurement the retained logs support. The amendment is the producer's
-   call, not this document's.
-2. The absolute warm p90 tail is owned by follow-up **`LP-0MX1UEHSH00163KH`**
-   (tail composition, load matching, attribution), so the adverse delta is
-   tracked rather than merely footnoted.
+- **It moves with load, not with the mechanism this epic changed.** Local
+  completions rose 4.5× (25.7 → 114.6 /h) on a 2-slot pool in the same window,
+  and the same-window large-**cold** control moved **+71.2 %** on p50
+  (32 258.5 → 55 231.9 ms) on the same GPU, untouched by this epic — while the
+  warm p50 *fell* and the warm/cold ratio improved 2×.
+- **A like-for-like p90 comparison does not exist.** The pre-change raw
+  segments rotated away (§7) and the committed warm-path dataset carries
+  percentile summaries only, with no per-dispatch samples to re-band by prompt
+  size or concurrency. No matched number is reconstructed or estimated here.
+- **The tail is owned.** Follow-up **`LP-0MX1UEHSH00163KH`** measures its
+  composition (prompt-size bands, dispatch concurrency) and attributes it, so
+  the adverse delta is tracked rather than merely footnoted.
+
+**Earlier state, for the record.** Until 2026-11-29 this section read that the
+epic carried `needsProducerReview` with a *proposed* amendment. The numbers
+above are unchanged; only the verdict's status changed — from "proposal pending"
+to "decided". `tests/test_warm_path_dataset_provenance.py` pins the decision so
+a later edit cannot silently return the record to "pending".
 
 **Dataset provenance corrected (same work item).** the entry formerly stored
 together with the label `postchange_full` declares the window
