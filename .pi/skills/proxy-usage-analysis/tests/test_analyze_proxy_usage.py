@@ -8349,6 +8349,7 @@ class TestResidencyAdmission:
 MEASURED = "measured"
 NO_PRIOR = "unavailable:no_prior_measurement"
 NO_SLOT = "unavailable:no_slot"
+STALE_VIEW = "unavailable:stale_view"
 CAPTURE_DISABLED = "unavailable:capture_disabled"
 
 
@@ -8388,6 +8389,7 @@ class TestResidencyMeasurementProvenance:
             [
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT,
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
             ]
         )
@@ -8425,11 +8427,15 @@ class TestResidencyMeasurementProvenance:
             (fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT, NO_SLOT),
             (fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR, NO_PRIOR),
             (
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
+                STALE_VIEW,
+            ),
+            (
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
                 CAPTURE_DISABLED,
             ),
         ],
-        ids=["no_slot", "no_prior_measurement", "capture_disabled"],
+        ids=["no_slot", "no_prior_measurement", "stale_view", "capture_disabled"],
     )
     def test_each_unmeasured_reason_is_distinguishable(self, line, reason):
         """AC2: every unmeasured cause has its own value, not a shared ``none``."""
@@ -8504,14 +8510,15 @@ class TestResidencyMeasurementProvenance:
         """AC: the section shows a per-reason unmeasured breakdown.
 
         "unmeasurable" is not one condition: no slot to measure, no prior
-        measurement for the pair, and capture switched off are three different
-        operator problems with three different remedies. Each must appear with
-        its own count instead of hiding behind a single "no measurement" total.
+        measurement for the pair, no fresh residency view and capture switched
+        off are different operator problems with different remedies. Each must
+        appear with its own count instead of hiding behind a single "no
+        measurement" total.
         """
         summary = self._all_unmeasured_summary()
         section = self._section(reporting.build_report(summary, None))
 
-        for reason in (NO_PRIOR, NO_SLOT, CAPTURE_DISABLED):
+        for reason in (NO_PRIOR, NO_SLOT, STALE_VIEW, CAPTURE_DISABLED):
             rows = [ln for ln in section.splitlines() if reason in ln]
             assert rows, f"per-reason breakdown must name {reason}"
             assert any("1" in ln for ln in rows), (
@@ -8537,7 +8544,7 @@ class TestResidencyMeasurementProvenance:
         # The finding is its own line, not the counts bullet restated.
         assert any("Residency decisions:" not in ln for ln in findings)
         # And the window is still counted truthfully.
-        assert "(measured ratio: 0, no measurement: 3)" in section
+        assert "(measured ratio: 0, no measurement: 4)" in section
 
     # -- aggregation -------------------------------------------------------
 
@@ -8578,20 +8585,41 @@ class TestResidencyMeasurementProvenance:
                 fixtures.ROUTING_RESIDENT_PREFIX_LEGACY,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT,
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
                 fixtures.ROUTING_RESIDENT_PREFIX_LEGACY_UNMEASURED,
             ]
         )
         counters = reporting.summary_to_json(summary)
 
-        assert counters["residency_decisions"] == 6
+        assert counters["residency_decisions"] == 7
         assert counters["residency_measured_decisions"] == 2
         assert counters["residency_unmeasured_reasons"] == {
             NO_PRIOR: 1,
             NO_SLOT: 1,
+            STALE_VIEW: 1,
             CAPTURE_DISABLED: 1,
             "unrecorded": 1,
         }
+
+    def test_stale_view_never_counts_as_measured(self):
+        """AC3 guard: an unmeasured ``stale_view`` decision is never measured.
+
+        A line whose residency view is absent/stale carries ``reuse_ratio=none``
+        and ``measurement=unavailable:stale_view`` — that is a genuinely
+        unmeasurable decision (the pool state is unknown at decision time, e.g.
+        llama-server holding ``/slots`` while processing a batch). It must
+        appear under ``residency_unmeasured_reasons`` only, never inflating
+        ``residency_measured_decisions``: LP-0MVNPZY22008B536 taught the parser
+        that ``reuse_ratio=none`` is *absent*, not a measured 0.
+        """
+        summary = self._summary(
+            [fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW]
+        )
+        counters = reporting.summary_to_json(summary)
+
+        assert counters["residency_measured_decisions"] == 0
+        assert counters["residency_unmeasured_reasons"] == {STALE_VIEW: 1}
 
 
 # ---------------------------------------------------------------------------
