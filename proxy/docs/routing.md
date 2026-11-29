@@ -1484,6 +1484,31 @@ but it is no longer the only recovery — the sweep above reclaims an orphan
 within one tick. Together these three changes are what let the
 `prefill_in_flight` evidence field mean "live prefill" again.
 
+### Measuring refusal windows (the 180 s watchdog property)
+
+`local_lease_active` refusals are the operator-visible symptom of a held lease,
+and the AC that gates the resident-prefix ladder asks that no *refusal window*
+exceed the 180 s `local_prefill_deadline_seconds` watchdog bound. Measure it with
+
+```bash
+python3 proxy/scripts/analyse_local_lease_refusal_windows.py \
+  --start "YYYY-MM-DD HH:MM:SS" --end "YYYY-MM-DD HH:MM:SS" \
+  --log <every proxy log file overlapping the window, plain or .gz> [--json]
+```
+
+The script counts each refusal once (`local_preference_resolved
+… reason=local_lease_active`, `local_only_refused reason=local_lease_active`,
+and a `local_dispatch_denied` whose `owner=` names a *different* session),
+groups a session's refusals into windows with the watchdog bound itself as the
+continuity threshold (no tuned gap constant), and splits them into
+**productive** windows (the denied route was decoding, measurably prefilling or
+already streaming — capacity contention, which can legitimately outlast 180 s)
+and **stalled** windows (a lease held with nothing progressing — what the
+deadline exists to terminate). Gate (ii) is the stalled maximum. The
+orphaned-marker wedge signature above is flagged on the windows it covers and
+still counts, so a wedge can never be quietly exempted. Contract and unit tests:
+`proxy/tests/test_local_lease_refusal_windows.py`.
+
 ### The denial line carries its evidence (AC2)
 
 Every `local_dispatch_denied` line is followed on the SAME line by an

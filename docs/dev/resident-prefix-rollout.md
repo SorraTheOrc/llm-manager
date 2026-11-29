@@ -302,6 +302,24 @@ line falls inside the window. Full record:
 [`slot-thrashing-investigation/findings.md`](slot-thrashing-investigation/findings.md)
 § *2026-11-17 Addendum (re-arm #6)*.
 
+**Measured outcome (re-arm #7, 2026-11-29).** Re-arm #6's verdict carried two
+qualifiers; both are now closed. The window
+`2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z` (anchor restart
+`2026-11-27T21:25:28Z`, pid 2883701, loaded build `c9c3a2f` — a build that
+carries the orphaned-marker fix `LP-0MWKWGLRT003AUG4`) is 24.0 h, 100 % covered
+with no in-window restart markers and **not one** wedge line, and it passes both
+AC6 gates **unqualified**: scheduling-attributed cancellations **0 of 8** events
+(22 → 0 against re-arm #2), and the longest *stalled* `local_lease_active`
+refusal window is **58 s** — longest window of any class 124 s — against the
+180 s watchdog bound. Gate (ii) is no longer a throwaway script: it is
+`proxy/scripts/analyse_local_lease_refusal_windows.py`, whose productive/stalled
+split follows the producer decision recorded for the neighbouring
+prefill-recovery AC (LP-0MVLHMCN6003GAMD AC1) and whose only number is the
+watchdog bound itself, so the 60 s episode-gap convention the audit rejected is
+gone. Full record:
+[`slot-thrashing-investigation/findings.md`](slot-thrashing-investigation/findings.md)
+§ *2026-11-28 Addendum (re-arm #7)*.
+
 ## Rollback
 
 Single knob, no restart needed for the *decision* (config reload picks it up):

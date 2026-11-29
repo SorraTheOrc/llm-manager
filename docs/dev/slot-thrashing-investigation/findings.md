@@ -743,3 +743,253 @@ defect and does not re-open the residency-ladder verdict.
 4. Attribute the tail of the window before trusting an operational gate: an
    unrelated wedge can dominate `local_lease_active` counts without touching
    the metric under test.
+
+# 2026-11-28 Addendum: 24 h AC4 verification (re-arm #7) — PASS, both gates unqualified
+
+**Work item:** LP-0MVN44XB0009M33K (follow-up of LP-0MVN1IQTF0037WTG AC4/AC5/AC6).
+**Verdict: PASS** on a window that contains **no orphaned-marker wedge**, with
+both AC6 gates met unqualified:
+
+1. **Gate (i)** — scheduling-attributed `prefill_deadline_exceeded` cancellations
+   **22 → 0 = 100 %** reduction (≥ 90 % required).
+2. **Gate (ii)** — the longest *stalled* `local_lease_active` refusal window is
+   **58 s** (longest window of any class 124 s), **none over the 180 s watchdog
+   bound**. Measured with `proxy/scripts/analyse_local_lease_refusal_windows.py`,
+   which replaces the throwaway `/tmp` scripts and the 60 s episode-gap
+   convention the re-arm #6 audit rejected as not reproducible.
+
+Re-arm #6's two qualifiers are both closed by this run: the orphaned-marker
+wedge (`LP-0MWKWGLRT003AUG4`) did not occur once in 24 h on a build that carries
+its fix, and gate (ii) is now a scripted measurement with no tuned constant.
+
+This supersedes re-arm #6 as the current measurement. The 2026-10-24 figures
+remain **historical reference only** and are never a baseline.
+
+## Window (restart-free, attested)
+
+- **Measured window:** `2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z` (24.0 h;
+  run instant = window end, run started 2026-11-29T04:2xZ).
+- **Anchor restart:** `2026-11-27T21:25:28Z`, PID **2883701**,
+  `ps -o lstart -p 2883701` → `Fri Nov 27 21:25:28 2026`, `etime`
+  `1-07:07:02` at run — continuous uptime covering the whole window.
+  Attribution: `Proxy restart attribution: source=manual actor=unknown
+  reason=LP-0MWM0CPQN009SHJR retry-outcome deploy — opens V2 window
+  LP-0MWM0CQDM004M2BQ, >=48h restart-free`. One window, many measurements:
+  V2 (`LP-0MWM0CQDM004M2BQ`) is armed against a ≥ 48 h span from the same
+  anchor and has not yet run; this addendum is the 24 h slice of it.
+- **Restart-freedom:** `Logging initialised … pid=` / `Rotated previous proxy
+  log aside` / `Starting LLama Proxy Server` occur only at
+  `21:25:29`–`21:25:31` — before the window start. A scan of **every**
+  `proxy.log*` file for in-window markers returns **0**.
+- **Log file set** (disjoint, coverage **24.0 h of 24.0 h, 100 %**, no gaps, via
+  `scripts/proxy_usage_window_archive.py coverage --json`):
+
+| File | First → last | Lines |
+|---|---|---|
+| `proxy.log-2026-11-28_00.gz` | 21:26:00 → 00:00:18 | 107,446 |
+| `proxy.log.2026-11-27_21` | 00:00:19 → 03:25:17 | 66,359 |
+| `proxy.log.2026-11-28_03` | 03:25:34 → 09:25:31 | 128,385 |
+| `proxy.log.2026-11-28_09` | 09:25:37 → 15:25:36 | 253,257 |
+| `proxy.log.2026-11-28_15` | 15:25:37 → 21:25:36 | 275,439 |
+| `proxy.log-2026-11-29_00` | 21:25:37 → 21:25:59 | 318 |
+
+Naming trap unchanged: restart-driven asides are
+`proxy.log.<YYYY-MM-DD_HHMMSS>` (`…_212525` here, wholly before the window),
+size-driven rotations `proxy.log.<YYYY-MM-DD_HH>`, and the daily rotation lands
+as `proxy.log-<YYYY-MM-DD>_00`.
+
+## Preconditions (AC1)
+
+- **Loaded build:** the checkout tip at the restart instant —
+  `c9c3a2f49935e1776dddfb5ed12b92ba662e23b2` (`2026-11-27 21:06:02`,
+  `LP-0MWM0CPQN009SHJR`), process `cwd` `/home/rgardler/projects/llm/proxy`.
+  Checkout tip **at run time** is `c98be6c3e` (`2026-11-28 23:15:48`) — the
+  shared checkout moves without a restart, so the tip is *not* the loaded code.
+- **Ladder present in the loaded tree:** `RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH`
+  (×5) and `resolve_resident_prefix` in `proxy/proxy/provider.py`.
+- **Config in the loaded tree** (`proxy/config.yaml` at `c9c3a2f`):
+  `local_resident_prefix_min_ratio: 0.5` (:1547), `local_session_tenants: 2`
+  (:1591), `local_max_concurrent_prefills: 1` (:1967),
+  `local_cold_prefill_budget_tokens: 25000` (:2508),
+  `local_admission_guard_budget_safety_fraction: 0.95` (:2571),
+  `local_prefill_deadline_seconds: 180` (:2604),
+  `local_measured_cache_abort_enabled: true` (:2871). The AC text's 120 s
+  deadline is stale: it was widened 120 → 180 s by `LP-0MW1V0LPM000QLUC`
+  (`31c84215`, 2026-11-04) and live deadline events log `deadline=180s`.
+- **Orphaned-marker fix present in the loaded tree** (`LP-0MWKWGLRT003AUG4`,
+  landed 2026-11-18): the dispatch gate prices the prefill cap with
+  `_get_live_prefill_in_flight_count` (`router_helpers.py:5054` in that tree),
+  the denial evidence reports the same live count (:8456), record pruning pops
+  the session's marker, and a bounded reconciliation drops markers with no
+  backing record. **Runtime confirmation:** `local_dispatch_denied` with
+  `records_total=0` and `prefill_in_flight>0` — the incident signature —
+  occurs **0** times in the window (212 denials total, all with live records).
+
+## Measured result (AC3, AC7)
+
+`analyze_proxy_usage.py --start "2026-11-27 21:26:00" --end "2026-11-28
+21:26:00"` — 369 sessions, 2,764 local streams, 212 dispatch denials,
+415 post-acceptance evictions.
+
+| Metric | re-arm #6 (2026-11-17) | **re-arm #7 (this window)** |
+|---|---|---|
+| `prefill_deadline_exceeded` | 1 (user 1 / audit 0) | **8** (user 5 / audit 3) |
+| Wasted prefill tokens (upper bound, `LP-0MVODJ3P6000AIUM`) | 228 | **264,828** |
+| `prefill_budget_exceeded` refusals | 2,269 | 18,975 |
+| `residency_decisions` | 5,501 | **6,927** |
+| — measured | 252 | **145** |
+| — unmeasured | 5,249 | 6,782 (`no_slot` 4,055 · `stale_view` 1,738 · `no_prior_measurement` 989) |
+| Resident admits | 1,459 (231 measured ≥ threshold) | **1,133** (144 measured ≥ threshold) |
+| `resident_prefix_insufficient` denials | 2,979 | 4,056 (1 measured, 4,055 no slot) |
+| `tenant_limit` denials | 3 | **0** |
+| `local_eviction` (post-acceptance 81) | 559 | 415 |
+| Slot-owner churn | 130 of 186 sessions | 157 of 244 sessions |
+
+- **Waste caveat (unchanged, LP-0MVODJ3P6000AIUM):** `wasted_prefill_tokens`
+  recomputes the event's token fields post-hoc and therefore **overstates** the
+  real discard; 264,828 is an upper bound, reported with this caveat rather
+  than re-derived.
+- **AC7 verdict:** the `## Residency-aware admission` section renders with all
+  counters and the churn table, and **145 decisions carry a numeric measured
+  ratio** (resident admissions median 100 %, p10 85.7 %; the single measured
+  evicted denial 43.0 %). Not the all-unmeasured finding — resolved, as in
+  re-arm #6. The measured share is lower than re-arm #6 because this window is
+  far busier (2,764 local streams vs 3,760/15,515 requests; `no_slot` is 59.8 %
+  of decisions) — more third-session traffic means more `no_slot` decisions.
+- **Load context:** prefill p50 3.3 s, p90 34.1 s, max 170.8 s (2,677 samples,
+  87 unobservable). The deadline events are therefore throughput outliers, not
+  the regime.
+
+## AC4 split — scheduling-attributed cancellations
+
+Join rule (unchanged since re-arm #2, conservative): for the event's session,
+the most recent `routing_resident_prefix` at/before the event is the
+**admission**, the `local_eviction … lease_evicted` line at the event gives the
+**owner at deadline**; `reuse_ratio=none` leaves rule (a) unevaluable; an
+ambiguous join is counted separately and **never** in the numerator. The
+classifier for this run is archived with the report set
+(`~/proxy-usage-reports/ac4-rearm7/classify_prefill_deadline_events.py`).
+
+| Class | Count |
+|---|---|
+| Scheduling-attributed (rule a: `reuse_ratio < 0.5`; rule b: owner changed) | **0** |
+| Ambiguous / unevaluable | 5 |
+| Genuine GPU-speed miss (declared out of scope) | 3 |
+
+- The 3 decidable events are **own-lease warm admits that missed on throughput**:
+  `reuse_ratio` 0.804 / 1.000 / 0.793 with `owner_at_admission =
+  owner_at_deadline` (rule (b) negative), i.e. the ladder admitted the session
+  into its own slot and the prefill still did not reach a first byte inside
+  180 s.
+- The 5 ambiguous events have no measurable admission ratio on the join path
+  (four have `reuse_ratio=none`; one has no admission line at all). They are
+  **not** attributed, by rule.
+
+⇒ **Scheduling-attributed = 0**, so gate (i) is met at 100 %.
+
+## Window-scoped baseline and reduction (AC5)
+
+```bash
+# 1. capture every window file (the documented snippet must pass --log per file)
+python3 proxy/scripts/capture_prefill_thrash_window.py \
+  --start "2026-11-27 21:26:00" --end "2026-11-28 21:26:00" \
+  --log /var/log/llama-proxy/proxy.log-2026-11-28_00.gz \
+  --log /var/log/llama-proxy/proxy.log.2026-11-27_21 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_03 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_09 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_15 \
+  --log /var/log/llama-proxy/proxy.log-2026-11-29_00 \
+  --out ~/proxy-usage-reports/ac4-rearm7/ac4_window_rearm7.jsonl
+# 2. replay the same window through the real ladder
+python3 proxy/scripts/replay_prefill_occupancy.py x \
+  --window-fixture ~/proxy-usage-reports/ac4-rearm7/ac4_window_rearm7.jsonl
+```
+
+- **Capture:** 38,701 local admission attempts, **14** deadline-cancelled,
+  ~179,580 wasted tokens modelled.
+- **Replay:** 36,244 over the cold budget, 36,230
+  `resident_prefix_insufficient`, 2,471 admitted, 14 idle-exempt,
+  **0 over-budget cold admissions (must be 0 ✓)**.
+- **Reduction:** scheduling-attributed cancellations **22 → 0 = 100 %**, above
+  the ≥ 90 % AC6 gate. Total deadline events 1 → 8 across windows, which is
+  **load**, not regression: the decidable ones are own-lease throughput misses
+  (above), none scheduling-attributed. The re-arm #2 figure (22) remains the
+  last complete same-methodology baseline for the reduction, and the
+  window-scoped replay above is the re-anchored baseline AC5 requires.
+
+## AC6 gates
+
+| Gate | Result | Evidence |
+|---|---|---|
+| (i) ≥ 90 % reduction in scheduling-attributed cancellations | **MET** (100 %) | 22 → 0; 0 of 8 events attributed |
+| (ii) no `local_lease_active` refusal window > 180 s watchdog bound | **MET, unqualified** | 360 refusals over 91 sessions → 109 windows (78 productive, 31 stalled); **max window 124 s, max stalled window 58 s**, 0 over the bound; 0 unattributed; **0 wedge intervals** |
+
+### How gate (ii) is measured now
+
+`proxy/scripts/analyse_local_lease_refusal_windows.py` (unit-tested in
+`proxy/tests/test_local_lease_refusal_windows.py`) replaces the re-arm #6
+`/tmp` scripts. The definition has **no tuned gap constant** — the only number
+is the watchdog bound the AC names:
+
+- a **refusal** is a request the proxy did not serve locally *because a lease
+  was active*: `local_preference_resolved … reason=local_lease_active`,
+  `local_only_refused reason=local_lease_active`, and a
+  `local_dispatch_denied` whose `owner=` names a different session (155 of the
+  window's 212 denials; the other 57 name the refused session itself and are
+  self-contention, not a third-party hold). Lines for the same session in the
+  same second count once;
+- a **refusal window** is a session's continuous run of refusals — consecutive
+  refusals no further apart than the **watchdog bound**, broken by any local
+  acceptance;
+- **productive vs stalled** follows the producer decision already recorded for
+  the neighbouring prefill-recovery AC (LP-0MVLHMCN6003GAMD AC1): a window is
+  productive when the denied route was doing real work (`generating>=1`, the
+  owner measurably prefilling with `progress>0`, or the owner already streaming)
+  — that is capacity contention, and long decodes can legitimately exceed 180 s.
+  A window is **stalled** when none of that evidence exists, which is exactly
+  the condition the 180 s prefill deadline exists to terminate;
+- the orphaned-marker wedge is detected (`records_total=0` with
+  `prefill_in_flight>0`) and **flagged for attribution only** — a wedge window
+  still counts against the gate. In this window there are **0** such lines, so
+  the flag never fires and the verdict is unqualified.
+
+Run:
+
+```bash
+python3 proxy/scripts/analyse_local_lease_refusal_windows.py \
+  --start "2026-11-27 21:26:00" --end "2026-11-28 21:26:00" \
+  --log /var/log/llama-proxy/proxy.log-2026-11-28_00.gz \
+  --log /var/log/llama-proxy/proxy.log.2026-11-27_21 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_03 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_09 \
+  --log /var/log/llama-proxy/proxy.log.2026-11-28_15 \
+  --log /var/log/llama-proxy/proxy.log-2026-11-29_00
+```
+
+### Contrast with re-arm #6
+
+| Fact | re-arm #6 | **re-arm #7** |
+|---|---|---|
+| Orphaned-marker wedge in window | 56.3 min tail (152 denial lines) | **none (0 denial lines with `records_total=0`)** |
+| Longest refusal window (any class) | 123.6 s at the 60 s-gap convention; 824.6 s under a 180 s gap | **124 s** at the 180 s convention (**70 s** if the discarded 60 s gap is reapplied) — the convention moves the number, never the verdict |
+| Longest stalled window | not separable from wedge episodes | **58 s** (identical at both conventions) |
+| Gate (ii) qualifier | required (wedge attribution) | **none** |
+
+## Reusable recipe (updated)
+
+1. Anchor the window at the **first whole minute after** the restart, not at the
+   restart instant — otherwise the anchor's own `Logging initialised` line lands
+   inside the window and fails AC2's own evidence rule.
+2. Use `scripts/proxy_usage_window_archive.py coverage|archive|run-window` rather
+   than hand-rolled `grep`: it proves 24.0 h/100 % coverage and verifies the
+   archived copies byte-for-byte.
+3. Re-enumerate the file set at run time — this window needed six files, three
+   of them size rotations (`…_21`, `…_03`, `…_09`, `…_15`) and one daily
+   rotation (`proxy.log-2026-11-28_00.gz`).
+4. Measure gate (ii) with `proxy/scripts/analyse_local_lease_refusal_windows.py`
+   and report the productive/stalled split beside the verdict: a busy window has
+   long *productive* windows by design, and presenting them as watchdog breaches
+   would be a false alarm, while hiding them would be a false pass.
+5. Check the wedge signature (`records_total=0 prefill_in_flight>0`) before
+   trusting any `local_lease_active` number — it dominates the counts when
+   present and is absent when the kill is fixed.
