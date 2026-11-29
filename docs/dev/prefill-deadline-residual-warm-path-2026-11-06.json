@@ -10,7 +10,19 @@
     "parent": "LP-0MVVEQW5Y00962T2",
     "purpose": "AC5 no-regression metrics not supplied by the other instruments: local completions per hour and large-prompt warm dispatch service latency.",
     "tool": "scripts/measure_warm_path_window.py",
-    "work_item": "LP-0MVW8S8OZ00449YR"
+    "work_item": "LP-0MVW8S8OZ00449YR",
+    "correction": {
+      "applied": "2026-11-29",
+      "work_item": "LP-0MX1T8XTE008UVY6",
+      "previous_label": "postchange_full",
+      "reason": "The entry stored under the label 'postchange_full' declares window.since/until 2026-10-30 16:35:14 -> 2026-11-06 14:15:56 (165.678 h), which ENDS at the 2026-11-06T14:15:56Z controlled restart: it covers pre-change time only, so the label told a reader the opposite of the window it describes. The figures are unchanged and stay visible; only the label moved, to 'prechange_week'.",
+      "window": "2026-10-30 16:35:14 -> 2026-11-06 14:15:56 (165.678 h, ends at the restart)",
+      "authority": "The entry's own window block and first_seen/last_seen are authoritative. provenance.commands lists the intended postchange_full invocation (--since '2026-11-06 14:15:56' --until '2026-11-08 11:00:00'); the stored entry was not produced by it, which is how the mismatch arose. The post-change 44.73 h AC4 figures are read from prefill-deadline-residual-postchange-full-2026-11-06.json (the residual dataset), not from this warm-path store.",
+      "affected_documents": [
+        "docs/dev/prefill-deadline-residual-postchange.md (dataset section; no figure in its AC4/\u00a76 tables was taken from this entry)"
+      ],
+      "guard": "tests/test_warm_path_dataset_provenance.py"
+    }
   },
   "windows": {
     "postchange_24h": {
@@ -112,7 +124,7 @@
         "until": "2026-11-07 14:15:56"
       }
     },
-    "postchange_full": {
+    "prechange_week": {
       "coverage": {
         "covered": true,
         "files_with_lines": 53,
@@ -138,7 +150,7 @@
         "total": 10432,
         "unknown_prompt_estimate": 0
       },
-      "label": "postchange_full",
+      "label": "prechange_week",
       "large_cold": {
         "service_ms": {
           "max": 181290.9,

@@ -15,7 +15,7 @@ service latency).
 | `prefill-deadline-residual-postchange-full-2026-11-06.json` | `2026-11-06 14:15:56` → `2026-11-08 11:00:00` (44.73 h) |
 | `prefill-deadline-residual-prechange-matched-2026-10-30.json` | `2026-10-30 16:35:14` → `2026-10-31 16:35:14` |
 | `prefill-deadline-residual-postchange-matched-2026-11-06.json` | `2026-11-06 16:35:14` → `2026-11-07 16:35:14` |
-| `prefill-deadline-residual-warm-path-2026-11-06.json` | warm-path metrics for all four of the above |
+| `prefill-deadline-residual-warm-path-2026-11-06.json` | warm-path metrics for three of the above **plus a pre-change week** (`prechange_week`: `2026-10-30 16:35:14` → `2026-11-06 14:15:56`, 165.678 h, ending at the restart) — see that file's `provenance.correction` for the label it used to carry |
 
 This is an **evidence** document. It reports a measurement; it changes no
 admission decision and no threshold, and it does not re-tune anything to make
@@ -37,7 +37,7 @@ window, not certified if occupancy-attributed ≥ 25 % or capacity-attributed
 | abandoned-window share, **measured** basis (≤ 20 % target) | 3.3 % (2/60) | **2.8 % (1/36)** | **1.5 % (1/67)** | target met |
 | abandoned-window share, **legacy** basis | 96.7 % (58/60) | 75.0 % (27/36) | 68.7 % (46/67) | target **not** met on this basis |
 | zero-progress starvations while draining, AC3 shape (own session, drain active at expiry) | not measured (pre-capture) | **0 of 80** | **0 of 122** | target zero → **met**; the looser dispatch-start overlap is 1 per window and is triaged in §5 |
-| warm-path / throughput (AC5) | no regression on p50, throughput and < 10 s share; **p90 rises in absolute terms**, explained in §6 | | | see §6 |
+| warm-path / throughput (AC5) | p50 **met** (4 585.1 → 3 967.5 ms), throughput **met** (+346 %), < 10 s share **met** (+3.0 pp), deficit releases/h **met** (−91.6 %); **absolute p90 NOT met** (27 819.5 → 38 863.0 ms, +39.7 %) — see §6 | | | **partly met**: the load-normalised indicators all moved the required way; the absolute p90 half is adverse and cannot be re-measured like-for-like (raw segments rotated away). Producer decision requested; tail tracked by `LP-0MX1UEHSH00163KH` |
 
 Reading it in one line: the mechanism this epic fixed is now **rare on the
 measured basis** (2.8 % → 1.5 % of `prefill_deadline` events start inside an
@@ -112,13 +112,19 @@ python3 proxy/scripts/analyse_prefill_deadline_residual.py \
   --llama-log "/var/log/llama-proxy/llama-server.log" --json \
   --output docs/dev/prefill-deadline-residual-postchange-matched-2026-11-06.json
 
-# AC5 warm path / throughput, all four windows
+# AC5 warm path / throughput, the matched pair (the two entries §6 uses)
 python3 scripts/measure_warm_path_window.py \
   --since "2026-10-30 16:35:14" --until "2026-10-31 16:35:14" --label prechange_matched --json
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 16:35:14" --until "2026-11-07 16:35:14" --label postchange_matched --json
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 14:15:56" --until "2026-11-07 14:15:56" --label postchange_24h --json
+# NOTE: the store's `prechange_week` entry (formerly labelled `postchange_full`)
+# was NOT produced by the command below; its own `window` block is
+# 2026-10-30 16:35:14 -> 2026-11-06 14:15:56, i.e. pre-change. Re-running this
+# command now cannot reproduce a post-change week: those raw segments rotated
+# away, so the tool would exit 1 ("no log lines ... rotated away?"). See
+# `provenance.correction` in the warm-path dataset and §6.1.
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 14:15:56" --until "2026-11-08 11:00:00" --label postchange_full --json
 ```
@@ -398,10 +404,46 @@ what it means:
 
 So AC5's deltas are produced and the required direction is met on throughput,
 warm p50, the fast share and the deficit-releases-per-hour; the **absolute warm
-p90 delta is adverse** and is reported as such. A like-for-like p90 verdict
-would need a load-matched comparison window, which the surviving logs do not
-contain (§7) — recorded as an open point for the closure verdict rather than
-asserted either way.
+p90 delta is adverse** and is reported as such.
+
+### 6.1 AC4 verdict, stated rather than implied (LP-0MX1T8XTE008UVY6)
+
+Under the AC's own wording — "large-warm completion latency (p50/p90) are *not
+reduced*" — the honest position is:
+
+- **p50 half: met** (4 585.1 → 3 967.5 ms, −13.5 %).
+- **p90 half: NOT met on the absolute basis** (27 819.5 → 38 863.0 ms,
+  +11 043.5 ms, +39.7 %).
+- **Load-normalised indicators: all improved** — throughput +346 %,
+  warm/cold p50 ratio 0.142 → 0.072, first-byte < 10 s share +3.03 pp,
+  `measured_cache_deficit` releases/h −91.6 %; the same-window large-**cold**
+  control moved +71 % on p50 (same GPU, untouched by this epic).
+- **A like-for-like p90 comparison does not exist.** The pre-change raw segments
+  rotated away (§7) and the committed warm-path dataset carries percentile
+  summaries only, with no per-dispatch samples to re-band. No matched number is
+  reconstructed or estimated here.
+
+Two consequences are recorded rather than left implicit:
+
+1. The epic carries **`needsProducerReview`** with a proposed AC4 amendment —
+   assess the latency half on the load-normalised basis and report the absolute
+   p90 delta as a known trade-off — because AC4 as written cannot be satisfied
+   by any measurement the retained logs support. The amendment is the producer's
+   call, not this document's.
+2. The absolute warm p90 tail is owned by follow-up **`LP-0MX1UEHSH00163KH`**
+   (tail composition, load matching, attribution), so the adverse delta is
+   tracked rather than merely footnoted.
+
+**Dataset provenance corrected (same work item).** the entry formerly stored
+together with the label `postchange_full` declares the window
+`2026-10-30 16:35:14 → 2026-11-06 14:15:56` — 165.678 h **ending at the
+2026-11-06T14:15:56Z restart**, i.e. entirely pre-change — so its label said
+the opposite of its window. It is now stored as **`prechange_week`** with its
+figures unchanged and a `provenance.correction` record (previous label, reason,
+work item). No figure in §6 was ever taken from it — §6 reads
+`postchange_24h` and `postchange_matched` — but the label alone would have
+misled a reader, and `tests/test_warm_path_dataset_provenance.py` now pins
+every entry's label to its own window and to the restart boundary.
 
 ## 7. Limitations and confounders
 
