@@ -102,6 +102,33 @@ prompts), so the cap was raised again to **40,960 MiB** (~20 prompts) — the
 value `--recommend` derives from the 2026-10-12 measurement
 (`docs/dev/prompt-cache-post-deploy-2026-10-12.json`, LP-0MV5HSUHF002MDPG).
 
+### Checkpoint-geometry re-derivation (LP-0MW3GKYAN009PQGV, 2026-11-29)
+
+Re-derived from a **fresh** measurement of the deployed corpus
+(`--cache-ram-filter 40960`, 27 files; artifact
+`docs/dev/prompt-cache-geometry-fresh-2026-11-29.json`), expressed in
+per-prompt checkpoint terms plus the shared weights term:
+
+```
+checkpoint term  : 32 checkpoints x 62.813 MiB (measured) = 2,010.0 MiB/prompt
+weights term     : 24.629 GiB (25,220.1 MiB) UD-Q5_K_M, shared
+supported        : 40,960 / 2,010.0 = 20.4 -> 20 full-context prompts
+                   (>= the 16-prompt observed max + 1.25 margin target)
+```
+
+The measurements confirm the checkpoint geometry is unchanged since it was
+first recorded (32 x 62.813 MiB = 2,010 MiB/prompt), so **40,960 MiB remains
+correct**: the eviction-based `--recommend` asks for 86,016 MiB (1,293.7 x 53
+observed max x 1.25), but that exceeds the MemAvailable floor (below), so the
+value is neither raised nor lowered — the checkpoint derivation still holds,
+and the fallback (reduce slot count / cap concurrent prompts) is the lever for
+the busy corpus instead of a floor-breaching raise.
+
+```bash
+./scripts/prompt_cache_analysis.py --json --recommend --cache-ram-filter 40960 \
+    --weights-mib 25220.1 > docs/dev/prompt-cache-geometry-fresh-2026-11-29.json
+```
+
 ### Checkpoint lever (AC3)
 
 `--ctx-checkpoints` is the dominant per-prompt term (2,010 MiB of the ~2 GiB).
@@ -120,25 +147,44 @@ constrained host cannot afford the derived cache, the fallback is to lower
 `--ctx-checkpoints` (e.g. 16, halving checkpoint state to ~1,005 MiB/prompt)
 and accept the coarser rollback — the trade-off to state when doing so.
 
-### Headroom invariant (AC4)
+### Headroom invariant (AC4 / LP-0MW3GKYAN009PQGV)
 
 The cap must not risk host OOM. `MemAvailable` already excludes the
 loaded model, KV cache and other backends, so the invariant is:
 
 ```
-MemAvailable - cache-ram >= margin   (margin = max(8 GiB, 10% MemTotal))
+MemAvailable - cache-ram >= MemAvailable floor
+MemAvailable floor       = host_pressure.MEM_AVAILABLE_WARN_FRACTION x MemTotal
+                         = 0.12 x MemTotal
 ```
+
+The floor reuses the **existing host-pressure signal** —
+`proxy/proxy/host_pressure.py`'s `MEM_AVAILABLE_WARN_FRACTION` (0.12)
+threshold, announced at startup and on `/metrics` by `evaluate_pressure()` —
+not a new untracked number. The **documented fallback** (reduce the slot count
+or cap concurrent prompts) must trigger when `MemAvailable` falls to the
+floor; the critical threshold (0.06 x MemTotal) is the hard limit. The cache
+geometry sync test pins the floor to the `host_pressure` constant, so they
+cannot drift. The older margin form (`max(8 GiB, 10% MemTotal)`) is retained
+as the informative reserve; the host-pressure floor is stricter
+(12% > 10% on this host).
 
 On the measured host:
 
 ```
-77,679.5 MiB - 23,552 MiB = 54,127 MiB  >=  12,743.7 MiB   -> safe (23 GiB)
-79,248.3 MiB - 40,960 MiB = 38,288.3 MiB  >=  12,743.7 MiB  -> safe (40 GiB)
+MemTotal ~127,437 MiB  ->  floor = 0.12 x 127,437 = 15,292.4 MiB
+77,679.5 MiB - 23,552 MiB = 54,127 MiB  >=  15,292.4 MiB  -> safe (23 GiB)
+38,288.3 MiB (79,248.3 - 40,960)        >=  15,292.4 MiB  -> safe (40 GiB)
+47,284 MiB   (88,244   - 40,960, 2026-10-14 deploy re-check)  -> safe
 ```
 
 (re-checked at deploy time for LP-0MV5HSUHF002MDPG: `MemAvailable` was
 88,244 MiB on 2026-10-14, a stricter bound than the 79,248 MiB recorded at the
-2026-10-12 measurement, so 88,244 − 40,960 = 47,284 MiB ≥ 12,743.7 MiB.)
+2026-10-12 measurement. Max cache-ram under the floor from the fresh 2026-11-29
+corpus's live headroom (40,897 MiB MemAvailable): ~25,605 MiB — the deployed
+40,960 MiB is above that live snapshot only because the deployed cache itself
+occupies that memory; the floor rule is judged against the documented
+unloaded baselines, exactly as the sync test does.)
 
 The failure mode to avoid is the OOM fallback inside
 `server_prompt_cache::alloc()`:

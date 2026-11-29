@@ -14,12 +14,20 @@ docs/dev/prompt-cache-tuning.md):
 
     32 x 62.813 x 16 x 1.25 = 40,200 MiB -> 40,960 MiB (40 GiB)
 
+plus the shared weights term (24.629 GiB, UD-Q5_K_M GGUF; re-measured
+2026-11-29 under LP-0MW3GKYAN009PQGV — the checkpoint geometry is unchanged
+at 32 x 62.813 MiB = 2,010 MiB/prompt, so 40,960 MiB stays correct).
+
 Host budget assumed: 128 GiB unified memory (producer-confirmed). The
-MemAvailable floor headroom rule is ``MemAvailable - cache-ram >=
-max(8 GiB, 10% MemTotal)``; the test asserts it against the documented
-deploy-time measurement and skips with a clear reason — never silently passes
-— when the live host geometry cannot be derived (no /proc/meminfo, an off-
-budget host, or a host currently under load).
+MemAvailable floor is **tied to the existing host-pressure signal**
+(``proxy/proxy/host_pressure.py`` ``MEM_AVAILABLE_WARN_FRACTION`` = 0.12),
+not a new untracked number: the documented fallback (reduce slot count / cap
+concurrent prompts) triggers when ``MemAvailable`` drops to that fraction of
+``MemTotal``, and the headroom rule ``MemAvailable - cache-ram >= floor`` is
+asserted against the documented deploy-time measurement, skipping with a clear
+reason — never silently passing — when the live host geometry cannot be
+derived (no /proc/meminfo, an off-budget host, or a host currently under
+load).
 
 The arithmetic is not duplicated here: expected values come from
 ``scripts/prompt_cache_analysis.py``'s recommendation rule (``recommend``),
@@ -35,7 +43,11 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from prompt_cache_analysis import _meminfo, recommend  # noqa: E402
+# proxy.host_pressure — the existing host-pressure signal the MemAvailable
+# floor must mirror (the package shim is dependency-light enough for a test: 0.25 s).
+sys.path.insert(0, str(REPO_ROOT / "proxy"))
+import proxy.host_pressure as host_pressure  # noqa: E402
+from prompt_cache_analysis import MEM_AVAILABLE_FLOOR_FRACTION, _meminfo, recommend  # noqa: E402
 
 MODELS_INI = REPO_ROOT / "models.ini"
 
@@ -45,16 +57,21 @@ MODELS_INI = REPO_ROOT / "models.ini"
 #   supported concurrent prompts: observed max concurrently-retained, 2026-10-12
 #     post-deploy measurement (16), the count the derivation must cover.
 #   margin: 1.25 headroom, as recorded in the models.ini comment and the doc.
+# Observed at the 2026-11-29 fresh measurement (LP-0MW3GKYAN009PQGV): the
+# checkpoint term is unchanged (32 x 62.813 MiB = 2,010.0 MiB/prompt).
 CHECKPOINTS = 32
 PER_CHECKPOINT_MIB = 62.813
 CONCURRENT_PROMPTS = 16
 MARGIN = 1.25
 
+#: Shared weights term (measured UD-Q5_K_M GGUF, docs/dev/quantisation-cost-2026-11-11.md).
+WEIGHTS_MIB = 24.629 * 1024  # 25,220.1 MiB
+
 # Documented host budget, producer-confirmed: 128 GiB unified memory.
 ASSUMED_HOST_MIB = 128 * 1024
 
 # Documented deploy-time measurements the floor rule is stated against
-# (docs/dev/prompt-cache-tuning.md "Headroom invariant (AC4)"):
+# (docs/dev/prompt-cache-tuning.md "Headroom invariant (AC4 / LP-0MW3GKYAN009PQGV)"):
 #   MemTotal ~127,437 MiB -> reserve = max(8 GiB, 10%) = 12,743.7 MiB.
 #   MemAvailable 79,248.3 MiB (2026-10-12 post-deploy measurement; the
 #   2026-10-14 deploy re-check recorded 88,244 MiB, a higher/looser bound).
@@ -113,11 +130,13 @@ def expected_cache_ram():
         concurrent: int = CONCURRENT_PROMPTS,
         per_checkpoint_mib: float = PER_CHECKPOINT_MIB,
         margin: float = MARGIN,
+        weights_mib: float = WEIGHTS_MIB,
     ) -> dict:
         return recommend(
             _geometry_summary(checkpoints, per_checkpoint_mib),
             target_prompts=concurrent,
             margin=margin,
+            weights_mib=weights_mib,
             host_total_mib=ASSUMED_HOST_MIB,
             host_available_mib=ASSUMED_HOST_MIB,
         )
@@ -132,8 +151,23 @@ def test_documented_derivation_anchors_40960(expected_cache_ram):
     rec = expected_cache_ram()
     assert rec["per_prompt_source"] == "checkpoint_overhead"
     assert rec["per_prompt_state_mib"] == 2010.0  # 32 x 62.813
+    assert rec["supported_prompts"] == 20  # 40,960 / 2,010
     assert rec["recommended_cache_ram_mib"] == 40_960
     assert rec["holdable_prompts"] >= CONCURRENT_PROMPTS
+    # The shared weights term is part of the derivation and totals the footprint.
+    assert rec["weights_mib"] == round(WEIGHTS_MIB, 1)
+    assert rec["total_footprint_mib"] == round(WEIGHTS_MIB + 40_960, 1)
+
+
+def test_floor_fraction_mirrors_host_pressure_threshold():
+    """AC2: the MemAvailable floor documented in models.ini/the doc is the
+    existing host-pressure warning threshold, not a new untracked number."""
+    assert MEM_AVAILABLE_FLOOR_FRACTION == host_pressure.MEM_AVAILABLE_WARN_FRACTION
+    # The floor is the warn threshold against MemTotal; critical is stricter still.
+    assert host_pressure.MEM_AVAILABLE_WARN_FRACTION > host_pressure.MEM_AVAILABLE_CRITICAL_FRACTION
+    # Absolute floor on the assumed budget: 12% of 128 GiB.
+    assert MEM_AVAILABLE_FLOOR_FRACTION * ASSUMED_HOST_MIB > 8192.0
+    assert MEM_AVAILABLE_FLOOR_FRACTION * ASSUMED_HOST_MIB < 0.15 * ASSUMED_HOST_MIB
 
 
 def test_configured_cache_ram_matches_checkpoint_geometry(expected_cache_ram):
@@ -168,20 +202,32 @@ def test_geometry_divergence_is_caught(expected_cache_ram):
 # --- MemAvailable floor headroom ------------------------------------------
 
 def test_cache_ram_stays_above_documented_memavailable_floor():
-    """AC1/AC4: the configured value honours the documented MemAvailable floor
-    headroom rule — ``MemAvailable - cache-ram >= max(8 GiB, 10% MemTotal)`` —
-    on the documented deploy-time measurement. States the assumed budget:
-    128 GiB unified memory (producer-confirmed)."""
+    """AC1/AC4: the configured value honours the MemAvailable floor headroom
+    rule — ``MemAvailable - cache-ram >= floor`` where the floor is the
+    host-pressure warning threshold (12% of MemTotal) — on the documented
+    deploy-time measurement. States the assumed budget: 128 GiB unified memory
+    (producer-confirmed). Both the host-pressure-tied floor and the legacy
+    reserve (max(8 GiB, 10% MemTotal)) must hold."""
     cfg = _q3_config(_models_ini_path())
-    reserve = max(8192.0, 0.1 * DOCUMENTED_MEMTOTAL_MIB)
-    floor = DOCUMENTED_MEMAVAILABLE_MIB - cfg["cache_ram_mib"]
-    assert floor >= reserve, (
-        f"cache-ram {cfg['cache_ram_mib']} MiB leaves only {floor:.1f} MiB "
-        f"above the documented MemAvailable baseline "
-        f"({DOCUMENTED_MEMAVAILABLE_MIB:.1f} MiB, 2026-10-12 post-deploy) — "
-        f"the floor rule requires >= {reserve:.1f} MiB headroom "
-        f"(max(8 GiB, 10% x {DOCUMENTED_MEMTOTAL_MIB:.0f} MiB MemTotal))"
+    # The enforceable floor: host-pressure warning threshold against MemTotal.
+    floor = MEM_AVAILABLE_FLOOR_FRACTION * DOCUMENTED_MEMTOTAL_MIB
+    assert floor == pytest.approx(
+        host_pressure.MEM_AVAILABLE_WARN_FRACTION * DOCUMENTED_MEMTOTAL_MIB
     )
+    headroom = DOCUMENTED_MEMAVAILABLE_MIB - cfg["cache_ram_mib"]
+    assert headroom >= floor, (
+        f"cache-ram {cfg['cache_ram_mib']} MiB leaves only {headroom:.1f} MiB "
+        f"above the MemAvailable floor ({floor:.1f} MiB = 12% x "
+        f"{DOCUMENTED_MEMTOTAL_MIB:.0f} MiB MemTotal, host_pressure "
+        f"MEM_AVAILABLE_WARN_FRACTION) at the documented MemAvailable baseline "
+        f"({DOCUMENTED_MEMAVAILABLE_MIB:.1f} MiB, 2026-10-12 post-deploy) — the "
+        f"documented fallback (reduce slot count / cap concurrent prompts) "
+        f"triggers at that floor"
+    )
+    # The legacy reserve rule still holds (backward-compatible, keep both).
+    reserve = max(8192.0, 0.1 * DOCUMENTED_MEMTOTAL_MIB)
+    assert headroom >= reserve
+    assert reserve < floor, "floor (host-pressure warn) should be the stricter rule"
 
 
 def test_live_memavailable_floor_headroom():
@@ -214,8 +260,10 @@ def test_live_memavailable_floor_headroom():
             f"documented-floor assertion remains the deterministic gate"
         )
     reserve = max(8192.0, 0.1 * total)
-    assert avail - cfg["cache_ram_mib"] >= reserve, (
+    floor = MEM_AVAILABLE_FLOOR_FRACTION * total
+    assert avail - cfg["cache_ram_mib"] >= floor, (
         f"live MemAvailable {avail:.0f} MiB - cache-ram "
         f"{cfg['cache_ram_mib']} MiB = {avail - cfg['cache_ram_mib']:.0f} MiB "
-        f"< required {reserve:.0f} MiB headroom"
+        f"< required {floor:.0f} MiB headroom (12% host-pressure floor, "
+        f"stricter than the legacy reserve {reserve:.0f} MiB)"
     )
