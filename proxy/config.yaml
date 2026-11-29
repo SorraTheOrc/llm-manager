@@ -1593,13 +1593,21 @@ server:
   # Idle-lapse for a session tenancy (seconds, LP-0MVN1IQTF0037WTG AC2/AC6).
   # A tenancy is a lease, not a lock: once a resident session has shown no
   # activity for this long its tenancy lapses and a new session may take the
-  # pool. Defaults to `local_dispatch_lease_timeout_seconds` (below) so
-  # tenancy lapses on the same clock as the adaptive dispatch lease that holds
-  # the slot — one lifecycle, already bounded by the 180 s no-progress
-  # watchdog and the 900 s lifetime ceiling. Non-positive/malformed values
-  # fall back to that default (a zero would lapse tenancy instantly and
-  # silently disable the bound).
-  local_session_tenancy_idle_seconds: 30
+  # pool.
+  #
+  # - Shipped value **180 s** is producer-confirmed (LP-0MVZ9TQX4000DPTS AC1):
+  #   long enough to cover a typical agent think-gap — the old 30 s hold lost
+  #   every resident prefix on a pause longer than 30 s — while never outliving
+  #   the 180 s `local_dispatch_no_progress_timeout_seconds` watchdog that
+  #   reclaims a wedged lease, and staying well inside the 900 s lifetime
+  #   ceiling. One lifecycle, already bounded.
+  # - Tunable without a restart: the reader resolves this key per decision.
+  # - Non-positive/malformed values (and a missing key) fall back to the 180 s
+  #   `DEFAULT_TENANCY_IDLE_SECONDS`, deliberately *not* to the 30 s
+  #   `local_dispatch_lease_timeout_seconds` base — a missing key must not
+  #   silently restore the old 30 s hold, and a zero would lapse tenancy
+  #   instantly and silently disable the bound.
+  local_session_tenancy_idle_seconds: 180
 
   # Latency-derived economic-ceiling ratio for the WARM threshold
   # (LP-0MU466L1X003RTHN). The ceiling scales linearly with the model context

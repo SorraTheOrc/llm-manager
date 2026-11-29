@@ -939,13 +939,6 @@ def _shipped_tenancy_idle_seconds() -> float:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
-        "(the config slice removes this marker)"
-    ),
-)
 def test_tenancy_think_gap_keeps_the_resident_tenancy(monkeypatch, caplog):
     """A > 30 s and < 180 s pause keeps the tenant's slot and its residency.
 
@@ -997,13 +990,6 @@ def test_tenancy_think_gap_keeps_the_resident_tenancy(monkeypatch, caplog):
     assert not [r for r in caplog.records if "local_eviction" in r.getMessage()]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
-        "(the config slice removes this marker)"
-    ),
-)
 def test_tenancy_lapse_past_the_hold_admits_a_newcomer(caplog):
     """At the shipped 180 s hold the tenancy lapses and the pool frees up.
 
@@ -1398,12 +1384,13 @@ def test_tenancy_config_resolution():
         )
         == 12.0
     )
-    # Derived from the adaptive dispatch lease when the explicit knob is absent.
+    # An absent knob falls back to the shipped hold, never the 30 s dispatch
+    # lease: a missing/renamed key must not restore the old hold silently.
     assert (
         router_helpers.resolve_tenancy_idle_seconds(
             {"server": {"local_dispatch_lease_timeout_seconds": 45}}
         )
-        == 45.0
+        == router_helpers.DEFAULT_TENANCY_IDLE_SECONDS
     )
     # LP-0MW3GKVKG000X1YZ: the think-gap hold (180 s) resolves unchanged, so
     # the reader honours the value the config slice will ship. The shipped

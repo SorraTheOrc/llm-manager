@@ -4419,12 +4419,15 @@ async def _decrement_generating_only_slot(srv, session_key: str | None = None) -
 #: Skip reason emitted when the tenancy bound refuses a new session.
 TENANCY_SKIP_REASON: str = "tenant_limit"
 
-#: Default idle-lapse for a tenancy (seconds). Derived from the adaptive
-#: dispatch lease (``local_dispatch_lease_timeout_seconds``, 30 s base) so a
-#: tenancy is bounded by the same lifecycle that already governs slot
-#: ownership; in every case it stays well inside the 180 s no-progress
-#: watchdog and the 900 s lifetime ceiling (AC6).
-DEFAULT_TENANCY_IDLE_SECONDS: float = 30.0
+#: Default idle-lapse for a tenancy (seconds). **180 s** — the
+#: producer-confirmed think-gap hold (LP-0MVZ9TQX4000DPTS AC1): long enough to
+#: cover a typical agent think-gap (the old 30 s lost the resident prefix on
+#: every pause), yet never longer than the 180 s no-progress watchdog that
+#: reclaims a wedged lease and far inside the 900 s lifetime ceiling (AC6).
+#: Deliberately *not* derived from the 30 s adaptive dispatch lease
+#: (``local_dispatch_lease_timeout_seconds``): a missing or renamed config key
+#: must not silently restore the old hold.
+DEFAULT_TENANCY_IDLE_SECONDS: float = 180.0
 
 
 @dataclass(frozen=True)
@@ -4470,17 +4473,17 @@ def _default_tenants(server_cfg: dict, max_local: int | None) -> int:
 def resolve_tenancy_idle_seconds(config: dict | None) -> float:
     """Resolve ``server.local_session_tenancy_idle_seconds``.
 
-    Defaults to the adaptive dispatch-lease base
-    (``server.local_dispatch_lease_timeout_seconds``, itself defaulting to
-    :data:`DEFAULT_TENANCY_IDLE_SECONDS`) so tenancy lapses on the same clock
-    as the lease that holds the slot. A non-positive/malformed value falls back
-    to the default (a zero would otherwise make tenancy lapse instantly and
-    silently disable the bound).
+    A missing, non-positive or malformed value falls back to
+    :data:`DEFAULT_TENANCY_IDLE_SECONDS` — the shipped 180 s think-gap hold.
+    It deliberately does **not** chain to
+    ``server.local_dispatch_lease_timeout_seconds`` (30 s): that derivation
+    silently restored the old 30 s hold whenever the tenancy key was missing
+    or renamed, which is exactly the regression the 180 s hold replaced. A
+    zero would otherwise make tenancy lapse instantly and silently disable
+    the bound, so it falls back too.
     """
     server_cfg = (config or {}).get("server") or {}
     raw = server_cfg.get("local_session_tenancy_idle_seconds")
-    if raw is None:
-        raw = server_cfg.get("local_dispatch_lease_timeout_seconds")
     if raw is None:
         return DEFAULT_TENANCY_IDLE_SECONDS
     try:

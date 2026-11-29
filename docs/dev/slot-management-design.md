@@ -855,8 +855,8 @@ Approach A plus the occupancy work that followed it:
   count) distinct sessions hold a local reservation at once; a further session
   follows the normal chain instead of evicting a resident. Same-session
   re-entry is always allowed; a tenancy idle-lapses after
-  `local_session_tenancy_idle_seconds` (default: the adaptive dispatch lease,
-  30 s), so an abandoned resident cannot gate the pool.
+  `local_session_tenancy_idle_seconds` (default: the 180 s think-gap hold,
+  LP-0MVZ9TQX4000DPTS AC1), so an abandoned resident cannot gate the pool.
 - **Tenancy as a lease** (not a lock): reclaim reuses the existing dispatch
   machinery — the ~10 s `_dispatch_cleanup_loop` releases on an observed client
   disconnect, the 180 s no-progress watchdog bounds a silent half-open drop, and

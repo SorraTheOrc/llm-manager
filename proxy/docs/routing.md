@@ -1678,7 +1678,7 @@ server:
   local_resident_prefix_min_ratio: 0.5   # 0 disables the residency gate
   local_unmeasured_residency_cold_enabled: true  # false restores the predicted-ratio fallback
   local_session_tenants: 2               # default: the slot count; 0 disables
-  local_session_tenancy_idle_seconds: 30 # default: the adaptive dispatch lease
+  local_session_tenancy_idle_seconds: 180 # 180 s think-gap hold (LP-0MVZ9TQX4000DPTS AC1)
   local_large_append_bytes_threshold: 32768  # 0 disables the large-append rule
 ```
 

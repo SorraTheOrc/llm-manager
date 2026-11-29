@@ -166,13 +166,24 @@ def test_tenancy_idle_reader_agrees_with_the_shipped_value():
     )
 
 
-def test_tenancy_idle_default_is_the_dispatch_lease():
-    """Documented derivation: the adaptive dispatch lease, bounded by the watchdog."""
+def test_tenancy_idle_default_is_the_shipped_hold():
+    """A missing knob falls back to the shipped hold, never the 30 s lease.
+
+    The fallback is :data:`DEFAULT_TENANCY_IDLE_SECONDS`, not the
+    ``local_dispatch_lease_timeout_seconds`` base (30 s): a missing or renamed
+    key must not silently restore the old 30 s hold this slice replaced.
+    """
     assert (
         resolve_tenancy_idle_seconds({"server": {}})
         == DEFAULT_TENANCY_IDLE_SECONDS
     )
-    assert DEFAULT_TENANCY_IDLE_SECONDS <= 180.0
+    assert (
+        resolve_tenancy_idle_seconds(
+            {"server": {"local_dispatch_lease_timeout_seconds": 30}}
+        )
+        == DEFAULT_TENANCY_IDLE_SECONDS
+    )
+    assert DEFAULT_TENANCY_IDLE_SECONDS == 180.0
 
 
 # ---------------------------------------------------------------------------
@@ -186,13 +197,6 @@ class _ConfigOnlyServer:
         self.config = {"server": server}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red until LP-0MW3GKW4H0061ZZ1 raises the shipped hold to 180 s "
-        "(the config slice removes this marker)"
-    ),
-)
 def test_tenancy_idle_hold_covers_a_think_gap_and_stays_bounded():
     """AC1/AC3 (LP-0MW3GKVKG000X1YZ): the shipped hold is 180 s and bounded.
 
@@ -356,6 +360,28 @@ def test_config_comments_explain_defaults_and_zero_semantics():
         assert "default" in block.lower(), f"{knob} must document its default"
 
 
+def test_tenancy_idle_comment_records_the_think_gap_rationale():
+    """AC1: the shipped hold's comment records the value and its rationale.
+
+    The comment is the operator's only in-config explanation for why 180 s is
+    safe, so it must name the producer confirmation, the think-gap it covers,
+    the watchdog it may not outlive, the lease ceiling, and the fact that the
+    value is tunable without a restart.
+    """
+    text = CONFIG_PATH.read_text(encoding="utf-8")
+    index = text.index("local_session_tenancy_idle_seconds:")
+    block = text[max(0, index - 2000):index].lower()
+
+    for needle in (
+        "producer-confirmed",
+        "think-gap",
+        "no_progress_timeout",
+        "900 s",
+        "without a restart",
+    ):
+        assert needle in block, f"config comment must record {needle!r}"
+
+
 # ---------------------------------------------------------------------------
 # Staged rollout documentation (LP-0MVN4LC7N005XH7P)
 # ---------------------------------------------------------------------------
@@ -381,6 +407,23 @@ def test_rollout_doc_documents_every_knob_and_both_rollback_switches():
         "session_slot_pool_size",
     ):
         assert knob in text, f"{knob} must be named as unchanged"
+
+
+def test_rollout_doc_knob_table_agrees_with_the_shipped_hold():
+    """Parent AC1/AC4: the rollout runbook row names the value config ships."""
+    text = ROLLOUT_DOC.read_text(encoding="utf-8")
+    rows = [
+        line
+        for line in text.splitlines()
+        if line.startswith("| `local_session_tenancy_idle_seconds`")
+    ]
+
+    assert len(rows) == 1, "the rollout doc must carry exactly one tenancy row"
+    shipped = float(_server_config()["local_session_tenancy_idle_seconds"])
+    cells = [cell.strip() for cell in rows[0].strip("|").split("|")]
+    assert cells[1].split("(")[0].strip().strip("`") == f"{shipped:g}", (
+        f"rollout doc ships {cells[1]!r} but config.yaml ships {shipped:g}"
+    )
 
 
 def test_rollout_doc_does_not_promise_out_of_scope_changes():
