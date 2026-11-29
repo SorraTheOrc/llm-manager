@@ -1,22 +1,21 @@
-"""Residency-retention effectiveness section — red-first contract.
+"""Residency-retention effectiveness section — renderer contract.
 
-Work item **LP-0MW3GK8MX003LLMH** (test-first slice for parent
-**LP-0MVZ9TQX4000DPTS** AC7 and AC9). This module is the **definition of done**
-for the report-renderer slice that follows: it pins the
-``## Residency retention effectiveness`` section and the pre-change baseline
-captured in :mod:`tests.residency_retention_baseline`.
+Work item **LP-0MW3GL0HY000SOMZ** (report-renderer slice for parent
+**LP-0MVZ9TQX4000DPTS** AC7 and AC9). This module is the **definition of
+done** for the section: it pins the ``## Residency retention effectiveness``
+section and the pre-change baseline captured in
+:mod:`tests.residency_retention_baseline` (the shared field data re-exports
+``scripts/residency_baseline``, the single source of truth the renderer
+reads).
 
 Two specs, two roles:
 
-- :func:`test_report_renders_the_residency_retention_effectiveness_section` is
-  **red today** (the section does not exist) and is marked
-  ``xfail(strict=True)`` naming this work item — the repository's red-first
-  encoding. ``strict`` matters twice: the renderer slice cannot land without
-  removing the marker, and a later regression that deletes the section cannot
-  pass silently (an xfail that starts passing is a failure, not a warning).
-- :func:`test_summary_json_key_set_is_additive` is a **guard**: it holds today
-  and must keep holding across the change, so the renderer may only *add*
-  ``summary_to_json`` keys. The parent AC9 comparison reads that JSON, so a
+- :func:`test_report_renders_the_residency_retention_effectiveness_section`
+  asserts the report renders every AC9 field against the pinned baseline —
+  the contract the red-first slice (LP-0MW3GK8MX003LLMH) encoded as an
+  ``xfail`` while the section did not exist.
+- :func:`test_summary_json_key_set_is_additive` is a **guard**: ``summary_to_json``
+  may only *add* keys. The parent AC9 comparison reads that JSON, so a
   renamed/removed/retyped key is a broken handoff even if the Markdown looks
   right.
 
@@ -30,8 +29,6 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-
-import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -170,6 +167,10 @@ LINES = [
     LOCAL_STREAM_FINISHED,
 ]
 
+#: Slot schedule for the window (only the config-driven sections read it;
+#: no assertion depends on the buckets).
+_SCHEDULE = bucketing.schedule_from_entries([("23:59", 8), ("10:00", 6)])
+
 
 def _summary() -> aggregation.AnalysisResult:
     events = [
@@ -177,8 +178,7 @@ def _summary() -> aggregation.AnalysisResult:
         for event in (log_parser.parse_log_line(line) for line in LINES)
         if event is not None
     ]
-    schedule = bucketing.schedule_from_entries([("23:59", 8), ("10:00", 6)])
-    return aggregation.aggregate(events, WINDOW_START, WINDOW_END, schedule)
+    return aggregation.aggregate(events, WINDOW_START, WINDOW_END, _SCHEDULE)
 
 
 def _section(report: str, heading: str) -> str:
@@ -220,14 +220,6 @@ def _has_token(text: str, token: str) -> bool:
     ) is not None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "LP-0MW3GK8MX003LLMH: test-first slice — the "
-        "'## Residency retention effectiveness' renderer does not exist yet; "
-        "the report-renderer slice turns this green and must remove this marker."
-    ),
-)
 def test_report_renders_the_residency_retention_effectiveness_section(tmp_path):
     """AC9: the report renders every field against the pinned baseline.
 
@@ -264,6 +256,39 @@ def test_report_renders_the_residency_retention_effectiveness_section(tmp_path):
             f"post-acceptance evictions must be broken down by cause; "
             f"{reason!r} is missing from the section"
         )
+
+
+def test_report_renders_on_window_with_no_local_traffic(tmp_path):
+    """AC7/AC9: a window with no local traffic still renders the section.
+
+    An empty local window must not drop the measurement surface: every field
+    row stays present with an explicit ``none`` / ``no decisions`` value
+    (never a missing row), the cause table still names every baseline cause,
+    and the report overall builds without error.
+    """
+    empty = aggregation.aggregate([], WINDOW_START, WINDOW_END, _SCHEDULE)
+    report = reporting.build_report(
+        empty,
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+
+    section = _section(report, baseline.SECTION_HEADING)
+
+    for field in baseline.BASELINE_FIELDS:
+        row = _row_for(section, field.label)
+        assert row is not None, f"no table row renders the {field.label!r} field"
+        for token in field.tokens:
+            assert _has_token(row, token), (
+                f"the {field.label!r} row is missing baseline "
+                f"{field.baseline!r}: {row!r}"
+            )
+
+    # Explicit none / no-decisions on the fields an empty window cannot price.
+    assert "none" in section or "n/a" in section
+    assert "no decisions" in section
+    for reason in baseline.POST_ACCEPTANCE_EVICTIONS_BY_REASON:
+        assert reason in section, f"cause {reason!r} must stay named on an empty window"
 
 
 def test_summary_json_key_set_is_additive():

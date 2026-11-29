@@ -35,6 +35,7 @@ import llama_log_parser
 import log_parser
 import performance_metrics
 import recommendations
+import residency_baseline
 import wasted_compute
 from aggregation import AnalysisResult, SessionStats
 from llama_log_parser import CHEAP, FAST, TOTAL
@@ -1779,6 +1780,11 @@ def build_report(
     # evidence they explain.
     _append_residency_section(ap, summary)
 
+    # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ): the
+    # window's nine retention fields against the frozen pre-change baseline,
+    # immediately after the admission evidence it interprets.
+    _append_residency_effectiveness_section(ap, summary)
+
     # Prefill-regression checks (LP-0MVOAQDB4002D56G, parent AC4): the four
     # admission-budget numbers the 24 h certification reads, split into user
     # and agent-audit traffic.
@@ -2649,6 +2655,186 @@ def _append_residency_section(ap, summary: AnalysisResult) -> None:
             ap(f"| {reason} | {count} | "
                f"{_pct(count, len(eviction_events)):.1f}% | "
                f"{snapshots} |")
+
+
+#: Admission-guard reasons that refuse a *within-token-budget* prompt on
+#: prompt-eval ETA/deadline grounds (parent AC9). ``prefill_budget_exceeded``
+#: (token budget) and ``resident_prefix_insufficient`` (a routing skip, not an
+#: admission-guard verdict) are deliberately outside this population.
+WITHIN_BUDGET_ETA_DEADLINE_REASONS = frozenset(
+    {
+        "eta_exceeds_budget",
+        "prefill_eta_exceeds_deadline",
+        "eta_exceeds_budget_direct",
+        "prefill_eta_exceeds_safety_budget",
+    }
+)
+
+
+def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
+    """Within-budget ETA/deadline admission-guard refusals in the window.
+
+    Counts ``local_admission_guard decision=reject`` records whose reason is
+    one of :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval
+    ETA/deadline checks (``eta_exceeds_budget``,
+    ``prefill_eta_exceeds_deadline``, ``eta_exceeds_budget_direct``,
+    ``prefill_eta_exceeds_safety_budget``) — sourced from the existing guard
+    fields, never a re-derivation. Token-budget refusals
+    (``prefill_budget_exceeded``) are excluded, and ``tenant_limit`` /
+    ``large_context_bypass`` are different counters entirely.
+    """
+    return sum(
+        1
+        for e in getattr(summary, "local_admission_events", []) or []
+        if getattr(e, "decision", None) == "reject"
+        and (getattr(e, "reason", None) or "") in WITHIN_BUDGET_ETA_DEADLINE_REASONS
+    )
+
+
+def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
+    """Measured local (input, output) tokens via the by-provider attribution.
+
+    Reuses ``summary.token_by_model`` — the same per-(provider, model)
+    attribution the ``## Total tokens`` by-model table renders
+    (LP-0MVMHNVKT003PRIK) — summed over the ``provider="local"`` row. No
+    second computation of token totals; a window with no local stream has no
+    local row and contributes ``(0, 0)``.
+    """
+    inp = out = 0
+    for (provider, _model), (inp_n, out_n, _total) in summary.token_by_model.items():
+        if provider == "local":
+            inp += inp_n
+            out += out_n
+    return inp, out
+
+
+def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
+    """Window-side values for every AC9 retention field.
+
+    The single computation shared by the rendered
+    ``## Residency retention effectiveness`` section and the additive
+    ``residency_effectiveness`` ``summary_to_json`` block, so the two views
+    can never disagree (parent AC9, LP-0MW3GL0HY000SOMZ). Every figure reuses
+    an existing computation — ``_residency_measurement_breakdown``,
+    ``_wasted_prefill_tokens``, the routing-skip reason counts, the
+    by-provider token attribution and ``aggregation.gpu_busy_pct`` — nothing
+    is recomputed a second way.
+    """
+    residency_events = list(getattr(summary, "residency_events", []) or [])
+    measured, _ = _residency_measurement_breakdown(summary)
+    total_decisions = len(residency_events)
+    evictions = list(
+        getattr(summary, "eviction_after_acceptance_events", []) or []
+    )
+    local_in, local_out = _local_tokens_processed(summary)
+    return {
+        "measured_ratio_share": (
+            (measured / total_decisions) if total_decisions else None
+        ),
+        "resident_admits": sum(
+            1 for e in residency_events if getattr(e, "decision", None) == "admit"
+        ),
+        "evicted_denials": sum(
+            1
+            for e in residency_events
+            if getattr(e, "decision", None) == "resident_prefix_insufficient"
+        ),
+        "post_acceptance_evictions": len(evictions),
+        "post_acceptance_evictions_by_reason": dict(
+            Counter(ev.reason or UNKNOWN_LABEL for ev in evictions)
+        ),
+        "within_budget_refusals": _within_budget_eta_deadline_refusals(summary),
+        "resident_prefix_insufficient_skips": int(
+            summary.routing_skip_reason_counts.get(
+                "resident_prefix_insufficient", 0
+            )
+        ),
+        "wasted_prefill_tokens": _wasted_prefill_tokens(summary),
+        "local_tokens_processed": local_in + local_out,
+        "local_input_tokens": local_in,
+        "local_output_tokens": local_out,
+        "gpu_busy_share": aggregation.gpu_busy_pct(summary.gpu_busy),
+    }
+
+
+def _residency_effectiveness_json(summary: AnalysisResult) -> dict:
+    """Additive ``residency_effectiveness`` ``summary_to_json`` block.
+
+    Carries the same window figures the rendered section shows plus the frozen
+    ``baseline`` block, so the follow-up measurement item
+    (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown. Every
+    key is new — no pre-change ``summary_to_json`` key is renamed, removed or
+    retyped (asserted by ``test_summary_json_key_set_is_additive``).
+    """
+    return {
+        **_residency_effectiveness_metrics(summary),
+        "baseline": dict(residency_baseline.BASELINE_VALUES),
+    }
+
+
+def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None:
+    """Append the ``## Residency retention effectiveness`` section (parent AC9).
+
+    One table row per AC9 field — window value against the frozen pre-change
+    baseline from :mod:`residency_baseline` (captured by LP-0MW3GK8MX003LLMH)
+    — each with a short interpretation line, plus a by-cause post-acceptance
+    eviction table that names every baseline cause even when the window has
+    none of it. The section always renders: a quiet local window still shows
+    the measurement surface (explicit ``none``/``no decisions`` rather than a
+    missing row), so retention can never silently stop being measured.
+    """
+    metrics = _residency_effectiveness_metrics(summary)
+    ap("")
+    ap(residency_baseline.SECTION_HEADING)
+    ap("")
+    ap(
+        "_This window's values against the pre-change baseline captured over "
+        f"{residency_baseline.REFERENCE_WINDOW_START} → "
+        f"{residency_baseline.REFERENCE_WINDOW_END} (LP-0MW3GK8MX003LLMH, "
+        "see REFERENCE.md). A higher measured-ratio share, more resident "
+        "admits and fewer evicted denials, refusals and skips all read as "
+        "retention improving._"
+    )
+    ap("")
+    ap("| Field | This window | Baseline | Interpretation |")
+    ap("|---|---|---|---|")
+
+    def _window_value(key: str) -> str:
+        if key == "measured_ratio_share":
+            share = metrics[key]
+            return "no decisions" if share is None else f"{share * 100:.1f} %"
+        if key == "gpu_busy_share":
+            pct = metrics[key]
+            return "n/a" if pct is None else f"{pct:.1f} %"
+        if key in ("post_acceptance_evictions", "within_budget_refusals"):
+            # An explicit "none" rather than a missing row on quiet windows.
+            return "none" if not metrics[key] else f"{metrics[key]:,}"
+        if key in ("wasted_prefill_tokens", "local_tokens_processed"):
+            return f"{metrics[key]:,}"
+        return f"{int(metrics[key]):,}"
+
+    for row_field in residency_baseline.BASELINE_FIELDS:
+        ap(
+            f"| {row_field.label} | {_window_value(row_field.key)} | "
+            f"{row_field.baseline} "
+            f"| {row_field.interpretation} |"
+        )
+
+    ap("")
+    ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "
+       "is a defect signal — any accepted local dispatch evicted before its "
+       "first byte):")
+    ap("")
+    ap("| Cause | This window | Baseline |")
+    ap("|---|---|---|")
+    window_causes = metrics["post_acceptance_evictions_by_reason"]
+    for reason, baseline_count in (
+        residency_baseline.POST_ACCEPTANCE_EVICTIONS_BY_REASON.items()
+    ):
+        ap(
+            f"| {reason} | {window_causes.get(reason, 0) or 'none'} | "
+            f"{baseline_count} |"
+        )
 
 
 def _wc_verdict_label(value: str) -> str:
@@ -5314,6 +5500,14 @@ def summary_to_json(
         # values; ``unrecorded`` covers lines predating the field.
         "residency_measured_decisions": _measured_decisions,
         "residency_unmeasured_reasons": dict(_unmeasured_reasons),
+        # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ):
+        # the same nine fields the rendered
+        # ``## Residency retention effectiveness`` section shows, plus the
+        # frozen pre-change ``baseline`` block (LP-0MW3GK8MX003LLMH), so the
+        # follow-up measurement item (LP-0MVZ9U8E7007AXPL) compares windows
+        # without parsing Markdown. ADDITIVE — every key above keeps its
+        # value and meaning; no pre-change key is renamed, removed or retyped.
+        "residency_effectiveness": _residency_effectiveness_json(summary),
         "local_evictions": len(getattr(summary, "eviction_events", []) or []),
         # Parent AC7(a), LP-0MVN4LCQJ0034S5S AC2: accepted dispatches evicted
         # before their first byte. Both keys are ADDITIVE — nothing above

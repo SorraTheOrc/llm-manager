@@ -27,6 +27,12 @@ the window, and the commands below re-derive every figure from it. No CI test
 reads a live log or the archived file — this module pins the derived values so
 the report tests run anywhere.
 
+The pinned **field data** (labels, canonical baseline renderings, the
+by-cause eviction split and the machine-readable baseline block) lives in
+``scripts/residency_baseline.py`` and is re-exported below: the renderer, the
+``summary_to_json`` block and the tests read one copy, so the baseline column
+and the asserted numbers can never disagree.
+
 How each figure is reproduced
 -----------------------------
 
@@ -105,18 +111,27 @@ Reading the fields
 
 from __future__ import annotations
 
-from typing import NamedTuple
+import sys
+from pathlib import Path
 
-#: ``## Residency retention effectiveness`` — the section the renderer slice
-#: adds. Kept here so the red-first test and the renderer share one spelling.
-SECTION_HEADING = "## Residency retention effectiveness"
+#: Re-export the frozen field data from the skill's scripts package — the
+#: single source of truth shared with the renderer
+#: (:func:`reporting._append_residency_effectiveness_section`) and the
+#: ``summary_to_json`` ``residency_effectiveness`` block. The module docstring
+#: above stays the provenance and reproduction guide.
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
-#: Reference window the baseline was captured over.
-REFERENCE_WINDOW_START = "2026-11-01 11:09:07"
-REFERENCE_WINDOW_END = "2026-11-02 11:09:07"
-
-#: Archived report that is the reproducible source for every value below.
-REFERENCE_REPORT = "/home/rgardler/proxy-usage-reports/2026-11-03/report.md"
+from residency_baseline import (  # noqa: E402,F401 — re-exported for tests
+    BASELINE_FIELDS,
+    POST_ACCEPTANCE_EVICTIONS_BY_REASON,
+    REFERENCE_REPORT,
+    REFERENCE_WINDOW_END,
+    REFERENCE_WINDOW_START,
+    SECTION_HEADING,
+    BaselineField,
+)
 
 # --- Measured-ratio share ---------------------------------------------------
 
@@ -149,13 +164,8 @@ TENANT_LIMIT_DENIALS = 42
 # --- Post-acceptance evictions by cause -------------------------------------
 
 POST_ACCEPTANCE_EVICTIONS = 254
-POST_ACCEPTANCE_EVICTIONS_BY_REASON = {
-    "prefill_deadline": 126,
-    "measured_cache_deficit": 99,
-    "no_progress_watchdog": 21,
-    "idle_timeout": 6,
-    "lease_evicted": 2,
-}
+#: Per-cause split re-exported from ``scripts/residency_baseline.py`` (see the
+#: import block above).
 
 # --- Admission-guard refusals ----------------------------------------------
 
@@ -185,65 +195,6 @@ LOCAL_OUTPUT_TOKENS = 436_969
 
 #: Power-based GPU busy over the 24 h window (15 h 56 m).
 GPU_BUSY_SHARE = 0.664
-
-
-class BaselineField(NamedTuple):
-    """One row of the effectiveness section and its pre-change baseline.
-
-    ``label`` is the human label the renderer must print; ``tokens`` are
-    format-agnostic substrings (digits only, no separators) the row must
-    contain so a ``37,954,924`` / ``37954924`` rendering both match.
-    """
-
-    key: str
-    label: str
-    baseline: str
-    tokens: tuple[str, ...]
-
-
-#: The nine AC9 fields, in report order. ``baseline`` is the canonical
-#: rendering; ``tokens`` is what the red-first test greps for in the row.
-BASELINE_FIELDS: tuple[BaselineField, ...] = (
-    BaselineField(
-        "measured_ratio_share",
-        "Measured-ratio share",
-        "0.7 %",
-        ("0.7",),
-    ),
-    BaselineField("resident_admits", "Resident admits", "49", ("49",)),
-    BaselineField("evicted_denials", "Evicted denials", "8,134", ("8134",)),
-    BaselineField(
-        "post_acceptance_evictions",
-        "Post-acceptance evictions",
-        "254",
-        ("254",),
-    ),
-    BaselineField(
-        "within_budget_refusals",
-        "Within-budget ETA/deadline refusals",
-        "429",
-        ("429",),
-    ),
-    BaselineField(
-        "resident_prefix_insufficient_skips",
-        "resident_prefix_insufficient skips",
-        "7,764",
-        ("7764",),
-    ),
-    BaselineField(
-        "wasted_prefill_tokens",
-        "Wasted prefill tokens",
-        "796,993",
-        ("796993",),
-    ),
-    BaselineField(
-        "local_tokens_processed",
-        "Local tokens processed",
-        "37,954,924",
-        ("37954924",),
-    ),
-    BaselineField("gpu_busy_share", "GPU busy", "66.4 %", ("66.4",)),
-)
 
 #: ``summary_to_json`` top-level keys immediately before this slice. The
 #: renderer may only *add* keys; renaming or removing any of these is a

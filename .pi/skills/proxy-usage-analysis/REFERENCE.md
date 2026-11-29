@@ -1207,6 +1207,98 @@ Contract:
 Thresholds are the producer-agreed criterion on LP-0MVN3KMGI009BZ0D (option
 b2) and are repeated in the report appendix alongside the window's caveats.
 
+## Residency retention effectiveness (LP-0MW3GL0HY000SOMZ)
+
+`report.md` renders a `## Residency retention effectiveness` section
+**immediately after `## Residency-aware admission`** in every run — including
+a window with no local traffic. It measures whether the residency-retention
+change (parent epic **LP-0MVZ9TQX4000DPTS**, AC9) is actually improving
+prefix reuse: each AC9 field is reported **this window vs the frozen
+pre-change baseline** captured by the test-first slice LP-0MW3GK8MX003LLMH
+over `2026-11-01 11:09:07 → 2026-11-02 11:09:07`. The baseline values, their
+labels and the per-field interpretation lines live once in
+`scripts/residency_baseline.py` — the renderer, the `--json` block and the
+tests read the same copy, so the baseline column and the machine-readable
+figures can never disagree.
+
+One table row per field:
+
+| Field | Source / derivation | Interpretation rule |
+|---|---|---|
+| Measured-ratio share | measured decisions ÷ residency decisions (`_residency_measurement_breakdown`) | low share = most denials were not measured (`no_slot` / `stale_view`); a rise is the AC4 measurement-ladder goal |
+| Resident admits | `routing_resident_prefix decision=admit` | admitted with a measured prefix at/above `min_ratio`; more = retention helping |
+| Evicted denials | `routing_resident_prefix decision=resident_prefix_insufficient` (measured **and** no-slot) | denied because no usable resident prefix; fewer = retention helping |
+| Post-acceptance evictions | `local_eviction_after_acceptance` (defect signal) | **>0 is an alert** — see the by-cause table below |
+| Within-budget ETA/deadline refusals | `local_admission_guard decision=reject` with reason `eta_exceeds_budget` / `prefill_eta_exceeds_deadline` / `eta_exceeds_budget_direct` / `prefill_eta_exceeds_safety_budget` | within-token-budget prompts refused on ETA/deadline grounds; token-budget refusals excluded; a window with none renders **`none`** explicitly |
+| `resident_prefix_insufficient` skips | `routing_skip_local reason=resident_prefix_insufficient` (`routing_skip_reason_counts`) | per skip, not per decision — a **different counter** from evicted denials; never conflated with `tenant_limit` denials or `large_context_bypass` |
+| Wasted prefill tokens | `_wasted_prefill_tokens` — the same priced-tokens-discarded definition `wasted_compute.py` reports | tokens computed then discarded by deadline cancellations; fewer = less burned GPU work |
+| Local tokens processed | `summary.token_by_model` summed over the `provider="local"` row (by-provider attribution) | measured local input + output; the throughput the retention change must not regress |
+| GPU busy | `gpu_busy.busy_pct` (power-based hardware telemetry) | hardware activity share, **not** the log-derived `local_busy` figure; `n/a` when no GPU result was collected |
+
+Below the field table, a **Post-acceptance evictions by cause** table lists
+**every baseline cause** (`prefill_deadline`, `measured_cache_deficit`,
+`no_progress_watchdog`, `idle_timeout`, `lease_evicted`) with its window count
+(`none` when absent) and baseline count, so a regression in reclaim behaviour
+names its cause even on a quiet window.
+
+Interpretation: a higher measured-ratio share, more resident admits and fewer
+evicted denials, refusals and skips all read as retention improving; an
+increasing wasted-prefill or post-acceptance-eviction figure is a defect
+signal (filed via the skill's triage path), never a trend to watch.
+
+### `--json` block
+
+One additive top-level key:
+
+```json
+"residency_effectiveness": {
+  "measured_ratio_share": 0.5,
+  "resident_admits": 1,
+  "evicted_denials": 2,
+  "post_acceptance_evictions": 2,
+  "post_acceptance_evictions_by_reason": {"prefill_deadline": 1, "lease_evicted": 1},
+  "within_budget_refusals": 1,
+  "resident_prefix_insufficient_skips": 1,
+  "wasted_prefill_tokens": 39500,
+  "local_tokens_processed": 30200,
+  "local_input_tokens": 30000,
+  "local_output_tokens": 200,
+  "gpu_busy_share": null,
+  "baseline": {
+    "measured_ratio_share": 0.007,
+    "resident_admits": 49,
+    "evicted_denials": 8134,
+    "post_acceptance_evictions": 254,
+    "post_acceptance_evictions_by_reason": {
+      "prefill_deadline": 126, "measured_cache_deficit": 99,
+      "no_progress_watchdog": 21, "idle_timeout": 6, "lease_evicted": 2},
+    "within_budget_refusals": 429,
+    "resident_prefix_insufficient_skips": 7764,
+    "wasted_prefill_tokens": 796993,
+    "local_tokens_processed": 37954924,
+    "local_input_tokens": 37517955,
+    "local_output_tokens": 436969,
+    "gpu_busy_share": 66.4
+  }
+}
+```
+
+Contract:
+
+- The top-level fields are the **same figures the rendered section shows**
+  (computed by `reporting._residency_effectiveness_metrics`, shared with the
+  renderer, so the two views cannot disagree). `measured_ratio_share` is a
+  0–1 ratio; `gpu_busy_share` is a percentage-point number (same unit as
+  `gpu_busy.busy_pct`); `gpu_busy_share` is `null` (rendered `n/a`) when no
+  GPU result was collected.
+- `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
+  (`BASELINE_VALUES`), so the follow-up measurement item
+  (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.
+- The key is **additive**: no existing `--json` key is renamed, removed or
+  retyped (asserted by `test_summary_json_key_set_is_additive`). The section
+  introduces **no new log fields** — every figure derives from already-parsed
+  events.
+
 ## Verifying the daily path is agent-free
 
 The daily report is produced solely by the 05:00 cron — the deterministic
@@ -1995,6 +2087,14 @@ healthy provider (see [Interpreting the report](#interpreting-the-report)).
 
 ## Interpreting the report
 
+- **Residency retention effectiveness** — the `## Residency retention
+effectiveness` section (after `## Residency-aware admission`) is the
+**scorecard for the residency-retention change**: each field reads this
+window against the pre-change baseline (see the dedicated section above). A
+rising measured-ratio share, rising resident admits, and falling evicted
+denials / within-budget refusals / `resident_prefix_insufficient` skips mean
+retention is working; a non-zero post-acceptance-eviction or wasted-prefill
+figure is a defect signal, never a trend.
 - **Session classification**: local-only vs fell back (local → remote) vs
   remote-only (never used local). A high remote-only share with
   `context_too_large` reasons usually means routing thresholds are too low
