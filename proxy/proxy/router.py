@@ -2184,6 +2184,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     _peek_remaining_runtime = (
                                         _peek_runtime_budget - _peek_elapsed
                                     )
+                                    if _peek_remaining_runtime <= 0:
+                                        # The runtime budget is already spent before
+                                        # the peek could start (the pre-peek path was
+                                        # slowed past the whole budget, e.g. by host
+                                        # load). Fail open to the stream loop NOW:
+                                        # the loop applies its own budget and
+                                        # heartbeats, whereas leaving the peek
+                                        # bounded only by the much longer first-byte
+                                        # ceiling turns a hung upstream into an
+                                        # 840 s wait followed by a 503 detour instead
+                                        # of the budget's heartbeats + synthesised
+                                        # termination (LP-0MX3AVZUO006K20G).
+                                        _peek_bound_is_deadline = False
+                                        raise TimeoutError()
                                     if _prefetch_timeout <= 0 or (
                                         0 < _peek_remaining_runtime < _prefetch_timeout
                                     ):

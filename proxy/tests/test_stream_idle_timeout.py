@@ -5,10 +5,18 @@ Tests cover:
 - Between-chunks timeout is shorter than pre-fill timeout
 - Completely hung upstream is caught after max_runtime_seconds
 - Normal streaming (with [DONE]) completes without interference
+
+Timing robustness (LP-0MX3AVZUO006K20G): the pre-stream early-abort peek is
+bounded by the *remaining* ``session_guardrail_max_runtime_seconds`` budget,
+which the short budgets used here exercise directly. These tests therefore
+simulate the pre-peek path being slowed past the whole budget (what host load
+does inside a full-suite run) instead of assuming the peek always starts with
+budget left, so the module cannot pass only on an idle host.
 """
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -352,6 +360,76 @@ async def test_complete_hang_caught_by_runtime_budget(monkeypatch):
     )
     assert any("heartbeat" in c for c in collected), (
         "Expected heartbeats during the hang"
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_hang_when_budget_spent_before_peek(monkeypatch):
+    """
+    A hung upstream is still caught by the runtime budget when the pre-stream
+    early-abort peek starts with *no* budget left.
+
+    Regression for LP-0MX3AVZUO006K20G. The early-abort peek is bounded by the
+    remaining ``session_guardrail_max_runtime_seconds`` budget, but the pre-fix
+    arithmetic only applied that bound while the remainder was strictly
+    positive. When the pre-peek path took longer than the whole budget — which
+    happens under host load, i.e. in a full-suite run and not in isolation —
+    the peek fell back to the much longer first-byte ceiling, so a completely
+    hung upstream waited out that ceiling and the dispatch detoured to a 503
+    instead of terminating on the runtime budget. The budget path must fail
+    open to the stream loop's heartbeat + synthesised termination here.
+    """
+    from proxy.router import proxy_to_local
+
+    srv_module, router_mod = _setup_basic_mocks(monkeypatch)
+    monkeypatch.setattr(srv_module, "config", _make_config(
+        stream_idle_timeout=999,
+        max_runtime=0.2,
+        heartbeat_interval=0.05,
+    ))
+
+    # Slow the pre-peek path past the whole 0.2s runtime budget. This call runs
+    # immediately after the dispatch-start stamp the peek measures itself
+    # against, so it is exactly the wall time that host load adds between the
+    # budget being granted and the peek starting.
+    real_compute_request_timeout = router_mod._compute_request_timeout
+
+    def _slow_compute_request_timeout(*args, **kwargs):
+        time.sleep(0.3)
+        return real_compute_request_timeout(*args, **kwargs)
+
+    monkeypatch.setattr(
+        router_mod, "_compute_request_timeout", _slow_compute_request_timeout
+    )
+
+    mock_response = MockHangAfterChunksResponse([])
+    mock_client = MockStreamingAsyncClient(mock_response)
+
+    with patch("proxy.router.httpx.AsyncClient", return_value=mock_client):
+        mock_req = await _make_mock_request({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        })
+        # A regression must fail here in seconds; waiting out the 840s
+        # first-byte ceiling is the bug, so bound the wait explicitly.
+        resp = await asyncio.wait_for(
+            proxy_to_local(mock_req, "v1/chat/completions"), timeout=10
+        )
+
+    assert resp is not None
+    assert resp.status_code == 200, (
+        "an exhausted runtime budget must fail open to the stream loop's "
+        f"heartbeat + termination path, not detour to {resp.status_code}"
+    )
+
+    collected = await _collect_stream(resp)
+
+    assert any("heartbeat" in c for c in collected), (
+        "Expected heartbeats while the hung upstream waits out the budget"
+    )
+    assert any("finish_reason" in c for c in collected), (
+        "Expected finish_reason after the runtime budget expired"
     )
 
 
