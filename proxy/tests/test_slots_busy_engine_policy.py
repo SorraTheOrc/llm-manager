@@ -836,12 +836,12 @@ class TestEtaAvailabilityContract:
 #     entry must not resurrect a fossil — with no registry evidence left the
 #     stale citation is dropped from the payload (never relabelled live).
 #
-# Red-first encoding: the assertions the two open defect shapes fail today are
-# marked ``xfail(strict=True)`` so this test-only item can land on ``dev`` with
-# a green suite (the repository's established red-first convention). The paired
-# implementation item LP-0MW3ED60P009GXR9 removes each marker as it turns the
-# assertion green; ``strict`` means a forgotten marker fails the suite. The
-# control and shape-1 tests run unmarked: they hold today and must keep holding.
+# Red-first encoding: the two defect shapes were originally marked
+# ``xfail(strict=True)`` so the reproduction-only item could land on ``dev``
+# with a green suite (the repository's established red-first convention).
+# LP-0MW3ED60P009GXR9 fixed both shapes (release-time dispatch evidence) and
+# removed the markers; every assertion here now runs unmarked. The control
+# and shape-1 tests held before the fix and must keep holding.
 # ======================================================================
 
 #: The released dispatch from the measured fossil (2026-11-03 18:09:52).
@@ -1082,17 +1082,6 @@ class TestReleasedDispatchFossil:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reason", ["prefill_deadline", "lease_evicted"])
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "LP-0MW3ED60P009GXR9 red-first (AC3 shape 2 / candidate 4): the "
-            "endpoint-wide annotation is gated on `owner_session_id is None`, "
-            "so a stale persistence binding (owner non-null, dispatch already "
-            "released) blocks it and the fossil reads live decode with "
-            "local_abandoned_slots=0 — the measured 2026-11-03 shape. Remove "
-            "this marker when the fix lands."
-        ),
-    )
     async def test_endpoint_wide_entry_annotates_the_fossil(
         self, isolated_abandonment_registry, reason
     ):
@@ -1118,16 +1107,6 @@ class TestReleasedDispatchFossil:
         _assert_fossil_annotated(payload, reason=reason, scope="endpoint")
 
     @pytest.mark.asyncio
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "LP-0MW3ED60P009GXR9 red-first (AC4 lower boundary): once the "
-            "abandonment entry has expired the stale citation is still "
-            "published as live decode for the released session. With no "
-            "registry evidence left it must be dropped from the payload, "
-            "never relabelled live. Remove this marker when the fix lands."
-        ),
-    )
     async def test_expired_entry_does_not_resurrect_the_fossil(
         self, isolated_abandonment_registry
     ):
@@ -1230,6 +1209,47 @@ class TestReleasedDispatchFossil:
         # Live in-flight work keeps a busy verdict (rule 3/4 of the stale
         # reconciliation), never the "no evidence" unknown.
         assert payload["capacity_hint"] != "unknown"
+
+    @pytest.mark.asyncio
+    async def test_released_slot_is_dropped_while_live_slot_is_kept(
+        self, isolated_abandonment_registry
+    ):
+        """Regression (LP-0MW3ED60P009GXR9 AC4): the drop is per-slot.
+
+        A stale snapshot carrying the fossil's released dispatch beside a
+        genuinely live proxy-owned decode slot: the released slot's stale
+        citation is dropped (no registry entry is left to attribute), while
+        the live slot is never relabelled abandoned and never dropped — the
+        release-time drop must not cascade onto live work.
+        """
+        payload, _ = await call_local_status(
+            **_stale_poll_kwargs(
+                seed_slots=[
+                    {"slot_id": 0, "is_processing": True, "n_decoded": 7},
+                    _fossil_seed_slots()[0],
+                ],
+                slot_owners={
+                    (_LOCAL_ENDPOINT, 0): _LIVE_SESSION,
+                    (_LOCAL_ENDPOINT, 1): _RELEASED_SESSION,
+                },
+                dispatch_records={
+                    **_live_dispatch_records(),
+                    **_released_dispatch_records(),
+                },
+            )
+        )
+
+        assert payload["slots_detail_stale"] is True
+        live = [s for s in payload["slots"] if s.get("slot_id") == 0]
+        assert len(live) == 1, "live proxy-owned decode work is never dropped"
+        assert live[0]["owner_session_id"] == _LIVE_SESSION
+        assert live[0]["phase"] == "decode"
+        assert live[0]["abandoned"] is False
+        assert live[0]["abandonment_reason"] is None
+        assert _fossil_slot(payload) is None, (
+            "the released slot's stale citation is dropped, never live"
+        )
+        assert payload["local_abandoned_slots"] == 0
 
 
 # ======================================================================

@@ -4111,17 +4111,29 @@ def annotate_slots_for_status(
        is ``"slot"``;
     2. the **endpoint-wide** entry (:func:`_abandoned_slot_endpoint_wide`),
        which names no slot and is therefore applied **only** to a processing
-       slot with no lease owner and no live dispatch record (that is exactly
-       what ``owner_session_id is None`` means here) — ``abandoned_scope`` is
+       slot with **no active dispatch lease** — unowned
+       (``owner_session_id is None``) or owned by a dispatch the proxy has
+       already released (LP-0MW3ED60P009GXR9) — ``abandoned_scope`` is
        ``"endpoint"``;
     3. otherwise no annotation (``abandoned_scope`` is ``None``).
 
     Step 2 closes the shapes the exact match cannot: an abandonment whose
     resolved slot id no longer matches the slot llama-server is still draining,
     and one recorded with no slot identity at all (the measured cache-deficit
-    abort). A pool occupied only by such ghosts then reads
+    abort). The ``active`` flag of the slot's dispatch lease is the
+    **release-time** evidence that decides it (LP-0MW3ED60P009GXR9): a stale
+    persistence binding keeps ``owner_session_id`` non-null after a release,
+    and that non-null owner used to block the guard, publishing the released
+    dispatch as live ``decode``. A pool occupied only by such ghosts then reads
     ``abandoned_busy`` from rule 0 of :func:`compute_capacity_hint`, never
     ``saturated`` — while any live proxy-owned work keeps its verdict.
+
+    When no registry entry is left to attribute a released dispatch's draining
+    slot (its entry expired, or the release path recorded none) the slot's
+    **stale citation is dropped from the payload** rather than relabelled live:
+    with no entry there is no ``abandonment_reason`` / ``abandoned_session_id``
+    to publish, and the dropped shape is the only honest one for work nobody
+    is waiting for.
 
     On a **fresh** snapshot (``stale=False``) the annotation also clears the
     registry entries the backend has disproved: a slot reported not processing
@@ -4212,6 +4224,19 @@ def annotate_slots_for_status(
             owner_session_id = lease.get("session_id")
         elif slot_id in processing_map:
             owner_session_id = processing_map.get(slot_id)
+        # Release-time evidence (LP-0MW3ED60P009GXR9): whether the dispatch
+        # reserving this slot is *still active*, not whether a snapshot says
+        # the slot is busy. ``_build_status_slot_owners`` keeps an inactive
+        # lease resolvable through its post-stream cooldown, so a non-null
+        # ``owner_session_id`` alone cannot prove live work — the measured
+        # fossil's dispatch had been released minutes earlier. A slot paired
+        # by ``_build_slot_to_session_map`` has an ACTIVE dispatch record (the
+        # helper drops inactive assignments), so it stays live.
+        slot_has_active_dispatch = False
+        if lease and lease.get("active"):
+            slot_has_active_dispatch = True
+        if slot_id is not None and slot_id in processing_map:
+            slot_has_active_dispatch = True
 
         phase = infer_slot_phase(
             is_processing, entry.get("n_decoded"), entry.get("context_tokens")
@@ -4246,12 +4271,15 @@ def annotate_slots_for_status(
         # the abandoning session, never emitted as a bare boolean.
         #
         # LP-0MVUVHB1V006HA5I AC2/AC3: an exact match wins; failing that, an
-        # endpoint-wide entry annotates a *processing* slot that neither a
-        # lease nor a live dispatch record owns (``owner_session_id is None``),
-        # which is what makes the draining ghost behind a cancelled dispatch
-        # attributable without ever relabelling live work. ``abandoned_scope``
-        # publishes which of the two produced the annotation (additive field,
-        # ``None`` when the slot is not abandoned).
+        # endpoint-wide entry annotates a *processing* slot that has **no
+        # active dispatch lease** — either unowned (``owner_session_id is
+        # None``) or owned by a dispatch the proxy already released
+        # (LP-0MW3ED60P009GXR9: a stale persistence binding keeps the owner
+        # non-null). Release-time evidence, not the snapshot's
+        # ``is_processing``, decides: a slot with a *live* lease, or one
+        # paired to an active dispatch record, is never annotated.
+        # ``abandoned_scope`` publishes which of the two produced the
+        # annotation (additive field, ``None`` when the slot is not abandoned).
         abandonment = None
         abandoned_scope = None
         if _abandoned_slot_for is not None and slot_id is not None:
@@ -4264,7 +4292,7 @@ def annotate_slots_for_status(
         if (
             abandonment is None
             and is_processing
-            and owner_session_id is None
+            and not slot_has_active_dispatch
             and _abandoned_slot_endpoint_wide is not None
         ):
             try:
@@ -4273,6 +4301,19 @@ def annotate_slots_for_status(
                 abandonment = None
             if abandonment is not None:
                 abandoned_scope = "endpoint"
+        if (
+            is_processing
+            and abandonment is None
+            and owner_session_id is not None
+            and not slot_has_active_dispatch
+        ):
+            # No registry entry is left to attribute (expired TTL, or the
+            # release path recorded none). The slot is bound to a dispatch the
+            # proxy has released, so publishing the stale citation would still
+            # read as live decode work for nobody. Drop it: the existing
+            # vocabulary has no way to name an abandonment without an entry,
+            # and relabelling it live is the fossil LP-0MW3ED60P009GXR9 fixes.
+            continue
         entry["abandoned"] = abandonment is not None
         entry["abandonment_reason"] = (
             abandonment.get("reason") if abandonment else None
