@@ -840,3 +840,51 @@ rather than re-derived.
 | AC3 | Restart integrity recorded, counter delta availability declared | **met** (`pid 3720326`, no in-window restart, delta available) |
 | AC4 | Non-zero ⇒ attribution + linked bug + RED | **not triggered** (count is 0) |
 | AC5 | Repro commands, window timestamps, raw counts recorded | **met** |
+
+## Busy-engine read policy applied to this triage (LP-0MW3ED6K5000RT5R / LP-0MW3ED7MN002LXLE)
+
+The triage above diagnoses the 500 storm as a **busy-child `/slots` artefact**:
+the router serialises `/slots` behind a prefill, cancels the proxied read, and
+answers 500. The parent item (LP-0MW10EZXX004M7BI) settled that with a measured
+read policy rather than a bigger timeout; this section records what changed, so
+a future window is read against the delivered contract and not the pre-policy
+baseline.
+
+**Measurement.** `docs/dev/slots-busy-engine-measurement.md`
+(LP-0MW3ED5IC000L82Z, 2026-11-09) measured the live engine:
+
+| Read | Under decode | Under a long prefill |
+| --- | --- | --- |
+| `/slots` (child or router) | p50 31–37 ms, p95 ≤ 124 ms | blocks for the prefill: 10 of 11 reads > 1 s, 8 s timeouts |
+| `/health`, `/props`, `/v1/models` | sub-millisecond (p95 ≤ 0.9 ms) | sub-millisecond — answered on the HTTP thread |
+| `/metrics` | HTTP 501 (`endpoint_metrics=false`) | n/a |
+
+**Verdict.** `/metrics` was **rejected** (unavailable on the deployed build,
+aggregate-only); the adopted path is `/props` for slot geometry, `/health` for
+liveness, `/v1/models` for cheap model state, and a **bounded** `/slots` read
+for `available_slots` / `slots[]`.
+
+**Consequences for reading this triage:**
+
+- **A `/slots` 500 during a long prefill is expected input, not a defect to
+  eliminate.** The status poll now serves the last-known snapshot with explicit
+  staleness (`slot_counts_stale` / `slots_detail_stale`) instead of blocking or
+  publishing a fossil as live. `slots_stale` stays `false` while that snapshot
+  is inside `slots_max_snapshot_age_seconds`; it is an age bound, not a cache
+  flag.
+- **The poll budget is 1.0 s and must not be raised to cover prefill.**
+  Raising it would serialise every 1 s status poller behind the prefill; the
+  measured worst case is 1.25 s per poll (`/slots` 1.0 s + `/props` 0.25 s,
+  one shared coalesced fetch each).
+- **Geometry is no longer a casualty of a busy child.** `total_slots` comes
+  from `/props` whenever `/slots` cannot answer, so a prefill-blocked poll
+  reports the engine's real slot count instead of the configured pool size or
+  `0`.
+- **A fossil `generating` slot is a separate defect class**
+  (LP-0MW3ED60P009GXR9): the abandoned-slot annotation and the last-known
+  detail are reconciled against live dispatch records, so a dispatch the proxy
+  released stops reading `generating`.
+
+The full contract — authoritative path per payload field, the three freshness
+fields and the degradation behaviour — is in
+[`proxy/docs/routing.md` → Occupancy read policy under a busy engine](../../proxy/docs/routing.md#occupancy-read-policy-under-a-busy-engine-lp-0mw3ed6k5000rt5r).

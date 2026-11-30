@@ -915,6 +915,23 @@ def last_known_slot_counts_stamp() -> float | None:
     return _last_slot_counts_cache[2]
 
 
+STATUS_QUERY_TIMEOUT_DEFAULT_SECONDS: float = 1.0
+"""Default ``/slots`` detail budget (``STATUS_QUERY_TIMEOUT`` env var).
+
+Justified by the LP-0MW3ED5IC000L82Z busy-engine measurement
+(``docs/dev/slots-busy-engine-measurement.md`` §4.2), not taste: ``/slots``
+answers in ~31-124 ms under decode, so 1 s is ample, while a long prefill
+blocks it for seconds (10 of 11 reads > 1 s). Raising the budget to cover a
+prefill would serialise every 1 s status poller behind that prefill, so a
+poll that exceeds it degrades to the last-known snapshot with explicit
+staleness instead of blocking. The authoritative source per payload field is
+``/props`` for slot geometry, ``/health`` for liveness, ``/v1/models`` for
+cheap model state, and this bounded ``/slots`` read for ``available_slots`` /
+``slots[]``; ``/metrics`` is never queried. Contract:
+``proxy/docs/routing.md`` → *Occupancy read policy under a busy engine*.
+"""
+
+
 # ===================================================================
 # /slots poll coalescing (LP-0MUCEFD5B003TURT)
 #

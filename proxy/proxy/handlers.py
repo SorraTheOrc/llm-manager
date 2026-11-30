@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from proxy.observability import (
     SLOTS_STALE_REASON_CHILD_PORT_UNDISCOVERED,
     SLOTS_STALE_REASON_ROUTER_MODEL_MISSING,
+    STATUS_QUERY_TIMEOUT_DEFAULT_SECONDS,
     slots_read_scope,
     slots_snapshot_stale,
 )
@@ -770,6 +771,16 @@ async def get_llama_local_status(request: Request):
     documented worst case is 1.25 s per poll. A prefill-blocked poll serves the
     last-known snapshot with explicit staleness instead of blocking.
 
+    The three freshness fields are independent under this policy:
+    ``slot_counts_stale`` means the counts pair was cache-served (geometry may
+    still be truthful from ``/props``), ``slots_detail_stale`` means the served
+    ``slots[]`` came from the last-known detail cache (the expected state
+    during a long prefill), and ``slots_stale`` is **age-derived** — true only
+    when the snapshot is undatable or past ``slots_max_snapshot_age_seconds``,
+    never merely because a value was cache-served. The full degradation
+    contract, with the authoritative source per payload field, is in
+    ``proxy/docs/routing.md`` → *Occupancy read policy under a busy engine*.
+
     Each call is logged with a ``status_request`` structured message that
     includes the client IP (with source: header vs direct), the client source
     port (direct connections only; ``unknown`` for reverse-proxy header
@@ -785,7 +796,24 @@ async def get_llama_local_status(request: Request):
 
     # -- query_llama_status with timeout (non-blocking guarantee) ---------
     srv = _srv()
-    timeout = float(os.environ.get("STATUS_QUERY_TIMEOUT", "1.0"))
+    # ``STATUS_QUERY_TIMEOUT`` bounds the one shared ``/slots`` fetch per poll.
+    # The 1.0 s default is measured, not arbitrary (LP-0MW3ED5IC000L82Z,
+    # ``docs/dev/slots-busy-engine-measurement.md`` §4.2): ``/slots`` answers in
+    # ~31-124 ms under decode, so 1 s is ample, while a long prefill blocks it
+    # for seconds (10 of 11 reads > 1 s) — a budget raised to cover a prefill
+    # would serialise every 1 s status poller behind it. Exceeding the budget
+    # degrades to the last-known snapshot with explicit staleness, never a
+    # block. Authoritative source per occupancy field (published per poll in
+    # ``slots_field_sources``): ``/props`` for ``total_slots`` geometry,
+    # ``/health`` for liveness, ``/v1/models`` for cheap model state, and this
+    # bounded ``/slots`` read for ``available_slots`` / ``slots[]``;
+    # ``/metrics`` is never queried (rejected by the measurement). Contract:
+    # ``proxy/docs/routing.md`` → *Occupancy read policy under a busy engine*.
+    timeout = float(
+        os.environ.get(
+            "STATUS_QUERY_TIMEOUT", str(STATUS_QUERY_TIMEOUT_DEFAULT_SECONDS)
+        )
+    )
     _status_query_t0 = time.monotonic()
     try:
         status = await asyncio.wait_for(srv.query_llama_status(), timeout=timeout)

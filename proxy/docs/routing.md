@@ -1408,9 +1408,11 @@ even with the GPU saturated.
 | coarse occupancy (`requests_processing`) | `/metrics` — **not adopted** | HTTP 501 on the deployed engine (`endpoint_metrics=false`) and aggregate-only; rejected by the measurement. The proxy never queries it and publishes the capability as `slots_metrics_available`. |
 
 Every response states which path served each occupancy field and how old that
-evidence is: the additive `slots_field_sources` map (`source`, `age_seconds`)
-beside the unchanged `slots_snapshot_source` / `slots_snapshot_age_seconds`,
-which keep describing the served `/slots` snapshot itself.
+evidence is: the additive `slots_field_sources` map carries one entry per
+occupancy field: `total_slots`, `available_slots` and `slots` — each with
+`source` and `age_seconds` — beside the unchanged `slots_snapshot_source` /
+`slots_snapshot_age_seconds`, which keep describing the served `/slots`
+snapshot itself.
 
 **Poll budget.** The detail read stays at `STATUS_QUERY_TIMEOUT` (default
 **1.0 s**) and must not be raised to cover a prefill — a budget that long would
@@ -1423,13 +1425,19 @@ way: documented worst case **1.25 s** per poll, against the legacy 2.0 s +
 1.0 s serialised pair.
 
 **Degradation contract.** A `/slots` timeout or 500 serves the last-known counts
-and per-slot detail with explicit staleness (`slot_counts_stale` /
-`slots_detail_stale`, and `slots_stale` when the snapshot is undatable or past
-`slots_max_snapshot_age_seconds`), never blocking the request.
-`slots_detail_stale` is the expected state during a long prefill; that is
-*honest* staleness, not a defect to be hidden. `capacity_hint` and
-`available_slots` are reconciled fail-closed from a stale list
-(`unknown` / withheld availability).
+and per-slot detail with explicit staleness, never blocking the request. The
+three freshness fields are independent; under this policy they mean:
+
+| Field | `true` when | What a consumer should do |
+| --- | --- | --- |
+| `slot_counts_stale` | the counts pair was served from the last-known **counts** cache because the fresh read failed or returned nothing. | Treat the counts as a fossil: `available_slots` is withheld (`0` + `availability_unknown: true`) even when the detail is fresh, while `total_slots` geometry may still be truthful from `/props`. |
+| `slots_detail_stale` | the served `slots[]` list came from the last-known **detail** cache — the fresh detail read failed/returned nothing, or the snapshot aged past `slots_max_snapshot_age_seconds`. | The per-slot `is_processing` / `phase` are a fossil: `capacity_hint` is reconciled fail-closed (`unknown` / withheld availability). This is the **expected** state during a long prefill — honest staleness, not a defect to hide. |
+| `slots_stale` | the served snapshot is **undatable**, or its age exceeds `slots_max_snapshot_age_seconds`. | Fail closed on the slot surface. It is **not** "served from cache": a fresh snapshot inside the ceiling reports `slots_stale=false` with `slots_stale_reason=null`, and the cache paths are disclosed by the two fields above. |
+
+The per-field authority is repeated in the payload itself:
+`slots_field_sources[<field>].source` names the path that served it (`props` |
+`upstream` | `ttl_cache` | `failure_backoff` | `snapshot` | `counts_cache` |
+`config` | `slots` | `none`) and `.age_seconds` gives that evidence's age.
 
 **ETA contract.** `prefill_eta_seconds` / `queue_eta_seconds` are either a live
 estimate (fresh detail) or the **last measured** value with

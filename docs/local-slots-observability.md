@@ -49,6 +49,13 @@ When the served snapshot's age exceeds the ceiling:
 - `slots_stale` is `true`;
 - `slots_stale_reason` is `snapshot_too_old`.
 
+The **authoritative read path per payload field** — `/props` for slot
+geometry, `/health` for liveness, and the bounded `/slots` read for
+`available_slots` / `slots[]` — the measured poll budget, and the exact
+meaning of `slots_stale` / `slot_counts_stale` / `slots_detail_stale` under
+the busy-engine policy are documented in
+[proxy/docs/routing.md](../proxy/docs/routing.md#occupancy-read-policy-under-a-busy-engine-lp-0mw3ed6k5000rt5r).
+
 Below the ceiling the snapshot is still served with its true age in
 `slots_snapshot_age_seconds` and `slots_snapshot_source="snapshot"`. Since
 LP-0MVVXGM54009TOXD that poll reports `slots_stale: false` with
