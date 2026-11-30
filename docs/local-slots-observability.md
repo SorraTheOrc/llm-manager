@@ -61,7 +61,14 @@ LP-0MWRXH13L000UXSA). `slots_stale` is the age-derived observable —
 see [per-slot-status-verification.md](../proxy/docs/per-slot-status-verification.md#slots_stale-measures-snapshot-age-lp-0mvvxgm54009toxd).
 
 An **unset** fetch stamp is treated as an unknown age, not an infinitely old
-one, so an un-initialised cache never trips the ceiling.
+one, so an un-initialised cache never trips the ceiling. "Unset" is a
+*non-positive* stamp (the module caches initialise to `0.0`), so a test — or
+any other caller — that fabricates an old stamp must seed a **positive** one.
+`time.monotonic()` starts near zero at boot, so `time.monotonic() - 29_825` is
+negative on a host up for under 8 h 17 m and silently reads as "no snapshot":
+the ceiling suites back-date through
+`proxy/tests/clock_test_utils.py`, which freezes the clock under test at a
+positive base so the fabricated age stays real on any host uptime.
 
 ## Visibility on `/health`
 
