@@ -2313,7 +2313,10 @@ proxy costs the projected prefill and compares the **occupancy-aware projected
 wait** with the caller's wait budget:
 
 ```
-eta_prefill = coded_tokens * coded_ms_per_token + new_tokens * prefill_ms_per_token
+eta_prefill = base_prefill_ms / 1000
+            + coded_tokens * coded_ms_per_token / 1000
+            + new_tokens   * prefill_ms_per_token / 1000
+  base_prefill_ms = per-request fixed prefill overhead (the fitted intercept)
   coded_tokens = est_tokens * cached_ratio          # served from the prompt cache
   new_tokens   = est_tokens * (1 - cached_ratio)    # must actually be prefilled
 
@@ -2670,11 +2673,67 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   the service time from the existing `dispatch_first_byte_ms` line, queue wait
   excluded — in a rolling window (default 200 samples) keyed by
   `(model, context bucket)` (buckets: <16k, 16k–64k, 64k–128k, ≥128k). A
-  two-coefficient least-squares fit produces the per-bucket coefficients,
-  which pass through a conservatism factor (1.2 — over-estimating prefers the
-  fast remote call) and are clamped to plausible bounds. Defaults (0.5 ms per
+  **three-coefficient least-squares fit** (LP-0MWLZGHN50003SKC) produces the
+  per-bucket coefficients:
+
+  ```
+  eta_ms = base_prefill_ms
+         + coded_tokens * coded_ms_per_token
+         + new_tokens   * prefill_ms_per_token
+  ```
+
+  `base_prefill_ms` is the **per-request fixed overhead** — process, queue
+  hand-off and first-byte cost, paid once per dispatch regardless of prompt
+  size. The intercept is identified by centring the token columns before the
+  least-squares solve. A window that cannot identify it (an all-cold window,
+  an all-warm window, or varying cache ratios at one fixed prompt size) falls
+  back to the legacy through-origin two-coefficient fit with
+  `base_prefill_ms: 0.0`, whose rates absorb the overhead exactly as before,
+  so cold pricing is byte-for-byte the pre-change estimate. Coefficients pass
+  through a conservatism factor (1.2 — over-estimating prefers the fast
+  remote call) and are clamped to plausible bounds. Defaults (0.5 ms per
   cached token, 3.9 ms per fresh token ≈ 254 tok/s solitary) apply until a
-  bucket is calibrated.
+  bucket is calibrated; an uncalibrated bucket keeps `base_prefill_ms: 0.0`,
+  so it too is byte-for-byte the pre-change estimate.
+- **Why the cached-rate ceiling moved from 3.0 to 0.5 ms/token**
+  (`MAX_CODED_MS_PER_TOKEN`, LP-0MWLZGHN50003SKC): once the regression carries
+  an intercept, a fitted cached rate above the cheap 0.5 ms/token default
+  means the window cannot separate cached service from overhead — the
+  intercept now owns that term. The old ceiling (3.0 ms/token, ~77 % of the
+  3.9 ms/token cold rate) let warm-dominated windows push
+  `coded_ms_per_token` to ~2.4 ms/token (2.9 ms/token after the 1.2 factor),
+  which priced a 99 %-cached follow-up (49 new tokens behind a 7.9 k prompt)
+  at `eta_prefill_s=22.6` against a **measured 436 ms** first byte. Cached
+  service is near-instant (< 0.1 ms/token measured), so 0.5 ms/token stays
+  conservative; the floor (`MIN_CODED_MS_PER_TOKEN`, 0.05 ms/token) is
+  unchanged.
+- **Warm-prompt bound and the fixed-overhead ceiling**: with the intercept
+  fitted, that same follow-up prices at **~0.52 s** — the 1.2 conservatism
+  factor of its own 436 ms measurement. A *fully* cached prompt
+  (`cached_ratio: 1.0`, `new_tokens: 0`) pays the fixed overhead plus its
+  cheap cached term only — **~0.47 s** for a 7.9 k prompt in that calibrated
+  warm window, inside the **2 s** documented bound for a fully cached prompt
+  (the `MAX_BASE_PREFILL_MS` intercept ceiling is 2 000 ms, so the overhead
+  component alone can never exceed it). Doubling the prompt at identical
+  `new_tokens` adds only the cached term, never a second overhead, so its ETA
+  does not double. A fitted intercept that is numerically unusable falls back
+  to `DEFAULT_BASE_PREFILL_MS` (150 ms) rather than a fabricated 0, and the
+  fitted value is clamped to `[MIN_BASE_PREFILL_MS, MAX_BASE_PREFILL_MS]`
+  (`0`–`2 000` ms).
+- **Conservative percentile uplift applies to the token terms only**
+  (LP-0MWLZGHN50003SKC): the percentile uplift scales
+  `coded_ms_per_token` / `prefill_ms_per_token`, never `base_prefill_ms`. The
+  fixed overhead is paid once and is not part of a per-token conservative
+  inflation, so a warm prompt priced at the percentile floor cannot be
+  re-inflated by the intercept.
+- **Rollback**: the intercept is structural, not a config knob — there is
+  nothing to switch off. An all-cold window (the large-prompt cold window
+  included) cannot identify it and keeps `base_prefill_ms: 0.0`, so cold and
+  uncalibrated pricing is byte-for-byte the pre-change estimate.
+  `local_admission_guard_eta_percentile: 0` still disables the conservative
+  uplift (back to the un-uplifted point estimate), and
+  `local_admission_guard_policy: observe|off` still removes the guard from the
+  admission decision.
 - **Inert until calibrated**: with fewer than
   `local_admission_guard_min_samples` (5) observations a bucket, the guard is
   inert — today's queueing behaviour is byte-for-byte unchanged. It can never
@@ -2717,11 +2776,15 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   **priced components** of the own-prefill term — `new_tokens=…
   coded_tokens=… coded_ms_per_token=… prefill_ms_per_token=…
   base_prefill_ms=…` — so an over-priced estimate is reconciled
-  arithmetically from that one line
-  (`base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
-  prefill_ms_per_token = eta_prefill_s × 1000`); `coded_tokens` is
-  `prompt_tokens × eta_pricing_ratio`, and the components are `0.0` on a
-  decision that never costed the prompt (no priced ETA). `eta_prefill_s`
+  arithmetically from that one line, milliseconds against seconds:
+  `base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
+  prefill_ms_per_token ≈ eta_prefill_s × 1000`. The components carry four
+  decimals while `eta_prefill_s` is logged to `0.1 s`, so the reconciliation
+  matches to within its ±50 ms rounding. `coded_tokens` is
+  `prompt_tokens × eta_pricing_ratio`, `base_prefill_ms` is `0.0` when the
+  window could not identify an intercept (the legacy through-origin fit), and
+  all four components are `0.0` on a decision that never costed the prompt
+  (no priced ETA). `eta_prefill_s`
   keeps its historical meaning. The 24h report counts them as
   `local_admission_reject` / `local_admission_reject_enforced` /
   `local_admission_admit`. `/llama/local/status` publishes

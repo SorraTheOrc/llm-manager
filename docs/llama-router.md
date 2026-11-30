@@ -725,6 +725,15 @@ local_dispatch_max_prefill_seconds (900)`. Rollback is the existing
 evidence and the per-child cross-reference:
 [docs/dev/contended-prefill-pricing.md](dev/contended-prefill-pricing.md).
 
+The fit itself carries an explicit per-request fixed overhead
+(`base_prefill_ms`) beside the two token rates (LP-0MWLZGHN50003SKC), so a
+99 %-cached follow-up prices at the overhead plus a near-zero cached term
+(~0.5 s for the pinned 7.9 k / 49-new-token shape) instead of the cold rate.
+An all-cold or single-prompt-size window cannot identify the intercept and
+keeps the through-origin fit (`base_prefill_ms: 0.0`), so cold pricing is
+unchanged. The revised cached-rate ceiling, the log fields and the rollback
+story: [proxy/docs/routing.md](../proxy/docs/routing.md#prefill-eta-admission-guard-lp-0mvguv5e005uwbq-lp-0mviq0f8t002fs42).
+
 ## Published prefill-ETA semantics (LP-0MVSD5RJW008F1IB)
 
 **`prefill_eta_seconds` on `/llama/local/status` is a cache-cold

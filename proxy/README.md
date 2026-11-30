@@ -1107,6 +1107,19 @@ saturation kinds are distinguishable in observability.
   keep the flag on with the eligibility fix, not `enable_by_default` until a
   clean no-deadline-abort window after that residual fix. Numbers:
   `docs/dev/idle-window-measurements.md`.
+- **The estimated prefill carries an explicit per-request overhead**
+  (LP-0MWLZGHN50003SKC): `prefill_eta` fits
+  `base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
+  prefill_ms_per_token`, so the fixed dispatch/hand-off cost is paid once
+  instead of being absorbed into the cached per-token rate. A 99 %-cached
+  follow-up (49 new tokens behind a 7.9 k prompt) prices at ~0.5 s against its
+  436 ms measurement rather than the pre-fix 22.6 s, while cold pricing is
+  unchanged (an all-cold window cannot identify the intercept and keeps the
+  through-origin fit). The `local_admission_guard` line's `coded_tokens`,
+  `coded_ms_per_token`, `prefill_ms_per_token` and `base_prefill_ms` fields
+  make that arithmetic auditable from one line; full model, the revised
+  cached-rate ceiling and the rollback story:
+  [docs/routing.md](docs/routing.md#prefill-eta-admission-guard-lp-0mvguv5e005uwbq-lp-0mviq0f8t002fs42).
 
 Behavior:
 - **Streaming requests** (`stream: true`) receive periodic SSE comment lines

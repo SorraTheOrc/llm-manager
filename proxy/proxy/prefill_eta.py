@@ -16,13 +16,21 @@ The guard
 ---------
 
 Before entering the queue (and before a dispatch that would start another
-concurrent prefill), the proxy costs the projected prefill from *observed*
-local dispatches and compares it with the caller's wait budget::
+concurrent prefill), the proxy costs the projected prefill (in milliseconds)
+from *observed* local dispatches and compares it with the caller's wait
+budget::
 
-    eta_prefill = coded_tokens * coded_ms_per_token
-                + new_tokens   * prefill_ms_per_token
+    eta_prefill = base_prefill_ms + coded_tokens * coded_ms_per_token
+                + new_tokens * prefill_ms_per_token
 
-where ``coded_tokens = est_tokens * cached_ratio`` (the prompt prefix served
+where ``base_prefill_ms`` is a per-request **fixed overhead** fitted as the
+regression intercept (LP-0MWLZGHN50003SKC): process, queue hand-off and
+first-byte cost are paid once per dispatch, independent of prompt size. Before
+the intercept existed that cost was absorbed into ``coded_ms_per_token``, so a
+99 %-cached follow-up inherited a near-cold price (22.6 s for 49 new tokens
+behind a 7.9 k prompt, against a measured 436 ms first byte); with the
+intercept it prices at the overhead plus a near-zero cached term (~0.5 s).
+``coded_tokens = est_tokens * cached_ratio`` (the prompt prefix served
 from the prompt cache) and ``new_tokens = est_tokens * (1 - cached_ratio)``
 (the tokens that must actually be prefilled). A cache-warm prompt therefore
 stays admissible — its expensive ``new_tokens`` term is small — while a large
@@ -82,8 +90,14 @@ when one exists and the routing prediction only when none does
 (LP-0MWRWBJPP001Q5JX): a cross-session prompt-cache hit is therefore recorded
 as a hit, not as a whole-prompt cold prefill that drags the fitted cold rate
 down. The sample's basis (``measured`` / ``predicted``) is logged so the
-window's composition is attributable. A
-two-coefficient least-squares fit produces the per-bucket coefficients. When
+window's composition is attributable. A **three-coefficient** least-squares fit
+produces the per-bucket coefficients — a per-request fixed overhead
+(``base_prefill_ms``, the intercept) plus the two token rates. The intercept
+is identified by centring the token columns; a window that cannot identify it
+(an all-cold window, an all-warm window, or varying cache ratios at one fixed
+prompt size) falls back to the legacy through-origin two-coefficient fit with
+``base_prefill_ms == 0.0``, whose rates absorb the overhead exactly as before,
+so cold and uncalibrated pricing is byte-for-byte unchanged. When
 a bucket has too few samples the guard is **inert** — it admits, i.e. today's
 queueing behaviour is unchanged — so the guard can never reject on a guess.
 Fitted coefficients pass through a conservatism factor (an over-estimate
@@ -105,6 +119,12 @@ C2 deadline bound (``local_prefill_deadline_seconds``, LP-0MVKUKEU80022C3U)
 an infeasible large prompt is refused at admission instead of starting a
 prefill the deadline will cancel. Setting the percentile to 0 restores the
 point estimate byte-for-byte (documented rollback).
+
+The percentile uplift is applied to the **token terms only**
+(LP-0MWLZGHN50003SKC): ``base_prefill_ms`` is added once and is never inflated,
+because the per-request fixed overhead is not a per-token quantity. A warm
+prompt priced at the percentile floor therefore cannot be re-inflated by the
+intercept.
 
 Rollout control
 ---------------
@@ -1451,6 +1471,15 @@ def coefficients(
     Falls back to the sane defaults (``calibrated=False``) when the bucket has
     fewer than ``min_samples`` observations or the fit is unusable — in which
     case the guard stays inert and today's behaviour is preserved.
+
+    The coefficients come from the three-coefficient fit
+    (``base_prefill_ms + coded*coded_ms_per_token + new*prefill_ms_per_token``,
+    LP-0MWLZGHN50003SKC): the intercept prices the per-request fixed overhead
+    separately from the cached rate, so a 99 %-cached follow-up prices at the
+    overhead plus a near-zero cached term instead of near the cold rate. A
+    window that cannot identify the intercept (all-cold, all-warm, or one fixed
+    prompt size) falls back to the legacy through-origin fit with
+    ``base_prefill_ms == 0.0``, keeping cold pricing byte-for-byte.
 
     For large prompts (``prompt_tokens >= CONSERVATIVE_MIN_TOKENS``) with a
     configured ``eta_percentile > 0`` the fitted coefficients are uplifted so
