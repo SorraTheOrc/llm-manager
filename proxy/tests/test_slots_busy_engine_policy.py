@@ -148,7 +148,16 @@ class _FakeLock:
 
 
 @contextlib.contextmanager
-def _status_endpoint(stub: BusySlotsStub, *, seed_counts, seed_slots, config, counts_query=None):
+def _status_endpoint(
+    stub: BusySlotsStub,
+    *,
+    seed_counts,
+    seed_slots,
+    config,
+    counts_query=None,
+    slot_owners=None,
+    dispatch_records=None,
+):
     """Context manager installing every patch a status poll needs.
 
     Mirrors the established slots tests' patch set (server state + the
@@ -157,6 +166,14 @@ def _status_endpoint(stub: BusySlotsStub, *, seed_counts, seed_slots, config, co
     ``counts_query`` optionally replaces the counts phase (``_query_slots``) so
     a feature can isolate the *detail* phase (e.g. LP-0MW3ED73W007JYGI, which
     must prove the failure it records is the detail phase's, not the counts').
+
+    ``slot_owners`` / ``dispatch_records`` seed the two registries the per-slot
+    ``owner_session_id`` / ``lease_state`` annotation reads: the persistence
+    slot registry (``proxy.session._slot_owners``) and the dispatch leases
+    (``srv.local_dispatch_records``). The fossil-reproduction feature
+    (LP-0MW3ED4GL00886TO) needs both to build the shape where a *stale* owner
+    binding keeps ``owner_session_id`` non-null after the proxy released the
+    dispatch.
     """
     from proxy.server import app
 
@@ -183,9 +200,22 @@ def _status_endpoint(stub: BusySlotsStub, *, seed_counts, seed_slots, config, co
         stack.enter_context(patch.object(srv, "model_switch_refcount", 0))
         stack.enter_context(patch.object(srv, "model_switch_lock", _FakeLock()))
         stack.enter_context(patch.object(srv, "background_loads", {}))
-        stack.enter_context(patch.object(srv, "local_dispatch_records", {}))
+        stack.enter_context(
+            patch.object(
+                srv,
+                "local_dispatch_records",
+                dict(dispatch_records) if dispatch_records else {},
+            )
+        )
         stack.enter_context(
             patch.object(srv, "local_dispatch_records_lock", _FakeLock())
+        )
+        stack.enter_context(
+            patch.dict(
+                "proxy.session._slot_owners",
+                dict(slot_owners) if slot_owners else {},
+                clear=True,
+            )
         )
         stack.enter_context(
             patch.object(
@@ -227,6 +257,8 @@ async def call_local_status(
     detail_timeout: float | None = None,
     config: dict | None = None,
     counts_query=None,
+    slot_owners=None,
+    dispatch_records=None,
 ):
     """Drive ``GET /llama/local/status`` under a :class:`BusySlotsStub`.
 
@@ -241,6 +273,10 @@ async def call_local_status(
         config: Server config override.
         counts_query: Optional awaitable replacing the counts phase (a mock
             returning ``(available, total)``), used to isolate the detail phase.
+        slot_owners: Persistence slot registry to install
+            (``proxy.session._slot_owners``); default empty.
+        dispatch_records: Dispatch leases to install
+            (``srv.local_dispatch_records``); default empty.
 
     Returns:
         ``(payload, elapsed_seconds)`` where *payload* is the parsed JSON body.
@@ -254,6 +290,8 @@ async def call_local_status(
         seed_slots=seed_slots,
         config=config,
         counts_query=counts_query,
+        slot_owners=slot_owners,
+        dispatch_records=dispatch_records,
     ) as app:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -704,3 +742,436 @@ class TestEtaAvailabilityContract:
         # Never a fabricated zero.
         assert payload["prefill_eta_seconds"] != 0
         assert payload["queue_eta_seconds"] != 0
+
+
+# ======================================================================
+# Fossil `generating` for a released dispatch (LP-0MW3ED4GL00886TO)
+#
+# The intake's fossil case (parent LP-0MW10EZXX004M7BI, AC2): a stale
+# ``/slots`` detail snapshot keeps reporting ``is_processing=true`` /
+# ``phase=decode`` for a dispatch the proxy already released
+# (``lease_released … reason=prefill_deadline`` + ``local_eviction …
+# reason=lease_evicted``), while ``local_abandoned_slots=0``. Measured
+# 2026-11-03: session ``herdr-1793728463-802569-7395`` cancelled at 18:09:52
+# and still reported as ``decode``/``generating`` ~6 minutes later, because the
+# busy engine could not answer ``/slots`` and the poll served a >300 s-old
+# detail snapshot.
+#
+# These tests reuse the single busy-engine harness above (``BusySlotsStub`` +
+# ``call_local_status``) rather than adding a second stub: the fossil is
+# reproduced by timing the detail read out and seeding the last-known detail
+# cache with the released slot.
+#
+# Reading of the acceptance criteria (parent AC2, child AC1-AC5):
+#   * The ``abandoned`` vocabulary *annotates* a draining ghost; it does not
+#     rewrite llama-server's state. A slot the backend has not released yet is
+#     still ``is_processing=true`` with ``phase="decode"``, and the truthful
+#     encoding of "busy, not ours" is the annotation itself. So "no slot
+#     carries ``phase=decode`` for that session" is asserted as **no slot
+#     carries it as live work** — a slot owned by the released session and
+#     reported ``decode`` without ``abandoned=true`` (see
+#     :func:`_live_fossil_readings`).
+#   * ``capacity_hint`` is deliberately not asserted to be ``abandoned_busy``
+#     here: a detail-stale poll with no live local request is reconciled to
+#     ``unknown`` by ``downgrade_stale_capacity_hint`` (LP-0MW1VDZIX0011D8M),
+#     which is the correct fail-closed verdict for a stale snapshot. The
+#     assertion made is that a fossil is never summarised as ``saturated``.
+#   * The TTL boundary pins the documented bound: an entry younger than
+#     ``DEFAULT_ABANDONED_SLOT_TTL_SECONDS`` still annotates, while an expired
+#     entry must not resurrect a fossil — with no registry evidence left the
+#     stale citation is dropped from the payload (never relabelled live).
+#
+# Red-first encoding: the assertions the two open defect shapes fail today are
+# marked ``xfail(strict=True)`` so this test-only item can land on ``dev`` with
+# a green suite (the repository's established red-first convention). The paired
+# implementation item LP-0MW3ED60P009GXR9 removes each marker as it turns the
+# assertion green; ``strict`` means a forgotten marker fails the suite. The
+# control and shape-1 tests run unmarked: they hold today and must keep holding.
+# ======================================================================
+
+#: The released dispatch from the measured fossil (2026-11-03 18:09:52).
+_RELEASED_SESSION = "herdr-1793728463-802569-7395"
+
+#: A genuinely live, proxy-owned local dispatch (truthfulness control).
+_LIVE_SESSION = "herdr-live-decode"
+
+#: The slot the stale snapshot still reports decoding for the released session.
+_FOSSIL_SLOT_ID = 1
+
+#: Endpoint label the abandonment registry is written with. The status path
+#: resolves entries written under an explicit label from its unlabelled lookup
+#: (``_abandoned_slot_for`` / ``_abandoned_slot_endpoint_wide`` endpoint
+#: tolerance), so this also exercises that a write/read spelling difference
+#: cannot silently drop the annotation.
+_LOCAL_ENDPOINT = "local-llama"
+
+
+def _fossil_seed_slots():
+    """The measured fossil in one slot: still processing, decoding.
+
+    A single-slot pool so the ``capacity_hint`` summary has no free slot to
+    fold the fossil into (the intake's pool read ``prefill_bound``/``idle``
+    for the *same* pool within seconds).
+    """
+    return [
+        {
+            "slot_id": _FOSSIL_SLOT_ID,
+            "is_processing": True,
+            "n_decoded": 42,
+        }
+    ]
+
+
+def _released_dispatch_records():
+    """The lease the release path leaves behind for a released dispatch.
+
+    ``active=False`` is a dispatch the proxy has released; ``expires_at`` is
+    still in the future because the post-stream cooldown lease remains. Both
+    ``_build_status_slot_owners`` and ``_build_slot_to_lease_map`` therefore
+    keep resolving it, so the slot reads *owned* even though nobody is waiting
+    for its output (the fossil's "owned by that session" shape).
+    """
+    return {
+        _RELEASED_SESSION: {
+            "active": False,
+            "started_at": time.time() - 420.0,
+            "expires_at": time.monotonic() + 60.0,
+        }
+    }
+
+
+def _live_dispatch_records():
+    """An active, proxy-owned dispatch lease (the live control)."""
+    return {
+        _LIVE_SESSION: {
+            "active": True,
+            "started_at": time.time() - 5.0,
+            "expires_at": time.monotonic() + 120.0,
+        }
+    }
+
+
+def _slot_owners(session_id: str, slot_id: int = _FOSSIL_SLOT_ID):
+    """Persistence slot binding (``proxy.session._slot_owners``).
+
+    The release paths never free this registry entry: it is the *persistence*
+    binding (session state save/restore), not the dispatch lease. That is what
+    keeps ``owner_session_id`` non-null after a release.
+    """
+    return {(_LOCAL_ENDPOINT, slot_id): session_id}
+
+
+def _stale_poll_kwargs(**overrides):
+    """``call_local_status`` kwargs for the busy-engine fossil poll.
+
+    The stub's latency exceeds the ``/slots`` budget, so the detail read times
+    out and the last-known cache is served with ``slots_detail_stale=true`` —
+    the exact shape the intake measured. ``annotate_slots_for_status`` runs
+    with ``stale=True``, so a stale snapshot still *annotates* abandoned work
+    but never *clears* registry entries.
+    """
+    kwargs = dict(
+        stub=BusySlotsStub(
+            delay=COUNTS_BUDGET_SECONDS + 0.5,
+            status=200,
+            payload=[],
+        ),
+        seed_slots=_fossil_seed_slots(),
+        slot_owners=_slot_owners(_RELEASED_SESSION),
+        dispatch_records=_released_dispatch_records(),
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _live_fossil_readings(payload: dict, session_id: str) -> list[dict]:
+    """Slots that still read as *live* decode work for ``session_id``.
+
+    A drained ghost the backend has not released yet is truthfully still
+    ``is_processing`` with ``phase="decode"``; the annotation is what says
+    nobody is waiting for it. A reading without that annotation is the fossil
+    the intake measured — ``generating`` for a dispatch the proxy already
+    released.
+    """
+    return [
+        slot
+        for slot in payload.get("slots") or []
+        if slot.get("owner_session_id") == session_id
+        and slot.get("phase") == "decode"
+        and slot.get("abandoned") is not True
+    ]
+
+
+def _fossil_slot(payload: dict) -> dict | None:
+    """The payload entry for the fossil slot id, when it is still published."""
+    for slot in payload.get("slots") or []:
+        if slot.get("slot_id") == _FOSSIL_SLOT_ID:
+            return slot
+    return None
+
+
+def _assert_fossil_annotated(payload: dict, *, reason: str, scope: str) -> None:
+    """AC1/AC2/AC3: the fossil is published as abandoned, never as live work."""
+    assert _live_fossil_readings(payload, _RELEASED_SESSION) == [], (
+        "a dispatch the proxy released must never read as live decode work: "
+        f"payload slots were {payload.get('slots')}"
+    )
+    slot = _fossil_slot(payload)
+    assert slot is not None, (
+        "the annotated shape keeps the slot so the draining ghost stays "
+        "visible (the dropped shape is only for the expired-entry case)"
+    )
+    assert slot["abandoned"] is True
+    assert slot["abandonment_reason"] == reason
+    assert slot["abandoned_session_id"] == _RELEASED_SESSION
+    assert slot["abandoned_scope"] == scope
+    age = slot["abandoned_at_seconds_ago"]
+    assert isinstance(age, (int, float)) and age >= 0.0, age
+    # AC2: the top-level counter accounts for the annotated slot.
+    assert payload["local_abandoned_slots"] == 1
+    # A fossil must never be summarised as live, proxy-owned saturation.
+    assert payload["capacity_hint"] != "saturated"
+
+
+@pytest.fixture
+def isolated_abandonment_registry():
+    """Isolate every piece of state the fossil scenario reads or writes."""
+    from proxy.observability import (
+        _processing_slot_assignments,
+        _slot_progress_cache,
+        _slot_stable_tracker,
+        reset_slots_poll_cache,
+    )
+    from proxy.router_helpers import _reset_abandoned_slots
+
+    def _clear():
+        _reset_abandoned_slots()
+        _processing_slot_assignments.clear()
+        _slot_progress_cache.clear()
+        _slot_stable_tracker.clear()
+        reset_slots_poll_cache()
+
+    _clear()
+    try:
+        yield
+    finally:
+        _clear()
+
+
+class TestReleasedDispatchFossil:
+    """The stale snapshot must never publish a released dispatch as live work."""
+
+    def test_stale_owner_binding_keeps_owner_session_id_non_null(
+        self, isolated_abandonment_registry
+    ):
+        """AC3's third shape, proven at the source.
+
+        The persistence registry still binds the released session to the slot
+        and the release path's post-stream cooldown lease still resolves, so
+        ``_build_status_slot_owners`` reports a **non-null** owner for a
+        dispatch that is no longer active. That non-null owner is what blocks
+        the endpoint-wide annotation guard (``owner_session_id is None``) —
+        root-cause candidate 4 in the work item. ``_assert_fossil_annotated``'s
+        shapes below are built on exactly this premise.
+        """
+        from proxy.observability import _build_status_slot_owners
+
+        from proxy import server as srv
+
+        with patch.object(
+            srv, "local_dispatch_records", _released_dispatch_records()
+        ):
+            with patch.dict(
+                "proxy.session._slot_owners",
+                _slot_owners(_RELEASED_SESSION),
+                clear=True,
+            ):
+                owners = _build_status_slot_owners(srv)
+
+        lease = owners[_FOSSIL_SLOT_ID]
+        assert lease["session_id"] == _RELEASED_SESSION
+        assert lease["active"] is False, "the dispatch itself is released"
+        assert lease["remaining_seconds"] > 0, (
+            "the post-stream cooldown keeps the binding resolvable"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["prefill_deadline", "lease_evicted"])
+    async def test_exact_entry_inside_ttl_annotates_the_fossil(
+        self, isolated_abandonment_registry, reason
+    ):
+        """AC3 shape 1 + AC4 upper boundary, unmarked (holds today).
+
+        The exact ``(endpoint, slot)`` registry entry written by the release
+        path annotates the fossil — and, recorded one minute inside
+        ``DEFAULT_ABANDONED_SLOT_TTL_SECONDS``, it still does, so the bound
+        cannot be hit on a fossil the intake measured at ~360 s.
+        """
+        from proxy.router_helpers import (
+            DEFAULT_ABANDONED_SLOT_TTL_SECONDS,
+            _record_abandoned_slot,
+        )
+
+        _record_abandoned_slot(
+            _FOSSIL_SLOT_ID,
+            endpoint=_LOCAL_ENDPOINT,
+            session_id=_RELEASED_SESSION,
+            reason=reason,
+            now=time.monotonic() - (DEFAULT_ABANDONED_SLOT_TTL_SECONDS - 60.0),
+        )
+
+        payload, _ = await call_local_status(**_stale_poll_kwargs())
+
+        assert payload["slots_detail_stale"] is True
+        _assert_fossil_annotated(payload, reason=reason, scope="slot")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["prefill_deadline", "lease_evicted"])
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "LP-0MW3ED60P009GXR9 red-first (AC3 shape 2 / candidate 4): the "
+            "endpoint-wide annotation is gated on `owner_session_id is None`, "
+            "so a stale persistence binding (owner non-null, dispatch already "
+            "released) blocks it and the fossil reads live decode with "
+            "local_abandoned_slots=0 — the measured 2026-11-03 shape. Remove "
+            "this marker when the fix lands."
+        ),
+    )
+    async def test_endpoint_wide_entry_annotates_the_fossil(
+        self, isolated_abandonment_registry, reason
+    ):
+        """AC3 shape 2: an endpoint-wide entry must reach a stale-bound slot.
+
+        A release that could not resolve a slot identity records the
+        endpoint-wide entry (``_record_abandoned_slot(None, …)``). The stale
+        owner binding keeps ``owner_session_id`` non-null, so today the
+        "no lease owner" guard refuses to apply it — the fossil.
+        """
+        from proxy.router_helpers import _record_abandoned_slot
+
+        _record_abandoned_slot(
+            None,
+            endpoint=_LOCAL_ENDPOINT,
+            session_id=_RELEASED_SESSION,
+            reason=reason,
+        )
+
+        payload, _ = await call_local_status(**_stale_poll_kwargs())
+
+        assert payload["slots_detail_stale"] is True
+        _assert_fossil_annotated(payload, reason=reason, scope="endpoint")
+
+    @pytest.mark.asyncio
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "LP-0MW3ED60P009GXR9 red-first (AC4 lower boundary): once the "
+            "abandonment entry has expired the stale citation is still "
+            "published as live decode for the released session. With no "
+            "registry evidence left it must be dropped from the payload, "
+            "never relabelled live. Remove this marker when the fix lands."
+        ),
+    )
+    async def test_expired_entry_does_not_resurrect_the_fossil(
+        self, isolated_abandonment_registry
+    ):
+        """AC4: past the TTL the fossil is dropped, never relabelled live."""
+        from proxy.router_helpers import (
+            DEFAULT_ABANDONED_SLOT_TTL_SECONDS,
+            _record_abandoned_slot,
+        )
+
+        _record_abandoned_slot(
+            _FOSSIL_SLOT_ID,
+            endpoint=_LOCAL_ENDPOINT,
+            session_id=_RELEASED_SESSION,
+            reason="prefill_deadline",
+            now=time.monotonic() - (DEFAULT_ABANDONED_SLOT_TTL_SECONDS + 1.0),
+        )
+
+        payload, _ = await call_local_status(**_stale_poll_kwargs())
+
+        assert payload["slots_detail_stale"] is True
+        assert _live_fossil_readings(payload, _RELEASED_SESSION) == []
+        assert _fossil_slot(payload) is None, (
+            "an expired abandonment entry must not keep a fossil in the "
+            "payload: the stale citation is dropped, never relabelled live"
+        )
+
+    @pytest.mark.asyncio
+    async def test_live_proxy_owned_decode_slot_is_never_annotated(
+        self, isolated_abandonment_registry
+    ):
+        """AC5: the fresh path is unchanged for genuine, proxy-owned work.
+
+        A live decode slot with an active dispatch lease is never annotated
+        abandoned, never dropped, and still reads ``generating``/``decode`` —
+        this is the control that stops a fossil fix from over-reaching.
+        """
+        live_payload = [
+            {
+                "id": _FOSSIL_SLOT_ID,
+                "is_processing": True,
+                "next_token": {"n_decoded": 42},
+            }
+        ]
+        payload, _ = await call_local_status(
+            stub=BusySlotsStub(delay=0.0, status=200, payload=live_payload),
+            seed_slots=_fossil_seed_slots(),
+            slot_owners=_slot_owners(_LIVE_SESSION),
+            dispatch_records=_live_dispatch_records(),
+        )
+
+        assert payload["slots_detail_stale"] is False
+        slot = _fossil_slot(payload)
+        assert slot is not None
+        assert slot["is_processing"] is True
+        assert slot["phase"] == "decode"
+        assert slot["lease_state"] == "generating"
+        assert slot["owner_session_id"] == _LIVE_SESSION
+        assert slot["abandoned"] is False
+        assert slot["abandonment_reason"] is None
+        assert slot["abandoned_scope"] is None
+        assert payload["local_abandoned_slots"] == 0
+        # Fresh detail is authoritative: live decode work is saturation.
+        assert payload["capacity_hint"] == "saturated"
+
+    @pytest.mark.asyncio
+    async def test_live_owned_slot_is_not_annotated_from_an_endpoint_wide_entry(
+        self, isolated_abandonment_registry
+    ):
+        """AC5 truthfulness control on the *stale* path.
+
+        The endpoint-wide entry is present, but the slot is owned by an
+        **active** dispatch lease, so it is live work: the guard that the fix
+        relaxes must not be dropped wholesale. This holds before and after the
+        fix.
+        """
+        from proxy.router_helpers import _record_abandoned_slot
+
+        _record_abandoned_slot(
+            None,
+            endpoint=_LOCAL_ENDPOINT,
+            session_id=_RELEASED_SESSION,
+            reason="prefill_deadline",
+        )
+
+        payload, _ = await call_local_status(
+            **_stale_poll_kwargs(
+                slot_owners=_slot_owners(_LIVE_SESSION),
+                dispatch_records=_live_dispatch_records(),
+            )
+        )
+
+        assert payload["slots_detail_stale"] is True
+        slot = _fossil_slot(payload)
+        assert slot is not None, "live work is never dropped from the payload"
+        assert slot["owner_session_id"] == _LIVE_SESSION
+        assert slot["phase"] == "decode"
+        assert slot["abandoned"] is False
+        assert slot["abandonment_reason"] is None
+        assert payload["local_abandoned_slots"] == 0
+        # Live in-flight work keeps a busy verdict (rule 3/4 of the stale
+        # reconciliation), never the "no evidence" unknown.
+        assert payload["capacity_hint"] != "unknown"
