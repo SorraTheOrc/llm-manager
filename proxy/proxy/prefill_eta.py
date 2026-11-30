@@ -1874,6 +1874,22 @@ class AdmissionDecision:
     #: fallback and on inert decisions that never costed the prompt, so a
     #: reconciliation of the priced terms never invents an overhead.
     base_prefill_ms: float = 0.0
+    #: The prompt's **coded** (cache-reused) token term the own-prefill price
+    #: costed (LP-0MWLZGI7B0097D15): ``prompt_tokens * eta_pricing_ratio`` —
+    #: the exact ``coded`` term :func:`estimate_prefill_seconds` multiplies by
+    #: ``coded_ms_per_token``. Float, not an int, so the logged line
+    #: reconciles: ``base_prefill_ms + coded_tokens * coded_ms_per_token +
+    #: new_tokens * prefill_ms_per_token == eta_prefill_s * 1000``. ``0.0`` on
+    #: a decision that never costed the prompt (every path with no priced
+    #: ETA: ``policy_off``, ``no_budget``, the token-count refusals).
+    coded_tokens: float = 0.0
+    #: The per-token rates (milliseconds) the own-prefill price was actually
+    #: computed with (LP-0MWLZGI7B0097D15), copied from the priced
+    #: :class:`Coefficients` (so the calibration bucket and its conservative
+    #: uplift are already baked in). ``0.0`` when the prompt was never costed,
+    #: so a reconciliation never invents a rate.
+    coded_ms_per_token: float = 0.0
+    prefill_ms_per_token: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -2081,6 +2097,17 @@ def evaluate_admission(
             )
         except (TypeError, ValueError):
             new_tokens = 0
+    # The coded term the price is built from (LP-0MWLZGI7B0097D15): the exact
+    # ``prompt_tokens * priced_ratio`` that :func:`estimate_prefill_seconds`
+    # multiplies by ``coded_ms_per_token``, so the two per-token terms and the
+    # intercept reconstruct ``eta_prefill_s`` from the decision and the log
+    # line alone. Reported only where the prompt was actually costed (see the
+    # ``AdmissionDecision`` field docs).
+    try:
+        prompt_token_count = max(0, int(prompt_tokens or 0))
+    except (TypeError, ValueError):
+        prompt_token_count = 0
+    coded_tokens = prompt_token_count * priced_ratio
 
     try:
         occupancy = max(0, int(busy_slots or 0))
@@ -2140,6 +2167,17 @@ def evaluate_admission(
             eta_pricing_ratio=priced_ratio,
             base_prefill_ms=(
                 adjudicated.base_prefill_ms if adjudicated else 0.0
+            ),
+            # The priced components travel with the coeffs that produced
+            # ``eta``: an inert decision that still costed the prompt (an
+            # uncalibrated bucket priced from the defaults) stays reconcilable,
+            # while a never-priced inert decision reports zeros.
+            coded_tokens=coded_tokens if adjudicated is not None else 0.0,
+            coded_ms_per_token=(
+                adjudicated.coded_ms_per_token if adjudicated else 0.0
+            ),
+            prefill_ms_per_token=(
+                adjudicated.prefill_ms_per_token if adjudicated else 0.0
             ),
             deadline_capacity_tokens=capacity.tokens,
             deadline_capacity_calibrated=capacity.calibrated,
@@ -2373,6 +2411,9 @@ def evaluate_admission(
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
         base_prefill_ms=coeffs.base_prefill_ms,
+        coded_tokens=coded_tokens,
+        coded_ms_per_token=coeffs.coded_ms_per_token,
+        prefill_ms_per_token=coeffs.prefill_ms_per_token,
         deadline_capacity_tokens=capacity.tokens,
         deadline_capacity_calibrated=capacity.calibrated,
         cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2765,7 +2806,9 @@ def record_guard_decision(
         "rate_bucket=%s contended_samples=%d cold_samples=%d "
         "busy_slots=%d in_flight_prefills=%d gate_occupancy=%d "
         "free_slot=%s priority=%s policy=%s model=%s samples=%d provider=%s "
-        "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s",
+        "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s "
+        "coded_tokens=%.1f coded_ms_per_token=%.4f "
+        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f",
         verdict,
         reason_logged,
         reason_suffix,
@@ -2819,4 +2862,12 @@ def record_guard_decision(
             if decision.eta_pricing_ratio is not None
             else "unknown"
         ),
+        # Priced components (LP-0MWLZGI7B0097D15): additive, after every
+        # pre-existing field, so an over-priced ETA is reconciled
+        # arithmetically from this one line. ``eta_prefill_s`` keeps its
+        # historical meaning (the own-prefill term).
+        float(decision.coded_tokens or 0.0),
+        float(decision.coded_ms_per_token or 0.0),
+        float(decision.prefill_ms_per_token or 0.0),
+        float(decision.base_prefill_ms or 0.0),
     )

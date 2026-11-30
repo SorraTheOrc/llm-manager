@@ -2666,7 +2666,16 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   busy_slots=… in_flight_prefills=… free_slot=…`, i.e. the own prefill, the
   occupancy contribution, the projected wait actually compared against the
   budget and the occupancy evidence behind it — a refusal (or a surprising
-  admit) is diagnosable from the log line alone. The 24h report counts them as
+  admit) is diagnosable from the log line alone. The line ends with the
+  **priced components** of the own-prefill term — `new_tokens=…
+  coded_tokens=… coded_ms_per_token=… prefill_ms_per_token=…
+  base_prefill_ms=…` — so an over-priced estimate is reconciled
+  arithmetically from that one line
+  (`base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
+  prefill_ms_per_token = eta_prefill_s × 1000`); `coded_tokens` is
+  `prompt_tokens × eta_pricing_ratio`, and the components are `0.0` on a
+  decision that never costed the prompt (no priced ETA). `eta_prefill_s`
+  keeps its historical meaning. The 24h report counts them as
   `local_admission_reject` / `local_admission_reject_enforced` /
   `local_admission_admit`. `/llama/local/status` publishes
   `prefill_eta_seconds` (cost of the reference prompt, cache-cold) and
