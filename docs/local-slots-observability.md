@@ -38,9 +38,12 @@ endpoint.
 When the served snapshot's age exceeds the ceiling:
 
 - `slots` is empty — the fossil list is no longer presented as live;
-- `available_slots` and `total_slots` are `0` — availability is **not** claimed
-  from the stale list (the counts fail-open on the configured pool does not
-  apply either);
+- `available_slots` is `0` — availability is **not** claimed from the stale
+  list (the counts fail-open on the configured pool does not apply either);
+- `total_slots` is the engine's configured **geometry**, not a freshness
+  claim: it is served from the cheap `/props` read when that answers (and `0`
+  only when it does not), so a pool of two slots never reports "0 slots"
+  merely because its detail snapshot aged out;
 - `capacity_hint` is `unknown` (never `idle`);
 - `slots_detail_stale` is `true`;
 - `slots_stale` is `true`;

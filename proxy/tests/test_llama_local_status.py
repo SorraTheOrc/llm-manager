@@ -805,7 +805,7 @@ class TestPerSlotDetails:
         # ``slots[]`` + ``availability_unknown``.
         # v8 (LP-0MVVXGM54009TOXD): ``slots_stale`` derived from the served
         # snapshot's age against the ceiling (additive: no field renamed).
-        assert j["status_schema_version"] == 8  # AC1: additive + versioned
+        assert j["status_schema_version"] == 9  # AC1: additive + versioned
 
 
 # ======================================================================
@@ -1218,7 +1218,7 @@ async def test_new_capacity_fields_are_additive_and_versioned():
     # v7 (LP-0MW1VDZIX0011D8M): ``available_slots`` derived from ``slots[]``,
     # ``availability_unknown`` and the additive ``unknown`` capacity hint.
     # v8 (LP-0MVVXGM54009TOXD): age-derived ``slots_stale``.
-    assert j["status_schema_version"] == 8
+    assert j["status_schema_version"] == 9
     assert j["capacity_hint"] in (
         "idle",
         "prefill_bound",
@@ -2094,7 +2094,7 @@ async def test_endpoint_wide_entry_annotates_the_draining_slot(
         slots_detail=[_slot(1, is_processing=True, n_decoded=7)],
     )
 
-    assert j["status_schema_version"] == 8
+    assert j["status_schema_version"] == 9
     assert j["capacity_hint"] == "abandoned_busy"
     assert j["capacity_hint"] != "saturated"
     assert j["capacity_hint"] != "idle"
@@ -2271,7 +2271,7 @@ class TestLocalRouteAvailability:
             config=_route_config(), current_model="Qwen3"
         )
 
-        assert j["status_schema_version"] == 8
+        assert j["status_schema_version"] == 9
         assert j["local_route_available"] is True
         assert j["local_route_reason"] is None
         # ``None`` — a fabricated ``0`` would read as "armed and expiring now".
@@ -2403,7 +2403,7 @@ class TestLocalRouteAvailability:
         """AC10b: a config with no resolvable local entry stays well-formed."""
         j = await _CapacityStatusHarness().get(config=_route_config(with_models=False))
 
-        assert j["status_schema_version"] == 8
+        assert j["status_schema_version"] == 9
         assert j["local_route_available"] is True
         assert j["local_route_reason"] is None
         assert j["local_route_cooldown_remaining_s"] is None

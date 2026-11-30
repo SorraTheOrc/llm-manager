@@ -135,6 +135,67 @@ router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
+# Last-measured prefill/queue ETA (LP-0MW3ED6K5000RT5R)
+# ---------------------------------------------------------------------------
+# The ETA fields are a *routing* signal, so they must not silently vanish for
+# the whole duration of a generation. Before this policy a poll whose `/slots`
+# detail was stale nulled both fields unconditionally — exactly when the engine
+# was busy and a dispatcher needed to pace. The contract now is:
+#
+#   * fresh detail      → publish the poll-derived estimate (``*_stale=false``);
+#   * stale detail      → republish the **last measured** estimate with an
+#                         explicit ``*_stale=true`` marker and its
+#                         ``*_age_seconds``;
+#   * never measured    → stay ``null`` (never a fabricated ``0``).
+#
+# A measurement is keyed by ``(model, reference prompt tokens)`` because the
+# estimate is a *bound for that reference prompt* (`prefill_eta_kind =
+# "reference_cold_bound"`): republishing a bound priced for a differently-sized
+# prompt would mislabel the number. The dict is process-local and bounded — one
+# entry per (model, reference size), oldest evicted past a small cap.
+_LAST_MEASURED_ETA_CACHE: dict[tuple, dict] = {}
+_LAST_MEASURED_ETA_MAX_ENTRIES = 16
+
+
+def _last_measured_eta_key(model, estimate: dict) -> tuple:
+    """Identity of a measurement: model + the reference prompt it costed."""
+    return (
+        str(model or ""),
+        estimate.get("prefill_eta_reference_tokens")
+        if isinstance(estimate, dict)
+        else None,
+    )
+
+
+def record_last_measured_eta(model, estimate: dict) -> None:
+    """Remember a live ETA measurement so a stale poll can republish it."""
+    if not isinstance(estimate, dict):
+        return
+    if estimate.get("prefill_eta_seconds") is None and estimate.get(
+        "queue_eta_seconds"
+    ) is None:
+        return
+    key = _last_measured_eta_key(model, estimate)
+    _LAST_MEASURED_ETA_CACHE[key] = {
+        "prefill_eta_seconds": estimate.get("prefill_eta_seconds"),
+        "queue_eta_seconds": estimate.get("queue_eta_seconds"),
+        "measured_at": time.monotonic(),
+    }
+    while len(_LAST_MEASURED_ETA_CACHE) > _LAST_MEASURED_ETA_MAX_ENTRIES:
+        _LAST_MEASURED_ETA_CACHE.pop(next(iter(_LAST_MEASURED_ETA_CACHE)))
+
+
+def last_measured_eta(model, estimate: dict) -> dict | None:
+    """Return the remembered measurement for this model/reference, else None."""
+    return _LAST_MEASURED_ETA_CACHE.get(_last_measured_eta_key(model, estimate))
+
+
+def reset_last_measured_eta() -> None:
+    """Forget every remembered ETA measurement (test isolation)."""
+    _LAST_MEASURED_ETA_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
 # Voice validation — cache of valid TTS voices
 # ---------------------------------------------------------------------------
 
@@ -465,6 +526,12 @@ async def get_llama_local_status(request: Request):
          "local_route_cooldown_remaining_s": int | None,
          "slots_snapshot_source": str,
          "slots_snapshot_age_seconds": float | None,
+         "slots_field_sources": dict,
+         "slots_metrics_available": bool | None,
+         "prefill_eta_stale": bool,
+         "prefill_eta_age_seconds": float | None,
+         "queue_eta_stale": bool,
+         "queue_eta_age_seconds": float | None,
          "status_schema_version": int}
 
     ``slots_snapshot_source`` (``upstream`` | ``snapshot`` | ``ttl_cache`` |
@@ -473,6 +540,24 @@ async def get_llama_local_status(request: Request):
     and how old the snapshot is — so a degraded poll's authoritative-path
     choice is visible in the payload itself (LP-0MW3ED73W007JYGI). They mirror
     the same-named ``status_request`` log fields and are additive.
+
+    ``slots_field_sources`` (``status_schema_version: 9``,
+    LP-0MW3ED6K5000RT5R) names the **authoritative path per occupancy field**
+    and its age: one entry per field (``total_slots``, ``available_slots``,
+    ``slots``) with ``source`` and ``age_seconds``. The policy is measured by
+    LP-0MW3ED5IC000L82Z (`docs/dev/slots-busy-engine-measurement.md` §4.1):
+    ``/props`` for slot geometry (sub-millisecond on the HTTP thread even while
+    a long prefill blocks ``/slots`` for seconds), ``/health`` for liveness,
+    ``/v1/models`` for cheap model state, and a bounded ``/slots`` read for the
+    rich per-slot fields. ``total_slots`` therefore comes from the fresh
+    ``/props`` read whenever ``/slots`` cannot answer (or served a fossil
+    counts pair); ``available_slots`` and ``slots[]`` always come from the
+    ``/slots`` read or the last-known detail snapshot. The same read publishes
+    ``slots_metrics_available`` — the engine's ``endpoint_metrics`` capability.
+    The measurement **rejected** ``/metrics`` (HTTP 501 on the deployed engine,
+    aggregate-only on the scratch instance), so the proxy never queries it;
+    ``None`` means the capability could not be read (never a fabricated
+    ``false``).
 
     ``local_idle_seconds`` reports how long the local backend has been idle
     (LP-0MVGD9Z8Z0055Y5J) — the same monotonic signal the idle-aware routing
@@ -488,6 +573,18 @@ async def get_llama_local_status(request: Request):
     discovering a contended 120 s wait. ``prefill_eta_calibrated`` reports
     whether the rolling calibration has enough samples; with too few samples
     the guard is inert and the wait behaviour is unchanged.
+
+    **The ETAs are a routing signal, so a stale poll must not silently null
+    them** (LP-0MW3ED6K5000RT5R AC5, ``status_schema_version: 9``). A fresh
+    poll publishes the live estimate and remembers it; a poll whose served
+    detail is stale republishes the *last measured* value with an explicit
+    ``prefill_eta_stale`` / ``queue_eta_stale`` marker and its
+    ``prefill_eta_age_seconds`` / ``queue_eta_age_seconds``. With no
+    measurement ever recorded both stay ``null`` — never a fabricated ``0``
+    and never a stale number without its marker. The measurement is keyed by
+    model and reference prompt size because the value is a cache-cold bound for
+    that reference prompt; ``prefill_budget_seconds`` and the deadline capacity
+    are configuration/calibration constants and stay truthful either way.
 
     **``prefill_eta_seconds`` is a cache-cold reference-prompt bound, not a
     per-request estimate** (LP-0MVSD5RJW008F1IB AC2): it assumes *nothing* is
@@ -661,7 +758,17 @@ async def get_llama_local_status(request: Request):
     (LP-0MSL2ZLLS009RVKR).
 
     Timeout is configurable via the ``STATUS_QUERY_TIMEOUT`` env var
-    (seconds, default 1.0).
+    (seconds, default 1.0). That budget is **justified by measurement**, not
+    taste (LP-0MW3ED6K5000RT5R): ``/slots`` answers in ~31–124 ms under decode
+    but blocks for the whole duration of a long prefill (10 of 11 reads > 1 s),
+    so 1 s is ample for the healthy case and deliberately *not* raised to cover
+    a prefill — a budget that long would serialise every 1 s status poller
+    behind it. The counts pair and the per-slot detail share **one** bounded
+    fetch per poll (TTL-cached, single-flight coalesced; a fetch that outlives
+    the budget keeps running for later polls), and the cheap ``/props`` geometry
+    read is bounded at 0.25 s (measured p95 0.6 ms) with a 5 s TTL, so the
+    documented worst case is 1.25 s per poll. A prefill-blocked poll serves the
+    last-known snapshot with explicit staleness instead of blocking.
 
     Each call is logged with a ``status_request`` structured message that
     includes the client IP (with source: header vs direct), the client source
@@ -767,6 +874,11 @@ async def get_llama_local_status(request: Request):
     slots_snapshot_age_seconds: float | None = None
     counts_provenance: dict = {}
     detail_provenance: dict = {}
+    # Cheap geometry read (/props, LP-0MW3ED6K5000RT5R): the authoritative
+    # slot **geometry** source when /slots cannot answer, and the capability
+    # advertisement (`endpoint_metrics`) the rejected /metrics path would need.
+    props_geometry = None
+    props_used_for_geometry = False
     # Fresh-read outcomes (``{"status", "reason"}``), initialised here so the
     # snapshot-age derivation below can tell a read that produced a payload
     # (even an empty one) from one that produced nothing.
@@ -978,6 +1090,48 @@ async def get_llama_local_status(request: Request):
                         if cached_detail and not model_absent:
                             slots = list(cached_detail)
                             detail_stale = True
+                    # Cheap geometry (/props) — LP-0MW3ED6K5000RT5R AC2/AC3.
+                    # The LP-0MW3ED5IC000L82Z measurement (verdict §4.1) chose
+                    # `/props` as the authoritative geometry source: it answers
+                    # on llama.cpp's HTTP thread in 0.2-0.9 ms even while a long
+                    # prefill blocks `/slots` for seconds, and it advertises
+                    # `endpoint_metrics` / `endpoint_slots` / `is_sleeping`.
+                    # Read AFTER the bounded `/slots` wait so a healthy poll
+                    # pays only the TTL-cached (5 s) sub-ms read; bounded at
+                    # 0.25 s and single-flight coalesced, so the documented
+                    # worst case is 1.0 s (`/slots`) + 0.25 s = 1.25 s. It is
+                    # never allowed to raise: a failing engine degrades to the
+                    # existing last-known-counts fallback (no new failure mode),
+                    # and `/metrics` is never queried (the measurement rejected
+                    # it — HTTP 501 on the deployed engine, aggregate-only).
+                    try:
+                        from proxy.observability import (
+                            PROPS_GEOMETRY_TIMEOUT_SECONDS,
+                            read_props_geometry,
+                        )
+
+                        props_geometry = await read_props_geometry(
+                            llama_port,
+                            client=client,
+                            timeout=min(timeout, PROPS_GEOMETRY_TIMEOUT_SECONDS),
+                        )
+                    except Exception:
+                        props_geometry = None
+                    # Geometry precedence: a `/slots` answer is used as-is
+                    # (same engine, and it keeps `total_slots >= len(slots[])`);
+                    # when `/slots` could not answer — or the counts pair came
+                    # from the last-known cache — the fresh `/props` geometry
+                    # wins over the fossil pair and over the configured pool
+                    # size (`session_slot_pool_size` is not this engine's
+                    # geometry). No usable `/props` keeps the old fallback.
+                    if (
+                        props_geometry is not None
+                        and isinstance(props_geometry.total_slots, int)
+                        and props_geometry.total_slots > 0
+                        and (total_slots == 0 or counts_stale or detail_stale)
+                    ):
+                        total_slots = int(props_geometry.total_slots)
+                        props_used_for_geometry = True
             except Exception:
                 # slots query is best-effort; default to 0 on failure
                 pass
@@ -1151,6 +1305,84 @@ async def get_llama_local_status(request: Request):
         detail_stale = True
         available_slots = 0
         total_slots = 0
+        # Geometry is not the snapshot: the engine's configured slot count is
+        # still a fact even when the over-age detail is withheld. Re-derive it
+        # from the fresh `/props` read instead of publishing 0 (a pool with no
+        # slots) for an engine that has them.
+        if (
+            props_geometry is not None
+            and isinstance(props_geometry.total_slots, int)
+            and props_geometry.total_slots > 0
+        ):
+            total_slots = int(props_geometry.total_slots)
+            props_used_for_geometry = True
+
+    # -- authoritative path per payload field (LP-0MW3ED6K5000RT5R AC2) -----
+    # ``slots_snapshot_source`` / ``slots_snapshot_age_seconds`` keep describing
+    # the served ``/slots`` snapshot itself — their meaning is unchanged (AC4).
+    # This additive map names the authoritative read path behind each occupancy
+    # field and how old that evidence is, so a degraded poll is self-explaining:
+    # `total_slots` is `/props` geometry whenever `/slots` could not answer,
+    # and `available_slots` / `slots[]` are always the bounded `/slots` read
+    # (or the last-known detail snapshot, labelled `snapshot`).
+    _counts_src = _counts_prov.get("source")
+    _detail_src = _detail_prov.get("source")
+    if props_used_for_geometry and props_geometry is not None:
+        _total_source = "props"
+        _total_age = _snapshot_age_seconds(props_geometry.fetched_at)
+    elif model_absent:
+        # The configured pool size is the fallback for an unloaded model, not
+        # an engine measurement.
+        _total_source, _total_age = "config", None
+    elif counts_stale:
+        # The counts pair came from the last-known cache even if this poll's
+        # attempt reached upstream and failed; the cache is what served the
+        # number (unless /props replaced it, handled above).
+        from proxy.observability import last_known_slot_counts_stamp
+
+        _total_source = "counts_cache"
+        _total_age = _snapshot_age_seconds(last_known_slot_counts_stamp())
+    elif _counts_src in ("upstream", "ttl_cache", "failure_backoff") and not (
+        _counts_out.get("reason")
+    ):
+        # Only a read that actually produced the counts pair is authoritative
+        # for geometry; a failed/backed-off attempt records ``source=upstream``
+        # with a stamp but served nothing, so it must not be labelled.
+        _total_source = _counts_src
+        _total_age = _snapshot_age_seconds(_counts_prov.get("fetched_at"))
+    elif total_slots > 0:
+        _total_source, _total_age = "slots", None
+    else:
+        _total_source, _total_age = "none", None
+    if detail_stale:
+        _detail_field_source = "snapshot"
+        _detail_field_age = slots_snapshot_age_seconds
+    elif _detail_src in ("upstream", "ttl_cache", "failure_backoff"):
+        _detail_field_source = _detail_src
+        _detail_field_age = _snapshot_age_seconds(_detail_prov.get("fetched_at"))
+    elif slots:
+        _detail_field_source, _detail_field_age = "slots", None
+    else:
+        _detail_field_source, _detail_field_age = "none", None
+    slots_field_sources = {
+        "total_slots": {"source": _total_source, "age_seconds": _total_age},
+        "available_slots": {
+            "source": _detail_field_source,
+            "age_seconds": _detail_field_age,
+        },
+        "slots": {
+            "source": _detail_field_source,
+            "age_seconds": _detail_field_age,
+        },
+    }
+    # Capability advertisement from the same cheap read: `/metrics` is the path
+    # the LP-0MW3ED5IC000L82Z measurement REJECTED (`endpoint_metrics=false` on
+    # the deployed engine), so the proxy never queries it. Publishing the flag
+    # makes that policy decision visible; ``None`` means the read failed, not
+    # that the capability is absent (never a fabricated ``false``).
+    slots_metrics_available = (
+        props_geometry.endpoint_metrics if props_geometry is not None else None
+    )
 
     # -- per-slot capacity annotation (LP-0MVGDUVGE0024YAI) -----------------
     # Add owner_session_id / lease_state / phase / context_tokens /
@@ -1296,14 +1528,41 @@ async def get_llama_local_status(request: Request):
     except Exception:
         prefill_eta = {}
 
-    # AC7 (LP-0MVGDUVGE0024YAI): when the served slot data came from the
-    # last-known cache, a poll-derived ETA is not a fresh number. Null it
-    # rather than let a dispatcher act on a stale estimate. The budget is a
-    # configuration constant (not poll-derived) and stays truthful.
+    # -- prefill / queue ETA freshness contract (LP-0MW3ED6K5000RT5R AC5) ---
+    # AC7 of LP-0MVGDUVGE0024YAI nulled both ETAs whenever the served slot data
+    # came from the last-known cache — which, on a busy engine, meant they were
+    # ``null`` for the whole generation, exactly when a dispatcher needed to
+    # pace (`prefill_eta_seconds` / `queue_eta_seconds` are routing signals).
+    # The contract now:
+    #   * fresh detail  → the poll-derived estimate is a live measurement; it is
+    #                     published (``*_stale=false``) and remembered;
+    #   * stale detail  → republish the LAST MEASURED estimate with an explicit
+    #                     ``*_stale=true`` marker and its age — never a silently
+    #                     null routing signal;
+    #   * never measured → stay ``null`` (never a fabricated ``0``).
+    # The budget fields are configuration constants (not poll-derived), so they
+    # stay truthful on a stale poll.
+    prefill_eta_stale = False
+    queue_eta_stale = False
+    prefill_eta_age_seconds: float | None = None
+    queue_eta_age_seconds: float | None = None
     if detail_stale:
         prefill_eta = dict(prefill_eta)
+        _last_eta = last_measured_eta(cm, prefill_eta)
         prefill_eta["prefill_eta_seconds"] = None
         prefill_eta["queue_eta_seconds"] = None
+        if _last_eta is not None:
+            _eta_age = max(0.0, time.monotonic() - _last_eta["measured_at"])
+            if _last_eta.get("prefill_eta_seconds") is not None:
+                prefill_eta["prefill_eta_seconds"] = _last_eta["prefill_eta_seconds"]
+                prefill_eta_stale = True
+                prefill_eta_age_seconds = _eta_age
+            if _last_eta.get("queue_eta_seconds") is not None:
+                prefill_eta["queue_eta_seconds"] = _last_eta["queue_eta_seconds"]
+                queue_eta_stale = True
+                queue_eta_age_seconds = _eta_age
+    else:
+        record_last_measured_eta(cm, prefill_eta)
 
     # Idle-aware local admission (LP-0MVGD9Z8Z0055Y5J): idle age of the local
     # backend, the signal the routing override reads. Also feeds the stale
@@ -1566,8 +1825,16 @@ async def get_llama_local_status(request: Request):
         "slots_upstream_calls": slots_upstream_calls,
         "slots_snapshot_age_seconds": slots_snapshot_age_seconds,
         "slots_snapshot_source": slots_snapshot_source,
+        # LP-0MW3ED6K5000RT5R: which read path is authoritative for each
+        # occupancy field and how old that evidence is. The nested map stays in
+        # the payload; the log line carries the flat ``slots_geometry_source``
+        # so the existing key=value analysers keep parsing it.
+        "slots_geometry_source": _total_source,
+        "slots_metrics_available": slots_metrics_available,
         "prefill_eta_seconds": prefill_eta.get("prefill_eta_seconds"),
         "queue_eta_seconds": prefill_eta.get("queue_eta_seconds"),
+        "prefill_eta_stale": bool(prefill_eta_stale),
+        "queue_eta_stale": bool(queue_eta_stale),
         # LP-0MVSD5RJW008F1IB AC6: the calibration context the metric needs is
         # appended to the poll line (never reordered), so the analysis can see
         # WHICH reference size and calibration state produced each published
@@ -1620,7 +1887,7 @@ async def get_llama_local_status(request: Request):
         "local_route_failure_count": local_route.get(
             "local_route_failure_count", 0
         ),
-        "status_schema_version": 8,
+        "status_schema_version": 9,
     }
     # Stable client identifier from session headers — omitted (not "unknown")
     # when absent so the log stays additive (LP-0MSKV3IEQ004ZV88).
@@ -1674,6 +1941,19 @@ async def get_llama_local_status(request: Request):
         # unknown fields are unaffected.
         "slots_snapshot_source": slots_snapshot_source,
         "slots_snapshot_age_seconds": slots_snapshot_age_seconds,
+        # Authoritative path per occupancy field + its age (LP-0MW3ED6K5000RT5R,
+        # ``status_schema_version: 9``): additive map, one entry per field with
+        # ``source`` (``upstream`` | ``ttl_cache`` | ``failure_backoff`` |
+        # ``snapshot`` | ``props`` | ``counts_cache`` | ``config`` | ``slots`` |
+        # ``none``) and ``age_seconds``. ``slots_snapshot_source`` and
+        # ``slots_snapshot_age_seconds`` keep their meaning: they describe the
+        # served ``/slots`` snapshot, not this per-field view.
+        "slots_field_sources": slots_field_sources,
+        # Whether the engine advertises ``/metrics`` (from the cheap `/props`
+        # read). The LP-0MW3ED5IC000L82Z measurement rejected that path, so the
+        # proxy never queries it; ``None`` means the capability could not be
+        # read (never a fabricated ``false``).
+        "slots_metrics_available": slots_metrics_available,
         # Truthful in-flight local request count, derived from live dispatch
         # records (``None`` in legacy mode with no record registry).
         # ``local_active_query`` mirrors ``> 0``; ``Null`` is never emitted.
@@ -1711,6 +1991,14 @@ async def get_llama_local_status(request: Request):
         # shared prefill_eta calibration: the wait a prefill must fit inside
         # (``None`` when unresolvable — never a fabricated 0).
         "prefill_budget_seconds": prefill_eta.get("prefill_budget_seconds"),
+        # ETA freshness (LP-0MW3ED6K5000RT5R AC5): ``prefill_eta_seconds`` /
+        # ``queue_eta_seconds`` are either a live measurement or the last
+        # measured value; when the latter, these additive markers say so and
+        # give the measurement's age. Never a silent null for a generation.
+        "prefill_eta_stale": bool(prefill_eta_stale),
+        "prefill_eta_age_seconds": prefill_eta_age_seconds,
+        "queue_eta_stale": bool(queue_eta_stale),
+        "queue_eta_age_seconds": queue_eta_age_seconds,
         # Deadline token capacity (LP-0MW957RB3000ER79 AC1): the prefill
         # deadline expressed as an explicit number of cold tokens, derived
         # from the same cold calibration the admission guard prices with, so
@@ -1777,7 +2065,15 @@ async def get_llama_local_status(request: Request):
         # ``slots_stale_reason`` is ``null`` whenever ``slots_stale`` is
         # ``false``. No field is renamed or removed: the age, source, ceiling
         # and per-source flags keep their names and meanings.
-        "status_schema_version": 8,
+        # v9 (LP-0MW3ED6K5000RT5R): the occupancy-source policy settled by the
+        # LP-0MW3ED5IC000L82Z measurement — additive ``slots_field_sources``
+        # (authoritative path + age per occupancy field),
+        # ``slots_metrics_available`` (the rejected /metrics capability flag) and
+        # the ETA freshness markers ``prefill_eta_stale`` /
+        # ``prefill_eta_age_seconds`` / ``queue_eta_stale`` /
+        # ``queue_eta_age_seconds``. A stale poll now republishes the last
+        # measured ETA instead of silently nulling it.
+        "status_schema_version": 9,
         "local_owner_session_id": local_owner_session_id,
         "local_owner_lease_remaining_seconds": local_owner_lease_remaining_seconds,
         # Idle-aware local admission (LP-0MVGD9Z8Z0055Y5J): how long the local

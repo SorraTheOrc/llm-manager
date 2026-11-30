@@ -134,6 +134,56 @@ class BusySlotsStub:
         return [c for c in self.calls if c["delay"] > c["timeout"]]
 
 
+class PropsStub:
+    """A configurable fake ``/props`` upstream (the cheap geometry read).
+
+    LP-0MW3ED6K5000RT5R: the LP-0MW3ED5IC000L82Z measurement chose ``/props``
+    as the authoritative **geometry** source when ``/slots`` cannot answer
+    (sub-millisecond on the HTTP thread even under a saturated GPU), while
+    liveness stays on ``/health``, cheap state on ``/v1/models`` and the rich
+    per-slot fields on a bounded ``/slots`` read. ``/metrics`` was rejected and
+    is never queried.
+
+    Parameters mirror :class:`BusySlotsStub` so the whole family shares one
+    stub idiom: ``delay`` (simulated latency; raises ``TimeoutError`` past the
+    caller's budget), ``status`` (non-200 models an engine that advertises no
+    usable ``/props``) and ``payload`` (the parsed JSON body). ``calls`` records
+    every fetch so a test can assert the read was bounded and that no
+    ``/metrics`` request was made.
+    """
+
+    def __init__(self, *, payload=None, status: int = 200, delay: float = 0.0):
+        self.payload = (
+            dict(payload)
+            if payload is not None
+            else {
+                "total_slots": 2,
+                "is_sleeping": False,
+                "endpoint_slots": True,
+                "endpoint_metrics": False,
+            }
+        )
+        self.status = int(status)
+        self.delay = float(delay)
+        self.calls: list[dict] = []
+
+    async def fetch(self, url, timeout, client=None):
+        """Stand-in for ``proxy.observability._do_props_fetch``."""
+        budget = float(timeout)
+        self.calls.append({"url": url, "timeout": budget, "delay": self.delay})
+        await asyncio.sleep(min(self.delay, budget))
+        if self.delay > budget:
+            raise TimeoutError(
+                f"busy /props latency {self.delay}s exceeded {budget}s budget"
+            )
+        if self.status != 200:
+            return self.status, None
+        return self.status, self.payload
+
+    def patch(self):
+        return patch("proxy.observability._do_props_fetch", self.fetch)
+
+
 class _FakeLock:
     """Non-blocking async lock stand-in for the server's asyncio locks."""
 
@@ -157,6 +207,7 @@ def _status_endpoint(
     counts_query=None,
     slot_owners=None,
     dispatch_records=None,
+    props=None,
 ):
     """Context manager installing every patch a status poll needs.
 
@@ -184,9 +235,17 @@ def _status_endpoint(
 
     # A stale coalesced entry from an earlier test on the same URL would serve
     # the next poll from cache and bypass the stub; start each poll clean.
-    from proxy.observability import reset_slots_poll_cache
+    from proxy.observability import (
+        reset_props_geometry_cache,
+        reset_slots_poll_cache,
+    )
 
     reset_slots_poll_cache()
+    reset_props_geometry_cache()
+    # Default: no usable /props (an immediate 404, never a real socket), so a
+    # test that is not about the geometry source keeps the pre-policy
+    # fallbacks. The read is only performed on a degraded poll anyway.
+    props = props if props is not None else PropsStub(status=404)
 
     counts_cache = None
     if seed_counts is not None:
@@ -242,6 +301,7 @@ def _status_endpoint(
             patch("proxy.observability._last_slot_details_at", time.monotonic() - 2.0)
         )
         stack.enter_context(stub.patch())
+        stack.enter_context(props.patch())
         if counts_query is not None:
             stack.enter_context(
                 patch("proxy.observability._query_slots", counts_query)
@@ -259,6 +319,7 @@ async def call_local_status(
     counts_query=None,
     slot_owners=None,
     dispatch_records=None,
+    props=None,
 ):
     """Drive ``GET /llama/local/status`` under a :class:`BusySlotsStub`.
 
@@ -277,6 +338,9 @@ async def call_local_status(
             (``proxy.session._slot_owners``); default empty.
         dispatch_records: Dispatch leases to install
             (``srv.local_dispatch_records``); default empty.
+        props: A :class:`PropsStub` for the cheap geometry read. Defaults to
+            an immediate 404 (no usable ``/props``), which keeps the
+            pre-policy fallbacks for tests that are not about the source.
 
     Returns:
         ``(payload, elapsed_seconds)`` where *payload* is the parsed JSON body.
@@ -292,6 +356,7 @@ async def call_local_status(
         counts_query=counts_query,
         slot_owners=slot_owners,
         dispatch_records=dispatch_records,
+        props=props,
     ) as app:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -686,16 +751,6 @@ class TestEtaAvailabilityContract:
         assert payload.get("queue_eta_stale") is not True
 
     @pytest.mark.asyncio
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "LP-0MW3ED4Z30036L4E red-first (AC1/AC2): today the handler nulls "
-            "prefill_eta_seconds and queue_eta_seconds unconditionally when the "
-            "detail is stale, so the last measured ETA vanishes for the whole "
-            "generation. LP-0MW3ED6K5000RT5R must publish the last measured "
-            "value with a stale marker + age — remove the xfail when it lands."
-        ),
-    )
     async def test_stale_detail_publishes_last_measured_eta_with_marker(self):
         """After a measurement, a stale poll republishes it with a marker + age."""
         # Poll 1: fresh detail → a live measurement is recorded.
@@ -1175,3 +1230,271 @@ class TestReleasedDispatchFossil:
         # Live in-flight work keeps a busy verdict (rule 3/4 of the stale
         # reconciliation), never the "no evidence" unknown.
         assert payload["capacity_hint"] != "unknown"
+
+
+# ======================================================================
+# AC1 — a decode-only active-generation window is not reported stale
+# (LP-0MW3ED6K5000RT5R)
+#
+# LP-0MW3ED5IC000L82Z measured `/slots` under decode-only load at p50
+# 31–37 ms / p95 <= 124 ms (`docs/dev/slots-busy-engine-measurement.md` §2.1),
+# far inside the 1 s detail budget, while a long prefill blocks the read for
+# its whole duration (10/11 reads > 1 s, §2.2). Read AC1 against that measured
+# definition: the < 5 % target is proved on a **decode-only** window, and
+# prefill-window staleness must stay *honest* (last-known + explicit flags),
+# never "eliminated" by raising the budget.
+# ======================================================================
+
+#: The measured decode-only `/slots` latency distribution (seconds).
+DECODE_LATENCIES = (0.031, 0.037, 0.031, 0.124, 0.032)
+
+#: A two-slot engine with both slots decoding — the measured decode window.
+_DECODING_PAYLOAD = [
+    {"id": 0, "is_processing": True, "next_token": {"n_decoded": 10}},
+    {"id": 1, "is_processing": True, "next_token": {"n_decoded": 20}},
+]
+
+
+class TestDecodeOnlyActiveGenerationWindow:
+    """The measured decode window reads fresh; the prefill window stays honest."""
+
+    @pytest.mark.asyncio
+    async def test_decode_window_stays_under_five_percent_stale(self):
+        """AC1: < 5 % of decode-only polls report stale slot data.
+
+        The intake's baseline was ~100 % stale because the read budget sat below
+        the latency of a *prefill-blocked* `/slots`. Under decode the read is
+        ~31–124 ms, so a 1 s budget leaves a wide margin and the shared
+        snapshot serves every poll.
+        """
+        polls = 20
+        stale = 0
+        for i in range(polls):
+            stub = BusySlotsStub(
+                delay=DECODE_LATENCIES[i % len(DECODE_LATENCIES)],
+                payload=_DECODING_PAYLOAD,
+            )
+            payload, _ = await call_local_status(stub=stub)
+            if payload["slots_detail_stale"] or payload["slots_stale"]:
+                stale += 1
+
+        share = stale / polls
+        assert share < 0.05, (
+            f"{stale}/{polls} decode-only polls ({share:.0%}) were reported "
+            "stale; the measured decode-only `/slots` latency is far inside "
+            "the 1 s budget, so the target is < 5 % (baseline ~100 %)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_long_prefill_window_is_honest_not_silently_fresh(self):
+        """The prefill window is *expected*-stale: honest flags, bounded poll.
+
+        AC1 is deliberately **not** satisfied by lengthening the budget: a
+        budget that covers a long prefill would serialise every 1 s status
+        poller behind it. The degradation must instead be disclosed — the
+        last-known snapshot is served with its own age and explicit flags.
+        """
+        stub = BusySlotsStub(delay=5.0, payload=_DECODING_PAYLOAD)
+        payload, elapsed = await call_local_status(stub=stub, detail_timeout=0.2)
+
+        assert payload["slots_detail_stale"] is True
+        assert payload["slot_counts_stale"] is True
+        assert payload["slots_snapshot_source"] == "snapshot"
+        # Bounded: the poll never waits out the prefill (0.2 s budget + the
+        # cheap 0.25 s geometry read + CI slack), and never fails.
+        assert elapsed < 0.2 + 0.25 + _BUDGET_SLACK_SECONDS, (
+            f"a prefill-blocked poll took {elapsed:.2f}s; it must degrade "
+            "inside the documented budget instead of waiting for the prefill"
+        )
+
+
+# ======================================================================
+# AC2/AC3 — authoritative occupancy source per payload field
+# (LP-0MW3ED6K5000RT5R)
+#
+# The verdict (`docs/dev/slots-busy-engine-measurement.md` §4.1) adopted:
+#   * geometry / `total_slots` — `/props` (sub-ms on the HTTP thread, never
+#     blocks behind a decode);
+#   * liveness — `/health`; cheap model state — `/v1/models`;
+#   * rich per-slot fields — a bounded `/slots` read with last-known fallback;
+#   * `/metrics` — **rejected** (unavailable on the deployed engine, aggregate
+#     only), so the chosen path must never query it and must degrade cleanly
+#     when the engine advertises `endpoint_metrics=false`.
+# ======================================================================
+
+_GEOMETRY_PAYLOAD = {
+    "total_slots": 2,
+    "is_sleeping": False,
+    "endpoint_slots": True,
+    "endpoint_metrics": False,
+}
+
+
+class TestAuthoritativeGeometryFromProps:
+    """/props is authoritative geometry when /slots cannot answer."""
+
+    @pytest.mark.asyncio
+    async def test_props_geometry_wins_over_a_fossil_counts_pair(self):
+        """A busy `/slots` no longer leaves `total_slots` on a fossil count."""
+        props = PropsStub(payload={**_GEOMETRY_PAYLOAD, "total_slots": 4})
+        payload, _ = await call_local_status(
+            stub=BusySlotsStub(delay=5.0), props=props, detail_timeout=0.2
+        )
+
+        assert payload["slot_counts_stale"] is True
+        assert payload["slots_detail_stale"] is True
+        assert payload["total_slots"] == 4, (
+            "fresh /props geometry must be authoritative over the last-known "
+            "counts pair when /slots cannot answer"
+        )
+        # Availability is still withheld: a fossil detail list proves nothing.
+        assert payload["available_slots"] == 0
+        assert payload["availability_unknown"] is True
+        source = payload["slots_field_sources"]["total_slots"]
+        assert source["source"] == "props"
+        assert isinstance(source["age_seconds"], (int, float))
+        assert source["age_seconds"] >= 0
+
+    @pytest.mark.asyncio
+    async def test_props_geometry_fills_a_cold_cache(self):
+        """With no last-known counts, geometry comes from /props, not config."""
+        payload, _ = await call_local_status(
+            stub=BusySlotsStub(delay=5.0),
+            props=PropsStub(payload={**_GEOMETRY_PAYLOAD, "total_slots": 2}),
+            seed_counts=None,
+            seed_slots=[],
+            detail_timeout=0.2,
+        )
+
+        # The configured pool size (default 3) is not this engine's geometry;
+        # /props names the real pool even though /slots timed out.
+        assert payload["total_slots"] == 2
+        assert payload["slots_field_sources"]["total_slots"]["source"] == "props"
+
+    @pytest.mark.asyncio
+    async def test_props_unavailable_keeps_the_existing_fallback(self):
+        """No usable /props degrades to the last-known counts, no new failure."""
+        payload, _ = await call_local_status(
+            stub=BusySlotsStub(delay=5.0),
+            props=PropsStub(status=503),
+            detail_timeout=0.2,
+        )
+
+        assert payload["total_slots"] == _DEFAULT_SEED_COUNTS[1]
+        assert payload["slot_counts_stale"] is True
+        assert payload["slots_field_sources"]["total_slots"]["source"] == "counts_cache"
+        # AC4: additive payload, still well-formed and 200 (the harness
+        # asserts the status code for every poll).
+        assert payload["slots_snapshot_source"] == "snapshot"
+
+    @pytest.mark.asyncio
+    async def test_answering_slots_keeps_total_slots_parity(self):
+        """A fresh `/slots` answer keeps `total_slots >= len(slots[])`."""
+        stub = BusySlotsStub(delay=0.0, payload=_DECODING_PAYLOAD)
+        payload, _ = await call_local_status(
+            stub=stub,
+            props=PropsStub(payload={**_GEOMETRY_PAYLOAD, "total_slots": 9}),
+        )
+
+        assert payload["total_slots"] == len(_DECODING_PAYLOAD)
+        assert payload["total_slots"] >= len(payload["slots"])
+        assert payload["slots_field_sources"]["total_slots"]["source"] == "upstream"
+
+    @pytest.mark.asyncio
+    async def test_metrics_capability_is_published_and_never_queried(self):
+        """AC3: the rejected `/metrics` path is visible and never called."""
+        stub = BusySlotsStub(delay=5.0)
+        props = PropsStub(payload=_GEOMETRY_PAYLOAD)
+        payload, _ = await call_local_status(
+            stub=stub, props=props, detail_timeout=0.2
+        )
+
+        assert payload["slots_metrics_available"] is False
+        urls = [c["url"] for c in stub.calls] + [c["url"] for c in props.calls]
+        assert not any("/metrics" in url for url in urls), (
+            f"/metrics was rejected by the measurement and must not be read: {urls}"
+        )
+        assert any(url.endswith("/props") for url in (c["url"] for c in props.calls))
+        # The read is bounded by its own (sub-ms-measured) budget.
+        for call in props.calls:
+            assert call["timeout"] <= 0.25
+
+    @pytest.mark.asyncio
+    async def test_a_hung_props_read_cannot_stretch_the_poll(self):
+        """/props is bounded: a hung geometry read degrades, never blocks."""
+        props = PropsStub(payload=_GEOMETRY_PAYLOAD, delay=5.0)
+        payload, elapsed = await call_local_status(
+            stub=BusySlotsStub(delay=5.0), props=props, detail_timeout=0.2
+        )
+
+        # The 0.25 s geometry budget expires; the payload still degrades to the
+        # last-known counts and the poll stays bounded.
+        assert payload["total_slots"] == _DEFAULT_SEED_COUNTS[1]
+        assert payload["slots_field_sources"]["total_slots"]["source"] == "counts_cache"
+        assert elapsed < 0.2 + 0.25 + _BUDGET_SLACK_SECONDS
+
+
+# ======================================================================
+# AC4 — additive payload, versioned, non-blocking
+# (LP-0MW3ED6K5000RT5R)
+# ======================================================================
+
+
+class TestAdditiveStatusContract:
+    """The policy's new fields are additive; a status read never blocks."""
+
+    @pytest.mark.asyncio
+    async def test_payload_changes_are_additive_and_versioned(self):
+        stub = BusySlotsStub(delay=0.0, payload=_DECODING_PAYLOAD)
+        payload, _ = await call_local_status(
+            stub=stub, props=PropsStub(payload=_GEOMETRY_PAYLOAD)
+        )
+
+        assert payload["status_schema_version"] == 9
+        # Existing names and meanings are unchanged.
+        for field in (
+            "slots_stale",
+            "slots_detail_stale",
+            "slot_counts_stale",
+            "slots_snapshot_source",
+            "slots_snapshot_age_seconds",
+            "prefill_eta_seconds",
+            "queue_eta_seconds",
+            "total_slots",
+            "available_slots",
+            "capacity_hint",
+            "slots",
+        ):
+            assert field in payload, f"{field} must keep its name"
+        # The new provenance / capability / ETA-staleness fields are additive.
+        assert set(payload["slots_field_sources"]) == {
+            "total_slots",
+            "available_slots",
+            "slots",
+        }
+        for entry in payload["slots_field_sources"].values():
+            assert set(entry) == {"source", "age_seconds"}
+        assert payload["slots_metrics_available"] is False
+        # A fresh poll publishes the live ETA with no stale marker.
+        assert payload["prefill_eta_stale"] is False
+        assert payload["prefill_eta_age_seconds"] is None
+        assert payload["queue_eta_stale"] is False
+        assert payload["queue_eta_age_seconds"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_status_read_never_blocks_a_generation(self):
+        """A status poll is bounded while the engine is busy (AC4).
+
+        The status read must never refuse, delay or serialise behind a
+        generation: with `/slots` blocked for 5 s the poll still answers inside
+        the documented budget, leaving the engine to decode.
+        """
+        stub = BusySlotsStub(delay=5.0, payload=_DECODING_PAYLOAD)
+        payload, elapsed = await call_local_status(
+            stub=stub, props=PropsStub(payload=_GEOMETRY_PAYLOAD), detail_timeout=0.2
+        )
+
+        assert elapsed < 0.2 + 0.25 + _BUDGET_SLACK_SECONDS
+        # One bounded upstream attempt, not a serialised retry loop.
+        assert len(stub.calls) == 1
+        assert len(payload["slots"]) == len(_DEFAULT_SEED_SLOTS)

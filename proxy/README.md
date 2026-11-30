@@ -2217,7 +2217,7 @@ Response:
 | `current_model`           | `string|null` | Name of the currently loaded model, or `null` when no model is loaded.     |
 | `llama_server_running`    | `bool`        | `true` when the llama-server process is running and responsive.            |
 | `available_slots`         | `int`         | Number of model-serving slots that are currently idle (not processing), derived from the served `slots[]` when a detail list is available. When the served slot data is stale — the per-slot detail **or** the counts pair came from the last-known cache — no availability is asserted: the value is withheld as `0` with `availability_unknown: true`. In particular a cache-served counts pair is never published as a positive `available_slots`, even when the detail snapshot is fresh, so the payload cannot pair a fossil `available_slots>0` with a fresh-detail `saturated` / `abandoned_busy` hint (LP-0MVRMI5HK00558TB, LP-0MW1VDZIX0011D8M, LP-0MVXSX0TZ00798KA). |
-| `total_slots`             | `int`         | Total number of model-serving slots configured on the llama-server.         |
+| `total_slots`             | `int`         | Total number of model-serving slots configured on the llama-server. Geometry is authoritative from the cheap `/props` read (sub-millisecond under load) whenever `/slots` cannot answer or answered from the last-known counts pair; a `/slots` answer is used as-is when it arrives (LP-0MW3ED6K5000RT5R). |
 | `capacity_hint`           | `string`      | `idle` \| `prefill_bound` \| `saturated` \| `abandoned_busy`, from the per-slot decision table; reconciled with live dispatch/activity state when slot detail is stale (LP-0MVGDUVGE0024YAI, LP-0MVKSXR4P001V0CM). `abandoned_busy` means the pool is occupied only by work the proxy has abandoned — busy, not ours (LP-0MVRMI5HK00558TB); **treat any unrecognised value as busy**. |
 | `slots_stale`             | `bool`        | The served slot counts **or** per-slot detail came from the last-known cache. |
 | `slots_detail_stale`      | `bool`        | The per-slot detail (and therefore `capacity_hint` input) is cached.       |
@@ -2225,7 +2225,13 @@ Response:
 | `local_abandoned_slots`   | `int`         | Slots annotated `abandoned` — dispatches the proxy gave up on that llama-server has not released yet (LP-0MVRMI5HK00558TB). The count is **endpoint-wide aware**: an abandonment recorded without a resolvable slot identity (or whose recorded id no longer matches the draining slot) is stored as one endpoint-wide registry entry and still counts once here, so no abandonment the proxy gave up on is invisible (LP-0MVUVHB1V006HA5I, LP-0MVUVHAQP001IRKK). |
 | `slots[].abandoned`      | `bool`        | `true` when the proxy gave up on the dispatch occupying this slot and llama-server has not released it yet; always paired with `abandonment_reason` (`prefill_deadline`, `session_evicted`, `no_progress_watchdog`, `client_disconnect`, `orphan_cleanup`, `measured_cache_deficit`), `abandoned_session_id` and `abandoned_at_seconds_ago` so a ghost is never a bare boolean (LP-0MVRMI5HK00558TB). |
 | `slots[].abandoned_scope` | `string \| null` | Which registry entry produced a slot's `abandoned` annotation: `"slot"` (the slot's own recorded identity matched), `"endpoint"` (an endpoint-wide entry applied to a processing slot that no lease **and** no live dispatch record owns — i.e. a draining ghost), or `null` when the slot is not abandoned. Additive within `status_schema_version` 4 (LP-0MVUVHB1V006HA5I). |
-| `status_schema_version`   | `int`         | Payload schema version (currently `8`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, and `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, so no field is removed or reinterpreted). |
+| `slots_snapshot_source` | `string` | Which read path produced the served `/slots` snapshot: `upstream` \| `snapshot` \| `ttl_cache` \| `failure_backoff` \| `none` (LP-0MW3ED73W007JYGI). |
+| `slots_snapshot_age_seconds` | `float \| null` | Age of that snapshot, from the fetch that produced it; `null` when no snapshot could be dated (LP-0MVVXGM54009TOXD, LP-0MWECWYWK000U3E1). |
+| `slots_field_sources` | `object` | **Authoritative path per occupancy field + its age** (v9, LP-0MW3ED6K5000RT5R): `{"total_slots": {"source", "age_seconds"}, "available_slots": {…}, "slots": {…}}`. `source` is one of `upstream` \| `ttl_cache` \| `failure_backoff` \| `snapshot` \| `props` \| `counts_cache` \| `config` \| `slots` \| `none`. `total_slots` is the fresh `/props` geometry whenever `/slots` cannot answer (or answered from a fossil pair), so a prefill-blocked read never publishes the configured pool size or a stale count as geometry. Additive: `slots_snapshot_source` / `slots_snapshot_age_seconds` keep describing the `/slots` snapshot itself. |
+| `slots_metrics_available` | `bool \| null` | Whether the engine advertises `/metrics` (`/props` `endpoint_metrics`). The LP-0MW3ED5IC000L82Z measurement rejected the `/metrics` occupancy path (HTTP 501 on the deployed engine, aggregate-only), so the proxy never queries it; `null` means the capability could not be read — never a fabricated `false` (v9, LP-0MW3ED6K5000RT5R). |
+| `prefill_eta_stale` / `queue_eta_stale` | `bool` | `true` when `prefill_eta_seconds` / `queue_eta_seconds` is the **last measured** value republished on a stale-detail poll, rather than a live estimate (v9, LP-0MW3ED6K5000RT5R). |
+| `prefill_eta_age_seconds` / `queue_eta_age_seconds` | `float \| null` | Age of that last measurement in seconds; `null` on a fresh poll. A stale poll never silently nulls a routing ETA: with no measurement ever recorded the value stays `null` (never a fabricated `0`). |
+| `status_schema_version`   | `int`         | Payload schema version (currently `9`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, and `9` added `slots_field_sources`, `slots_metrics_available` and the ETA freshness markers and made `/props` the geometry authority when `/slots` cannot answer, so no field is removed or reinterpreted). |
 
 **Performance:**
 
@@ -2234,6 +2240,20 @@ The endpoint is designed to remain responsive even under load. The underlying
 (default: 1 second, overridable via the `STATUS_QUERY_TIMEOUT` environment
 variable). If the query times out, safe defaults (mostly `false`/`null`) are
 returned and `llama_server_running` is set to `false`.
+
+The poll budget is chosen from the LP-0MW3ED5IC000L82Z measurement
+(`docs/dev/slots-busy-engine-measurement.md`). `/slots` answers in ~31–124 ms
+under decode but blocks for the whole duration of a long prefill (10 of 11
+reads > 1 s), so the detail read stays bounded at `STATUS_QUERY_TIMEOUT`
+(default **1.0 s**) — raising it to cover a prefill would serialise every 1 s
+status poller behind that prefill. A bounded read that expires serves the
+last-known snapshot with explicit staleness instead of blocking. The counts
+pair and the per-slot detail come from **one** shared, TTL-cached and
+single-flight-coalesced fetch per poll, and the `/props` geometry read is
+bounded at **0.25 s** (measured p95 0.6 ms), TTL-cached for 5 s and coalesced
+the same way, so the documented worst case is **1.25 s** per poll. Liveness
+(`/health`) and cheap model state (`/v1/models`) stay cheap reads; `/metrics`
+is **not** adopted (the measurement rejected it), and is never queried.
 
 Local dispatches the proxy abandons (prefill deadline, session eviction,
 no-progress watchdog, client disconnect, orphan sweep, measured cache deficit)

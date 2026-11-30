@@ -77,6 +77,28 @@ def _reset_slots_poll_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_props_geometry_and_last_measured_eta():
+    """Reset the cheap ``/props`` geometry cache and the last-measured ETA cache.
+
+    Both are process-level caches introduced with the occupancy-source policy
+    (LP-0MW3ED6K5000RT5R): a successful ``/props`` geometry read is TTL-cached,
+    and the last measured prefill/queue ETA is republished by a later
+    stale-detail poll. Without a reset, one test's geometry or measurement
+    would leak into the next test's payload — e.g. a stale poll would
+    republish an ETA measured by an earlier test instead of exercising the
+    "never measured → null" branch.
+    """
+    import proxy.handlers as handlers
+    import proxy.observability as obs
+
+    obs.reset_props_geometry_cache()
+    handlers.reset_last_measured_eta()
+    yield
+    obs.reset_props_geometry_cache()
+    handlers.reset_last_measured_eta()
+
+
+@pytest.fixture(autouse=True)
 def _reset_slot_details_cache():
     """Reset the last-known per-slot detail cache before every test.
 

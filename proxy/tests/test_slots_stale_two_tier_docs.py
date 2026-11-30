@@ -68,14 +68,18 @@ def record() -> dict:
 class TestSchemaVersionIsCurrent:
     def test_payload_example_uses_the_delivered_version(self):
         example = _payload_example(_text(DOC))
-        assert '"status_schema_version": 8' in example, (
+        assert '"status_schema_version": 9' in example, (
             "the payload example in proxy/docs/per-slot-status-verification.md "
-            "must show the delivered status_schema_version (8)"
+            "must show the delivered status_schema_version (9)"
         )
 
     def test_payload_example_has_no_historical_version(self):
         example = _payload_example(_text(DOC))
-        for stale in ('"status_schema_version": 5', '"status_schema_version": 7'):
+        for stale in (
+            '"status_schema_version": 5',
+            '"status_schema_version": 7',
+            '"status_schema_version": 8',
+        ):
             assert stale not in example, (
                 f"{stale} in the payload example presents a superseded schema version as current"
             )
@@ -91,14 +95,19 @@ class TestSchemaVersionIsCurrent:
 
     def test_readme_states_the_current_version(self):
         readme = _text(README)
-        assert "currently `8`" in readme, "proxy/README.md must state the current status_schema_version (8)"
-        assert "currently `7`" not in readme, "proxy/README.md still presents status_schema_version 7 as current"
+        assert "currently `9`" in readme, "proxy/README.md must state the current status_schema_version (9)"
+        assert "currently `8`" not in readme, "proxy/README.md still presents status_schema_version 8 as current"
 
-    def test_documented_version_matches_the_recorded_build(self, record):
+    def test_documented_version_matches_the_delivered_payload(self, record):
+        # ``record`` is a historical measurement window: it must keep saying which
+        # schema was deployed *then* (8), while the payload example and README
+        # track the *delivered* schema, which moved to 9 with the additive
+        # LP-0MW3ED6K5000RT5R fields (``slots_field_sources``,
+        # ``slots_metrics_available`` and the ETA freshness markers).
         documented = record["deployed_build"]["status_schema_version_in_window"]
         assert documented == 8
-        assert '"status_schema_version": 8' in _payload_example(_text(DOC))
-        assert "currently `8`" in _text(README)
+        assert '"status_schema_version": 9' in _payload_example(_text(DOC))
+        assert "currently `9`" in _text(README)
 
 
 class TestTwoTierFraming:

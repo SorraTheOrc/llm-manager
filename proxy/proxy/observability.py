@@ -62,6 +62,7 @@ import contextvars
 import errno
 import functools
 import json
+import os
 import re
 import threading
 import time
@@ -1732,6 +1733,277 @@ async def _shared_slots_snapshot(
         scope[_SLOTS_READ_SCOPE_URL] = url
         scope[_SLOTS_READ_SCOPE_SNAPSHOT] = snapshot
     return snapshot
+
+
+# ===================================================================
+# Cheap geometry read: /props (LP-0MW3ED6K5000RT5R)
+#
+# The occupancy-source policy settled by LP-0MW3ED5IC000L82Z
+# (``docs/dev/slots-busy-engine-measurement.md`` §4.1) makes ``/props`` the
+# authoritative source for slot **geometry** (``total_slots``): it answers on
+# llama.cpp's HTTP thread in 0.2-0.9 ms even while a long prefill blocks
+# ``/slots`` for seconds, and it also advertises the engine's capabilities
+# (``endpoint_metrics`` / ``endpoint_slots`` / ``is_sleeping``).
+#
+# ``/metrics`` was measured and **rejected** (HTTP 501 on the deployed engine,
+# aggregate-only on the scratch instance), so the chosen path never reads it.
+#
+# A new upstream read must be cheap per poll, so this one carries the same TTL
+# cache + single-flight coalescing discipline as ``/slots``: geometry changes
+# only when the engine restarts or the preset changes, so a 5 s TTL plus one
+# shared in-flight fetch bounds the added load to a handful of requests per
+# minute instead of one per poll.
+#
+# Budget: ``/props`` p95 measured 0.60 ms under a saturated GPU, so a 0.25 s
+# bound is three orders of magnitude of headroom while keeping the poll's
+# documented worst case (``/slots`` buddy 1.0 s + this 0.25 s = 1.25 s) far
+# inside the legacy 3.0 s counts+detail budget it replaces.
+# ===================================================================
+
+PROPS_GEOMETRY_TIMEOUT_SECONDS: float = 0.25
+"""Per-read bound for the cheap ``/props`` geometry read (measured p95 0.6 ms)."""
+
+PROPS_GEOMETRY_TTL_SECONDS: float = 5.0
+"""How long a successful ``/props`` geometry read is served from cache."""
+
+PROPS_GEOMETRY_FAILURE_BACKOFF_SECONDS: float = 5.0
+"""How long a failed ``/props`` attempt is not retried (single outage shape)."""
+
+
+@dataclass(frozen=True)
+class PropsGeometry:
+    """The cheap geometry/capability facts ``/props`` publishes.
+
+    Attributes:
+        source: where the answer came from — ``upstream`` | ``ttl_cache`` |
+            ``failure_backoff`` | ``none``.
+        fetched_at: ``time.monotonic()`` stamp of the fetch that produced the
+            served payload (never re-stamped when a cache entry is reused).
+        total_slots: the engine's configured slot count, or ``None`` when the
+            payload did not carry a usable value.
+        is_sleeping: llama.cpp's ``is_sleeping`` (``None`` when unreported).
+        endpoint_metrics: whether the engine advertises ``/metrics`` — the
+            capability the rejected ``/metrics`` path would need.
+        endpoint_slots: whether the engine advertises ``/slots``.
+        reason: failure label (``timeout``, ``http_<code>``, ``invalid_payload``,
+            ``connection_error``, …) when no geometry was derived.
+        upstream_calls: upstream fetches this read caused (0 or 1).
+    """
+
+    source: str = "none"
+    fetched_at: float | None = None
+    total_slots: int | None = None
+    is_sleeping: bool | None = None
+    endpoint_metrics: bool | None = None
+    endpoint_slots: bool | None = None
+    reason: str | None = None
+    upstream_calls: int = 0
+
+
+_props_geometry_cache: dict[str, tuple[float, dict | None, str | None]] = {}
+"""``url -> (fetched_at, derived_geometry | None, failure_reason | None)``."""
+
+_props_geometry_tasks: dict[str, "asyncio.Task"] = {}
+"""One in-flight ``/props`` fetch per URL (single-flight for concurrent pollers)."""
+
+
+def _props_ttl_seconds() -> float:
+    """TTL for a successful geometry read (env-overridable for tests)."""
+    try:
+        return float(os.environ.get("PROPS_GEOMETRY_TTL_SECONDS", PROPS_GEOMETRY_TTL_SECONDS))
+    except (TypeError, ValueError):
+        return PROPS_GEOMETRY_TTL_SECONDS
+
+
+def _props_failure_backoff_seconds() -> float:
+    """Backoff for a failed geometry read (env-overridable for tests)."""
+    try:
+        return float(
+            os.environ.get(
+                "PROPS_GEOMETRY_FAILURE_BACKOFF_SECONDS",
+                PROPS_GEOMETRY_FAILURE_BACKOFF_SECONDS,
+            )
+        )
+    except (TypeError, ValueError):
+        return PROPS_GEOMETRY_FAILURE_BACKOFF_SECONDS
+
+
+def reset_props_geometry_cache() -> None:
+    """Forget the cached geometry reads and their in-flight fetches (tests)."""
+    _props_geometry_cache.clear()
+    for task in list(_props_geometry_tasks.values()):
+        try:
+            if not task.done():
+                task.cancel()
+        except Exception:  # pragma: no cover - closed loop
+            pass
+    _props_geometry_tasks.clear()
+
+
+def derive_props_geometry(payload: object) -> dict | None:
+    """Extract the geometry/capability facts from one ``/props`` payload.
+
+    Pure and total: any non-dict payload (or one carrying none of the fields we
+    need) yields ``None`` so the caller can label the read ``invalid_payload``.
+    The fields are read individually because llama.cpp builds differ: geometry
+    is always present, while the capability flags are newer additions.
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    total_slots = payload.get("total_slots")
+    if not isinstance(total_slots, int) or isinstance(total_slots, bool) or total_slots <= 0:
+        total_slots = None
+
+    def _flag(name: str) -> bool | None:
+        value = payload.get(name)
+        return value if isinstance(value, bool) else None
+
+    if total_slots is None and not any(
+        isinstance(payload.get(name), bool)
+        for name in ("is_sleeping", "endpoint_metrics", "endpoint_slots")
+    ):
+        return None
+    return {
+        "total_slots": total_slots,
+        "is_sleeping": _flag("is_sleeping"),
+        "endpoint_metrics": _flag("endpoint_metrics"),
+        "endpoint_slots": _flag("endpoint_slots"),
+    }
+
+
+async def _do_props_fetch(
+    url: str, timeout: float, client=None
+) -> tuple[int, object]:
+    """Perform one raw ``/props`` fetch, returning ``(status_code, parsed)``.
+
+    Mirrors :func:`_do_slots_fetch` (``asyncio.wait_for`` around the client
+    call), so the busy-engine tests can stand in for it with the same
+    ``TimeoutError`` semantics.
+    """
+    if client is not None:
+        resp = await asyncio.wait_for(client.get(url), timeout=timeout)
+    else:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as _c:
+            resp = await asyncio.wait_for(_c.get(url), timeout=timeout)
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status == 200:
+        return status, await _safe_parse_json_response(resp)
+    return status, None
+
+
+def _cached_props_geometry(url: str) -> PropsGeometry | None:
+    """Serve a cached geometry read while it is within TTL/backoff."""
+    entry = _props_geometry_cache.get(url)
+    if entry is None:
+        return None
+    fetched_at, derived, reason = entry
+    age = time.monotonic() - fetched_at
+    if reason is not None:
+        if age > _props_failure_backoff_seconds():
+            return None
+        return PropsGeometry(
+            source="failure_backoff", fetched_at=fetched_at, reason=reason
+        )
+    if age > _props_ttl_seconds():
+        return None
+    return PropsGeometry(source="ttl_cache", fetched_at=fetched_at, **(derived or {}))
+
+
+async def _fetch_props_geometry_entry(
+    url: str, timeout: float, client
+) -> PropsGeometry:
+    """Perform the shared geometry fetch and cache the outcome for followers."""
+    try:
+        status, payload = await _do_props_fetch(url, timeout, client)
+    except Exception as exc:
+        reason = classify_slots_transport_failure(exc)
+        _props_geometry_cache[url] = (time.monotonic(), None, reason)
+        return PropsGeometry(source="upstream", reason=reason, upstream_calls=1)
+
+    fetched_at = time.monotonic()
+    if status != 200:
+        reason = f"http_{status}"
+        _props_geometry_cache[url] = (fetched_at, None, reason)
+        return PropsGeometry(
+            source="upstream", fetched_at=fetched_at, reason=reason, upstream_calls=1
+        )
+    derived = derive_props_geometry(payload)
+    if derived is None:
+        _props_geometry_cache[url] = (fetched_at, None, "invalid_payload")
+        return PropsGeometry(
+            source="upstream",
+            fetched_at=fetched_at,
+            reason="invalid_payload",
+            upstream_calls=1,
+        )
+    _props_geometry_cache[url] = (fetched_at, derived, None)
+    return PropsGeometry(
+        source="upstream", fetched_at=fetched_at, upstream_calls=1, **derived
+    )
+
+
+def _discard_props_task(url: str, task: "asyncio.Task") -> None:
+    """Forget a finished geometry fetch and retrieve its outcome."""
+    if _props_geometry_tasks.get(url) is task:
+        _props_geometry_tasks.pop(url, None)
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
+async def read_props_geometry(
+    llama_port: int,
+    *,
+    timeout: float = PROPS_GEOMETRY_TIMEOUT_SECONDS,
+    client=None,
+    base_url: str | None = None,
+) -> PropsGeometry:
+    """Read the cheap ``/props`` geometry facts, TTL-cached and coalesced.
+
+    Never raises: a hung or failing engine degrades to a
+    :class:`PropsGeometry` carrying a ``reason`` and no geometry, so the status
+    poll keeps its last-known-counts fallback and gains no new failure mode
+    (LP-0MW3ED6K5000RT5R AC3). Concurrent callers share one upstream request
+    and a successful answer is reused for ``PROPS_GEOMETRY_TTL_SECONDS``.
+    """
+    url = _build_llama_url(llama_port, "/props", base_url=base_url)
+    cached = _cached_props_geometry(url)
+    if cached is not None:
+        return cached
+
+    task = _props_geometry_tasks.get(url)
+    created = False
+    try:
+        usable = (
+            task is not None
+            and not task.done()
+            and task.get_loop() is asyncio.get_running_loop()
+        )
+    except Exception:  # pragma: no cover - defensive
+        usable = False
+    if not usable:
+        task = asyncio.create_task(_fetch_props_geometry_entry(url, timeout, client))
+        _props_geometry_tasks[url] = task
+        task.add_done_callback(functools.partial(_discard_props_task, url))
+        created = True
+
+    budget = max(0.0, float(timeout))
+    try:
+        # A follower must not cancel the leader's shared fetch when its own
+        # budget expires, hence the shield; the leader's own read is bounded
+        # by the same ``timeout``.
+        return await asyncio.wait_for(asyncio.shield(task), timeout=budget + 0.05)
+    except TimeoutError:
+        return PropsGeometry(
+            source="upstream", reason="timeout", upstream_calls=1 if created else 0
+        )
+    except Exception as exc:  # pragma: no cover - _fetch settles its own outcome
+        return PropsGeometry(
+            source="upstream",
+            reason=classify_slots_transport_failure(exc),
+            upstream_calls=1 if created else 0,
+        )
 
 
 def _resolve_slots_model_id(model: str | None) -> str:

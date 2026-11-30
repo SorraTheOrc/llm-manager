@@ -1391,6 +1391,53 @@ documented upward reconciliation with live in-flight work when the served
 *detail* is stale. A second derivation from lease records would let the two
 views drift apart silently again; there is exactly one.
 
+### Occupancy read policy under a busy engine (LP-0MW3ED6K5000RT5R)
+
+The policy is settled by measurement, not preference:
+`docs/dev/slots-busy-engine-measurement.md` (LP-0MW3ED5IC000L82Z) measured
+`/slots` at p50 31–37 ms / p95 ≤ 124 ms under **decode**, but blocking for the
+whole duration of a long **prefill** (10 of 11 reads > 1 s), while `/props`,
+`/health` and `/v1/models` answered in under a millisecond on the HTTP thread
+even with the GPU saturated.
+
+| Payload field(s) | Authoritative path | Why |
+| --- | --- | --- |
+| `total_slots` (geometry) | `/props`, when `/slots` cannot answer or answered from the last-known counts pair; otherwise the `/slots` answer itself | Sub-ms under load; never blocks behind a prefill. A `/slots` answer is used as-is so `total_slots >= len(slots[])` always holds. |
+| `llama_server_running` (liveness) | `/health` + the process/adopted-handle probe (`query_llama_status`) | Never blocks behind prefill. |
+| `available_slots`, `slots[]`, per-slot phase/ETA | the bounded `/slots` read, else the last-known detail snapshot | The only per-slot source. |
+| coarse occupancy (`requests_processing`) | `/metrics` — **not adopted** | HTTP 501 on the deployed engine (`endpoint_metrics=false`) and aggregate-only; rejected by the measurement. The proxy never queries it and publishes the capability as `slots_metrics_available`. |
+
+Every response states which path served each occupancy field and how old that
+evidence is: the additive `slots_field_sources` map (`source`, `age_seconds`)
+beside the unchanged `slots_snapshot_source` / `slots_snapshot_age_seconds`,
+which keep describing the served `/slots` snapshot itself.
+
+**Poll budget.** The detail read stays at `STATUS_QUERY_TIMEOUT` (default
+**1.0 s**) and must not be raised to cover a prefill — a budget that long would
+serialise every 1 s status poller behind the prefill. The counts pair and the
+detail come from **one** shared fetch per poll (TTL-cached, single-flight
+coalesced, a fetch that outlives the budget keeps running for later polls), so
+counts and detail cannot disagree. The `/props` geometry read is bounded at
+**0.25 s** (measured p95 0.6 ms), TTL-cached for 5 s and coalesced the same
+way: documented worst case **1.25 s** per poll, against the legacy 2.0 s +
+1.0 s serialised pair.
+
+**Degradation contract.** A `/slots` timeout or 500 serves the last-known counts
+and per-slot detail with explicit staleness (`slot_counts_stale` /
+`slots_detail_stale`, and `slots_stale` when the snapshot is undatable or past
+`slots_max_snapshot_age_seconds`), never blocking the request.
+`slots_detail_stale` is the expected state during a long prefill; that is
+*honest* staleness, not a defect to be hidden. `capacity_hint` and
+`available_slots` are reconciled fail-closed from a stale list
+(`unknown` / withheld availability).
+
+**ETA contract.** `prefill_eta_seconds` / `queue_eta_seconds` are either a live
+estimate (fresh detail) or the **last measured** value with
+`*_stale=true` and `*_age_seconds`; they are never silently `null` for a whole
+generation. With no measurement ever recorded they stay `null` — never a
+fabricated `0`. The measurement is keyed by model and reference prompt size
+because the value is a cache-cold bound for that reference prompt.
+
 ### Stale records never block (AC1)
 
 Before counting, the admission path runs `_prune_stale_dispatch_records`: a

@@ -169,16 +169,19 @@ the abandonment change kept `status_schema_version` at `4`. v5
 `local_route_reason` / `local_route_cooldown_remaining_s` fields (see
 [routing.md](routing.md#the-published-route-fields-status_schema_version-5)),
 v6 added the enumerated `slots_stale_reason`, v7 derived `available_slots` from
-`slots[]` plus `availability_unknown`, and v8
+`slots[]` plus `availability_unknown`, v8
 ([`slots_stale` measures snapshot age](#slots_stale-measures-snapshot-age-lp-0mvvxgm54009toxd))
-redefined `slots_stale` as age-derived. No field described below is removed or
-renamed by those bumps.
+redefined `slots_stale` as age-derived, and v9 (LP-0MW3ED6K5000RT5R) added the
+per-field authority map (`slots_field_sources`), the engine capability flag
+(`slots_metrics_available`) and the ETA freshness markers (`prefill_eta_stale`
+/ `prefill_eta_age_seconds` / `queue_eta_stale` / `queue_eta_age_seconds`).
+No field described below is removed or renamed by those bumps.
 
 ## Payload (new fields)
 
 ```json
 {
-  "status_schema_version": 8,
+  "status_schema_version": 9,
   "total_slots": 2,
   "available_slots": 0,
   "contention_queue_depth": 3,          // existing, elsewhere in the payload
@@ -186,10 +189,18 @@ renamed by those bumps.
   "local_abandoned_slots": 0,
   "prefill_budget_seconds": 120.0,
   "queue_eta_seconds": 240.0,
+  "queue_eta_stale": true,
+  "queue_eta_age_seconds": 1.8,
   "slots_stale": false,
   "slots_stale_reason": null,
   "slots_snapshot_age_seconds": 0.42,
   "slots_snapshot_source": "snapshot",
+  "slots_field_sources": {
+    "total_slots": {"source": "props", "age_seconds": 0.11},
+    "available_slots": {"source": "snapshot", "age_seconds": 0.42},
+    "slots": {"source": "snapshot", "age_seconds": 0.42}
+  },
+  "slots_metrics_available": false,
   "slots_detail_stale": false,
   "slot_counts_stale": false,
   "local_in_flight_requests": 1,
