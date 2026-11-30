@@ -3,16 +3,17 @@
 **Work item:** LP-0MVWC0FAT0018PMW — *Coordinate restart-free 24 h measurement
 windows across concurrent verification items*
 **Kind:** process / record (no code change, no scheduling knob)
-**Last refreshed:** 2026-11-30T00:00Z — **§ 2 fully refreshed** to the live
-2026-11-29T23:41:37Z anchor (pid 4126901, loaded build `e37e3da30`) by
-LP-0MX2HK2IQ003NS57, the 2026-11-27T21:25:28Z anchor moved into the restart
-history with its 50 h 15 m restart-free run, and the windows it opened settled
-in § 3.1a (V2/W4 closed and measurable from the archive, V3 re-armed). The
-2026-11-27 anchor's *own* 48 h and 24 h windows had already closed restart-free
-before this deploy, so only the 7-day window lost its run. Before that:
-2026-11-28 — § 3.1's LP-0MWSD6D24002J0K7 row marked **Done** and its measurement
-added to § 3.4 (no live anchor changed); 2026-11-26T17:00Z — § 2 refreshed to the
-2026-11-26T10:17:48Z anchor (pid 2364780) by LP-0MWXSPO0G001MSW4. The
+**Last refreshed:** 2026-11-30T21:30Z — **§ 2 fully refreshed** to the live
+2026-11-30T14:46:24Z anchor (pid 230038, loaded build `2373b5181`) after the
+2026-11-29T23:41:37Z anchor's windows were **truncated** by a rapid restart
+burst at 10:24–10:31Z and the attributed deploy restart at 14:46:24Z. The
+`llama-server` backend was **restarted** at 14:46:27Z (old pid 3779734 gone), so
+the warm KV/prompt cache did **not** survive this anchor. The stale § 2/§ 3.1a
+entries that named the 2026-11-29 anchor are moved into the restart history.
+Before that: 2026-11-30T00:00Z — § 2 refreshed to the 2026-11-29T23:41:37Z anchor
+(pid 4126901, loaded build `e37e3da30`) by LP-0MX2HK2IQ003NS57; 2026-11-28 —
+§ 3.1's LP-0MWSD6D24002J0K7 row marked **Done**; 2026-11-26T17:00Z — § 2 refreshed
+to the 2026-11-26T10:17:48Z anchor (pid 2364780) by LP-0MWXSPO0G001MSW4. The
 2026-11-25 window was **truncated at 23 h 10 m** by that restart — 50 minutes
 short of a PASS — so no item may measure it. Earlier refreshes:
 2026-11-25T11:15Z (the 2026-11-25 anchor, LP-0MWW0VZUU002E4MN) and
@@ -80,17 +81,17 @@ Two consequences drive everything else in this file:
 
 | Fact | Value |
 |---|---|
-| Running proxy | pid **4126901**, `ps -o lstart` **2026-11-29T23:41:37Z**; `Logging initialised … pid=4126901` at `2026-11-29 23:41:41,545` |
-| Restart attribution | `source=manual actor=unknown reason=LP-0MVZ9TQX4000DPTS: residency retention deploy (tenancy idle 180 s, tenant bound derived from slot pool, slot save/restore instrumentation) — re-anchors restart-free windows V2 LP-0MWM0CQDM004M2BQ / V3 LP-0MWM0CRPQ000E2LJ / W4 LP-0MWZDLRBH006XCPQ` (`--reason` sets the reason text; `source=` stays `manual` for an operator-run restart) |
-| Loaded build | checkout tip at launch = **`e37e3da30`** (`LP-0MW3GL12Z009DEH6: Implementation complete`). It carries the whole residency-retention epic (`986c0cd0f`..`e37e3da30`), including the tenancy-hold, tenant-bound, cache-derivation, save/restore instrumentation and report-effectiveness slices, and every earlier anchor build (`c9c3a2f`, `989358278`, `aa6115bcc`, `5ef9b5ebb`) as ancestors |
-| Behaviour changes in the delta over `c9c3a2f` | **twelve** (`986c0cd0f`, `77ada3dd3`, `fcc4a3293`, `239c0bab7`, `b378d01dd`, `9cd824258`, `5d04f8a22`, `68a03e5f6`, `a74c50fd6`, `0b6521d87`, `647712464`, `e37e3da30`) — one epic, deployed as one batch |
-| llama-server | **preserved** — pid 3779734 unchanged since 2026-11-22T13:47:48Z. `models.ini` effective values are unchanged by the epic (`cache-ram` still 40,960; comments only), so no llama-server argument changed and the warm KV / prompt cache survived. Note the startup printed `Rejected llama-server adoption: merged-config hash mismatch` → host-first start → `conflicting listener pid=3779734` retries → the watchdog then adopted the reachable server (`adopted=True`) after ~46 s; the signature file now records the current hash, so a *subsequent* proxy-only restart adopts cleanly |
-| Checkout tip at refresh | `e37e3da30` (origin/dev) — identical to the loaded build, so another restart right now would load nothing new |
-| Window start | **2026-11-29T23:42:00Z** (first whole minute after the restart; the 23:41:37/23:41:41 restart lines sit outside the window) |
-| Earliest a fresh 24 h window can close | **2026-11-30T23:42:00Z** (window start + 24 h) |
-| Earliest the 7-day window (V3) can close | **2026-12-06T23:42:00Z** (window start + 7 d) |
-| Restart-free so far | counted from 2026-11-29T23:42:00Z; the previous anchor (pid 2883701) ran **50 h 15 m** restart-free (2026-11-27T21:26:00Z → 2026-11-29T23:41:35Z) before this deploy |
-| Windows opened / settled by this anchor | **V3 `LP-0MWM0CRPQ000E2LJ`** (7-day, re-armed), **`LP-0MVZ9U8E7007AXPL`** (24 h post-deploy, armed at window start + 24 h), and the already-closed **V2 `LP-0MWM0CQDM004M2BQ`** (≥ 48 h) / **W4 `LP-0MWZDLRBH006XCPQ`** (≥ 24 h) windows, which now measure from the archive (§ 3.1a) |
+| Running proxy | pid **230038**, `ps -o lstart` **2026-11-30T14:46:24Z**; `Logging initialised … pid=230038` at `2026-11-30 14:46:25,988` |
+| Restart attribution | `source=manual actor=unknown reason=LP-0MW3ED85H001AX7Z live-probe verification` (`--reason` sets the reason text; `source=` stays `manual` for an operator-run restart) |
+| Loaded build | checkout tip at launch = **`2373b5181`** (`LP-0MX3AVZUO006K20G: Implementation complete`). It carries every earlier anchor build (`e37e3da30`, `c9c3a2f`, `989358278`, `aa6115bcc`, `5ef9b5ebb`) as ancestors, including the residency-retention epic and the 2026-11-30 `/slots` busy-engine runtime slices (`53cae177c`, `c5e7b9ca5`, `6c5549999`) |
+| Behaviour changes in the delta over `e37e3da30` | the 2026-11-30 `/slots` busy-engine runtime work (`53cae177c`, `c5e7b9ca5`, `6c5549999`), all ancestors of the loaded build. The only later commit, `331352f56` (`LP-0MW3ED85H001AX7Z`), is docs/tests/probe-script only and does **not** change runtime behaviour |
+| llama-server | **restarted** — old pid 3779734 (up since 2026-11-22T13:47:48Z) is **gone**; new pid **230116** started 2026-11-30T14:46:27Z. The warm KV / prompt cache did **not** survive this anchor (unlike the 2026-11-29 deploy, which preserved it) |
+| Checkout tip at refresh | `331352f56` (origin/dev). Differs from the loaded build only by `docs/dev/slots-busy-engine-verification.md`, `proxy/scripts/probe_busy_status.py`, `proxy/tests/test_probe_busy_status.py` — **no runtime change** |
+| Window start | **2026-11-30T14:47:00Z** (first whole minute after the restart; the 14:46:24/14:46:25 restart lines sit outside the window) |
+| Earliest a fresh 24 h window can close | **2026-12-01T14:47:00Z** (window start + 24 h) |
+| Earliest the 7-day window (V3) can close | **2026-12-07T14:47:00Z** (window start + 7 d) |
+| Restart-free so far | counted from 2026-11-30T14:47:00Z; the previous anchors ran 2026-11-27T21:26:00Z → 2026-11-29T23:41:35Z (**50 h 15 m**, pid 2883701) and 2026-11-29T23:42:00Z → 2026-11-30T10:24:24Z (**~10 h 42 m**, pid 4126901) before the 10:24–10:31 burst and the 14:46:24 deploy restart |
+| Windows opened / settled by this anchor | **V3 `LP-0MWM0CRPQ000E2LJ`** (7-day, re-armed to this anchor), **`LP-0MVZ9U8E7007AXPL`** (24 h post-deploy, re-armed to this anchor + 24 h), and the already-closed **V2 `LP-0MWM0CQDM004M2BQ`** (≥ 48 h) / **W4 `LP-0MWZDLRBH006XCPQ`** (≥ 24 h) windows, which still measure from the archive (§ 3.1a) |
 | Evidence archive for the closed 2026-11-27 windows | `~/proxy-usage-reports/residency-retention-2026-11-29/raw` — 16 segments (`proxy.log*` including the pre-restart rotation `proxy.log.2026-11-29_234135`, plus `llama-server.log-2026-11-27/28/29`) with `SHA256SUMS` verified by `gzip -t` + byte compare. Coverage check for `2026-11-27 21:25:00 → 2026-11-29 23:41:35`: **50.26 h measured of 50.28 h (99.9 %)**, two sub-minute seams (4 s at 21:25:25→21:25:29 and 17 s at 2026-11-28 03:25:17→03:25:34) |
 
 > **The 2026-11-25 window is dead — do not measure it.** It was armed at
@@ -100,13 +101,13 @@ Two consequences drive everything else in this file:
 > re-armed to this anchor in § 3.1 and the evidence for that day is a truncated
 > run, not a measurement.
 
-> **Do not restart the proxy before 2026-11-30T23:42:00Z.** A restart inside
+> **Do not restart the proxy before 2026-12-01T14:47:00Z.** A restart inside
 > this window re-anchors it and the partial window never yields a PASS (§ 1).
 > If a deploy cannot wait, record the re-anchor explicitly and re-arm the
 > affected items to `last restart + <window length>` (§ 4.6) — and update this
 > file in the same session, so the calendar never instructs a restart that has
 > already happened. Note that V3's 7-day clock is the long pole: a restart
-> before **2026-12-06T23:42:00Z** forfeits it again.
+> before **2026-12-07T14:47:00Z** forfeits it again.
 
 > **The 2026-11-27T21:25:28Z anchor's run is a completed, archived resource.**
 > It ran **50 h 15 m** restart-free and its 48 h (V2) and 24 h (W4) windows had
@@ -159,11 +160,13 @@ run **without** `--reason`; the rest name their deploy:
 | 2026-11-26T10:17:17 | 2364484 | **unattributed restart** — `reason=manual (no reason provided)`; the process was gone 32 s later (superseded by the launch below), so it served no window of its own. Recorded so the truncation chain is complete; the § 5 triage verdict is "superseded by the attributed 10:17:48Z deploy" |
 | **2026-11-26T10:17:48** | **2364780** | **anchor of the 2026-11-26 refresh (§ 2)** — `reason=LP-0MWKQJHSM000CI6W label split deploy — V1 window LP-0MWM0CP4B001088M, 24 h restart-free`; llama-server adopted (warm cache preserved); loaded build `989358278` |
 | 2026-11-27T21:25:28 | 2883701 | `reason=LP-0MWM0CPQN009SHJR retry-outcome deploy — opens V2 window LP-0MWM0CQDM004M2BQ, >=48h restart-free` — no restart between the 2026-11-26 anchor and this one, so the 2026-11-26 window closed restart-free; this anchor serves the re-arm #7 24 h slice `2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z` (§ 3.4) and the open V2 ≥ 48 h window LP-0MWM0CQDM004M2BQ; loaded build `c9c3a2f`. **Outcome: ran restart-free 50 h 15 m (→ 2026-11-29T23:41:35Z).** Its V2 (≥ 48 h) window closed restart-free at 2026-11-29T21:26:00Z and its W4 (≥ 24 h) window at 2026-11-28T21:26:00Z — both stay measurable (log archive: `~/proxy-usage-reports/residency-retention-2026-11-29/raw`); its 7-day V3 window (LP-0MWM0CRPQ000E2LJ) was **truncated at 50 h 15 m** and is re-armed to the 2026-11-29 anchor (§ 3.1a) |
-| **2026-11-29T23:41:37** | **4126901** | **anchor of the 2026-11-30 refresh (§ 2)** — `reason=LP-0MVZ9TQX4000DPTS: residency retention deploy (tenancy idle 180 s, tenant bound derived from slot pool, slot save/restore instrumentation) — re-anchors restart-free windows V2 … / V3 … / W4 …`; **llama-server preserved** (pid 3779734, up since 2026-11-22T13:47:48Z — warm KV kept); loaded build `e37e3da30`; pre-restart log kept as `proxy.log.2026-11-29_234135`. Adoption was rejected on the merged-config hash (expected: `config.yaml` effective values changed), the watchdog adopted the reachable server ~46 s later, and the signature file now records the current hash so later proxy-only restarts adopt cleanly |
+| **2026-11-29T23:41:37** | **4126901** | **anchor of the 2026-11-30 refresh (§ 2)** — `reason=LP-0MVZ9TQX4000DPTS: residency retention deploy (tenancy idle 180 s, tenant bound derived from slot pool, slot save/restore instrumentation) — re-anchors restart-free windows V2 … / V3 … / W4 …`; **llama-server preserved** (pid 3779734, up since 2026-11-22T13:47:48Z — warm KV kept); loaded build `e37e3da30`; pre-restart log kept as `proxy.log.2026-11-29_234135`. Adoption was rejected on the merged-config hash (expected: `config.yaml` effective values changed), the watchdog adopted the reachable server ~46 s later, and the signature file now records the current hash so later proxy-only restarts adopt cleanly. **Outcome: ran restart-free ~10 h 42 m (→ 2026-11-30T10:24:24Z)**, so its 7-day window (V3) was truncated and its pending `LP-0MVZ9U8E7007AXPL` 24 h window never opened |
+| 2026-11-30T10:24:24 | 1943 | **start of a rapid restart burst** (no reason) — five restarts ~17 s apart (10:24:41 pid 3679, 10:24:58 pid 4482, 10:25:14 pid 5279, 10:25:32 pid 6084), then a manual restart at 10:31:20 pid 8946 (`reason=manual (no reason provided)`). Each graceful stop/start is logged (`Shutting down LLama Proxy Server` then `Starting LLama Proxy Server`). This burst is what truncated the 2026-11-29 anchor's windows; no item names it as a deploy |
+| **2026-11-30T14:46:24** | **230038** | **anchor of the 2026-11-30T21:30Z refresh (§ 2)** — `reason=LP-0MW3ED85H001AX7Z live-probe verification`; **llama-server restarted** (old pid 3779734 gone; new pid 230116 at 14:46:27Z — warm KV/prompt cache **not** preserved); loaded build `2373b5181`; pre-restart log kept as `proxy.log.2026-11-30_144621`. The later commit `331352f56` is docs/tests/probe-script only, so a further restart now would load no runtime change |
 
 ---
 
-## 3. The calendar — open measurement items (live snapshot 2026-11-30T00:00Z)
+## 3. The calendar — open measurement items (live snapshot 2026-11-30T21:30Z)
 
 ### 3.1 Items that require a restart-free ≥ 24 h window
 
@@ -200,14 +203,28 @@ coordination record.
 The 2026-11-29T23:41:37Z deploy (LP-0MVZ9TQX4000DPTS) landed **after** the
 2026-11-27 anchor's short windows had closed, so only the long one lost its run.
 This is the § 1 rule applied in its lenient direction: a restart *after* a window
-closes does not void it, a restart *inside* it does.
+closes does not void it, a restart *inside* it does. V3 and LP-0MVZ9U8E7007AXPL
+were re-armed to the 2026-11-29 anchor here, then were **truncated again** by the
+2026-11-30 restarts — see § 3.1b for their current re-arm.
 
 | Item | Window it needs | State after the 2026-11-29T23:41:37Z deploy | Action |
 |---|---|---|---|
-| **LP-0MWM0CQDM004M2BQ** (V2, retry outcomes) | ≥ 48 h restart-free | **Closed restart-free**: `2026-11-27T21:26:00Z → 2026-11-29T21:26:00Z`, and the restart-free run extended to **50 h 15 m** (→ 2026-11-29T23:41:35Z), so a ≥ 48 h window up to 50 h 15 m is measurable | **Not re-armed.** Measure the closed window from the archive; `startOn` stays `2026-11-29T21:26:00Z` (already elapsed) |
-| **LP-0MWZDLRBH006XCPQ** (W4, runaway-ETA lever) | ≥ 24 h restart-free | **Closed restart-free** at `2026-11-28T21:26:00Z` (same anchor) | **Not re-armed.** Measure the closed window from the archive |
-| **LP-0MWM0CRPQ000E2LJ** (V3, never-started aborts) | **7-day** restart-free | **Truncated at 50 h 15 m of 7 d** (window would have closed 2026-12-06T21:26:00Z) | **Re-armed** to the new anchor: window start `2026-11-29T23:42:00Z`, earliest close **`2026-12-06T23:42:00Z`**; `startOn` updated, AC6 re-anchoring comment recorded |
-| **LP-0MVZ9U8E7007AXPL** (residency-retention 24 h post-deploy) | 24 h after deploy, window starting ≥ 24 h after it | Deploy satisfied by this restart (loaded build `e37e3da30`, effective values read back from the startup log and the live `/metrics` counters) | **Armed**: `startOn` = **`2026-11-30T23:42:00Z`** (window start + 24 h) |
+| **LP-0MWM0CQDM004M2BQ** (V2, retry outcomes) | ≥ 48 h restart-free | **Closed restart-free**: `2026-11-27T21:26:00Z → 2026-11-29T21:26:00Z`, and the restart-free run extended to **50 h 15 m** (→ 2026-11-29T23:41:35Z), so a ≥ 48 h window up to 50 h 15 m is measurable | **Not re-armed.** Measure the closed window from the archive; `startOn` stays `2026-11-29T21:26:00Z` (already elapsed). Unaffected by the later 2026-11-30 restarts (already closed) |
+| **LP-0MWZDLRBH006XCPQ** (W4, runaway-ETA lever) | ≥ 24 h restart-free | **Closed restart-free** at `2026-11-28T21:26:00Z` (same anchor) | **Not re-armed.** Measure the closed window from the archive. Unaffected by the later 2026-11-30 restarts (already closed) |
+| **LP-0MWM0CRPQ000E2LJ** (V3, never-started aborts) | **7-day** restart-free | **Truncated at 50 h 15 m of 7 d** (window would have closed 2026-12-06T21:26:00Z) | Re-armed to the 2026-11-29 anchor here, then **truncated again** at ~10 h 42 m by the 2026-11-30 restarts — see **§ 3.1b** for the current re-arm |
+| **LP-0MVZ9U8E7007AXPL** (residency-retention 24 h post-deploy) | 24 h after deploy, window starting ≥ 24 h after it | Deploy satisfied by this restart (loaded build `e37e3da30`, effective values read back from the startup log and the live `/metrics` counters) | Armed to `2026-11-30T23:42:00Z` here, then **truncated before it could open** by the 2026-11-30 restarts — see **§ 3.1b** for the current re-arm |
+
+### 3.1b The 2026-11-29T23:41:37Z anchor's windows (settled by the 2026-11-30 restarts)
+
+The 2026-11-30 proxy restarts (a rapid burst at 10:24–10:31Z and the attributed
+deploy restart at 14:46:24Z) landed **inside** the 2026-11-29 anchor's windows,
+voiding them. Per § 1, the affected items are re-anchored to the live
+2026-11-30T14:46:24Z anchor (§ 2):
+
+| Item | Window it needs | State after the 2026-11-30 restarts | Action |
+|---|---|---|---|
+| **LP-0MWM0CRPQ000E2LJ** (V3, never-started aborts) | **7-day** restart-free | **Truncated at ~10 h 42 m of 7 d** (2026-11-29T23:42:00Z → 2026-11-30T10:24:24Z, then the 14:46:24Z restart) | **Re-armed** to the live anchor: window start `2026-11-30T14:47:00Z`, earliest close **`2026-12-07T14:47:00Z`**; `startOn` updated, AC6 re-anchoring comment recorded |
+| **LP-0MVZ9U8E7007AXPL** (residency-retention 24 h post-deploy) | 24 h after deploy, window starting ≥ 24 h after it | Its `2026-11-30T23:42:00Z` window never opened — the 14:46:24Z restart landed before it. The residency-retention epic (`e37e3da30`) is still an ancestor of the loaded build `2373b5181` | **Re-armed** to the live anchor: `startOn` = **`2026-12-01T14:47:00Z`** (window start + 24 h); arming comment recorded |
 
 ### 3.4 Measured windows (completed — precedent, not actionable)
 
@@ -256,9 +273,10 @@ subsequent restart occurred.
    already loaded.
 2. **Batch.** Collect every pending fix that needs a restart, deploy them in
    **one** restart, and then open **one** shared window from that anchor. Do not
-   restart once per item. As of 2026-11-30T00:00Z the checkout tip `e37e3da30`
-   **equals** the loaded build (§ 2), so nothing is merged-but-not-loaded and a
-   restart now would load no code — it would only forfeit V3's 7-day clock.
+   restart once per item. As of 2026-11-30T21:30Z the checkout tip `331352f56`
+   differs from the loaded build `2373b5181` (§ 2) only by docs/tests/probe
+   script — **no runtime change** — so a restart now would load no runtime code;
+   it would only forfeit V3's 7-day clock.
 3. **Never deploy inside an open window.** A deploy that must land mid-window is
    either deferred to the window's end, or it explicitly re-anchors and
    invalidates the named windows below — recorded as such, never silently.
