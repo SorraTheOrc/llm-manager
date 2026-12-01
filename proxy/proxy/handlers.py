@@ -509,6 +509,7 @@ async def get_llama_local_status(request: Request):
                     "lease_state": str, "phase": str | None,
                     "prefill_eta_seconds": float | None}],
          "local_owner_session_id": str | None,
+         "local_lease_hosts": dict[str, dict],
          "local_owner_lease_remaining_seconds": float | None,
          "local_idle_seconds": float | None,
          "local_last_activity_at": str | None,
@@ -534,6 +535,25 @@ async def get_llama_local_status(request: Request):
          "queue_eta_stale": bool,
          "queue_eta_age_seconds": float | None,
          "status_schema_version": int}
+
+    ``local_lease_hosts`` (``status_schema_version: 10``,
+    LP-0MX3VNP2G0011N3Z) is the additive **per-host lease map**: keyed by the
+    resolved client IP (the explicit ``unknown`` bucket is a normal key) and
+    covering the union of the local-dispatch and audit lease registries, so a
+    host known to only one of them still appears. Each entry carries:
+
+    * ``live_local_leases`` — local dispatch leases that host holds right now;
+    * ``leases_opened`` / ``leases_closed`` — process-lifetime cumulatives;
+    * ``slot_seconds`` — cumulative local slot-seconds attributed to the host:
+      the **lease wall-clock duration** (acquire → release / reap / teardown),
+      the proxy's own occupancy accounting, not measured GPU time;
+    * ``live_audit_leases`` — that host's live audit-tier leases.
+
+    The read is in-process and non-awaiting (both registries are in memory), so
+    it costs no extra upstream call. It is fail-open: an internal error in
+    either source publishes an empty map (or the surviving half) rather than a
+    5xx. Additive — no existing field is renamed, removed or re-typed, so a
+    client that ignores it behaves exactly as before.
 
     ``slots_snapshot_source`` (``upstream`` | ``snapshot`` | ``ttl_cache`` |
     ``failure_backoff`` | ``none``) and ``slots_snapshot_age_seconds`` publish
@@ -1821,6 +1841,9 @@ async def get_llama_local_status(request: Request):
     except Exception:
         pass
     client_ip, client_ip_source = _resolve_client_ip(request)
+    # LP-0MX3VNP2G0011N3Z: read the per-host lease registries once per poll so
+    # the log line and the payload cannot disagree.
+    per_host_leases = local_lease_hosts_stats()
     status_extra = {
         "client_ip": client_ip,
         "client_ip_source": client_ip_source,
@@ -1915,7 +1938,11 @@ async def get_llama_local_status(request: Request):
         "local_route_failure_count": local_route.get(
             "local_route_failure_count", 0
         ),
-        "status_schema_version": 9,
+        # LP-0MX3VNP2G0011N3Z: the distinct hosts the per-host map covers (the
+        # nested map itself stays in the payload; the poll line carries the
+        # count so an existing key=value parser keeps working).
+        "local_lease_hosts_tracked": len(per_host_leases),
+        "status_schema_version": 10,
     }
     # Stable client identifier from session headers — omitted (not "unknown")
     # when absent so the log stays additive (LP-0MSKV3IEQ004ZV88).
@@ -2064,6 +2091,15 @@ async def get_llama_local_status(request: Request):
         "local_route_cooldown_remaining_s": local_route.get(
             "local_route_cooldown_remaining_s"
         ),
+        # Additive per-host lease map (LP-0MX3VNP2G0011N3Z,
+        # ``status_schema_version: 10``): keyed by resolved client IP, one entry
+        # per host in the union of the local-dispatch and audit registries, each
+        # carrying ``live_local_leases`` / ``leases_opened`` / ``leases_closed``
+        # / ``slot_seconds`` (lease wall-clock duration, not GPU time) and
+        # ``live_audit_leases``. Read in-process, non-awaiting and fail-open
+        # (empty map on internal error, never a 5xx). Additive — a client that
+        # ignores it behaves exactly as before.
+        "local_lease_hosts": per_host_leases,
         # Additive payload version (AC1): bumped when per-slot/top-level
         # capacity fields change meaning. Consumers that ignore it behave
         # exactly as before. v3 (LP-0MVKSXR4P001V0CM): ``capacity_hint`` is
@@ -2101,7 +2137,11 @@ async def get_llama_local_status(request: Request):
         # ``prefill_eta_age_seconds`` / ``queue_eta_stale`` /
         # ``queue_eta_age_seconds``. A stale poll now republishes the last
         # measured ETA instead of silently nulling it.
-        "status_schema_version": 9,
+        # v10 (LP-0MX3VNP2G0011N3Z): additive per-host ``local_lease_hosts`` map
+        # — live local-dispatch leases, cumulative opened/closed and lease
+        # wall-clock ``slot_seconds`` per resolved client IP, beside each
+        # host's ``live_audit_leases``. No established field changes.
+        "status_schema_version": 10,
         "local_owner_session_id": local_owner_session_id,
         "local_owner_lease_remaining_seconds": local_owner_lease_remaining_seconds,
         # Idle-aware local admission (LP-0MVGD9Z8Z0055Y5J): how long the local
@@ -2242,6 +2282,48 @@ async def cancel_reservation(reservation_id: str):
 # availability read is the lease-derived signal the herdr dispatcher consumes
 # (parent AC3) so dispatcher admission and proxy refusal can never disagree.
 # ---------------------------------------------------------------------------
+
+def local_lease_hosts_stats() -> dict:
+    """Per-host lease attribution for the status payload (fail-open).
+
+    Merges the bounded local-dispatch registry (``proxy.lease_hosts.snapshot()``
+    — ``live_local_leases`` / ``leases_opened`` / ``leases_closed`` /
+    ``slot_seconds``, where ``slot_seconds`` is the lease wall-clock duration)
+    with each host's live audit-tier lease count
+    (``proxy.audit_budget.per_host_live_leases()``). Every host in the union of
+    the two registries gets an entry; a host known to only one of them is
+    published with zeros for the other. Both reads are in-process and
+    non-awaiting. Fail-open: a failing source contributes nothing (and both
+    failing degrades to an empty map) — the status read must never break on the
+    lease registries.
+    """
+    try:
+        from proxy import lease_hosts
+
+        local = lease_hosts.snapshot()
+    except Exception:
+        local = {}
+    try:
+        from proxy.audit_budget import per_host_live_leases
+
+        audit = per_host_live_leases()
+    except Exception:
+        audit = {}
+    try:
+        merged: dict[str, dict] = {}
+        for host in sorted(set(local) | set(audit)):
+            entry = local.get(host) or {}
+            merged[host] = {
+                "live_local_leases": int(entry.get("live_local_leases", 0) or 0),
+                "leases_opened": int(entry.get("leases_opened", 0) or 0),
+                "leases_closed": int(entry.get("leases_closed", 0) or 0),
+                "slot_seconds": float(entry.get("slot_seconds", 0.0) or 0.0),
+                "live_audit_leases": int(audit.get(host, 0) or 0),
+            }
+        return merged
+    except Exception:  # pragma: no cover - defensive, never crash the read
+        return {}
+
 
 def audit_budget_stats() -> dict:
     """Audit-budget counters for the status payload (fail-open)."""

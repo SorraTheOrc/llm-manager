@@ -95,19 +95,27 @@ class TestSchemaVersionIsCurrent:
 
     def test_readme_states_the_current_version(self):
         readme = _text(README)
-        assert "currently `9`" in readme, "proxy/README.md must state the current status_schema_version (9)"
-        assert "currently `8`" not in readme, "proxy/README.md still presents status_schema_version 8 as current"
+        assert "currently `10`" in readme, (
+            "proxy/README.md must state the current status_schema_version (10)"
+        )
+        assert "currently `9`" not in readme, (
+            "proxy/README.md still presents status_schema_version 9 as current"
+        )
+        assert "currently `8`" not in readme, (
+            "proxy/README.md still presents status_schema_version 8 as current"
+        )
 
     def test_documented_version_matches_the_delivered_payload(self, record):
         # ``record`` is a historical measurement window: it must keep saying which
         # schema was deployed *then* (8), while the payload example and README
         # track the *delivered* schema, which moved to 9 with the additive
         # LP-0MW3ED6K5000RT5R fields (``slots_field_sources``,
-        # ``slots_metrics_available`` and the ETA freshness markers).
+        # ``slots_metrics_available`` and the ETA freshness markers) and to 10
+        # with the per-host ``local_lease_hosts`` map (LP-0MX3VNP2G0011N3Z).
         documented = record["deployed_build"]["status_schema_version_in_window"]
         assert documented == 8
         assert '"status_schema_version": 9' in _payload_example(_text(DOC))
-        assert "currently `9`" in _text(README)
+        assert "currently `10`" in _text(README)
 
 
 class TestTwoTierFraming:

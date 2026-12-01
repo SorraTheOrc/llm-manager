@@ -1470,7 +1470,8 @@ class TestAdditiveStatusContract:
             stub=stub, props=PropsStub(payload=_GEOMETRY_PAYLOAD)
         )
 
-        assert payload["status_schema_version"] == 9
+        # v10 (LP-0MX3VNP2G0011N3Z): additive per-host ``local_lease_hosts``.
+        assert payload["status_schema_version"] == 10
         # Existing names and meanings are unchanged.
         for field in (
             "slots_stale",
