@@ -76,12 +76,13 @@ carrying `session` and `turn`:
 `analyse_prefill_deadline_residual.py` publishes `report["retry_join"]`:
 
 ```
-total / by_reason[reason]:
+total / by_reason[reason] / by_session_class[user|audit]:
   aborts
   retried              {count, share}
   outcome              {local_accepted, local_refused, remote, none}
   same_prompt          {count, share_of_retried, unknown}
   abort_to_first_byte_s{count, p50, p95, min, max, mean}
+  route_split          {completed, by_provider, share, not_completed}
   completed            {count, share}
   never_completed      {count, share}   # share that never completed in the window
 rows[]                 # one per abort: ts, session, reason, elapsed_s,
@@ -89,6 +90,14 @@ rows[]                 # one per abort: ts, session, reason, elapsed_s,
                        # completed, abort_to_first_byte_s, retry_turn,
                        # retry_prompt_fp, first_byte_provider
 ```
+
+`route_split` names the route that actually served the retry: `local` for a
+`dispatch_first_byte_ms` join and the remote provider token (e.g. `OpenCode`,
+`MunitoAI`, `deepseek`) for a `ttft_seconds` join, with the never-completed
+counts kept out of `by_provider` so the parts always add to `aborts`.
+`by_session_class` publishes the identical aggregate for the user and audit
+populations (the same `audit-` classifier the stall block uses), so the
+user-visible conversion factors never have to be re-derived from `rows`.
 
 `retry_join.tolerance` and `retry_join.caveat` are published in the payload so a
 reader never has to guess the join rules. Run it like the rest of the residual
