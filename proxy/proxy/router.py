@@ -51,6 +51,11 @@ def _note_dispatch_outcome(
     abort of the same session/prompt can be joined to what followed.
     Measurement-only — wrapped so it can never raise into a dispatch path and
     never changes an admission decision, abort policy or threshold (AC4).
+
+    *request* is forwarded as evidence (LP-0MX3VMQHB000DQJ4): the helper
+    resolves ``client_ip`` / ``client_ip_source`` through the existing
+    ``_client_identity_extra`` seam, so per-host local slot-seconds are
+    derivable from the proxy log alone (see :mod:`proxy.retry_outcome`).
     """
     try:
         from proxy import retry_outcome as _retry_outcome
@@ -68,6 +73,7 @@ def _note_dispatch_outcome(
             prompt_fp,
             outcome,
             endpoint=endpoint,
+            request=request,
         )
     except Exception:
         pass

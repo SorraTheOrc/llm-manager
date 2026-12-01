@@ -1689,6 +1689,36 @@ server:
   disagree), `local_max_concurrent_prefills` and `prefill_gate_waiters` (the
   contention queue depth).
 
+### Per-host lease log attribution (LP-0MX3LRGWF008CTK0 / LP-0MX3VMQHB000DQJ4)
+
+Every local dispatch-lease event carries the **client host** it belongs to, so
+an operator or the usage-analysis skill can attribute local GPU slot-seconds
+per host from `proxy.log` alone — no status poll needed.
+
+| Line | Emitted when | Identity fields |
+| --- | --- | --- |
+| `lease_acquired session=… endpoint=…` | a **new** dispatch record is created in `_try_acquire_local_dispatch` | `client_ip`, `client_ip_source`, `client_port` |
+| `lease_released session=… reason=… endpoint=…` | the lease is released, reaped or torn down | same as acquisition |
+| `local_dispatch_outcome session=… prompt_fp=… outcome=… endpoint=…` | a local dispatch is accepted/refused, or served remotely | same as acquisition |
+
+Identity comes from the existing `_resolve_client_ip` seam (via
+`_client_identity_extra`): the reverse-proxy header value when set, else the
+direct peer address. Pairing each `lease_acquired` with its session's
+`lease_released` gives that lease's **wall-clock duration**, summed per
+`client_ip` — the same quantity `lease_hosts.snapshot()` reports (`slot_seconds`
+is lease wall-clock, not prefill/decode split).
+
+A background acquisition or cleanup release has **no `Request` in scope**: the
+identity fields are omitted (never fabricated as `unknown`), the line is still
+emitted, and the lease's slot-seconds account to the explicit `unknown` bucket.
+A release whose acquisition line is outside the log window cannot be paired and
+is therefore not attributed by a log-only parser — the in-process counter still
+records it.
+
+The contract is pinned by `proxy/tests/test_log_parse_per_host.py`, which parses
+the rendered production lines (not in-process objects) and asserts the
+log-derived totals match `lease_hosts.snapshot()` within tolerance.
+
 ## Residency-aware admission ladder (LP-0MVN1IQTF0037WTG)
 
 Local admission used to be priced **per request** from a *prediction*

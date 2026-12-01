@@ -36,7 +36,14 @@ Log grammar
 ::
 
     local_dispatch_outcome session=S prompt_fp=F outcome=O endpoint=E \
-        [dispatch_token=T] [<caller evidence>] [turn=X]
+        [dispatch_token=T] [<client identity>] [<caller evidence>] [turn=X]
+
+``<client identity>`` (``client_ip`` / ``client_ip_source`` / ``client_port``)
+is rendered whenever a ``Request`` is in scope, resolved through the existing
+``router_helpers._client_identity_extra`` seam (LP-0MX3VMQHB000DQJ4): a log-only
+consumer can then attribute this dispatch to a client host, exactly as
+``lease_acquired`` / ``lease_released`` already do. A background or synthetic
+call with no request simply omits the fields (never ``unknown``-padded).
 
 ``outcome`` is one of :data:`OUTCOMES`:
 
@@ -168,6 +175,24 @@ def _render_value(value: object) -> str:
     return str(value)
 
 
+def _request_client_identity(request) -> dict[str, object]:
+    """Resolve the request's client identity for the outcome line (never raises).
+
+    Reuses the shipped identity seam
+    (:func:`proxy.router_helpers._client_identity_extra`) rather than
+    introducing a second resolver; a request-less or failing resolution yields
+    an empty mapping so the line is still emitted (LP-0MX3VMQHB000DQJ4).
+    """
+    if request is None:
+        return {}
+    try:
+        from proxy.router_helpers import _client_identity_extra
+
+        return dict(_client_identity_extra(request))
+    except Exception:
+        return {}
+
+
 def record_dispatch_outcome(
     srv,
     session_id: str | None,
@@ -177,6 +202,7 @@ def record_dispatch_outcome(
     endpoint: str | None = None,
     dispatch_token: int | None = None,
     extra: Mapping[str, object] | None = None,
+    request=None,
 ) -> bool:
     """Emit one ``local_dispatch_outcome`` line (never raises).
 
@@ -189,12 +215,19 @@ def record_dispatch_outcome(
         endpoint: The dispatch endpoint scope, when known.
         dispatch_token: The per-dispatch identity token, when known.
         extra: Optional trailing ``key=value`` evidence.
+        request: The inbound request, when one is in scope. Its resolved
+            client identity is rendered as evidence so a log-only consumer
+            can attribute the line to a host (LP-0MX3VMQHB000DQJ4); *extra*
+            wins on a key collision.
 
     Returns:
         ``True`` always (the call is never gated); a logging failure is
         swallowed so observability cannot break a request path.
     """
     try:
+        evidence: dict[str, object] = _request_client_identity(request)
+        if extra:
+            evidence.update(extra)
         parts = [
             f"local_dispatch_outcome session={session_id or 'unknown'}",
             f"prompt_fp={prompt_fp or 'unknown'}",
@@ -204,8 +237,8 @@ def record_dispatch_outcome(
             parts.append(f"endpoint={endpoint or 'unknown'}")
         if dispatch_token is not None:
             parts.append(f"dispatch_token={_render_value(dispatch_token)}")
-        if extra:
-            for key, value in extra.items():
+        if evidence:
+            for key, value in evidence.items():
                 parts.append(f"{key}={_render_value(value)}")
         line = " ".join(parts)
         try:

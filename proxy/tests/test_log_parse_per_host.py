@@ -33,18 +33,16 @@ no acquisition line at all (a lease that predates the log window) the duration
 degrades to the explicit ``unknown`` bucket and is still counted in the
 aggregate — never dropped and never raised.
 
-Test-first note
+Contract status
 ---------------
 
 The ``lease_acquired`` line and the client identity on
-``local_dispatch_outcome`` are delivered by the sibling implementation item
-``LP-0MX3VMQHB000DQJ4`` ("Implement: pass client identity into
-local_dispatch_outcome"), which the parent deliberately made blocked on this
-test item so the contract is pinned first — mirroring the
-``proxy/tests/test_dispatch_host_stamping.py`` precedent. Until that commit
-lands, a source-probe guard skips this module as a *contract*, not as a failure;
-the guard is deleted with the implementing commit and a regression then fails
-loudly.
+``local_dispatch_outcome`` are delivered by ``LP-0MX3VMQHB000DQJ4`` ("Implement:
+pass client identity into local_dispatch_outcome"), which the parent deliberately
+made blocked on this test item so the contract was pinned first — mirroring the
+``proxy/tests/test_dispatch_host_stamping.py`` precedent. The implementing commit
+deleted the temporary source-probe skip guard, so these tests now protect the
+contract and a regression fails loudly.
 
 Acceptance-criterion map
 ------------------------
@@ -63,16 +61,12 @@ Acceptance-criterion map
 from __future__ import annotations
 
 import importlib
-import inspect
 import logging
 import re
 import time
 from collections import defaultdict
 from datetime import datetime
-from types import SimpleNamespace
 
-import proxy.proxy_remote as proxy_remote
-import proxy.retry_outcome as retry_outcome
 import proxy.router as router
 import proxy.router_helpers as helpers
 import pytest
@@ -83,8 +77,8 @@ from starlette.requests import Request
 # rather than a second, drifting copy of it.
 from test_local_active_queries_invariant import _install_server
 
-#: The sibling item delivering the ``lease_acquired`` line and the client
-#: identity on ``local_dispatch_outcome`` this module pins.
+#: The item delivering the ``lease_acquired`` line and the client identity on
+#: ``local_dispatch_outcome`` this module protects.
 IMPL_ITEM = "LP-0MX3VMQHB000DQJ4"
 
 #: The explicit bucket an unresolved client identity accounts to.
@@ -134,38 +128,7 @@ _ACQUIRED_RE = re.compile(r"(?<![\w-])lease_acquired(?=\s|$)")
 _RELEASED_RE = re.compile(r"(?<![\w-])lease_released(?=\s|$)")
 
 
-def _log_contract_landed() -> bool:
-    """Whether the emitted-log contract this module pins has landed.
-
-    Temporary test-first guard: probes the two artefacts ``IMPL_ITEM`` adds —
-    the ``lease_acquired`` line in ``router_helpers`` and client identity in the
-    ``local_dispatch_outcome`` renderer (or at its router call site). Delete with
-    the implementing commit so a regression fails loudly instead of skipping.
-    """
-    try:
-        helpers_source = inspect.getsource(helpers)
-        outcome_source = inspect.getsource(retry_outcome)
-        note_source = inspect.getsource(router._note_dispatch_outcome)
-    except (OSError, TypeError):  # pragma: no cover - source always available
-        return False
-    outcome_identity = (
-        "client_ip" in outcome_source or "_client_identity_extra" in note_source
-    )
-    return "lease_acquired" in helpers_source and outcome_identity
-
-
-pytestmark = [
-    pytest.mark.refactor_parity,
-    pytest.mark.skipif(
-        not _log_contract_landed(),
-        reason=(
-            "the lease_acquired line and client identity on "
-            f"local_dispatch_outcome are delivered by {IMPL_ITEM} (blocked on "
-            "this test item by design); delete this guard with the "
-            "implementing commit"
-        ),
-    ),
-]
+pytestmark = [pytest.mark.refactor_parity]
 
 
 # ---------------------------------------------------------------------------

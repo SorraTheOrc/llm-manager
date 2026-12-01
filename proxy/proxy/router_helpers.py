@@ -5247,6 +5247,23 @@ async def _try_acquire_local_dispatch(
                     # single ``observe_release`` its release path records
                     # (LP-0MX3VMF7Z0024SOK AC1).
                     lease_hosts.observe_start(_lease_host)
+                    # LP-0MX3VMQHB000DQJ4 AC3: the acquisition side of the lease
+                    # pair. Emitted once per opened lease (next to the single
+                    # ``observe_start``) with the same request-scoped identity
+                    # the ``lease_released`` lines carry, so per-host
+                    # slot-seconds are derivable from the ``lease_acquired`` /
+                    # ``lease_released`` timestamp pair alone. A background
+                    # acquisition has no Request in scope, so identity is
+                    # simply omitted and the line is still emitted.
+                    try:
+                        srv.logger.info(
+                            "lease_acquired session=%s endpoint=%s",
+                            session_key if session_key else "unknown",
+                            backend or "default",
+                            extra=_client_identity_extra(request),
+                        )
+                    except Exception:
+                        pass
                 if _credit_taken:
                     srv.local_active_queries += 1
                 # LP-0MVYZEYZY003IQAH: stamp the owning request so its
