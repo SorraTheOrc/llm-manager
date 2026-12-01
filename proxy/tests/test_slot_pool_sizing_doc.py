@@ -235,9 +235,10 @@ class TestCitationsStillResolve:
         ("proxy/config.yaml", 1591, "local_session_tenants: 2"),
         # 9 — capacity admission + status fail-open
         ("proxy/proxy/capacity_admission.py", 124, "def _slots"),
-        ("proxy/proxy/handlers.py", 603, "session_slot_pool_size"),
-        ("proxy/proxy/handlers.py", 1088, "session_slot_pool_size"),
-        ("proxy/proxy/handlers.py", 1208, "session_slot_pool_size"),
+        ("proxy/proxy/handlers.py", 665, "session_slot_pool_size"),
+        ("proxy/proxy/handlers.py", 294, "DEFAULT_SESSION_SLOT_POOL"),
+        ("proxy/proxy/handlers.py", 1116, "_configured_session_slot_pool"),
+        ("proxy/proxy/handlers.py", 1232, "_configured_session_slot_pool"),
         # the fourth handlers.py occurrence (the stale-detail pool reconciliation)
         # was removed by LP-0MW1VDZIX0011D8M — a stale list no longer fabricates
         # a pool size beside available_slots=0.

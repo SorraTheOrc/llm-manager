@@ -347,8 +347,55 @@ class TestFailOpenSlotCapacity:
         slots_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_running_no_model_defaults_to_three_when_unconfigured(self):
-        """Without session_slot_pool_size in config the default (3) is used."""
+    async def test_running_no_model_reports_the_shipped_two_slot_pool(self):
+        """Shipped config: ``session_slot_pool_size: 2`` is what the endpoint serves.
+
+        Pins the shipped geometry end to end: with llama-server up and no
+        model loaded, ``/llama/local/status`` reports the configured two-slot
+        pool — never a literal 3 the engine does not serve
+        (WL-0MX4TH1IZ002M5DU AC4).
+        """
+        from unittest.mock import AsyncMock
+
+        from proxy.server import app
+
+        from proxy import server
+
+        async def fake_query():
+            return {"llama_server_running": True}
+
+        transport = httpx.ASGITransport(app=app)
+        slots_mock = AsyncMock(return_value=(0, 0))
+        with patch("proxy.server.query_llama_status", side_effect=fake_query):
+            with patch.object(server, "current_model", None):
+                with patch.object(server, "model_switch_refcount", 0):
+                    with patch.object(server, "model_switch_lock", self._FakeLock()):
+                        with patch.object(server, "background_loads", {}):
+                            with patch.object(
+                                server,
+                                "config",
+                                {"server": {"session_slot_pool_size": 2, "llama_server_port": 8080}},
+                            ):
+                                with patch("proxy.observability._query_slots", slots_mock):
+                                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                                        resp = await ac.get("/llama/local/status")
+
+        assert resp.status_code == 200
+        j = resp.json()
+        assert j["total_slots"] == 2
+        assert j["available_slots"] == 2
+        slots_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_running_no_model_defaults_to_launch_parallel_when_unconfigured(self):
+        """Unconfigured pool falls back to the ``--parallel`` launch default (1).
+
+        The status endpoint must never advertise more slots than llama-server
+        serves. ``lifecycle.py`` exports ``--parallel`` from
+        ``session_slot_pool_size`` with a fallback of 1, so an unconfigured
+        server is a ONE-slot server — not the historical literal 3
+        (WL-0MX4TH1IZ002M5DU AC4).
+        """
         from unittest.mock import AsyncMock
 
         from proxy.server import app
@@ -372,8 +419,8 @@ class TestFailOpenSlotCapacity:
 
         assert resp.status_code == 200
         j = resp.json()
-        assert j["total_slots"] == 3
-        assert j["available_slots"] == 3
+        assert j["total_slots"] == 1
+        assert j["available_slots"] == 1
         slots_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1987,8 +2034,9 @@ async def test_unloaded_model_is_fresh_absence_not_stale_saturation():
     assert j["slots_detail_stale"] is False
     assert j["slots"] == []
     assert j["capacity_hint"] == "idle"
-    assert j["total_slots"] == 3
-    assert j["available_slots"] == 3
+    # Unconfigured pool -> the launch ``--parallel`` fallback (1), never 3.
+    assert j["total_slots"] == 1
+    assert j["available_slots"] == 1
 
 
 @pytest.mark.asyncio

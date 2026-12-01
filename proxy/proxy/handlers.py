@@ -284,6 +284,33 @@ async def _ensure_voices_cached() -> list[str] | None:
 # Internal helpers  (lazy server import)
 # ---------------------------------------------------------------------------
 
+# The slot-pool size llama-server is actually launched with. ``--parallel`` is
+# exported from ``server.session_slot_pool_size`` with a launch fallback of 1
+# (``proxy/lifecycle.py``), so the SAME fallback is the only truthful answer
+# for the status endpoint: advertising a larger pool would claim capacity the
+# engine does not serve (WL-0MX4TH1IZ002M5DU AC4). Historically this path
+# failed open to a literal 3, which advertised three slots on a two-slot
+# server and let a dispatcher believe spare capacity existed.
+DEFAULT_SESSION_SLOT_POOL = 1
+
+
+def _configured_session_slot_pool(server_cfg: dict) -> int:
+    """Resolve the pool size llama-server serves for this config.
+
+    Mirrors ``lifecycle.py``'s ``--parallel`` export exactly: the configured
+    ``session_slot_pool_size`` when it is a positive integer, otherwise the
+    launch fallback ({@link DEFAULT_SESSION_SLOT_POOL}). Never returns 0, so
+    the no-model-loaded fail-open branch still reports usable capacity
+    (LP-0MSI06HPB0043MV1) — just never more than the engine serves.
+    """
+    raw = server_cfg.get("session_slot_pool_size", DEFAULT_SESSION_SLOT_POOL)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SESSION_SLOT_POOL
+    return value if value > 0 else DEFAULT_SESSION_SLOT_POOL
+
+
 def _srv():
     """Lazy import of the server module to avoid circular imports."""
     import proxy.server as _m
@@ -637,7 +664,10 @@ async def get_llama_local_status(request: Request):
     running but no model is loaded yet, the configured
     ``session_slot_pool_size`` is reported instead (fail-open, so
     orchestrators see available capacity during idle windows —
-    LP-0MSI06HPB0043MV1).
+    LP-0MSI06HPB0043MV1), resolved through
+    ``_configured_session_slot_pool`` so the fallback matches the
+    ``--parallel`` launch value instead of advertising a larger pool than
+    the engine serves (WL-0MX4TH1IZ002M5DU AC4).
 
     **``available_slots`` is derived from ``slots[]`` by construction**
     (LP-0MW1VDZIX0011D8M, ``status_schema_version: 6``): whenever a per-slot
@@ -1083,12 +1113,7 @@ async def get_llama_local_status(request: Request):
                             # fail open on the configured pool — the first
                             # dispatched job loads the model (LP-0MSI06HPB0043MV1)
                             # — and do not resurrect cached occupancy.
-                            try:
-                                total_slots = int(
-                                    server_cfg.get("session_slot_pool_size", 3) or 3
-                                )
-                            except (TypeError, ValueError):
-                                total_slots = 3
+                            total_slots = _configured_session_slot_pool(server_cfg)
                             available_slots = total_slots
                         else:
                             last_known = last_known_slot_counts()
@@ -1204,10 +1229,7 @@ async def get_llama_local_status(request: Request):
             # wedges orchestrators (Herdr downtime worker) into "no capacity".
             # Report the configured pool size instead; all slots are idle.
             # The first dispatched job triggers ensure_model_loaded().
-            try:
-                total_slots = int(server_cfg.get("session_slot_pool_size", 3) or 3)
-            except (TypeError, ValueError):
-                total_slots = 3
+            total_slots = _configured_session_slot_pool(server_cfg)
             available_slots = total_slots
 
     # -- per-phase read-path attribution (LP-0MVVXGHT1001I5YX) ------------
