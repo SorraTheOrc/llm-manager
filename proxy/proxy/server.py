@@ -1567,6 +1567,24 @@ async def lifespan(app: FastAPI):
     _server_cfg = config.get("server", {}) if isinstance(config, dict) else {}
     _ramp_mod.set_startup_ramp_config(_ramp_mod._startup_ramp_config_section(_server_cfg))
 
+    # Cardinality cap for the bounded per-host lease accounting
+    # (LP-0MX3VLSBB004VPNR). Fail-open: a bad/missing value keeps the module's
+    # own default rather than blocking startup.
+    try:
+        from proxy import lease_hosts as _lease_hosts_mod
+
+        _effective_hosts_max = _lease_hosts_mod.configure(
+            _server_cfg.get("local_lease_hosts_max")
+        )
+        logger.info(
+            "Per-host lease accounting cap: %s hosts", _effective_hosts_max
+        )
+    except Exception:
+        logger.warning(
+            "Per-host lease accounting configuration failed; using default cap",
+            exc_info=True,
+        )
+
     yield
 
     # ------------------------------------------------------------------ #

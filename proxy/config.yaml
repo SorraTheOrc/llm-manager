@@ -1036,6 +1036,13 @@ server:
   # (LP-0MSNM9UCC002CHYU).
   timeout_keep_alive: 5
   timeout_graceful_shutdown: 30
+  # Bounded per-host local dispatch-lease accounting (LP-0MX3VLSBB004VPNR).
+  # The status payload tracks at most this many distinct client hosts; any
+  # new host beyond the cap (or one whose identity does not resolve) rolls
+  # into the explicit ``unknown`` bucket, so a large or erratic client
+  # population cannot grow the payload without bound. Must be positive;
+  # nonsense values fall back to the module default (256).
+  local_lease_hosts_max: 256
   # Fallback to host start is not permitted in production. This flag is
   # reserved for temporary developer troubleshooting only and must not be
   # committed in infra-managed production deployments.

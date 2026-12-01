@@ -85,18 +85,14 @@ MIN_SCHEMA_VERSION_WITH_HOST_MAP = 10
 
 
 def _lease_hosts():
-    """Import ``proxy.lease_hosts``, or skip while the module is absent.
+    """Import ``proxy.lease_hosts`` (delivered by LP-0MX3VLSBB004VPNR).
 
-    A missing *dependency* of the module is re-raised (a broken module must not
-    masquerade as "not implemented yet"); only the module itself being absent
-    skips, naming the item that delivers it.
+    The module now exists, so the former skip-guard is gone (per the test-first
+    handoff in that item's worklog comment): any import failure is a genuine
+    defect and must fail loudly rather than masquerade as "not implemented"
+    with a skip.
     """
-    try:
-        return importlib.import_module("proxy.lease_hosts")
-    except ModuleNotFoundError as exc:
-        if exc.name not in ("proxy.lease_hosts", "proxy"):
-            raise
-        pytest.skip(f"proxy.lease_hosts does not exist yet ({IMPL_ITEM})")
+    return importlib.import_module("proxy.lease_hosts")
 
 
 class _ExplodingHost:
