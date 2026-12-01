@@ -2235,7 +2235,7 @@ Response:
 | `slots_stale`             | `bool`        | **Age-derived**: `true` iff the served snapshot is undatable or its age exceeds `slots_max_snapshot_age_seconds` (`local_slots_max_snapshot_age_seconds`). It is **not** a cache flag — a fresh snapshot inside the ceiling reports `false` with `slots_stale_reason: null` even when served from the shared cache; the cache paths are disclosed by `slot_counts_stale` / `slots_detail_stale` (v8, LP-0MVVXGM54009TOXD). |
 | `slots_detail_stale`      | `bool`        | The served per-slot detail (and therefore the `capacity_hint` input) came from the last-known cache — the **expected** state during a long prefill, where `/slots` blocks for seconds (LP-0MW3ED6K5000RT5R). |
 | `slot_counts_stale`       | `bool`        | The `available_slots` / `total_slots` pair is cached. When true, the cached `available_slots` is withheld as `0` (with `availability_unknown: true`) rather than published beside a fresh-detail hint; `capacity_hint` and `slots[]` still come from the fresh detail, while `total_slots` geometry may still be truthful from `/props` (LP-0MVXSX0TZ00798KA, LP-0MW3ED6K5000RT5R). |
-| `local_lease_hosts`      | `object`      | **Additive per-host lease map** (v10, LP-0MX3VNP2G0011N3Z): keyed by resolved client IP (the explicit `unknown` bucket is a normal key), covering the union of the local-dispatch and audit lease registries — a host known to only one of them appears with zeros for the other. Each entry carries `live_local_leases` (local dispatch leases held right now), `leases_opened` / `leases_closed` (process-lifetime cumulatives from `proxy/lease_hosts.py`) and `slot_seconds` — cumulative local slot-seconds attributed to the host, i.e. the **lease wall-clock duration** (acquire → release / reap / teardown), not measured GPU time — beside `live_audit_leases` (that host's live audit-tier leases). Read in-process, non-awaiting and fail-open: an internal error publishes an empty map, never a 5xx. |
+| `local_lease_hosts`      | `object`      | **Additive per-host lease map** (v10, LP-0MX3VNP2G0011N3Z): keyed by resolved client IP (the explicit `unknown` bucket is a normal key), covering the union of the local-dispatch and audit lease registries — a host known to only one of them appears with zeros for the other. Each entry carries `live_local_leases` (local dispatch leases held right now), `leases_opened` / `leases_closed` and `slot_seconds` — cumulative local slot-seconds attributed to the host, i.e. the **lease wall-clock duration** (acquire → release / reap / teardown), not measured GPU time and not a prefill/decode split — beside `live_audit_leases` (that host's live audit-tier leases). The cumulatives are **process-lifetime** and reset on proxy restart: the field is a live counter snapshot, never a durable time series (log-derived figures remain the durable record). Cardinality is bounded by `server.local_lease_hosts_max` (default 256) — a new host beyond the cap, or one whose identity does not resolve, rolls into `unknown`. Identity is header-first (`X-Forwarded-For` / `X-Real-IP` when a reverse proxy sets them, else the direct peer address), so attribution is trustworthy only behind a reverse proxy that sets them; this is the pre-existing `_resolve_client_ip` property, not a new trust boundary. Read in-process, non-awaiting and fail-open: an internal error publishes an empty map, never a 5xx. |
 | `local_abandoned_slots`   | `int`         | Slots annotated `abandoned` — dispatches the proxy gave up on that llama-server has not released yet (LP-0MVRMI5HK00558TB). The count is **endpoint-wide aware**: an abandonment recorded without a resolvable slot identity (or whose recorded id no longer matches the draining slot) is stored as one endpoint-wide registry entry and still counts once here, so no abandonment the proxy gave up on is invisible (LP-0MVUVHB1V006HA5I, LP-0MVUVHAQP001IRKK). |
 | `slots[].abandoned`      | `bool`        | `true` when the proxy gave up on the dispatch occupying this slot and llama-server has not released it yet; always paired with `abandonment_reason` (`prefill_deadline`, `session_evicted`, `no_progress_watchdog`, `client_disconnect`, `orphan_cleanup`, `measured_cache_deficit`), `abandoned_session_id` and `abandoned_at_seconds_ago` so a ghost is never a bare boolean (LP-0MVRMI5HK00558TB). |
 | `slots[].abandoned_scope` | `string \| null` | Which registry entry produced a slot's `abandoned` annotation: `"slot"` (the slot's own recorded identity matched), `"endpoint"` (an endpoint-wide entry applied to a processing slot that no lease **and** no live dispatch record owns — i.e. a draining ghost), or `null` when the slot is not abandoned. Additive within `status_schema_version` 4 (LP-0MVUVHB1V006HA5I). |
@@ -2311,10 +2311,27 @@ curl http://localhost:8000/llama/local/audit/availability
 curl -X POST http://localhost:8000/llama/local/audit/lease \
   -H 'Content-Type: application/json' \
   -d '{"session_id": "audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef"}'
+# -> {"admit": true, "lease_id": "...", "cap": 1, "live": 1,
+#     "available": 0, "ttl_s": 3600, "expires_at": "...",
+#     "client_ip": "10.0.0.12", "client_ip_source": "x-forwarded-for"}
 curl -X POST http://localhost:8000/llama/local/audit/lease/renew \
   -d '{"session_id": "audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef"}'
 curl -X DELETE http://localhost:8000/llama/local/audit/lease/audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef
 ```
+
+**Client identity in the responses.** `acquire`, `renew` and `release` echo
+the caller's `client_ip` / `client_ip_source` additively beside the existing
+fields (LP-0MX3VN1UW002TK7V) — resolved by the same `_resolve_client_ip` seam
+the log lines use (`X-Forwarded-For` / `X-Real-IP` when a reverse proxy sets
+them, else the direct peer address). An unresolved identity is reported as
+`"unknown"`, never omitted or fabricated; `release` echoes the released
+lease's identity, falling back to the caller's. Existing keys, status codes
+and headers are unchanged, so an older client that ignores the new fields
+behaves exactly as before. The availability read's `leases[]` entries likewise
+carry `client_ip` and `client_ip_source`; `/llama/local/status` publishes each
+host's live audit leases as `local_lease_hosts[<host>].live_audit_leases` and
+the same counts as `audit_leases_by_host` (see
+[docs/routing.md](docs/routing.md#cross-host-audit-admission-budget-lp-0mw95fymh006xynk)).
 
 A second **different** audit session is refused (`reason:
 audit-budget-saturated` + bounded `retry_after_s`) and waits; the same

@@ -546,8 +546,22 @@ async def get_llama_local_status(request: Request):
     * ``leases_opened`` / ``leases_closed`` — process-lifetime cumulatives;
     * ``slot_seconds`` — cumulative local slot-seconds attributed to the host:
       the **lease wall-clock duration** (acquire → release / reap / teardown),
-      the proxy's own occupancy accounting, not measured GPU time;
+      the proxy's own occupancy accounting, not measured GPU time and not a
+      prefill/decode split;
     * ``live_audit_leases`` — that host's live audit-tier leases.
+
+    The cumulatives are **process-lifetime** and reset on proxy restart: the
+    field is a live counter snapshot, never a durable time series (log-derived
+    figures remain the durable record). Identity is header-first — the
+    ``X-Forwarded-For`` / ``X-Real-IP`` value when a reverse proxy sets it,
+    else the direct peer address — so attribution is trustworthy only behind a
+    reverse proxy; that is the pre-existing ``_resolve_client_ip`` property,
+    not a new trust boundary. An unresolvable identity, and any *new* host
+    beyond ``server.local_lease_hosts_max`` (default 256), is attributed to the
+    explicit ``unknown`` bucket, so cardinality stays bounded. The
+    ``status_request`` log line carries ``local_lease_hosts_tracked`` (the
+    number of hosts in the map) so an existing ``key=value`` parser keeps
+    working without parsing the nested map.
 
     The read is in-process and non-awaiting (both registries are in memory), so
     it costs no extra upstream call. It is fail-open: an internal error in

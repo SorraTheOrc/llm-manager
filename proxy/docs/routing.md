@@ -1719,6 +1719,60 @@ The contract is pinned by `proxy/tests/test_log_parse_per_host.py`, which parses
 the rendered production lines (not in-process objects) and asserts the
 log-derived totals match `lease_hosts.snapshot()` within tolerance.
 
+### Per-host lease status payload (LP-0MX3VNP2G0011N3Z)
+
+`GET /llama/local/status` publishes the same attribution as a bounded per-host
+map, so the log-derived figures can be checked against the in-process
+accounting:
+
+```json
+"local_lease_hosts": {
+  "10.0.0.12": {"live_local_leases": 1, "leases_opened": 37,
+                "leases_closed": 36, "slot_seconds": 18422.5,
+                "live_audit_leases": 0},
+  "unknown":  {"live_local_leases": 0, "leases_opened": 2,
+                "leases_closed": 2, "slot_seconds": 611.0,
+                "live_audit_leases": 0}
+},
+"status_schema_version": 10
+```
+
+- **Keys are hosts** — the resolved client IP (`_resolve_client_ip`:
+  `X-Forwarded-For` / `X-Real-IP` first when set, else the direct peer
+  address), with the explicit `unknown` bucket as a normal key. A lease whose
+  identity does not resolve, or a *new* host beyond the cardinality cap, is
+  attributed there.
+- **`slot_seconds` is lease wall-clock duration** (acquisition → release / reap
+  / teardown), the proxy's own occupancy accounting. It is **not** measured GPU
+  time and **not** the prefill/decode split the usage-analysis skill derives
+  from the log; the two are reconcilable in magnitude by design, never
+  identical.
+- **Cumulatives are process-lifetime** (`leases_opened`, `leases_closed`,
+  `slot_seconds`) and reset on proxy restart — the payload is a live counter
+  snapshot, not a durable time series; log-derived figures remain the durable
+  record.
+- **Bounded cardinality** — at most `server.local_lease_hosts_max` (default
+  256) distinct hosts are tracked; new hosts beyond the cap roll into
+  `unknown`, so a large or erratic client population cannot grow the payload
+  without bound.
+- **Additive wire contract** — `status_schema_version` is bumped to 10 for the
+  map; no existing field is renamed, removed or re-typed, so a client that
+  ignores it behaves exactly as before. The `status_request` poll line carries
+  `local_lease_hosts_tracked` (the number of hosts in the map) so an existing
+  `key=value` parser keeps working without parsing the nested map.
+- **Identity trust caveat** — `X-Forwarded-For` / `X-Real-IP` are
+  client-controlled when the proxy is reachable directly, so per-host
+  attribution is trustworthy only behind a reverse proxy that sets them. This
+  is the pre-existing `_resolve_client_ip` property shared with
+  `status_request` and `lease_released`, not a new trust boundary.
+
+The map spans both registries: each entry's `live_audit_leases` is that host's
+live audit-tier lease count — the same quantity published as
+[`audit_leases_by_host`](#cross-host-audit-admission-budget-lp-0mw95fymh006xynk)
+— and a host known to only one registry appears with zeros for the other. Read
+in-process, non-awaiting and fail-open: an internal error publishes an empty
+map (or the surviving half), never a 5xx.
+
 ## Residency-aware admission ladder (LP-0MVN1IQTF0037WTG)
 
 Local admission used to be priced **per request** from a *prediction*
@@ -3683,20 +3737,41 @@ of competing:
 GET /llama/local/audit/availability
   -> {cap: 1, live: 0, available: 1, leases: []}
   -> {cap: 1, live: 1, available: 0,
-     leases: [{session_id, client_ip, acquired_at, expires_at, expires_in_s}]}
+     leases: [{session_id, client_ip, client_ip_source,
+               acquired_at, expires_at, expires_in_s}]}
 
 POST /llama/local/audit/lease  {"session_id": "audit-...", "cap": 1}
-  -> 200 {admit: true, lease_id, cap, live, available, ttl_s, expires_at, ...}
+  -> 200 {admit: true, lease_id, cap, live, available, ttl_s, expires_at,
+         client_ip, client_ip_source, ...}
   -> 429 {admit: false, reason: "audit-budget-saturated", cap, live,
-         available: 0, retry_after_s: <bounded>}
+         available: 0, retry_after_s: <bounded>, client_ip, client_ip_source}
 
 POST   /llama/local/audit/lease/renew   {"session_id": "audit-..."}
-  -> 200 {renewed: true, lease_id, live, cap, expires_at, ...}
-       # no live lease -> 200 {renewed: false} (next acquire starts fresh)
+  -> 200 {renewed: true, lease_id, live, cap, expires_at,
+         client_ip, client_ip_source, ...}
+       # no live lease -> 200 {renewed: false, client_ip, client_ip_source}
 
 DELETE /llama/local/audit/lease/<session_id>
-  -> 200 {released: true, live}   |   200 {released: false} (no-op)
+  -> 200 {released: true, live, client_ip, client_ip_source}
+  |  200 {released: false, client_ip, client_ip_source} (no-op)
 ```
+
+- **Client identity in every response.** Acquire, renew and release echo the
+  caller's `client_ip` / `client_ip_source` additively beside the existing
+  fields (LP-0MX3VN1UW002TK7V); the availability read's `leases[]` entries
+  carry the same pair. Identity comes from `_resolve_client_ip` — the
+  `X-Forwarded-For` / `X-Real-IP` header value when a reverse proxy sets it,
+  else the direct peer address. An unresolved identity is reported as
+  `"unknown"`, never omitted or fabricated; `release` echoes the released
+  lease's identity, falling back to the caller's. Purely additive: no existing
+  key, status code or header changes shape, so a client that ignores the new
+  fields behaves exactly as before.
+- **Trust caveat.** `X-Forwarded-For` / `X-Real-IP` are client-controlled when
+  the proxy is reachable directly, so the echoed (and per-host attributed)
+  identity is trustworthy only behind a reverse proxy that sets them. This is
+  the pre-existing `_resolve_client_ip` property — the same one
+  `status_request` and `lease_released` already carry — not a new trust
+  boundary.
 
 - **Single mutation path.** Acquire/renew/release are the only ways to change
 the live lease set; a refused acquire performs no partial state change.
@@ -3729,7 +3804,15 @@ servers. `budget.json` is read for a startup migration warning only
 `/llama/local/status` publishes the audit-budget counters
 (`audit_leases_live`, `audit_leases_issued`, `audit_leases_reclaimed`,
 `audit_leases_released`, `audit_refused_saturated`,
-`audit_refused_unavailable`).
+`audit_refused_unavailable`) plus `audit_leases_by_host` — the per-host live
+lease counts, keyed by resolved client IP with the explicit `unknown` bucket
+(LP-0MX3VN1UW002TK7V). The same counts appear inside the additive
+`local_lease_hosts` map as each host's `live_audit_leases`, beside that host's
+local-dispatch leases and cumulative `slot_seconds` (the **lease wall-clock
+duration**, not a prefill/decode split — see
+[Per-host lease status payload](#per-host-lease-status-payload-lp-0mx3vnp2g0011n3z)
+below). The audit counters are **process-lifetime** and reset on proxy restart.
+Every read is in-process and fail-open.
 
 ## Stream Error Handling (recovery-first + informative-error fallback)
 
