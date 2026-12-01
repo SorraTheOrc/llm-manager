@@ -19,13 +19,12 @@ Test-first note
 
 The stamping and accumulation are delivered by the sibling implementation item
 ``LP-0MX3VMF7Z0024SOK`` ("Implement: stamp client_ip on local dispatch
-records"), which is blocked on this item by design (parent
+records"), which was blocked on this item by design (parent
 ``LP-0MX3LRGWF008CTK0``), mirroring the ``proxy/tests/test_lease_hosts.py``
-precedent. Until that item lands, the whole module skips with a reason naming
-it so the suite stays green while the contract is pinned; the implementer
-**must delete the ``_stamping_landed()`` skip-guard** together with the
-implementing commit — from then on these tests assert the contract strictly and
-a mismatch (or a removed stamp/accumulation) fails loudly.
+precedent. That contract has now landed, so the temporary ``_stamping_landed()``
+skip-guard was deleted with the implementing commit: from then on these tests
+assert the contract strictly and a mismatch (or a removed
+stamp/accumulation) fails loudly.
 
 Contract pinned here
 --------------------
@@ -60,8 +59,8 @@ Acceptance-criterion map
 - **AC5** — ``test_acquire_and_release_without_a_request_use_the_unknown_bucket``,
   ``test_note_local_dispatch_release_without_a_record_never_raises`` and
   ``test_acquire_without_a_request_fabricates_no_identity``.
-- **AC6 (red-green)** — the skip-guard names the implementing item; once it is
-  removed, deleting the stamp (record keys) or the accumulation
+- **AC6 (red-green)** — measured on the test-first item before the guard was
+  removed: deleting the stamp (record keys) or the accumulation
   (``observe_release`` call) fails these tests.
 """
 
@@ -69,7 +68,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import time
 from types import SimpleNamespace
 
@@ -80,9 +78,6 @@ from starlette.requests import Request
 # Shared server-state harness (the same object the release-path matrix drives)
 # rather than a second, drifting copy of it.
 from test_local_active_queries_invariant import _install_server
-
-#: The sibling item delivering the stamping/accumulation this module pins.
-IMPL_ITEM = "LP-0MX3VMF7Z0024SOK"
 
 #: The explicit bucket an unresolved client identity accounts to.
 UNKNOWN_HOST = "unknown"
@@ -108,32 +103,7 @@ LEASE_AGE_SECONDS = 6.0
 MAX_PLAUSIBLE_SLOT_SECONDS = 60.0
 
 
-def _stamping_landed() -> bool:
-    """Whether the stamping/accumulation seam has landed (see IMPL_ITEM).
-
-    Temporary test-first guard: probes the two markers the implementing commit
-    adds, so this module skips as a *contract* rather than failing on the
-    pre-implementation tree. Delete with the implementing commit.
-    """
-    try:
-        source = inspect.getsource(helpers)
-        acquire_source = inspect.getsource(helpers._try_acquire_local_dispatch)
-    except (OSError, TypeError):  # pragma: no cover - source always available
-        return False
-    return "lease_hosts" in source and "client_ip" in acquire_source
-
-
-pytestmark = [
-    pytest.mark.refactor_parity,
-    pytest.mark.skipif(
-        not _stamping_landed(),
-        reason=(
-            "dispatch-record host stamping and slot-second accumulation are "
-            f"delivered by {IMPL_ITEM} (blocked on this test item by design); "
-            "delete this guard with the implementing commit"
-        ),
-    ),
-]
+pytestmark = [pytest.mark.refactor_parity]
 
 
 @pytest.fixture(autouse=True)

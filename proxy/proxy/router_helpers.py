@@ -42,6 +42,11 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+# Bounded per-host local lease accounting (LP-0MX3VLSBB004VPNR), moved by this
+# module's dispatch-lease lifecycle (LP-0MX3VMF7Z0024SOK): acquisition opens a
+# host's live lease, every release/reap/teardown accumulates its slot-seconds.
+from proxy import lease_hosts
+
 # Per-turn correlation id stamped on every structured line these helpers emit
 # (LP-0MVMBM467005BT4A). Read from the request's bound context so the shared
 # helpers keep their existing signatures.
@@ -5176,6 +5181,19 @@ async def _try_acquire_local_dispatch(
                 else:
                     dispatch_token = _new_dispatch_token()
                     _credit_taken = True
+                    # LP-0MX3VMF7Z0024SOK: stamp the *resolved* client identity
+                    # on the lease record (the existing ``_resolve_client_ip``
+                    # seam, via ``_client_identity_extra``) and open the host's
+                    # live count, so per-host attribution exists in-process
+                    # without a second scheduler or an extra upstream read. A
+                    # background acquisition has no Request in scope and so
+                    # fabricates nothing; its release accounts to
+                    # ``lease_hosts.UNKNOWN_HOST``.
+                    _lease_identity = _client_identity_extra(request)
+                    _lease_host = (
+                        _lease_identity.get("client_ip")
+                        or lease_hosts.UNKNOWN_HOST
+                    )
                     srv.local_dispatch_records[record_key] = {
                         "backend": backend,
                         "started_at": now,
@@ -5218,7 +5236,17 @@ async def _try_acquire_local_dispatch(
                         # LP-0MWKQJHSM000CI6W: the measured contention-queue
                         # wait is release-context evidence for the V1 window.
                         "queue_wait_s": _queue_wait_seconds_from_request(request),
+                        # LP-0MX3VMF7Z0024SOK AC1: the host this lease belongs
+                        # to, so every release path can attribute its
+                        # slot-seconds without a Request in scope. ``None``
+                        # when the acquisition had none (never fabricated).
+                        "client_ip": _lease_identity.get("client_ip"),
+                        "client_ip_source": _lease_identity.get("client_ip_source"),
                     }
+                    # One ``observe_start`` per acquired lease, paired with the
+                    # single ``observe_release`` its release path records
+                    # (LP-0MX3VMF7Z0024SOK AC1).
+                    lease_hosts.observe_start(_lease_host)
                 if _credit_taken:
                     srv.local_active_queries += 1
                 # LP-0MVYZEYZY003IQAH: stamp the owning request so its
@@ -7382,6 +7410,18 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     # AC (LP-0MWL5KLN1003E990): every record deletion pops the
                     # marker — the completed-record reaping included.
                     _pop_prefill_marker(srv, session_key)
+                    # LP-0MX3VMF7Z0024SOK AC3: a disposed lease whose release
+                    # was missed still closes its host's live count here — the
+                    # record is being destroyed, so its attribution must not
+                    # leak into a phantom ``live_local_leases``.
+                    _note_local_dispatch_release(
+                        srv,
+                        session_key,
+                        reason="completed_record_in_sweep",
+                        record=record,
+                        record_key=sid,
+                        endpoint=endpoint_from_record,
+                    )
                     continue
 
                 # LP-0MUCEFB8E003YVFF: no-progress watchdog. Runs on every
@@ -8136,6 +8176,33 @@ def _local_dispatch_record_identity(
     return _local_dispatch_identifier(session)
 
 
+def _account_local_dispatch_release(record: dict) -> None:
+    """Attribute one released lease's slot-seconds to its acquiring host.
+
+    ``record`` is the dispatch record the release removed. The host is the
+    ``client_ip`` acquisition stamped (LP-0MX3VMF7Z0024SOK AC1); a lease with
+    no resolvable identity accounts to ``lease_hosts.UNKNOWN_HOST`` rather
+    than being dropped or fabricated. ``slot_seconds`` is the lease wall-clock
+    duration measured from the record's ``started_at``; an unusable timestamp
+    passes ``None`` so the accounting module falls back to its acquisition
+    ring. Fail-open: the accounting module never raises, and this wrapper does
+    not either.
+    """
+    try:
+        if not record:
+            # No record in scope (a background release): nothing to attribute,
+            # and no phantom live count to close.
+            return
+        host = record.get("client_ip") or lease_hosts.UNKNOWN_HOST
+        try:
+            slot_seconds = max(0.0, time.monotonic() - float(record.get("started_at")))
+        except (TypeError, ValueError):
+            slot_seconds = None
+        lease_hosts.observe_release(host, slot_seconds)
+    except Exception:
+        pass
+
+
 def _note_local_dispatch_release(
     srv,
     session=None,
@@ -8156,6 +8223,11 @@ def _note_local_dispatch_release(
     """
     try:
         record = record if isinstance(record, dict) else {}
+        # LP-0MX3VMF7Z0024SOK AC2/AC4: this helper is the single accumulation
+        # point — every release / reaper / teardown path calls it exactly once
+        # per released lease, so the host's slot-seconds land here and nowhere
+        # else (a second ``observe_release`` in a caller would double count).
+        _account_local_dispatch_release(record)
         entry = {
             "session": _local_dispatch_identifier(
                 session or record.get("session")

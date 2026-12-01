@@ -2578,6 +2578,15 @@ the local backend for the owning session and expires after
 LP-0MRHV4UYE0013F6P to limit cross-session blocking). While a lease is
 active, competing sessions receive `503 local_lease_active` responses.
 
+Each lease carries the client host it came from: acquisition stamps
+`client_ip` / `client_ip_source` on the record from the same identity seam the
+lease log lines use (`_resolve_client_ip` — reverse-proxy header first, then
+the direct peer). Every release, reaper and teardown path then accrues that
+lease's wall-clock duration to the host's cumulative `slot_seconds` in the
+bounded `proxy.lease_hosts` registry exactly once (LP-0MX3VMF7Z0024SOK). A
+lease acquired with no `Request` in scope (background cleanup) fabricates no
+identity and accounts to the explicit `unknown` bucket.
+
 The lease is refreshed/extended by three mechanisms:
 
 1. **Data-chunk refresh (LP-0MRDKV44T003FRBP):** every real SSE data chunk
