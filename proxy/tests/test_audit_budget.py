@@ -20,14 +20,28 @@ Covers (child AC6):
 - AO7: requested client ``cap`` is clamped to the proxy's configured maximum.
 - AO8: the acquire/renew/release endpoints are the only mutation paths and a
   refused acquire performs no partial state change.
+
+LP-0MX3VNBHJ001ETOO adds the response-identity and per-host aggregation
+coverage on top of that contract:
+
+- AO9: acquire/renew/release responses echo the caller's ``client_ip`` and
+  ``client_ip_source`` additively — the pre-existing keys, status codes and
+  headers are unchanged, and an unresolved identity is reported as
+  ``"unknown"`` rather than omitted or fabricated.
+- AO10: ``audit_budget.per_host_live_leases()`` aggregates the live audit
+  leases per client host (the map the status endpoint publishes as
+  ``audit_leases_by_host``); expired leases are reclaimed first and an
+  unresolved identity is bucketed under ``"unknown"``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from proxy import audit_budget
@@ -339,3 +353,297 @@ def test_stats_counters():
     assert stats["audit_leases_issued"] == 1
     assert stats["audit_leases_released"] == 1
     assert stats["audit_refused_saturated"] == 1
+
+
+# ---------------------------------------------------------------------------
+# AO9 — client identity echoed in acquire / renew / release responses
+# (LP-0MX3VNBHJ001ETOO; additive fields only — nothing renamed or re-typed)
+# ---------------------------------------------------------------------------
+
+
+def test_acquire_response_includes_client_identity():
+    """AC1: the acquire payload names the caller's host and how it resolved."""
+    status, payload = audit_budget.acquire(
+        _cfg(), "audit-a", "10.0.0.7", client_ip_source="header"
+    )
+    assert status == 200
+    assert payload["client_ip"] == "10.0.0.7"
+    assert payload["client_ip_source"] == "header"
+
+
+def test_acquire_renewal_response_includes_client_identity():
+    """AC1: an idempotent re-acquire (renew) also echoes the identity."""
+    cfg = _cfg()
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.7", client_ip_source="direct")
+    status, payload = audit_budget.acquire(
+        cfg, "audit-a", "10.0.0.7", client_ip_source="direct"
+    )
+    assert status == 200
+    assert payload["renewed"] is True
+    assert payload["client_ip"] == "10.0.0.7"
+    assert payload["client_ip_source"] == "direct"
+
+
+def test_renew_response_includes_client_identity():
+    """AC2: the renew payload echoes the caller's identity."""
+    cfg = _cfg()
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.7", client_ip_source="direct")
+    status, payload = audit_budget.renew(
+        cfg, "audit-a", client_ip="10.0.0.7", client_ip_source="direct"
+    )
+    assert status == 200
+    assert payload["renewed"] is True
+    assert payload["client_ip"] == "10.0.0.7"
+    assert payload["client_ip_source"] == "direct"
+
+
+def test_renew_of_a_lease_that_does_not_exist_still_reports_identity():
+    """AC2: even the reported no-op echoes the caller's identity."""
+    status, payload = audit_budget.renew(
+        _cfg(), "audit-nope", client_ip="10.0.0.9", client_ip_source="header"
+    )
+    assert status == 200
+    assert payload["renewed"] is False
+    assert payload["client_ip"] == "10.0.0.9"
+    assert payload["client_ip_source"] == "header"
+
+
+def test_release_response_reports_the_released_lease_identity():
+    """AC3: release echoes the identity the lease was acquired with.
+
+    A release caller's identity must not overwrite the recorded lease owner:
+    the released lease's ``client_ip`` / ``client_ip_source`` is the truthful
+    attribution.
+    """
+    cfg = _cfg()
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.7", client_ip_source="header")
+    status, payload = audit_budget.release(
+        "audit-a", client_ip="10.0.0.200", client_ip_source="direct"
+    )
+    assert status == 200
+    assert payload["released"] is True
+    assert payload["client_ip"] == "10.0.0.7"
+    assert payload["client_ip_source"] == "header"
+
+
+def test_release_of_a_missing_lease_echoes_the_caller_identity():
+    """AC3: a reported no-op release still reports the caller identity."""
+    status, payload = audit_budget.release(
+        "audit-nope", client_ip="10.0.0.9", client_ip_source="header"
+    )
+    assert status == 200
+    assert payload["released"] is False
+    assert payload["client_ip"] == "10.0.0.9"
+    assert payload["client_ip_source"] == "header"
+
+
+def test_unknown_identity_is_reported_as_unknown():
+    """AC5: an unresolved identity is the explicit ``"unknown"``, never omitted."""
+    status, payload = audit_budget.acquire(_cfg(), "audit-a", None)
+    assert status == 200
+    assert payload["client_ip"] == "unknown"
+    assert payload["client_ip_source"] == "unknown"
+    # The lease itself records the unknown identity for later aggregation.
+    assert audit_budget._leases["audit-a"].client_ip == "unknown"
+    assert audit_budget._leases["audit-a"].client_ip_source == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# AO9 — existing fields, status codes and headers are unchanged (additive only)
+# ---------------------------------------------------------------------------
+
+
+def test_acquire_keeps_existing_fields_and_status():
+    """AC6: every pre-existing acquire field keeps its name, type and value."""
+    status, payload = audit_budget.acquire(_cfg(), "audit-a", "10.0.0.1")
+    assert status == 200
+    assert payload["admit"] is True
+    assert isinstance(payload["lease_id"], str) and payload["lease_id"]
+    assert payload["session_id"] == "audit-a"
+    assert payload["cap"] == 1
+    assert payload["live"] == 1
+    assert payload["available"] == 0
+    assert payload["ttl_s"] == 3600.0
+    assert payload["expires_at"].endswith("+00:00")
+    assert isinstance(payload["expires_in_s"], float)
+    # The identity fields are additive, not a replacement for any of the above.
+    assert payload["client_ip"] == "10.0.0.1"
+    assert payload["client_ip_source"] == "unknown"
+
+
+def test_renew_keeps_existing_fields_and_status():
+    """AC6: every pre-existing renew field keeps its name, type and value."""
+    cfg = _cfg()
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    status, payload = audit_budget.renew(cfg, "audit-a", client_ip="10.0.0.1")
+    assert status == 200
+    assert payload["renewed"] is True
+    assert isinstance(payload["lease_id"], str) and payload["lease_id"]
+    assert payload["live"] == 1
+    assert payload["cap"] == 1
+    assert payload["expires_at"].endswith("+00:00")
+    assert isinstance(payload["expires_in_s"], float)
+
+
+def test_release_keeps_existing_fields_and_status():
+    """AC6: every pre-existing release field keeps its name, type and value."""
+    audit_budget.acquire(_cfg(), "audit-a", "10.0.0.1")
+    status, payload = audit_budget.release("audit-a")
+    assert status == 200
+    assert payload["released"] is True
+    assert payload["live"] == 0
+
+
+def test_refusal_status_and_payload_unchanged():
+    """AC6: a saturated refusal keeps its 429 status and stable tokens."""
+    cfg = _cfg()
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    status, payload = audit_budget.acquire(cfg, "audit-b", "10.0.0.2")
+    assert status == 429
+    assert payload["admit"] is False
+    assert payload["reason"] == "audit-budget-saturated"
+    assert payload["live"] == 1
+    assert payload["available"] == 0
+    assert isinstance(payload["retry_after_s"], int)
+    assert 1 <= payload["retry_after_s"] <= 3600
+    # Identity is additive on the refusal too.
+    assert payload["client_ip"] == "10.0.0.2"
+
+
+@pytest.mark.asyncio
+async def test_audit_lease_endpoint_status_and_headers_unchanged(monkeypatch):
+    """AC6: the HTTP surface keeps its status codes and response headers.
+
+    Exercises the real handler via ASGI transport so the header contract is
+    asserted on the wire, not just the unit payload.
+    """
+    from proxy.server import app
+
+    monkeypatch.setattr("proxy.server.config", _cfg(max_audits=1))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        admitted = await client.post(
+            "/llama/local/audit/lease", json={"session_id": "audit-a"}
+        )
+        refused = await client.post(
+            "/llama/local/audit/lease", json={"session_id": "audit-b"}
+        )
+
+    assert admitted.status_code == 200
+    assert admitted.headers["X-Audit-Admission"] == "admit"
+    assert admitted.headers["Cache-Control"] == "no-store"
+    body = admitted.json()
+    # The co-located httpx test client resolves as the direct caller.
+    assert body["client_ip"] == "127.0.0.1"
+    assert body["client_ip_source"] == "direct"
+
+    assert refused.status_code == 429
+    assert refused.headers["X-Audit-Admission"] == "reject"
+    assert refused.headers["X-Audit-Admission-Reason"] == "audit-budget-saturated"
+    assert "Retry-After" in refused.headers
+
+
+# ---------------------------------------------------------------------------
+# AO10 — per-host live-lease aggregation
+# (LP-0MX3VNBHJ001ETOO; consumed by the status endpoint via ``stats()``)
+# ---------------------------------------------------------------------------
+
+
+def test_per_host_live_leases_aggregates_by_client_ip():
+    """AC4: two sessions on one host and one on another aggregate correctly."""
+    cfg = _cfg(max_audits=3)
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    audit_budget.acquire(cfg, "audit-b", "10.0.0.1")
+    audit_budget.acquire(cfg, "audit-c", "10.0.0.2")
+    assert audit_budget.per_host_live_leases() == {"10.0.0.1": 2, "10.0.0.2": 1}
+
+
+def test_per_host_live_leases_tracks_release():
+    """AC4: a released lease drops out of the host's live count."""
+    cfg = _cfg(max_audits=3)
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    audit_budget.acquire(cfg, "audit-b", "10.0.0.1")
+    audit_budget.release("audit-a")
+    assert audit_budget.per_host_live_leases() == {"10.0.0.1": 1}
+
+
+def test_per_host_live_leases_reclaims_expired_before_aggregating():
+    """AC4: expiry is pruned first, so the map agrees with the live count."""
+    cfg = _cfg(max_audits=3, ttl=3600.0)
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    audit_budget.acquire(cfg, "audit-b", "10.0.0.2")
+    # Age audit-a's lease well past its TTL without ageing audit-b. (The
+    # ``AuditLease`` default factories capture the real clock, so constructing
+    # a lease inside a ``time.monotonic`` patch would not age it as intended;
+    # rewinding the recorded renewal instant is precise and deterministic.)
+    expired = audit_budget._leases["audit-a"]
+    audit_budget._leases["audit-a"] = dataclasses.replace(
+        expired, renewed_at=expired.renewed_at - 7200.0
+    )
+    assert audit_budget.per_host_live_leases() == {"10.0.0.2": 1}
+
+
+def test_per_host_live_leases_buckets_an_unknown_identity():
+    """AC5: unresolved identities aggregate under the explicit ``unknown`` key."""
+    cfg = _cfg(max_audits=2)
+    audit_budget.acquire(cfg, "audit-a", None)
+    audit_budget.acquire(cfg, "audit-b", "")
+    assert audit_budget.per_host_live_leases() == {"unknown": 2}
+
+
+def test_stats_includes_the_per_host_aggregation():
+    """AC7: ``stats()`` (the status endpoint's source) publishes the map."""
+    cfg = _cfg(max_audits=3)
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1")
+    audit_budget.acquire(cfg, "audit-b", "10.0.0.2")
+    stats = audit_budget.stats()
+    assert stats["audit_leases_by_host"] == {"10.0.0.1": 1, "10.0.0.2": 1}
+    # The scalar counters remain ints with unchanged meaning.
+    assert stats["audit_leases_live"] == 2
+    assert stats["audit_leases_issued"] == 2
+
+
+def test_per_host_live_leases_is_empty_when_no_leases_are_held():
+    """AC4: a fresh registry aggregates to an empty map, not a phantom host."""
+    assert audit_budget.per_host_live_leases() == {}
+
+
+@pytest.mark.asyncio
+async def test_status_endpoint_publishes_audit_leases_by_host(monkeypatch):
+    """AC7: ``/llama/local/status`` surfaces the per-host audit aggregation.
+
+    The status handler consumes ``audit_budget.stats()`` in-process, so this
+    pins the end-to-end field name and values the dispatcher/operator reads.
+    """
+    import proxy.observability as obs
+    from proxy.server import app
+
+    async def _fake_llama_status():
+        return {"llama_server_running": True}
+
+    async def _fake_query_slots(client, port, timeout=2.0, model=None, status_out=None):
+        if isinstance(status_out, dict):
+            status_out.update({"status": 200, "reason": None})
+        return 1, 3
+
+    async def _fake_query_detail(port, timeout=2.0, model=None, _client=None):
+        return [{"slot_id": 0, "is_processing": False, "n_decoded": 0}]
+
+    monkeypatch.setattr("proxy.server.query_llama_status", _fake_llama_status)
+    monkeypatch.setattr(obs, "_query_slots", _fake_query_slots)
+    monkeypatch.setattr(obs, "_query_slots_detail", _fake_query_detail)
+    monkeypatch.setattr("proxy.server.config", _cfg(max_audits=2))
+
+    cfg = _cfg(max_audits=2)
+    audit_budget.acquire(cfg, "audit-a", "10.0.0.1", client_ip_source="direct")
+    audit_budget.acquire(cfg, "audit-b", "10.0.0.2", client_ip_source="header")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/llama/local/status")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["audit_leases_by_host"] == {"10.0.0.1": 1, "10.0.0.2": 1}
+    # Scalar audit counters remain published alongside the new map.
+    assert payload["audit_leases_live"] == 2

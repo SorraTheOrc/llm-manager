@@ -2293,14 +2293,18 @@ async def acquire_audit_lease(request: Request):
     if not isinstance(body, dict):
         body = {}
     session_id = body.get("session_id")
-    client_ip, _source = _resolve_client_ip(request)
+    client_ip, client_ip_source = _resolve_client_ip(request)
     requested_cap = body.get("cap")
     srv = _srv()
     config = getattr(srv, "config", {})
     if not isinstance(config, dict):
         config = {}
     status, payload = audit_budget.acquire(
-        config, session_id, client_ip, requested_cap=requested_cap
+        config,
+        session_id,
+        client_ip,
+        client_ip_source=client_ip_source,
+        requested_cap=requested_cap,
     )
     headers: dict[str, str] = {"Cache-Control": "no-store"}
     if status == 429:
@@ -2324,21 +2328,29 @@ async def renew_audit_lease(request: Request):
     if not isinstance(body, dict):
         body = {}
     session_id = body.get("session_id")
-    client_ip, _source = _resolve_client_ip(request)
+    client_ip, client_ip_source = _resolve_client_ip(request)
     srv = _srv()
     config = getattr(srv, "config", {})
     if not isinstance(config, dict):
         config = {}
-    status, payload = audit_budget.renew(config, session_id, client_ip=client_ip)
+    status, payload = audit_budget.renew(
+        config,
+        session_id,
+        client_ip=client_ip,
+        client_ip_source=client_ip_source,
+    )
     return JSONResponse(status_code=status, content=payload)
 
 
 @router.delete("/llama/local/audit/lease/{session_id}")
-async def release_audit_lease(session_id: str):
+async def release_audit_lease(request: Request, session_id: str):
     """Release the audit lease of *session_id* (clean run exit)."""
     from proxy import audit_budget
 
-    status, payload = audit_budget.release(session_id)
+    client_ip, client_ip_source = _resolve_client_ip(request)
+    status, payload = audit_budget.release(
+        session_id, client_ip=client_ip, client_ip_source=client_ip_source
+    )
     return JSONResponse(status_code=status, content=payload)
 
 
