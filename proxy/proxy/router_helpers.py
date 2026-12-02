@@ -7220,6 +7220,51 @@ async def _query_slot_processing(srv, session_id: str, model_name: str | None, e
         return False
 
 
+def _projected_prefill_completion_s(record: dict, now: float) -> float | None:
+    """Project seconds from dispatch start to prefill completion, or ``None``.
+
+    LP-0MWNRBUUX0015S4A (option ii): the projected-completion bound must only
+    cut a dispatch that the *measured* rate says cannot finish by the prefill
+    deadline. This helper turns the record's measured progress into that
+    projection::
+
+        rate                 = last_progress / elapsed
+        projected_completion = elapsed + (estimated_tokens - last_progress) / rate
+
+    which simplifies to ``elapsed * estimated_tokens / last_progress``. Returns
+    ``None`` when the projection is unobservable -- no measured token progress
+    (``last_progress <= 0``; liveness-only extensions are not progress), no
+    admission ``estimated_tokens``, or no ``started_at`` baseline -- so the
+    caller keeps the conservative elapsed bound. Measured progress at or past
+    the prompt means the prefill is effectively complete, so the projection is
+    the elapsed time itself.
+    """
+    try:
+        progress = float(record.get("last_progress"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(progress) or progress <= 0.0:
+        return None
+    try:
+        estimated = float(record.get("estimated_tokens"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(estimated) or estimated <= 0.0:
+        return None
+    try:
+        started_at = float(record.get("started_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(started_at):
+        return None
+    elapsed = max(0.0, now - started_at)
+    if elapsed <= 0.0:
+        return None
+    if progress >= estimated:
+        return elapsed
+    return elapsed * estimated / progress
+
+
 def _watchdog_release_reason(srv, record: dict) -> str | None:
     """Return the distinct reason a watchdog release applies, or ``None``.
 
@@ -7229,9 +7274,12 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
     AC2/AC3). Reasons, in earliest-abort priority order:
 
     - ``prefill_eta_exceeded`` — elapsed since ``started_at`` exceeds the
-      admission ``eta_prefill_s`` bound by ``local_prefill_eta_factor``. A
-      runaway prefill (progressing but far over its priced duration) is cut
-      early rather than at the full wait (parent AC14).
+      admission ``eta_prefill_s`` bound by ``local_prefill_eta_factor``.
+      LP-0MWNRBUUX0015S4A: when measured progress makes the completion
+      timeurable, this now cuts only on a *projected miss* of the prefill
+      deadline (``local_prefill_deadline_seconds``) -- an optimistic best-case
+      ETA is not, on its own, evidence of failure. Progress-blind records
+      (and a disabled deadline) keep the conservative elapsed bound.
     - ``prefill_stalled`` — no observed progress for
       ``local_dispatch_no_progress_timeout_seconds`` (measured progress now
       refreshes ``last_progress_ts``, so a genuinely progressing prefill never
@@ -7262,7 +7310,22 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
             eta = 0.0
         if math.isfinite(eta) and eta > 0 and started_at is not None:
             if now - float(started_at) > eta * eta_factor:
-                return "prefill_eta_exceeded"
+                # LP-0MWNRBUUX0015S4A: the elapsed>factor*ETA test alone cut
+                # dispatches that were measurably progressing (the admission
+                # ETA is a best-case throughput estimate). When progress makes
+                # the completion timeurable, only a projected miss of the
+                # prefill deadline is evidence of failure. Progress-blind
+                # records (no measured tokens) and a disabled deadline keep
+                # the conservative elapsed bound. Skipping the ETA cut here
+                # still lets the stall and max-prefill bounds below fire.
+                _eta_cut = True
+                projected = _projected_prefill_completion_s(record, now)
+                if projected is not None:
+                    deadline = _get_prefill_deadline_seconds(srv)
+                    if deadline > 0.0 and projected <= deadline:
+                        _eta_cut = False
+                if _eta_cut:
+                    return "prefill_eta_exceeded"
 
     # No-progress timeout: no observed progress for longer than the timeout.
     if no_progress_timeout > 0 and now - last_progress_ts > no_progress_timeout:

@@ -681,9 +681,13 @@ lifetime ceiling.
 
 The watchdog reports the **distinct** reason it computed, not a single umbrella
 label: `prefill_eta_exceeded` (runaway prefill — elapsed past
-`eta_prefill_s * local_prefill_eta_factor`), `prefill_stalled` (no measured
-progress for the no-progress timeout — a genuine wedge), or
-`prefill_max_exceeded` (the hard ceiling). `no_progress_watchdog` is now only a
+`eta_prefill_s * local_prefill_eta_factor`, but see the projected bound below),
+`prefill_stalled` (no measured progress for the no-progress timeout — a
+genuine wedge), or `prefill_max_exceeded` (the hard ceiling). When measured
+progress makes the completion timeurable, `prefill_eta_exceeded` now fires
+only on a **projected miss** of `local_prefill_deadline_seconds` (elapsed ×
+estimated tokens / measured progress); a progress-blind record keeps the
+conservative elapsed bound (LP-0MWNRBUUX0015S4A). `no_progress_watchdog` is now only a
 fallback for a release no distinct reason attributes. The same value appears on
 the `lease_released` line and on the post-acceptance eviction line, which also
 appends `task_started`, `progress_observed` and `queue_wait_s` so a window can

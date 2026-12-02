@@ -812,12 +812,20 @@ processing, progress is *unobservable*. The proxy then:
   refreshes `last_progress_ts` and logs
   `lease_extended_on_measured_progress` / `reason=measured_progress`; liveness
   or an in-flight own-session request extends without refreshing the clock.
-- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` when
-  elapsed > `eta_prefill_s * local_prefill_eta_factor` (default 2×),
-  `prefill_stalled` when no progress for
-  `local_dispatch_no_progress_timeout_seconds`, and `prefill_max_exceeded` at
-  the hard ceiling. The `lease_released` WARNING records the reason plus
-  `elapsed_s` / `stalled_for_s` (parent AC4/AC14).
+- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` is
+  gated by a **projected-completion** bound (LP-0MWNRBUUX0015S4A, option ii).
+  When measured progress makes the completion timeurable
+  (`_projected_prefill_completion_s` = `elapsed * estimated_tokens /
+  last_progress`), a dispatch past
+  `eta_prefill_s * local_prefill_eta_factor` (default 2×) is cut **only when
+  the projection misses `local_prefill_deadline_seconds`**; a dispatch on
+  track for the deadline is kept. Progress-blind records (no measured tokens)
+  and a disabled deadline retain the conservative elapsed bound. The
+  `prefill_stalled` timeout and the `prefill_max_exceeded` hard ceiling are
+  unchanged and still fire first when they apply. The `lease_released`
+  WARNING records the reason plus `elapsed_s` / `stalled_for_s`, and the
+  eviction line's `progress_observed` field distinguishes a projected miss
+  (`yes`) from a progress-blind fallback (`no`) (parent AC4/AC14).
 - **Occupancy** (`measured_occupied_slot_ids`): the union of `/slots`
   `is_processing` and fresh log-derived progress; published additively as
   `measured_in_flight_requests` so the residual analyser no longer under-counts
