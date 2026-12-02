@@ -184,7 +184,22 @@ the request. True per-endpoint isolation would need an
   counts, most-recent-save wins, window filtering, `.gz` logs, failed-save vs
   pairing-skip, empty window.
 
-## AC3 — post-deploy ≥24 h window (deferred, not claimed)
+## AC3 — post-deploy ≥24 h window (MEASURED — see the verdict)
+
+**Verdict: FIXED.** The ≥ 24 h post-deploy measurement landed on
+[`slot-ratio-restore-postfix-2026-12-01.md`](slot-ratio-restore-postfix-2026-12-01.md)
+(JSON: `slot-ratio-restore-postfix-2026-12-01.json`,
+`slot-sidecar-attribution-2026-12-01.json`) over the restart-free window
+`2026-11-30T14:47:00Z → 2026-12-01T14:47:00Z`: **1912 `outcome=found` seeds**,
+**1912 `slot_ratio_restored` events**, **553** `cache_state=restored` routing
+decisions (609 restored dispatch lines), 478 residual `missing_sidecar`
+(attributed: eviction 238 / router 77 / no-save 163) and 2 `prefix_mismatch`
+(the guard now runs). Same-directory pairing is universal (0 snapshots in an
+endpoint subdirectory).
+
+The sections below are the pre-measurement text, kept for traceability.
+
+### Pre-measurement deferral note (historical)
 
 AC3 requires a ≥24 h window **after the new deploy** with `outcome=found` > 0
 and `cache_state=restored` > 0, or a documented proof that the credit cannot

@@ -1,0 +1,701 @@
+{
+  "meta": {
+    "generated_at": "2026-12-02T14:59:19",
+    "log_dir": "/var/log/llama-proxy",
+    "glob": "proxy.log*",
+    "slot_cache_dir": "/home/rgardler/projects/llm/slot-cache"
+  },
+  "windows": [
+    {
+      "window": {
+        "name": "post-fix",
+        "start": "2026-11-30 14:47:00",
+        "end": "2026-12-01 14:47:00",
+        "hours": 24.0
+      },
+      "lines": 284437,
+      "streams": {
+        "total": 15171,
+        "local": 2769,
+        "local_share_pct": 18.25
+      },
+      "routing": {
+        "decisions": 12332,
+        "cached_ratio_zero": 9199,
+        "cached_ratio_zero_pct": 74.59,
+        "mean_cached_ratio": 0.2334,
+        "by_cache_state": {
+          "cold": 9300,
+          "restored": 553,
+          "warm": 2479
+        }
+      },
+      "local_skip": {
+        "total": 7353,
+        "routing_skip_local": 7265,
+        "economic_bypass": 88,
+        "large_context_bypass": 0,
+        "reasons": {
+          "resident_prefix_insufficient": 3625,
+          "context_too_large": 2120,
+          "unmeasured_residency_cold": 1314,
+          "abandoned_slot_drain": 188,
+          "post_deadline_terminal": 18
+        }
+      },
+      "local_prefill_ms": {
+        "all": {
+          "count": 2641,
+          "p10": 0.37,
+          "p50": 2.64,
+          "p90": 31.06,
+          "max": 202.83,
+          "sum_hours": 7.524
+        },
+        "by_cache_state": {
+          "cold": {
+            "count": 777,
+            "p10": 0.36,
+            "p50": 0.7,
+            "p90": 42.2,
+            "max": 162.56,
+            "sum_hours": 2.762
+          },
+          "restored": {
+            "count": 317,
+            "p10": 0.55,
+            "p50": 3.06,
+            "p90": 23.07,
+            "max": 182.78,
+            "sum_hours": 0.81
+          },
+          "warm": {
+            "count": 1547,
+            "p10": 0.47,
+            "p50": 2.86,
+            "p90": 23.51,
+            "max": 202.83,
+            "sum_hours": 3.953
+          }
+        },
+        "by_context_bucket": {
+          "edges": [
+            38000,
+            120000
+          ],
+          "by_bucket": {
+            "38,000-120,000": {
+              "cold": {
+                "count": 9,
+                "p10": 0.32,
+                "p50": 1.71,
+                "p90": 74.76,
+                "max": 135.03,
+                "sum_hours": 0.063
+              },
+              "restored": {
+                "count": 74,
+                "p10": 0.88,
+                "p50": 4.56,
+                "p90": 59.4,
+                "max": 182.78,
+                "sum_hours": 0.371
+              },
+              "warm": {
+                "count": 19,
+                "p10": 0.94,
+                "p50": 44.53,
+                "p90": 139.02,
+                "max": 202.83,
+                "sum_hours": 0.325
+              }
+            },
+            "<= 38,000": {
+              "cold": {
+                "count": 761,
+                "p10": 0.37,
+                "p50": 0.71,
+                "p90": 42.19,
+                "max": 162.56,
+                "sum_hours": 2.698
+              },
+              "restored": {
+                "count": 243,
+                "p10": 0.47,
+                "p50": 2.58,
+                "p90": 16.19,
+                "max": 63.58,
+                "sum_hours": 0.439
+              },
+              "warm": {
+                "count": 1527,
+                "p10": 0.47,
+                "p50": 2.8,
+                "p90": 22.78,
+                "max": 142.99,
+                "sum_hours": 3.594
+              }
+            }
+          }
+        }
+      },
+      "slots": {
+        "save_ok": 303,
+        "save_failed": 10,
+        "save_failure_pct": 3.19,
+        "restore_failed": 2,
+        "ratio_restored_events": 1912,
+        "cache_state_restored_lines": 609,
+        "save_eviction_ok": 88,
+        "save_eviction_failed": 48,
+        "eviction_save_sessions": 16,
+        "persistence_skipped_reasons": {
+          "slot_busy": 454
+        }
+      },
+      "seed_outcomes": {
+        "total": 2456,
+        "by_outcome": {
+          "found": {
+            "count": 1912,
+            "pct": 77.85,
+            "sessions": 13,
+            "age_s": {
+              "count": 1912,
+              "p10": 3.0,
+              "p50": 428.5,
+              "p90": 8664.6,
+              "max": 21399.0,
+              "sum_hours": 1242.311
+            },
+            "message_pairs": [
+              {
+                "stored": 2,
+                "incoming": 4,
+                "count": 23
+              },
+              {
+                "stored": 8,
+                "incoming": 10,
+                "count": 19
+              },
+              {
+                "stored": 4,
+                "incoming": 6,
+                "count": 19
+              },
+              {
+                "stored": 6,
+                "incoming": 8,
+                "count": 17
+              },
+              {
+                "stored": 12,
+                "incoming": 14,
+                "count": 14
+              }
+            ]
+          },
+          "missing_sidecar": {
+            "count": 478,
+            "pct": 19.46,
+            "sessions": 11,
+            "age_s": {
+              "count": 478,
+              "p10": 0.0,
+              "p50": 0.0,
+              "p90": 0.0,
+              "max": 0.0,
+              "sum_hours": 0.0
+            },
+            "message_pairs": [
+              {
+                "stored": 0,
+                "incoming": 4,
+                "count": 14
+              },
+              {
+                "stored": 0,
+                "incoming": 10,
+                "count": 13
+              },
+              {
+                "stored": 0,
+                "incoming": 14,
+                "count": 13
+              },
+              {
+                "stored": 0,
+                "incoming": 8,
+                "count": 12
+              },
+              {
+                "stored": 0,
+                "incoming": 16,
+                "count": 12
+              }
+            ]
+          },
+          "missing_snapshot": {
+            "count": 64,
+            "pct": 2.61,
+            "sessions": 2,
+            "age_s": {
+              "count": 64,
+              "p10": 6498.6,
+              "p50": 9550.0,
+              "p90": 51580.2,
+              "max": 51825.0,
+              "sum_hours": 318.865
+            },
+            "message_pairs": [
+              {
+                "stored": 42,
+                "incoming": 380,
+                "count": 1
+              },
+              {
+                "stored": 42,
+                "incoming": 381,
+                "count": 1
+              },
+              {
+                "stored": 68,
+                "incoming": 172,
+                "count": 1
+              },
+              {
+                "stored": 68,
+                "incoming": 174,
+                "count": 1
+              },
+              {
+                "stored": 68,
+                "incoming": 176,
+                "count": 1
+              }
+            ]
+          },
+          "expired": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          },
+          "model_mismatch": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          },
+          "prefix_mismatch": {
+            "count": 2,
+            "pct": 0.08,
+            "sessions": 2,
+            "age_s": {
+              "count": 2,
+              "p10": 73.2,
+              "p50": 318.0,
+              "p90": 562.8,
+              "max": 624.0,
+              "sum_hours": 0.177
+            },
+            "message_pairs": [
+              {
+                "stored": 72,
+                "incoming": 164,
+                "count": 1
+              },
+              {
+                "stored": 40,
+                "incoming": 66,
+                "count": 1
+              }
+            ]
+          },
+          "empty_ratio": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          }
+        },
+        "guard_outcomes_total": 1914,
+        "lookup_outcomes_total": 542,
+        "sessions": {
+          "found": [
+            "01a22cd5",
+            "01a22cf7",
+            "01a22d6c",
+            "01a22d84",
+            "01a22dfd",
+            "01a22efe",
+            "01a22f1d",
+            "01a22f29",
+            "audit-PH",
+            "audit-RI",
+            "audit-SA",
+            "audit-WL",
+            "herdr-17"
+          ],
+          "missing_sidecar": [
+            "01a22d84",
+            "01a22efe",
+            "01a22f06",
+            "01a22f18",
+            "01a22f1d",
+            "01a22f29",
+            "audit-PH",
+            "audit-RI",
+            "audit-VC",
+            "audit-WL",
+            "herdr-17"
+          ],
+          "missing_snapshot": [
+            "01a22dfd",
+            "herdr-17"
+          ],
+          "prefix_mismatch": [
+            "01a22efe",
+            "herdr-17"
+          ]
+        }
+      }
+    },
+    {
+      "window": {
+        "name": "current-anchor-partial",
+        "start": "2026-12-02 00:03:00",
+        "end": "2026-12-02 14:47:00",
+        "hours": 14.73
+      },
+      "lines": 149575,
+      "streams": {
+        "total": 7742,
+        "local": 1417,
+        "local_share_pct": 18.3
+      },
+      "routing": {
+        "decisions": 5725,
+        "cached_ratio_zero": 4101,
+        "cached_ratio_zero_pct": 71.63,
+        "mean_cached_ratio": 0.2476,
+        "by_cache_state": {
+          "cold": 4260,
+          "restored": 164,
+          "warm": 1301
+        }
+      },
+      "local_skip": {
+        "total": 2998,
+        "routing_skip_local": 2785,
+        "economic_bypass": 213,
+        "large_context_bypass": 0,
+        "reasons": {
+          "resident_prefix_insufficient": 1279,
+          "context_too_large": 775,
+          "unmeasured_residency_cold": 632,
+          "abandoned_slot_drain": 87,
+          "post_deadline_terminal": 10,
+          "prefill_thrash_cooldown": 2
+        }
+      },
+      "local_prefill_ms": {
+        "all": {
+          "count": 1366,
+          "p10": 0.43,
+          "p50": 3.5,
+          "p90": 29.27,
+          "max": 182.21,
+          "sum_hours": 4.031
+        },
+        "by_cache_state": {
+          "cold": {
+            "count": 278,
+            "p10": 0.35,
+            "p50": 14.22,
+            "p90": 68.43,
+            "max": 182.21,
+            "sum_hours": 1.868
+          },
+          "restored": {
+            "count": 87,
+            "p10": 0.39,
+            "p50": 1.48,
+            "p90": 16.59,
+            "max": 137.1,
+            "sum_hours": 0.166
+          },
+          "warm": {
+            "count": 1001,
+            "p10": 0.47,
+            "p50": 3.05,
+            "p90": 20.0,
+            "max": 152.91,
+            "sum_hours": 1.997
+          }
+        },
+        "by_context_bucket": {
+          "edges": [
+            38000,
+            120000
+          ],
+          "by_bucket": {
+            "38,000-120,000": {
+              "cold": {
+                "count": 6,
+                "p10": 1.25,
+                "p50": 27.38,
+                "p90": 43.82,
+                "max": 48.0,
+                "sum_hours": 0.04
+              },
+              "restored": {
+                "count": 17,
+                "p10": 0.76,
+                "p50": 4.3,
+                "p90": 23.5,
+                "max": 137.1,
+                "sum_hours": 0.071
+              },
+              "warm": {
+                "count": 6,
+                "p10": 1.33,
+                "p50": 5.09,
+                "p90": 98.19,
+                "max": 152.91,
+                "sum_hours": 0.058
+              }
+            },
+            "<= 38,000": {
+              "cold": {
+                "count": 272,
+                "p10": 0.35,
+                "p50": 14.2,
+                "p90": 68.64,
+                "max": 182.21,
+                "sum_hours": 1.828
+              },
+              "restored": {
+                "count": 70,
+                "p10": 0.37,
+                "p50": 1.35,
+                "p90": 16.35,
+                "max": 55.61,
+                "sum_hours": 0.096
+              },
+              "warm": {
+                "count": 995,
+                "p10": 0.47,
+                "p50": 3.02,
+                "p90": 19.97,
+                "max": 132.07,
+                "sum_hours": 1.939
+              }
+            }
+          }
+        }
+      },
+      "slots": {
+        "save_ok": 77,
+        "save_failed": 4,
+        "save_failure_pct": 4.94,
+        "restore_failed": 0,
+        "ratio_restored_events": 494,
+        "cache_state_restored_lines": 164,
+        "save_eviction_ok": 25,
+        "save_eviction_failed": 30,
+        "eviction_save_sessions": 6,
+        "persistence_skipped_reasons": {
+          "slot_busy": 228
+        }
+      },
+      "seed_outcomes": {
+        "total": 1032,
+        "by_outcome": {
+          "found": {
+            "count": 494,
+            "pct": 47.87,
+            "sessions": 7,
+            "age_s": {
+              "count": 494,
+              "p10": 2.0,
+              "p50": 219.5,
+              "p90": 9953.5,
+              "max": 33469.0,
+              "sum_hours": 280.665
+            },
+            "message_pairs": [
+              {
+                "stored": 2,
+                "incoming": 4,
+                "count": 12
+              },
+              {
+                "stored": 4,
+                "incoming": 6,
+                "count": 9
+              },
+              {
+                "stored": 10,
+                "incoming": 12,
+                "count": 5
+              },
+              {
+                "stored": 2,
+                "incoming": 6,
+                "count": 5
+              },
+              {
+                "stored": 18,
+                "incoming": 158,
+                "count": 5
+              }
+            ]
+          },
+          "missing_sidecar": {
+            "count": 437,
+            "pct": 42.34,
+            "sessions": 11,
+            "age_s": {
+              "count": 437,
+              "p10": 0.0,
+              "p50": 0.0,
+              "p90": 0.0,
+              "max": 0.0,
+              "sum_hours": 0.0
+            },
+            "message_pairs": [
+              {
+                "stored": 0,
+                "incoming": 8,
+                "count": 11
+              },
+              {
+                "stored": 0,
+                "incoming": 4,
+                "count": 11
+              },
+              {
+                "stored": 0,
+                "incoming": 10,
+                "count": 10
+              },
+              {
+                "stored": 0,
+                "incoming": 14,
+                "count": 8
+              },
+              {
+                "stored": 0,
+                "incoming": 6,
+                "count": 8
+              }
+            ]
+          },
+          "missing_snapshot": {
+            "count": 101,
+            "pct": 9.79,
+            "sessions": 1,
+            "age_s": {
+              "count": 101,
+              "p10": 16442.0,
+              "p50": 49943.0,
+              "p90": 57723.0,
+              "max": 57790.0,
+              "sum_hours": 1222.5
+            },
+            "message_pairs": [
+              {
+                "stored": 22,
+                "incoming": 168,
+                "count": 5
+              },
+              {
+                "stored": 22,
+                "incoming": 152,
+                "count": 4
+              },
+              {
+                "stored": 2,
+                "incoming": 96,
+                "count": 2
+              },
+              {
+                "stored": 2,
+                "incoming": 115,
+                "count": 1
+              },
+              {
+                "stored": 2,
+                "incoming": 117,
+                "count": 1
+              }
+            ]
+          },
+          "expired": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          },
+          "model_mismatch": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          },
+          "prefix_mismatch": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          },
+          "empty_ratio": {
+            "count": 0,
+            "pct": 0.0,
+            "sessions": 0
+          }
+        },
+        "guard_outcomes_total": 494,
+        "lookup_outcomes_total": 538,
+        "sessions": {
+          "found": [
+            "01a23427",
+            "01a2343c",
+            "01a2343f",
+            "01a2344a",
+            "audit-AH",
+            "audit-RI",
+            "herdr-17"
+          ],
+          "missing_sidecar": [
+            "01a23410",
+            "01a23427",
+            "01a2343f",
+            "01a2344a",
+            "01a2344c",
+            "01a234fe",
+            "01a23513",
+            "01a2352f",
+            "audit-AH",
+            "audit-RI",
+            "herdr-17"
+          ],
+          "missing_snapshot": [
+            "herdr-17"
+          ]
+        }
+      }
+    }
+  ],
+  "sidecars": {
+    "root": "/home/rgardler/projects/llm/slot-cache",
+    "count": 58,
+    "newest": "2026-12-02 14:58:14",
+    "oldest": "2026-12-01 04:16:28",
+    "by_model": {
+      "Qwen3": 58
+    }
+  },
+  "restored_engagement": {
+    "ratio_restored_events": 2406,
+    "cache_state_restored_lines": 773,
+    "sidecars_on_disk": 58,
+    "engaged": true
+  }
+}
