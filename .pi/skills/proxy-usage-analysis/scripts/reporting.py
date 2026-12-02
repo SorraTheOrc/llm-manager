@@ -2721,8 +2721,19 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     is recomputed a second way.
     """
     residency_events = list(getattr(summary, "residency_events", []) or [])
-    measured, _ = _residency_measurement_breakdown(summary)
+    measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
     total_decisions = len(residency_events)
+    # AC4(a) gate denominator (LP-0MVZ9U8E7007AXPL, producer decision
+    # 2026-12-02): decisions with nothing to measure are excluded — no slot, or
+    # no prior measurement to reuse. Every other unmeasured reason is a defect
+    # on a decision that could have been measured, so it stays in the count.
+    unmeasurable = sum(
+        count
+        for reason, count in unmeasured_reasons.items()
+        if reason in residency_baseline.UNMEASURABLE_DECISION_REASONS
+    )
+    measurable = total_decisions - unmeasurable
+    measured_share_measurable = (measured / measurable) if measurable else None
     evictions = list(
         getattr(summary, "eviction_after_acceptance_events", []) or []
     )
@@ -2730,6 +2741,18 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     return {
         "measured_ratio_share": (
             (measured / total_decisions) if total_decisions else None
+        ),
+        "residency_decisions": total_decisions,
+        "measured_decisions": measured,
+        "measurable_decisions": measurable,
+        "unmeasurable_decisions": unmeasurable,
+        "unmeasured_reasons": dict(unmeasured_reasons),
+        "measured_ratio_share_measurable": measured_share_measurable,
+        "measured_ratio_gate": residency_baseline.MEASURED_RATIO_GATE,
+        "measured_ratio_gate_met": (
+            None
+            if measured_share_measurable is None
+            else measured_share_measurable >= residency_baseline.MEASURED_RATIO_GATE
         ),
         "resident_admits": sum(
             1 for e in residency_events if getattr(e, "decision", None) == "admit"
@@ -2770,6 +2793,54 @@ def _residency_effectiveness_json(summary: AnalysisResult) -> dict:
         **_residency_effectiveness_metrics(summary),
         "baseline": dict(residency_baseline.BASELINE_VALUES),
     }
+
+
+def _measured_ratio_gate_block(metrics: dict) -> str:
+    """Render the AC4(a) measurement-coverage gate (LP-0MVZ9U8E7007AXPL).
+
+    The gate is judged over **measurable** decisions only (producer decision
+    2026-12-02): a decision with no slot at all, or with no prior measurement to
+    reuse, had nothing that could have been measured. The all-decisions share
+    is reported beside it as context and is never gated, so a window can be
+    judged on the confirmed denominator without recomputation — and a silent
+    re-basing is impossible because both denominators are always printed.
+    """
+    measured = metrics["measured_decisions"]
+    measurable = metrics["measurable_decisions"]
+    unmeasurable = metrics["unmeasurable_decisions"]
+    total = metrics["residency_decisions"]
+    gate = metrics["measured_ratio_gate"]
+    share = metrics["measured_ratio_share_measurable"]
+    share_all = metrics["measured_ratio_share"]
+
+    if not total:
+        return ("**Measurement validity gate (AC4a):** no residency decisions "
+                "in this window — nothing to gate.")
+    if share is None:
+        return (f"**Measurement validity gate (AC4a):** no **measurable** "
+                f"decisions in this window (all {total:,} had nothing to "
+                f"measure) — the gate cannot be evaluated.")
+
+    verdict = "Met" if metrics["measured_ratio_gate_met"] else "**Unmet**"
+    return "\n".join(
+        [
+            "**Measurement validity gate (AC4a).** Judged over **measurable** "
+            "decisions only (producer decision 2026-12-02): a decision with no "
+            "slot at all, or with no prior measurement to reuse, has nothing "
+            "that could have been measured.",
+            "",
+            "| Validity check | Value | Gate | Result |",
+            "|---|---|---|---|",
+            f"| Measured-ratio share, measurable decisions | "
+            f"{share * 100:.1f} % ({measured:,} / {measurable:,}) | "
+            f"≥ {gate * 100:.1f} % | {verdict} |",
+            f"| Decisions with nothing to measure "
+            f"(`no_slot`, `no_prior_measurement`) | {unmeasurable:,} of "
+            f"{total:,} | — | excluded from the denominator |",
+            f"| Measured-ratio share, all decisions (context, not gated) | "
+            f"{share_all * 100:.1f} % ({measured:,} / {total:,}) | — | — |",
+        ]
+    )
 
 
 def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None:
@@ -2819,6 +2890,9 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
             f"{row_field.baseline} "
             f"| {row_field.interpretation} |"
         )
+
+    ap("")
+    ap(_measured_ratio_gate_block(metrics))
 
     ap("")
     ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "

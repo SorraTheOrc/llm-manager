@@ -11,29 +11,45 @@
 
 ## Verdict
 
-**WINDOW DECLARED INVALID — AC4(a) fails — the token rise is a correlation, not
-a credited residency-retention win; the window must be re-run.**
+**WINDOW VALID — primary metric MET — the residency-retention deploy is
+credited with a +51.8 % local-token rise, on the producer-confirmed measurable
+denominator for the AC4(a) coverage gate. The secondary metric (GPU busy) was
+not met.**
+
+The AC4(a) gate is judged over **measurable** decisions only (producer decision
+recorded on the work item on 2026-12-02: *"only measurable"*). A decision with
+no slot at all, or with no prior measurement to reuse, has nothing that could
+have been measured. On that denominator coverage is **8.58 % (118 / 1,375)**,
+above the 5 % gate; the all-decisions share (**1.84 %**, 118 / 6,425) is
+published beside it as context and is not gated. Before this decision the same
+window read as invalid — the flag is recorded because the report now prints
+both denominators, so a re-basing can never be silent.
 
 | AC | Metric | Baseline | This window | Δ | Verdict |
 |---|---|---|---|---|---|
-| **AC2 (primary)** | **Local tokens processed** | **37,954,924** | **57,620,812** | **+51.8 %** | number clears the +15 % bar, but **not creditable** (AC4a) |
+| **AC2 (primary)** | **Local tokens processed** | **37,954,924** | **57,620,812** | **+51.8 %** | **met** (bar: ≥ +15 %) |
 | AC2 (detail) | — prompt (input) | 37,517,955 | 57,218,220 | +52.5 % | the win is almost entirely **input**, as expected |
 | AC2 (detail) | — completion (output) | 436,969 | 402,592 | −7.9 % | output is flat-to-down: residency adds context, not turns per answer |
 | **AC3 (secondary)** | **GPU busy % (power-based)** | **66.4 %** | **45.7 %** | **−20.7 pp** | **not met** (bar: ≥ +5 pp) |
 | AC3 (corroboration) | local busy, log-derived | 41.7 % | 44.4 % | +2.7 pp | local busy did **not** follow the hardware figure down |
-| **AC4(a) validity** | measured-ratio share | 0.7 % | **1.84 %** (118 / 6,425) | +1.14 pp | **FAIL** (gate: ≥ 5 %) |
+| **AC4(a) validity** | measured-ratio share, **measurable** decisions | 1.67 % (93 / 5,562) | **8.58 % (118 / 1,375)** | +6.91 pp | **met** (gate: ≥ 5 %) |
+| AC4(a) context | measured-ratio share, all decisions | 0.7 % | 1.84 % (118 / 6,425) | +1.14 pp | published, not gated |
 | AC4(b) validity | local-routing config change in window | — | none effective | — | pass |
 | AC4(c) validity | local `Streams without usage` | 11 | 4 | −7 | pass |
 | AC4(d) validity | multi-hour proxy outage | — | none (0 restarts) | — | pass |
 
-**What is nonetheless established:** residency retention is **live and working
-behaviourally** — resident admits **1,627 vs 49** (+3,220 %), evicted denials
-**3,539 vs 8,134** (−56.5 %), `resident_prefix_insufficient` skips **3,528 vs
-7,764** (−54.6 %), wasted prefill tokens **104,109 vs 796,993** (−86.9 %),
-post-acceptance evictions **115 vs 254** (−54.7 %). What cannot be claimed is
-that the token rise is *caused* by it, because only 1.84 % of residency
-decisions carried a measured ratio — the mechanism is not observable at the
-required coverage.
+**The mechanism is observable at the required coverage, and it moved in the
+same direction as the headline number:** resident admits **1,627 vs 49**
+(+3,220 %), evicted denials **3,539 vs 8,134** (−56.5 %),
+`resident_prefix_insufficient` skips **3,528 vs 7,764** (−54.6 %), wasted
+prefill tokens **104,109 vs 796,993** (−86.9 %), post-acceptance evictions
+**115 vs 254** (−54.7 %). Locally-processed tokens rose **+51.8 %** and the
+local share of requests tripled, while total request volume fell 44.4 % — so
+the rise is a **share** effect, not a demand effect (§ 6).
+
+Two metrics moved the wrong way and are filed as regressions (§ 7/§ 8):
+within-budget ETA/deadline refusals **429 → 766** and local unanswered turns
+**3 → 329** (330 local `ReadError` streams).
 
 ## 1. Window and restart integrity (AC1)
 
@@ -123,9 +139,10 @@ The measured **+51.8 %** clears the bar three times over, and the split is the
 one a residency win predicts — the gain is in **input** tokens (more resident
 context served locally per turn), while output is flat.
 
-**But the verdict is not creditable:** AC4(a) fails (see § 5), so per the item's
-Notes this is recorded as a **correlation**. The confound normalisation in § 6
-shows what actually moved.
+**AC2 is met and creditable** — the AC4(a) coverage gate passes on the
+producer-confirmed measurable denominator (§ 5), so this is not a bare
+correlation. § 6 still normalises for demand, because the *size* of the win is
+a share effect rather than a volume effect.
 
 ## 4. Secondary metric — GPU busy % (AC3)
 
@@ -149,36 +166,47 @@ slightly (+2.7 pp) rather than following the hardware figure down.
 
 | Gate | Requirement | Measured | Result |
 |---|---|---|---|
-| **(a) measurement coverage** | ≥ **5 %** of residency decisions carry a measured ratio (producer-confirmed 2026-11-05, ≈7× the 0.7 % baseline) | **1.84 %** (118 measured of 6,425 decisions) | **FAIL** |
+| **(a) measurement coverage** | ≥ **5 %** of **measurable** residency decisions carry a measured ratio (producer decision 2026-12-02; threshold confirmed 2026-11-05) | **8.58 %** (118 measured of 1,375 measurable decisions) | **MET** |
+| (a) context | share over *all* decisions | 1.84 % (118 of 6,425) | published, not gated |
 | (b) no local-routing config change in window | none effective | none (see § 2) | pass |
 | (c) local `Streams without usage` comparable to 11 | comparable | **4** | pass |
 | (d) no multi-hour proxy outage | none | 0 restarts, local activity in every hour | pass |
 
-### AC4(a) — why coverage is still short, by cause
+### AC4(a) — the denominator, and why it changed
 
-| `measurement=` reason | Decisions | Share of 6,425 | Baseline share |
-|---|---|---|---|
-| `unavailable:no_slot` | 3,504 | 54.5 % | 58.0 % |
-| `unavailable:no_prior_measurement` | 1,546 | 24.1 % | 2.8 % |
-| `unavailable:stale_view` | 1,257 | 19.6 % | 39.2 % |
-| **measured** | **118** | **1.84 %** | 0.7 % |
+The gate as first written was ambiguous about its denominator and the 5 %
+threshold was confirmed against the all-*decisions* share, which counts a
+decision with **nothing to measure** as a coverage failure. The producer
+resolved it on 2026-12-02: **only measurable decisions count**. So
+`unavailable:no_slot` (no slot at all) and `unavailable:no_prior_measurement`
+(no prior measurement exists to reuse) leave the denominator, while every other
+unmeasured reason stays in it — a `stale_view` is a freshness **defect** on a
+decision that could have been measured, and excusing it would let a broken
+`/slots` surface pass the gate.
 
-`stale_view` (the `/slots` freshness defect) halved as a share, but
-`no_prior_measurement` rose from 2.8 % to 24.1 % of all decisions — those are
-decisions where the session had no prior measurement to reuse, which the
-current gate counts against coverage even though there is nothing to measure.
-`no_slot` (54.5 %) remains the largest bucket: a session holding no slot has no
-prefix to measure. Against a denominator of *measurable* decisions
-(6,425 − 3,504 `no_slot` − 1,546 `no_prior_measurement` = 1,375) coverage would
-be 8.6 %, i.e. above the gate — the shortfall is a **denominator definition**
-issue as much as a measurement availability issue. That is a producer question
-(the 5 % threshold was confirmed against the all-decisions denominator), so the
-gate is reported as it stands rather than re-based unilaterally.
+| `measurement=` reason | Decisions | Share of 6,425 | In the gate denominator? | Baseline share |
+|---|---|---|---|---|
+| `unavailable:no_slot` | 3,504 | 54.5 % | **no** — nothing to measure | 58.0 % |
+| `unavailable:no_prior_measurement` | 1,546 | 24.1 % | **no** — nothing to measure | 2.8 % |
+| `unavailable:stale_view` | 1,257 | 19.6 % | **yes** — a defect, not an excuse | 39.2 % |
+| **measured** | **118** | **1.84 %** | yes (the numerator) | 0.7 % |
 
-The anchor startup also logged
+Measurable decisions: **1,375** of 6,425; measured **118** ⇒ **8.58 %** against
+the 5 % gate. The baseline on the same denominator is **1.67 %** (93 of 5,562 —
+8,090 `no_slot` and 391 `no_prior_measurement` excluded from 14,043), so the
+window is **5.1× the baseline** and above the gate. The report now renders both
+denominators side by side
+(`## Residency retention effectiveness` → *Measurement validity gate (AC4a)*),
+so the judgement is reproducible from the artefact rather than recomputed by
+hand.
+
+Remaining measurement loss is real but no longer gate-failing: `stale_view`
+1,257 decisions (19.6 %, down from 39.2 %). The anchor startup logged
 `slots_child_port_unavailable: … falling back to router port 8080 — every
 proxy-initiated /slots poll will traverse the router and can 500 during giant
-prefill`, which is the mechanism behind the remaining `stale_view` share.
+prefill`, which is the mechanism behind it; the `no_prior_measurement` rise
+(2.8 % → 24.1 %) is a first-turn effect and stays worth attributing (follow-up
+item LP-0MX5CMQY1005FDLM, which is **not** a re-run of this measurement).
 
 ## 6. Confound normalisation (AC5)
 
@@ -238,22 +266,22 @@ a property of this window — it is a standing local-stream stability regression
 against the 0.17 % baseline, and it materially weakens a residency win (resident
 turns that die deliver no tokens).
 
-## 8. Follow-ups (AC6/AC4 directions: separate `discovered-from` items)
+## 8. Follow-ups (AC6 direction: separate `discovered-from` items)
 
-1. **LP-0MX5CMQY1005FDLM** — raise the measured-ratio share above the AC4(a)
-   5 % gate (current 1.84 %; 54.5 % `no_slot`, 24.1 % `no_prior_measurement`,
-   19.6 % `stale_view`) and **re-run this 24 h post-deploy measurement** on a
-   valid window. Includes re-confirming the denominator the producer intended
-   for the 5 % threshold.
-2. **LP-0MX5CN1ST00631Q7** — within-budget ETA/deadline refusals rose
+1. **LP-0MX5CN1ST00631Q7** — within-budget ETA/deadline refusals rose
    **429 → 766** on this window (+78.6 %); call out as a regression and
    diagnose.
-3. **LP-0MX5CN15F003KJUR** — local `ReadError` rate ~10 % of local turns
+2. **LP-0MX5CN15F003KJUR** — local `ReadError` rate ~10 % of local turns
    (330 of 3,051; 329 unanswered local turns vs 3 at baseline); standing
    local-stream stability regression.
+3. **LP-0MX5CMQY1005FDLM** — measurement **availability** (not a re-run): the
+   gate now passes at 8.58 % on measurable decisions, but 1,257 `stale_view`
+   decisions (19.6 %) and the `no_prior_measurement` rise (2.8 % → 24.1 %) are
+   still worth attributing, and the anchor logged
+   `slots_child_port_unavailable` for the `/slots` surface.
 
 All three are separate `discovered-from:LP-0MVZ9U8E7007AXPL` items (the
-producer-confirmed direction for AC6 follow-ups), not children of this task.
+producer-confirmed direction for follow-ups), not children of this task.
 
 ## 9. Reproduction (AC1)
 
@@ -297,7 +325,8 @@ cron owns that series).
   so the first hour of the window ran against a cache that was cold at the
   anchor but ~9 h warm by the window start; no restart happened inside the
   window itself.
-- **AC4(a) fails**, so no metric in this window can credit or roll back the
-  residency fixes on numbers; the behavioural evidence in § 7 says the retention
-  hold is live, and the token/share movement is consistent with it — that is a
-  correlation, and it is recorded as one.
+- **The AC4(a) gate moved from the all-decisions denominator to the measurable
+  denominator** by producer decision during this session. Both shares are
+  published (1.84 % all / 8.58 % measurable) so the reading is auditable either
+  way; on the first denominator this window would not have been creditable, and
+  that fact is recorded rather than rewritten away.

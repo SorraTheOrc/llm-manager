@@ -16,9 +16,10 @@ of trusted to prose:
    in input tokens, not output (AC2).
 3. **The secondary metric and its corroboration are both reported.** GPU busy
    falls and the log-derived local busy figure is present beside it (AC3).
-4. **The validity gate is explicit.** Measured-ratio coverage is above the
-   baseline but below the 5 % gate — so the window is recorded as invalid and
-   the token rise as a correlation, never as a credited win (AC4).
+4. **The validity gate is explicit.** Measured-ratio coverage is judged on the
+   producer-confirmed **measurable** denominator and clears the 5 % gate there,
+   while the all-decisions share stays published beside it as context — so the
+   window is creditable and the re-basing can never be silent (AC4).
 5. **Confounds are published.** Request volume, local turn share and
    tokens-per-local-turn are present so a demand swing cannot pass as a
    residency win (AC5).
@@ -145,24 +146,45 @@ def test_secondary_metric_is_reported_with_corroboration(dataset):
     assert local_busy["busy_seconds"] == pytest.approx(local_busy["busy_pct"] / 100 * 86_400, rel=0.01)
 
 
-def test_validity_gate_fails_on_measurement_coverage(dataset):
-    """AC4(a): coverage above baseline but below the gate ⇒ window invalid."""
+def test_validity_gate_passes_on_the_measurable_denominator(dataset):
+    """AC4(a): coverage clears the gate on measurable decisions only.
+
+    Producer decision 2026-12-02: decisions with nothing to measure
+    (`no_slot`, `no_prior_measurement`) leave the denominator; everything else
+    — including `stale_view`, a defect on a decision that could have been
+    measured — stays in it. Both shares are published so the reading is
+    auditable either way.
+    """
     residency = dataset["residency"]
-    recomputed = residency["measured"] / residency["decisions"] * 100
-    assert recomputed == pytest.approx(residency["measured_share_pct"], abs=1e-3)
-    assert recomputed == pytest.approx(dataset["validity"]["measured_share_pct"], abs=1e-3)
-    assert dataset["validity"]["measured_share_gate_pct"] == MEASURED_SHARE_GATE_PCT
+    validity = dataset["validity"]
 
-    assert recomputed > BASELINE_MEASURED_SHARE_PCT, "coverage did rise over the 0.7 % baseline"
-    assert recomputed < MEASURED_SHARE_GATE_PCT, "…but not to the 5 % gate"
+    # All-decisions share (context, not gated).
+    recomputed_all = residency["measured"] / residency["decisions"] * 100
+    assert recomputed_all == pytest.approx(residency["measured_share_pct"], abs=1e-3)
+    assert recomputed_all == pytest.approx(validity["measured_share_all_pct"], abs=1e-3)
+    assert recomputed_all < MEASURED_SHARE_GATE_PCT, (
+        "the all-decisions share is still below the gate — that is the context row"
+    )
 
-    # The unmeasured remainder is attributed, not unexplained.
+    # Measurable denominator (the gate).
     unmeasured = residency["unmeasured_reasons"]
-    assert set(unmeasured) == {
-        "unavailable:no_slot",
-        "unavailable:no_prior_measurement",
-        "unavailable:stale_view",
-    }
+    unmeasurable = (
+        unmeasured["unavailable:no_slot"]
+        + unmeasured["unavailable:no_prior_measurement"]
+    )
+    assert residency["unmeasurable"] == unmeasurable == 5_050
+    assert residency["measurable"] == residency["decisions"] - unmeasurable == 1_375
+
+    recomputed_measurable = residency["measured"] / residency["measurable"] * 100
+    assert recomputed_measurable == pytest.approx(
+        residency["measured_share_measurable_pct"], abs=1e-3
+    )
+    assert recomputed_measurable == pytest.approx(validity["measured_share_measurable_pct"], abs=1e-3)
+    assert recomputed_measurable >= MEASURED_SHARE_GATE_PCT, "the gate is met"
+    assert validity["gate_met"] is True
+    assert validity["measured_share_gate_pct"] == MEASURED_SHARE_GATE_PCT
+    assert "measurable" in validity["denominator"]
+    # The unmeasured remainder is attributed, not unexplained.
     assert sum(unmeasured.values()) + residency["measured"] == residency["decisions"]
 
 
@@ -211,11 +233,16 @@ def test_supporting_metrics_are_reported_not_gated(dataset):
 
 
 def test_doc_records_the_verdict_and_the_follow_ups(doc):
-    """AC4/AC7: the verdict is readable without opening the report."""
-    assert "WINDOW DECLARED INVALID" in doc
+    """AC2/AC4/AC7: the verdict is readable without opening the report."""
+    calendar = CALENDAR_PATH.read_text()
+    assert "WINDOW VALID" in doc
+    assert "**met**" in doc
     assert "AC4(a)" in doc
-    assert "correlation" in doc
-    assert "Re-run carried by a separate" in CALENDAR_PATH.read_text()
+    assert "measurable" in doc
+    # The superseded all-decisions reading is recorded, not erased.
+    assert "1.84 %" in doc
+    assert "8.58 %" in doc
+    assert "Window VALID" in calendar
     for follow_up in FOLLOW_UPS:
         assert follow_up in doc, f"{follow_up} must be named in the record"
 
