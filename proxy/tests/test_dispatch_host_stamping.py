@@ -62,6 +62,26 @@ Acceptance-criterion map
 - **AC6 (red-green)** — measured on the test-first item before the guard was
   removed: deleting the stamp (record keys) or the accumulation
   (``observe_release`` call) fails these tests.
+
+Gauge leak red tests (LP-0MX6OTUL0008528M, parent LP-0MX6NKOX0009YKU8)
+--------------------------------------------------------------------
+
+The per-host registry's arithmetic is correct (``live = opened - closed``); the
+defect is *when* the integration calls it. A successful turn's end-of-request
+credit claim (``_claim_local_dispatch_credit``, reached through
+``_decrement_local_active_queries``) marks the record inactive but never calls
+``observe_release``, so a completed turn leaves its host lease open and
+``live_local_leases`` becomes a cumulative total instead of a gauge. These
+tests drive the dispatch *records* + release paths (never the registry alone):
+
+- ``test_live_local_leases_returns_to_zero_after_completed_turns`` — the leak
+  cycle (250 completed turns on one session key), pinned red with
+  ``xfail(strict=True)`` because the fix lands in the sibling item
+  ``Fix: close each lease exactly once at record retirement``.
+- ``test_live_local_leases_gauges_overlapping_dispatches`` — ``live`` measures
+  in-flight leases (K overlapping dispatches read K).
+- ``test_live_local_leases_returns_to_zero_after_overlapping_completions`` —
+  the same gauge returns to 0 once every overlapping turn completes (red).
 """
 
 from __future__ import annotations
@@ -71,6 +91,7 @@ import importlib
 import time
 from types import SimpleNamespace
 
+import proxy.router as router
 import proxy.router_helpers as helpers
 import pytest
 from starlette.requests import Request
@@ -405,6 +426,156 @@ async def test_acquire_and_release_without_a_request_use_the_unknown_bucket(
     assert entry["live_local_leases"] == 0
     assert entry["leases_closed"] == 1
     _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+
+
+# ---------------------------------------------------------------------------
+# Live gauge — acquire → complete → re-acquire must not accumulate leases
+# ---------------------------------------------------------------------------
+
+#: Completed turns the leak cycle replays on one session key (the parent AC5
+#: wording's scale: 250 completed turns on a 2-slot server).
+LEAK_CYCLE_TURNS = 250
+
+#: Overlapping dispatches the mixed in-flight sampling test keeps live.
+OVERLAP_K = 3
+
+
+def _active_record_count(srv) -> int:
+    """Number of dispatch records currently in flight (``active``)."""
+    records = getattr(srv, "local_dispatch_records", None) or {}
+    return sum(
+        1
+        for record in records.values()
+        if isinstance(record, dict) and record.get("active")
+    )
+
+
+async def _complete_turn(
+    srv, session: str = SESSION, backend: str = BACKEND
+) -> None:
+    """Drive one explicit session's end-of-request completion path.
+
+    This is the pair ``router._cleanup_after_request`` runs for an explicit
+    session: claim the record's credit (marking it inactive with a future
+    ``expires_at`` cooldown) and release any lease that outlived the request on
+    another endpoint. A successful turn is exactly this shape — no sweep, no
+    eviction — which is what makes it the leak's reproduction.
+    """
+    await router._cleanup_after_request(
+        srv,
+        session,
+        decrement_local=True,
+        session_explicit=True,
+        model_name=None,
+        backend=backend,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    reason="LP-0MX6NKOX0009YKU8: live lease gauge leaks on completion",
+)
+async def test_live_local_leases_returns_to_zero_after_completed_turns(
+    srv, lease_hosts
+):
+    """AC1/AC2: N completed turns on one session key leave no live leases.
+
+    Replaying acquire → complete → re-acquire on a single session key is the
+    exact shape the defect was measured on: each turn opens one host lease, and
+    a successful completion must close it. ``live`` is a gauge (in-flight
+    leases), not a cumulative, so it must return to 0 — and it must never
+    exceed the number of in-flight dispatch records at any sampled point.
+    """
+    host = FORWARDED_IP
+    for turn in range(LEAK_CYCLE_TURNS):
+        await _acquire(srv, request=_request(forwarded_for=host))
+        entry = _entry(lease_hosts, host)
+        assert entry["live_local_leases"] <= _active_record_count(srv), (
+            f"turn {turn}: live local leases ({entry['live_local_leases']}) "
+            "must never exceed the in-flight dispatch records "
+            f"({_active_record_count(srv)})"
+        )
+        assert entry["leases_opened"] == (
+            entry["live_local_leases"] + entry["leases_closed"]
+        ), (
+            f"turn {turn}: the registry's arithmetic must hold: opened="
+            f"{entry['leases_opened']}, live={entry['live_local_leases']}, "
+            f"closed={entry['leases_closed']}"
+        )
+
+        await _complete_turn(srv)
+        entry = _entry(lease_hosts, host)
+        in_flight = _active_record_count(srv)
+        assert entry["live_local_leases"] <= in_flight, (
+            f"turn {turn}: a completed turn left {entry['live_local_leases']} "
+            f"live lease(s) but only {in_flight} dispatch record(s) are in "
+            "flight — the gauge is cumulative, not live"
+        )
+        assert entry["leases_opened"] == (
+            entry["live_local_leases"] + entry["leases_closed"]
+        )
+
+    entry = _entry(lease_hosts, host)
+    assert entry["live_local_leases"] == 0, (
+        f"after {LEAK_CYCLE_TURNS} completed turns an idle proxy must report 0 "
+        f"live leases, got {entry['live_local_leases']}"
+    )
+    assert entry["leases_closed"] == entry["leases_opened"], (
+        "every opened lease must be closed once every turn has completed: "
+        f"opened={entry['leases_opened']}, closed={entry['leases_closed']}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_local_leases_gauges_overlapping_dispatches(srv, lease_hosts):
+    """AC2: ``live`` equals the in-flight lease count, not a cumulative total."""
+    hosts = [f"203.0.113.{index + 10}" for index in range(OVERLAP_K)]
+    for index, host in enumerate(hosts):
+        await _acquire(
+            srv,
+            request=_request(forwarded_for=host),
+            session=f"{SESSION}-overlap-{index}",
+        )
+
+    live = sum(
+        entry["live_local_leases"] for entry in lease_hosts.snapshot().values()
+    )
+    assert live == OVERLAP_K, (
+        f"with {OVERLAP_K} overlapping dispatches live, the gauge must read "
+        f"{OVERLAP_K}, got {live}"
+    )
+    assert live == _active_record_count(srv)
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    reason="LP-0MX6NKOX0009YKU8: live lease gauge leaks on completion",
+)
+async def test_live_local_leases_returns_to_zero_after_overlapping_completions(
+    srv, lease_hosts
+):
+    """AC1/AC2: the overlapping gauge returns to 0 once every turn completes."""
+    hosts = [f"203.0.113.{index + 10}" for index in range(OVERLAP_K)]
+    for index, host in enumerate(hosts):
+        await _acquire(
+            srv,
+            request=_request(forwarded_for=host),
+            session=f"{SESSION}-overlap-{index}",
+        )
+
+    for index in range(OVERLAP_K):
+        await _complete_turn(srv, session=f"{SESSION}-overlap-{index}")
+
+    live = sum(
+        entry["live_local_leases"] for entry in lease_hosts.snapshot().values()
+    )
+    assert live == 0, (
+        f"after every overlapping turn completed the gauge must read 0, got "
+        f"{live} (snapshot={lease_hosts.snapshot()!r})"
+    )
+    assert _active_record_count(srv) == 0
 
 
 def test_note_local_dispatch_release_without_a_record_never_raises(lease_hosts):
