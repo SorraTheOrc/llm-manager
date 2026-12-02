@@ -111,6 +111,32 @@ non-empty:
   the exactly-once guard (retirement then accumulation = one close).
 - ``test_session_eviction_closes_one_lease_only`` — eviction closes the lease
   once even though it both retires (claim) and releases (pop + note).
+
+Anonymous acquisition pair (LP-0MX6OTVYO0004U15)
+------------------------------------------------
+
+The **anonymous** / non-explicit dispatch path
+(``_increment_local_active_queries``) is a second acquisition path: it creates
+a dispatch record like the explicit one, but it historically never called
+``observe_start`` while its release did call ``observe_release``, so an
+unattributable ``unknown`` bucket reported ``leases_opened=0,
+leases_closed>0``. It now opens one lease for the record it creates, attributed
+to the record's ``client_ip`` when one is threaded and to
+``lease_hosts.UNKNOWN_HOST`` otherwise (this path stamps no ``client_ip``, so in
+practice ``unknown``), which keeps the ``unknown`` bucket a truthful view of
+unattributable work:
+
+- ``test_anonymous_acquisition_opens_one_unknown_lease`` — creating the record
+  opens exactly one lease in the ``unknown`` bucket.
+- ``test_anonymous_completion_closes_the_same_lease_once`` — the red test for
+  the phantom bucket: acquire → non-explicit completion leaves ``opened=1,
+  closed=1, live=0`` and no bucket with ``closed > opened``.
+- ``test_anonymous_sibling_credit_opens_no_second_lease`` — a joined sibling
+  dispatch opens nothing, and the record's retirement closes the one lease.
+- ``test_anonymous_release_closes_the_lease_once`` — an explicit release of the
+  anonymous record closes the same lease exactly once.
+- ``test_anonymous_acquisition_survives_a_broken_logger`` — fail-open: a
+  raising logger cannot break request handling.
 """
 
 from __future__ import annotations
@@ -825,3 +851,168 @@ async def test_retirement_close_never_raises_into_request_handling(
     assert entry["leases_closed"] == 1
     assert entry["live_local_leases"] == 0
     assert entry["slot_seconds"] >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# Anonymous acquisition pair (LP-0MX6OTVYO0004U15)
+# ---------------------------------------------------------------------------
+
+#: The (non-explicit) session the anonymous acquisition path leases under.
+ANON_SESSION = "sess-anon-lease-pair"
+
+
+def _assert_no_over_closed_bucket(lease_hosts) -> None:
+    """No bucket may report more closes than opens (the phantom-bucket shape)."""
+    for host, entry in lease_hosts.snapshot().items():
+        assert entry["leases_closed"] <= entry["leases_opened"], (
+            f"bucket {host!r} reports closed > opened: {entry!r}"
+        )
+
+
+async def _anonymous_acquire(srv, session: str = ANON_SESSION) -> dict:
+    """Acquire a dispatch through the anonymous / non-explicit path.
+
+    This is the path a non-explicit session takes in ``proxy.router`` — no
+    ``Request`` in scope here, so nothing can be attributed but ``unknown``.
+    """
+    await helpers._increment_local_active_queries(
+        srv, session_key=session, backend=BACKEND
+    )
+    record = srv.local_dispatch_records.get(session)
+    assert isinstance(record, dict), (
+        f"expected an anonymous dispatch record for {session!r}, got "
+        f"{sorted(map(str, srv.local_dispatch_records))}"
+    )
+    return record
+
+
+@pytest.mark.asyncio
+async def test_anonymous_acquisition_opens_one_unknown_lease(srv, lease_hosts):
+    """AC1/AC5: the anonymous record opens one lease in the ``unknown`` bucket."""
+    record = await _anonymous_acquire(srv)
+
+    assert record.get("active") is True
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_opened"] == 1, (
+        "creating the anonymous record must open exactly one lease, got "
+        f"{entry!r}"
+    )
+    assert entry["live_local_leases"] == 1
+    assert entry["leases_closed"] == 0
+    _assert_no_over_closed_bucket(lease_hosts)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_completion_closes_the_same_lease_once(srv, lease_hosts):
+    """AC2/AC4: acquire → non-explicit completion leaves no phantom bucket.
+
+    The pre-fix tree reports ``opened=0, closed=1`` for ``unknown``: the
+    completion released a lease the acquisition never opened. The pair must be
+    1:1 and land in the same bucket.
+    """
+    record = await _anonymous_acquire(srv)
+    _age_lease(record)
+
+    await router._cleanup_after_request(
+        srv,
+        ANON_SESSION,
+        decrement_local=True,
+        session_explicit=False,
+        model_name=None,
+        backend=BACKEND,
+    )
+
+    assert ANON_SESSION not in srv.local_dispatch_records, (
+        "a non-explicit session's record is dropped at completion"
+    )
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_opened"] == 1, (
+        "the anonymous acquisition must open the lease its release closes: "
+        f"got {entry!r}"
+    )
+    assert entry["leases_closed"] == 1
+    assert entry["live_local_leases"] == 0, (
+        f"an idle proxy must report 0 live leases, got {entry!r}"
+    )
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+    _assert_no_over_closed_bucket(lease_hosts)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_sibling_credit_opens_no_second_lease(srv, lease_hosts):
+    """AC1: the lease unit is the record — a joined sibling opens nothing.
+
+    Two overlapping anonymous dispatches on one session share one record (the
+    second appends a credit), so they share one lease; retiring the last credit
+    closes it exactly once.
+    """
+    record = await _anonymous_acquire(srv)
+    _age_lease(record)
+    await helpers._increment_local_active_queries(
+        srv, session_key=ANON_SESSION, backend=BACKEND
+    )
+
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_opened"] == 1, (
+        f"a sibling credit must not open a second lease, got {entry!r}"
+    )
+    assert entry["live_local_leases"] == 1
+
+    await helpers._decrement_local_active_queries(
+        srv, session_key=ANON_SESSION, backend=BACKEND
+    )
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_closed"] == 0, (
+        "the lease must stay live while a sibling still holds the record"
+    )
+    assert entry["live_local_leases"] == 1
+
+    await helpers._decrement_local_active_queries(
+        srv, session_key=ANON_SESSION, backend=BACKEND
+    )
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_closed"] == 1
+    assert entry["live_local_leases"] == 0
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+    _assert_no_over_closed_bucket(lease_hosts)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_release_closes_the_lease_once(srv, lease_hosts):
+    """AC1: an explicit release of the anonymous record closes its one lease."""
+    record = await _anonymous_acquire(srv)
+    _age_lease(record)
+
+    removed = await helpers._release_local_dispatch(srv, ANON_SESSION)
+
+    assert removed is True
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_opened"] == 1
+    assert entry["leases_closed"] == 1
+    assert entry["live_local_leases"] == 0
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+    _assert_no_over_closed_bucket(lease_hosts)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_acquisition_survives_a_broken_logger(srv, lease_hosts):
+    """AC5: the acquisition log is fail-open, never raising into the request."""
+
+    class _BrokenLogger:
+        def info(self, *args, **kwargs):
+            raise RuntimeError("logger exploded")
+
+        def warning(self, *args, **kwargs):  # pragma: no cover - not reached
+            raise RuntimeError("logger exploded")
+
+        def debug(self, *args, **kwargs):  # pragma: no cover - not reached
+            raise RuntimeError("logger exploded")
+
+    srv.logger = _BrokenLogger()
+
+    record = await _anonymous_acquire(srv)
+
+    assert record.get("active") is True
+    entry = _entry(lease_hosts, UNKNOWN_HOST)
+    assert entry["leases_opened"] == 1
+    assert entry["live_local_leases"] == 1

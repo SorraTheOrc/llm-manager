@@ -3782,6 +3782,14 @@ async def _increment_local_active_queries(
     / ``local_generating_queries reclaimed 1`` recoveries. The explicit-session
     path (``_try_acquire_local_dispatch``) already preserved the record and
     appended its credit; this anonymous path was the missing counterpart.
+
+    LP-0MX6OTVYO0004U15 AC1/AC2/AC3: a **new** record also opens its host lease
+    (:func:`lease_hosts.observe_start`) and logs the paired ``lease_acquired``
+    line, mirroring the explicit acquisition path. The lease unit is the record,
+    so a sibling that only appends a credit opens nothing. The record stamps no
+    ``client_ip`` (nothing here resolves an identity), so the lease lands in
+    :data:`lease_hosts.UNKNOWN_HOST` — the bucket that makes unattributable
+    work visible instead of releasing a lease that was never opened.
     """
     try:
         async with srv.local_active_queries_lock:
@@ -3829,7 +3837,7 @@ async def _increment_local_active_queries(
                         # No live sibling, or a legacy record that cannot
                         # express a second credit: create a fresh record (the
                         # pre-change behaviour).
-                        srv.local_dispatch_records[record_key] = {
+                        new_record = {
                             "backend": backend,
                             "started_at": now,
                             "active": True,
@@ -3876,6 +3884,40 @@ async def _increment_local_active_queries(
                             # wait is release-context evidence for the V1 window.
                             "queue_wait_s": _queue_wait_seconds_from_request(request),
                         }
+                        srv.local_dispatch_records[record_key] = new_record
+                        # LP-0MX6OTVYO0004U15 AC1/AC2: a *new* record opens its
+                        # host lease, paired with the single
+                        # ``observe_release`` its retirement records (the
+                        # sibling fix LP-0MX6OTV8W002LW1D closes it in
+                        # ``_claim_local_dispatch_credit``). The lease unit is
+                        # the record, so a sibling that joined an existing
+                        # record above opens nothing. The host is the record's
+                        # ``client_ip`` when one was threaded and the explicit
+                        # ``unknown`` bucket otherwise — this path stamps no
+                        # identity, so unattributable work stays visible in
+                        # ``unknown`` instead of releasing a lease that was
+                        # never opened (the phantom ``opened=0, closed>0``
+                        # bucket).
+                        _anonymous_lease_host = (
+                            new_record.get("client_ip")
+                            or lease_hosts.UNKNOWN_HOST
+                        )
+                        lease_hosts.observe_start(_anonymous_lease_host)
+                        # LP-0MX6OTVYO0004U15 AC3: the acquisition side of the
+                        # lease pair, emitted once per opened lease at the same
+                        # site as the ``observe_start`` above and mirroring the
+                        # explicit path's line, so a log-only consumer can pair
+                        # ``lease_acquired`` with the ``lease_released`` line its
+                        # release logs and derive slot-seconds per host.
+                        try:
+                            srv.logger.info(
+                                "lease_acquired session=%s endpoint=%s",
+                                session_key if session_key else "unknown",
+                                backend or "default",
+                                extra=_client_identity_extra(request),
+                            )
+                        except Exception:
+                            pass
                     _pin_dispatch_slot(
                         srv, record_key, session_key, backend
                     )
