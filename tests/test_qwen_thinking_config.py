@@ -12,7 +12,9 @@ Live transcript testing (AC4) is handled in proxy/tests/test_qwen_thinking_prese
 Relevant work-item: LP-0MT5YLL36000ZYRT
 """
 
+import copy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,17 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CANONICAL_PATH = _REPO_ROOT / "config" / "pi-agent" / "qwen-thinking-overrides.json"
 _LIVE_MODELS_JSON = Path.home() / ".pi" / "agent" / "models.json"
+
+#: Live-config parity checks inspect the operator's ambient
+#: ``~/.pi/agent/models.json``.  That file is rewritten outside the repo (model
+#: discovery / manual sync) and legitimately drifts from the canonical
+#: overrides, so it is not a hermetic input and must not gate a dev push.  It is
+#: an operator verification, opt-in via ``RUN_LIVE_CONFIG_PARITY=1`` — the same
+#: convention the suite already uses for ``RUN_LIVE_PROXY_E2E`` /
+#: ``RUN_LIVE_TTS`` / ``RUN_LIVE_SLOTS_VERIFY``.  The canonical contract and the
+#: parity *comparison logic* are covered by always-on, hermetic tests below
+#: (LP-0MX58DM0F008X74D).
+_RUN_LIVE_CONFIG_PARITY = os.environ.get("RUN_LIVE_CONFIG_PARITY") == "1"
 
 
 def _load_canonical() -> dict:
@@ -159,10 +172,111 @@ class TestCanonicalOverrides:
 # AC1 + AC3: Live config parity (when live file present)
 # ---------------------------------------------------------------------------
 
+
+def _opencode_go_parity_errors(live: dict, canonical: dict) -> list[str]:
+    """Return human-readable parity errors for ``opencode-go`` overrides.
+
+    Pure function so the comparison logic can be unit-tested hermetically
+    without depending on the operator's ambient ``models.json``.
+    """
+    errors: list[str] = []
+    providers = live.get("providers", {})
+    if "opencode-go" not in providers:
+        return ["Live config missing opencode-go provider"]
+    actual = providers["opencode-go"].get("modelOverrides", {})
+    expected = canonical["providers"]["opencode-go"]["modelOverrides"]
+    for variant, expected_model in expected.items():
+        actual_model = actual.get(variant)
+        if actual_model is None:
+            errors.append(f"Live missing {variant}")
+            continue
+        if actual_model.get("thinkingLevelMap") != expected_model.get("thinkingLevelMap"):
+            errors.append(f"Live {variant} thinkingLevelMap mismatch")
+        actual_compat = actual_model.get("compat", {})
+        expected_compat = expected_model.get("compat", {})
+        if actual_compat.get("thinkingFormat") != expected_compat.get("thinkingFormat"):
+            errors.append(f"Live {variant} thinkingFormat mismatch")
+    return errors
+
+
+def _opencode_parity_errors(live: dict, canonical: dict) -> list[str]:
+    """Return human-readable parity errors for ``opencode`` overrides."""
+    errors: list[str] = []
+    providers = live.get("providers", {})
+    if "opencode" not in providers:
+        return ["Live config missing opencode provider"]
+    actual = providers["opencode"].get("modelOverrides", {})
+    expected = canonical["providers"]["opencode"]["modelOverrides"]
+    for variant, expected_model in expected.items():
+        actual_model = actual.get(variant)
+        if actual_model is None:
+            errors.append(f"Live missing {variant}")
+            continue
+        if actual_model.get("thinkingLevelMap") != expected_model.get("thinkingLevelMap"):
+            errors.append(f"Live {variant} thinkingLevelMap mismatch")
+    return errors
+
+
+class TestParityDetection:
+    """Hermetic coverage of the live-vs-canonical comparison logic.
+
+    These tests never read the operator's ambient ``models.json``; they prove
+    the parity checks actually detect drift (so the opt-in live checks below
+    stay meaningful) without making the dev-push gate environment-dependent.
+    """
+
+    def test_matching_config_has_no_errors(self):
+        canonical = _load_canonical()
+        live = copy.deepcopy(canonical)
+        assert _opencode_go_parity_errors(live, canonical) == []
+        assert _opencode_parity_errors(live, canonical) == []
+
+    def test_missing_opencode_go_variant_is_detected(self):
+        canonical = _load_canonical()
+        live = copy.deepcopy(canonical)
+        del live["providers"]["opencode-go"]["modelOverrides"]["qwen3.6-plus"]
+        errors = _opencode_go_parity_errors(live, canonical)
+        assert any("qwen3.6-plus" in e for e in errors), errors
+
+    def test_missing_opencode_go_provider_is_detected(self):
+        canonical = _load_canonical()
+        live = copy.deepcopy(canonical)
+        del live["providers"]["opencode-go"]
+        errors = _opencode_go_parity_errors(live, canonical)
+        assert errors == ["Live config missing opencode-go provider"]
+
+    def test_thinking_format_mismatch_is_detected(self):
+        canonical = _load_canonical()
+        live = copy.deepcopy(canonical)
+        live["providers"]["opencode-go"]["modelOverrides"]["qwen3.7-max"]["compat"][
+            "thinkingFormat"
+        ] = "none"
+        errors = _opencode_go_parity_errors(live, canonical)
+        assert any("qwen3.7-max thinkingFormat mismatch" in e for e in errors), errors
+
+    def test_thinking_level_map_mismatch_is_detected(self):
+        canonical = _load_canonical()
+        live = copy.deepcopy(canonical)
+        live["providers"]["opencode"]["modelOverrides"]["qwen3.5-plus"][
+            "thinkingLevelMap"
+        ]["off"] = "off"
+        errors = _opencode_parity_errors(live, canonical)
+        assert any("qwen3.5-plus thinkingLevelMap mismatch" in e for e in errors), errors
+
+
+@pytest.mark.skipif(
+    not _RUN_LIVE_CONFIG_PARITY,
+    reason=(
+        "operator live-config parity is opt-in; set RUN_LIVE_CONFIG_PARITY=1 "
+        "to compare ~/.pi/agent/models.json against the canonical overrides"
+    ),
+)
 class TestLiveConfigParity:
     """Compare live ~/.pi/agent/models.json against canonical overrides.
 
-    These tests are skipped when the live models.json is absent.
+    Opt-in operator verification (``RUN_LIVE_CONFIG_PARITY=1``): the live file
+    is ambient, mutable state and is not a hermetic gate input.  The canonical
+    contract and the comparison logic are covered by always-on tests.
     """
 
     def test_live_config_exists(self):
@@ -242,16 +356,5 @@ class TestLiveConfigParity:
         if live is None:
             pytest.skip("Live models.json not found")
 
-        expected = canonical["providers"]["opencode-go"]["modelOverrides"]
-        actual = live["providers"]["opencode-go"]["modelOverrides"]
-        for variant, expected_model in expected.items():
-            actual_model = actual.get(variant)
-            assert actual_model is not None, f"Live missing {variant}"
-            assert actual_model.get("thinkingLevelMap") == expected_model.get(
-                "thinkingLevelMap"
-            ), f"Live {variant} thinkingLevelMap mismatch"
-            actual_compat = actual_model.get("compat", {})
-            expected_compat = expected_model.get("compat", {})
-            assert actual_compat.get("thinkingFormat") == expected_compat.get(
-                "thinkingFormat"
-            ), f"Live {variant} thinkingFormat mismatch"
+        errors = _opencode_go_parity_errors(live, canonical)
+        assert not errors, "; ".join(errors)
