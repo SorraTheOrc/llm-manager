@@ -75,13 +75,42 @@ credit claim (``_claim_local_dispatch_credit``, reached through
 tests drive the dispatch *records* + release paths (never the registry alone):
 
 - ``test_live_local_leases_returns_to_zero_after_completed_turns`` — the leak
-  cycle (250 completed turns on one session key), pinned red with
-  ``xfail(strict=True)`` because the fix lands in the sibling item
-  ``Fix: close each lease exactly once at record retirement``.
+  cycle (250 completed turns on one session key); it was pinned red with
+  ``xfail(strict=True)`` on the test-first item and its marker was removed by
+  the fix item ``LP-0MX6OTV8W002LW1D`` (``Close each lease once at
+  retirement``), the commit that made it pass.
 - ``test_live_local_leases_gauges_overlapping_dispatches`` — ``live`` measures
   in-flight leases (K overlapping dispatches read K).
 - ``test_live_local_leases_returns_to_zero_after_overlapping_completions`` —
-  the same gauge returns to 0 once every overlapping turn completes (red).
+  the same gauge returns to 0 once every overlapping turn completes (marker
+  removed by the same fix item).
+
+Retirement exactly-once (LP-0MX6OTV8W002LW1D)
+---------------------------------------------
+
+The lease unit is the **record**, not the credit: an overlapping sibling joins
+the live record and takes its own credit without a second ``observe_start``.
+So the close is keyed on the record's retirement (its last credit claimed, or
+its pop), never on an individual credit release while ``dispatch_credits`` is
+non-empty:
+
+- ``_close_record_lease(record)`` is the single, idempotent close (it marks the
+  record ``lease_closed`` inside the retiring critical section), called from
+  the retirement point in ``_claim_local_dispatch_credit`` and from the
+  accumulation point ``_account_local_dispatch_release`` that every other
+  release / reaper / teardown path funnels through.
+- ``test_completion_closes_the_lease_once_at_retirement`` — the completion
+  path closes one lease, with the lease's wall-clock ``slot_seconds``, and a
+  later reap of the retired record cannot close it again (the session-eviction
+  double close, and every "reap after release" shape).
+- ``test_second_completion_cannot_close_the_lease_again`` — a duplicate /
+  racing completion cleanup is a no-op for the lease.
+- ``test_overlapping_credits_close_only_on_the_last_retirement`` — an
+  in-flight sibling keeps the lease live until the last credit retires it.
+- ``test_shared_close_helper_is_idempotent_per_record`` — the helper itself is
+  the exactly-once guard (retirement then accumulation = one close).
+- ``test_session_eviction_closes_one_lease_only`` — eviction closes the lease
+  once even though it both retires (claim) and releases (pop + note).
 """
 
 from __future__ import annotations
@@ -93,6 +122,7 @@ from types import SimpleNamespace
 
 import proxy.router as router
 import proxy.router_helpers as helpers
+import proxy.server as server
 import pytest
 from starlette.requests import Request
 
@@ -472,10 +502,6 @@ async def _complete_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="LP-0MX6NKOX0009YKU8: live lease gauge leaks on completion",
-)
 async def test_live_local_leases_returns_to_zero_after_completed_turns(
     srv, lease_hosts
 ):
@@ -549,10 +575,6 @@ async def test_live_local_leases_gauges_overlapping_dispatches(srv, lease_hosts)
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason="LP-0MX6NKOX0009YKU8: live lease gauge leaks on completion",
-)
 async def test_live_local_leases_returns_to_zero_after_overlapping_completions(
     srv, lease_hosts
 ):
@@ -595,3 +617,211 @@ def test_note_local_dispatch_release_without_a_record_never_raises(lease_hosts):
     for host, entry in lease_hosts.snapshot().items():
         assert entry["live_local_leases"] >= 0, host
         assert entry["slot_seconds"] >= 0.0, host
+
+
+# ---------------------------------------------------------------------------
+# Retirement exactly-once (LP-0MX6OTV8W002LW1D)
+# ---------------------------------------------------------------------------
+
+
+def _request_token(request: Request) -> int | None:
+    """The dispatch credit token the acquisition stamped on *request*."""
+    return getattr(request, "_local_dispatch_token", None)
+
+
+@pytest.mark.asyncio
+async def test_completion_closes_the_lease_once_at_retirement(srv, lease_hosts):
+    """AC1/AC5: a completed turn closes its one lease with its wall-clock time.
+
+    The completion claim (``_claim_local_dispatch_credit`` → last credit) is
+    the record's retirement point, so the host lease its acquisition opened
+    closes there — measured from ``started_at``, the same wall-clock measure
+    the release history uses. A later reap of the now-retired record must not
+    close (or count) it a second time, which is what makes ``live`` a gauge.
+    """
+    record = await _acquire(srv, request=_request(forwarded_for=FORWARDED_IP))
+    _age_lease(record)
+
+    await _complete_turn(srv)
+
+    assert record.get("lease_closed") is True, (
+        "the retirement point must mark the record's lease closed"
+    )
+    assert record.get("active") is False
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["live_local_leases"] == 0
+    assert entry["leases_opened"] == 1
+    assert entry["leases_closed"] == 1
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+
+    # The retired record lingers for its cooldown; the reaper that reaps it
+    # must not close the lease a second time.
+    record["expires_at"] = time.monotonic() - 1.0
+    assert await helpers._cleanup_stale_local_dispatch(srv) == 1
+
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["leases_closed"] == 1, (
+        "reaping an already-retired record must not close its lease again: "
+        f"{entry!r}"
+    )
+    assert entry["live_local_leases"] == 0
+    assert entry["leases_opened"] == (
+        entry["live_local_leases"] + entry["leases_closed"]
+    )
+    assert UNKNOWN_HOST not in lease_hosts.snapshot(), (
+        "the lease must stay attributed to the host that acquired it"
+    )
+
+
+@pytest.mark.asyncio
+async def test_second_completion_cannot_close_the_lease_again(srv, lease_hosts):
+    """AC2: a duplicate / racing completion cleanup is a lease no-op."""
+    await _acquire(srv, request=_request(forwarded_for=FORWARDED_IP))
+
+    await _complete_turn(srv)
+    after_first = _entry(lease_hosts, FORWARDED_IP)
+    await _complete_turn(srv)
+    after_second = _entry(lease_hosts, FORWARDED_IP)
+
+    assert after_second == after_first, (
+        "a second completion cleanup must not move any lease counter "
+        f"(first={after_first!r}, second={after_second!r})"
+    )
+    assert after_second["leases_closed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_overlapping_credits_close_only_on_the_last_retirement(
+    srv, lease_hosts
+):
+    """AC4: the lease closes when the last credit retires the record.
+
+    Two overlapping dispatches of one session share the record (one
+    ``observe_start``); claiming the first credit must leave the lease live —
+    the sibling is still in flight — and only the last credit may retire the
+    record and close it.
+    """
+    first = _request(forwarded_for=FORWARDED_IP)
+    record = await _acquire(srv, request=first)
+    second = _request(forwarded_for=FORWARDED_IP)
+    assert await _acquire(srv, request=second) is record, (
+        "an overlapping dispatch of the same session must join the live record"
+    )
+    assert len(record["dispatch_credits"]) == 2
+    assert _entry(lease_hosts, FORWARDED_IP)["live_local_leases"] == 1, (
+        "one record is one lease, however many credits it carries"
+    )
+
+    claimed = await helpers._claim_local_dispatch_credit(
+        srv, SESSION, dispatch_token=_request_token(first)
+    )
+    assert claimed is not None and claimed.get("active") is True, (
+        "a sibling still holds the record after the first credit is claimed"
+    )
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["live_local_leases"] == 1, (
+        "the lease must stay live while a sibling dispatch is in flight"
+    )
+    assert entry["leases_closed"] == 0
+
+    claimed = await helpers._claim_local_dispatch_credit(
+        srv, SESSION, dispatch_token=_request_token(second)
+    )
+    assert claimed is not None and claimed.get("active") is False, (
+        "the last credit retires the record"
+    )
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["live_local_leases"] == 0
+    assert entry["leases_closed"] == 1
+    assert entry["leases_opened"] == (
+        entry["live_local_leases"] + entry["leases_closed"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_shared_close_helper_is_idempotent_per_record(srv, lease_hosts):
+    """AC2/AC3: the shared close helper is the exactly-once guard.
+
+    The retirement point closes the lease and the accumulation point every
+    other path funnels through runs afterwards; a second close must be a no-op
+    so ``leases_closed`` can never outrun ``leases_opened``.
+    """
+    record = await _acquire(srv, request=_request(forwarded_for=FORWARDED_IP))
+    _age_lease(record)
+
+    assert helpers._close_record_lease(record) is True
+    assert helpers._close_record_lease(record) is False, (
+        "a second close of the same record must be refused by the marker"
+    )
+    helpers._note_local_dispatch_release(
+        srv,
+        SESSION,
+        reason="late_release_after_retirement",
+        record=record,
+        record_key=SESSION,
+    )
+
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["leases_opened"] == 1
+    assert entry["leases_closed"] == 1, (
+        "the accumulation point must honour the retirement marker: "
+        f"{entry!r}"
+    )
+    assert entry["live_local_leases"] == 0
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+
+
+@pytest.mark.asyncio
+async def test_session_eviction_closes_one_lease_only(srv, lease_hosts):
+    """AC3: eviction retires *and* releases, and still closes exactly once.
+
+    ``_release_lease_on_session_eviction`` claims the record's credits (which
+    retires it) and then releases the record through
+    ``_release_local_dispatch`` + ``_note_local_dispatch_release``. Before the
+    retirement marker that reported two closes for one acquisition; the
+    marker makes the later ones no-ops.
+    """
+    record = await _acquire(srv, request=_request(forwarded_for=FORWARDED_IP))
+    _age_lease(record)
+
+    await server._release_lease_on_session_eviction(SESSION)
+
+    assert SESSION not in srv.local_dispatch_records
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["leases_opened"] == 1, (
+        "eviction must not open a lease: the acquisition is the only opener"
+    )
+    assert entry["leases_closed"] == 1, (
+        "one acquisition must close exactly one lease across the eviction's "
+        f"retire + release pair, got {entry!r}"
+    )
+    assert entry["live_local_leases"] == 0
+    assert entry["leases_opened"] == (
+        entry["live_local_leases"] + entry["leases_closed"]
+    )
+    _assert_slot_seconds(entry, LEASE_AGE_SECONDS * 0.9)
+    assert UNKNOWN_HOST not in lease_hosts.snapshot(), (
+        "the evicted lease must stay attributed to its acquiring host"
+    )
+
+
+@pytest.mark.asyncio
+async def test_retirement_close_never_raises_into_request_handling(
+    srv, lease_hosts
+):
+    """Constraint: the retirement close is fail-open, like the registry it uses.
+
+    A record whose ``started_at`` cannot be measured (or an observation that
+    raises) must not surface into the request path; the accounting module
+    substitutes the fallback duration / swallows the failure instead.
+    """
+    record = await _acquire(srv, request=_request(forwarded_for=FORWARDED_IP))
+    record["started_at"] = "not-a-monotonic-clock"
+
+    assert helpers._close_record_lease(record) is True, (
+        "an unusable started_at must still close the lease (fallback duration)"
+    )
+    entry = _entry(lease_hosts, FORWARDED_IP)
+    assert entry["leases_closed"] == 1
+    assert entry["live_local_leases"] == 0
+    assert entry["slot_seconds"] >= 0.0

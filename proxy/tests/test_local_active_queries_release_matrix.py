@@ -83,17 +83,19 @@ leak), and a double close makes ``leases_closed`` outrun ``leases_opened``.
 on ``lease_hosts.observe_start`` / ``observe_release`` and asserts both the call
 counts and the published counters per path.
 
-Two paths are pinned ``xfail(strict=True)`` because they are defective on the
-pre-fix tree, and the sibling fix item
-(``Fix: close each lease exactly once at record retirement``) removes the
-markers in the commit that makes them pass:
+Two paths were pinned ``xfail(strict=True)`` on the red-test item because they
+were defective on the pre-fix tree, and the fix item
+(``LP-0MX6OTV8W002LW1D``: ``Close each lease once at retirement``) removed the
+markers in the commit that made them pass:
 
 * ``completion`` — the measured leak: one acquisition, zero closes, so
-  ``live_local_leases`` becomes cumulative.
-* ``session-eviction`` — the opposite failure: the eviction path closes the
-  record through ``_release_local_dispatch`` and then closes it again through
-  its own ``_note_local_dispatch_release`` loop, so one acquisition reports two
-  closes (``leases_closed`` > ``leases_opened``).
+  ``live_local_leases`` becomes cumulative. The retirement point
+  (``_claim_local_dispatch_credit``) now closes the record's lease.
+* ``session-eviction`` — the opposite failure: the eviction path closed the
+  record through ``_release_local_dispatch`` and then closed it again through
+  its own ``_note_local_dispatch_release`` loop, so one acquisition reported
+  two closes (``leases_closed`` > ``leases_opened``). The per-record
+  ``lease_closed`` marker makes the later close a no-op.
 
 The remaining paths pass before and after the fix, so the matrix also catches a
 fix that turns one leak into a double close on a path that was already correct.
@@ -985,8 +987,8 @@ async def test_every_ac2_release_path_has_a_matrix_row():
 # Live-lease exactly-once matrix — one acquisition, one observe_release
 # ---------------------------------------------------------------------------
 
-#: The sibling fix that turns the pinned (red) completion row green.
-LEASE_FIX_ITEM = "LP-0MX6NKOX0009YKU8"
+#: The fix item that closed each lease once at its record's retirement.
+LEASE_FIX_ITEM = "LP-0MX6OTV8W002LW1D"
 
 
 @dataclass
@@ -1113,12 +1115,11 @@ async def _lease_path_explicit_release(ctx: _Ctx) -> None:
 
 @dataclass(frozen=True)
 class _LeasePath:
-    """One release path: an id, its name, its driver and its red reason."""
+    """One release path: an id, its name and its driver."""
 
     id: str
     summary: str
     drive: Callable[[_Ctx], Awaitable[None]]
-    xfail_reason: str | None = None
 
 
 LEASE_MATRIX: tuple[_LeasePath, ...] = (
@@ -1126,19 +1127,11 @@ LEASE_MATRIX: tuple[_LeasePath, ...] = (
         "completion",
         "normal turn completion (explicit session)",
         _lease_path_completion,
-        xfail_reason=f"{LEASE_FIX_ITEM}: live lease gauge leaks on completion",
     ),
     _LeasePath(
         "session-eviction",
         "session eviction",
         _lease_path_session_eviction,
-        # Measured on the pre-fix tree: ``_release_lease_on_session_eviction``
-        # closes the record through ``_release_local_dispatch`` and then again
-        # through its own ``_note_local_dispatch_release`` loop, so one
-        # acquisition reports two closes (``leases_closed`` > ``leases_opened``).
-        xfail_reason=(
-            f"{LEASE_FIX_ITEM}: session eviction closes one lease twice"
-        ),
     ),
     _LeasePath(
         "idle-timeout",
@@ -1169,16 +1162,8 @@ LEASE_MATRIX: tuple[_LeasePath, ...] = (
 
 
 def _lease_params() -> list:
-    """Render the lease matrix, pinning each defective path red."""
-    params = []
-    for path in LEASE_MATRIX:
-        marks = ()
-        if path.xfail_reason:
-            marks = (
-                pytest.mark.xfail(strict=True, reason=path.xfail_reason),
-            )
-        params.append(pytest.param(path, id=path.id, marks=marks))
-    return params
+    """Render the lease matrix (every row runs unmarked since the fix)."""
+    return [pytest.param(path, id=path.id) for path in LEASE_MATRIX]
 
 
 @pytest.mark.asyncio
