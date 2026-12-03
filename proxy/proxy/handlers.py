@@ -542,8 +542,11 @@ async def get_llama_local_status(request: Request):
     covering the union of the local-dispatch and audit lease registries, so a
     host known to only one of them still appears. Each entry carries:
 
-    * ``live_local_leases`` — local dispatch leases that host holds right now;
-    * ``leases_opened`` / ``leases_closed`` — process-lifetime cumulatives;
+    * ``live_local_leases`` — a **live gauge**, never cumulative: the number
+      of local dispatch leases that host holds *right now*, keyed per host on
+      the dispatch record (not the credit);
+    * ``leases_opened`` / ``leases_closed`` — process-lifetime cumulatives
+      that only ever increase;
     * ``slot_seconds`` — cumulative local slot-seconds attributed to the host:
       the **lease wall-clock duration** (acquire → release / reap / teardown),
       the proxy's own occupancy accounting, not measured GPU time and not a
@@ -552,7 +555,16 @@ async def get_llama_local_status(request: Request):
 
     The cumulatives are **process-lifetime** and reset on proxy restart: the
     field is a live counter snapshot, never a durable time series (log-derived
-    figures remain the durable record). Identity is header-first — the
+    figures remain the durable record). The per-host identity holds at every
+    instant: ``leases_opened == live_local_leases + leases_closed`` (every
+    acquire counts once in ``leases_opened`` and resolves to either still-live
+    or closed), so ``live_local_leases == 0`` means no dispatch is in flight
+    for that host right now — not that the host has never served work. The
+    cumulatives reconcile with the log: one ``lease_acquired`` line per
+    ``lease_hosts.observe_start`` and one ``lease_released reason=<path>``
+    line per ``lease_hosts.observe_release``, so per-host opened/closed can
+    be recounted from the log and compared with this payload. Identity is
+    header-first — the
     ``X-Forwarded-For`` / ``X-Real-IP`` value when a reverse proxy sets it,
     else the direct peer address — so attribution is trustworthy only behind a
     reverse proxy; that is the pre-existing ``_resolve_client_ip`` property,

@@ -1755,10 +1755,24 @@ accounting:
   time and **not** the prefill/decode split the usage-analysis skill derives
   from the log; the two are reconcilable in magnitude by design, never
   identical.
+- **`live_local_leases` is a live gauge, never cumulative** — the number of
+  local dispatch leases that host holds *right now*, keyed per host on the
+  dispatch record (not the credit), while `leases_opened` / `leases_closed`
+  are process-lifetime cumulatives that only ever increase.
 - **Cumulatives are process-lifetime** (`leases_opened`, `leases_closed`,
   `slot_seconds`) and reset on proxy restart — the payload is a live counter
   snapshot, not a durable time series; log-derived figures remain the durable
   record.
+- **Reconciliation identity** — per host, at every instant,
+  `leases_opened == live_local_leases + leases_closed` (every acquire counts
+  once in `leases_opened` and resolves to either still-live or closed), so
+  `live_local_leases == 0` means no dispatch is in flight for that host right
+  now — not that the host has never served work. The example payload above
+  satisfies the identity for both hosts (37 == 1 + 36, 2 == 0 + 2).
+- **Log recipe** — the cumulatives reconcile with the log: one
+  `lease_acquired` line per `observe_start` and one `lease_released
+  reason=<path>` line per `observe_release`, so per-host opened/closed can be
+  recounted from the log and compared with this payload.
 - **Bounded cardinality** — at most `server.local_lease_hosts_max` (default
   256) distinct hosts are tracked; new hosts beyond the cap roll into
   `unknown`, so a large or erratic client population cannot grow the payload
