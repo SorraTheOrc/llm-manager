@@ -214,3 +214,53 @@ def test_report_includes_the_classification_block(script, log):
     assert block["events"] == 4
     assert block["source_fields"] == list(script.RELEASE_CONTEXT_SOURCE_FIELDS)
     assert block["queue_wait_buckets"] == list(script.QUEUE_WAIT_BUCKET_LABELS)
+
+
+# ---------------------------------------------------------------------------
+# The queue-wait release token (RED, LP-0MX91F2A8008TILN row 4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
+)
+def test_queue_wait_release_token_is_distinct_and_countable(script):
+    """RED: the budget-expiry release has its own token and its own bucket.
+
+    The fix adds ``prefill_queue_wait_exceeded`` as the *only* reason a
+    not-started dispatch may be released for. It must be part of the closed
+    eviction vocabulary (so it is a first-class reason, not an ad-hoc string)
+    and the analyser must count it as its own bucket rather than folding it into
+    ``prefill_eta_exceeded``.
+    """
+    from proxy import admission_events
+
+    token = "prefill_queue_wait_exceeded"
+
+    # Closed vocabulary: both the after-acceptance set and the umbrella set.
+    assert token in admission_events.EVICTION_REASONS_AFTER_ACCEPTANCE
+    assert token in admission_events.EVICTION_REASONS
+
+    # The analyser names it explicitly and includes it in the watchdog split.
+    assert script.REASON_PREFILL_QUEUE_WAIT_EXCEEDED == token
+    assert token in script.WATCHDOG_RELEASE_REASONS
+
+    # It is its own bucket, never folded into the ETA cut.
+    lines = [
+        "2026-11-20 00:10:00,000 - ERROR - local_eviction_after_acceptance "
+        "session=s-queue reason=prefill_queue_wait_exceeded "
+        "estimated_tokens=2000 new_tokens=0 eta_prefill_s=unknown "
+        "elapsed_s=60.0 slot_id=0 llama_task_id=unknown endpoint=local "
+        "task_started=no progress_observed=no queue_wait_s=60.0",
+        "2026-11-20 00:20:00,000 - ERROR - local_eviction_after_acceptance "
+        "session=s-eta reason=prefill_eta_exceeded estimated_tokens=2000 "
+        "new_tokens=2000 eta_prefill_s=10.0 elapsed_s=45.0 slot_id=1 "
+        "llama_task_id=42 endpoint=local task_started=yes "
+        "progress_observed=yes queue_wait_s=0.0",
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    split = script.reason_split(log.evictions, 1.0)
+    assert split[token]["total"] == 1
+    assert split["prefill_eta_exceeded"]["total"] == 1
+    assert split[token]["total"] != split["prefill_eta_exceeded"]["total"]

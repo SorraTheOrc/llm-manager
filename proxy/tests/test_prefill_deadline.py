@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -175,3 +176,66 @@ async def test_first_byte_before_the_deadline_is_returned_unchanged(monkeypatch)
     )
     assert result == ("cm", "response")
     assert not srv.logger.warning.called
+
+
+# ---------------------------------------------------------------------------
+# Backend-start gate on the deadline path (RED, LP-0MX91F2A8008TILN row 1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
+)
+@pytest.mark.asyncio
+async def test_deadline_path_does_not_release_a_never_started_dispatch(monkeypatch):
+    """RED: ``prefill_deadline`` must not release a dispatch the backend has
+    not started while its queue-wait budget is unexpired.
+
+    The target slot is occupied by a different backend ``id_task`` (4242), so
+    this dispatch is still queued, not prefilling: the prefill deadline is
+    charging time the backend never spent on this request. On the pre-fix tip
+    the release path deletes the record and returns ``True``.
+    """
+    from proxy.router_helpers import _release_prefill_deadline_dispatch
+
+    from proxy import observability
+
+    srv = _monitor_srv()
+    srv.config["server"]["local_dispatch_no_progress_timeout_seconds"] = 20
+    srv.local_prefill_in_flight = {}
+    srv.local_prefill_in_flight_lock = asyncio.Lock()
+    monkeypatch.setattr(
+        observability,
+        "_last_slot_details_cache",
+        [{"slot_id": 0, "id_task": 4242, "is_processing": True}],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
+
+    now = time.monotonic()
+    srv.local_dispatch_records["never-started"] = {
+        "backend": "local",
+        "endpoint": "local",
+        "active": True,
+        "first_byte_seen": False,
+        "started_at": now - 30.0,
+        "expires_at": now + 1000.0,
+        "last_progress": 0,
+        "last_progress_ts": now - 30.0,
+        "slot_id": 0,
+        "llama_task_id": None,
+        "eta_prefill_s": None,
+    }
+
+    removed = await _release_prefill_deadline_dispatch(
+        srv, "never-started", endpoint=None
+    )
+
+    assert removed is False, (
+        "the deadline path must not release a dispatch the backend has not "
+        "started while its queue-wait budget is unexpired"
+    )
+    assert "never-started" in srv.local_dispatch_records
