@@ -1232,6 +1232,33 @@ def _get_prefill_eta_factor(srv) -> float:
         return 2.0
 
 
+def _get_queue_wait_budget_seconds(srv) -> float:
+    """Return the not-started queue-wait budget in seconds (default 45).
+
+    Being queued behind another session's prefill is a wait, not a failure
+    (LP-0MX91FB4U003EV5J). While a dispatch's backend task has not started, the
+    prefill attrition cuts are suppressed and the dispatch is held for at most
+    this budget; expiry releases it with the distinct reason
+    ``prefill_queue_wait_exceeded``. ``0`` (or any malformed/non-positive
+    value) **disables the gate** and restores the pre-change decision exactly —
+    the kill switch AC4 requires.
+
+    The shipped value (45 s) sits above ``contention_queue_max_wait_seconds``
+    (30 s) and below ``local_prefill_deadline_seconds`` (180 s shipped / 90 s
+    documented) so it is the bound that fires for a queued dispatch, never a
+    prefill cut (LP-0MX91ERJL0002ER9 § 6).
+    """
+    try:
+        server_cfg = srv.config.get("server", {})
+        raw = server_cfg.get("local_dispatch_queue_wait_budget_seconds", 45)
+        value = float(raw)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return value
+
+
 def _get_first_byte_timeout_seconds(srv, request=None) -> float:
     """Return the initial first-byte wait ceiling in seconds (default 840).
 
@@ -6395,18 +6422,74 @@ async def _release_prefill_deadline_dispatch(
     passes the captured upstream stream (*upstream_stream_cm*) and the slot id
     it dispatched to (*abandoned_slot_id*), so the shared core cancels the
     real task and records the abandoned slot for the status annotation.
+
+    LP-0MX91FB4U003EV5J AC1: a dispatch the backend has **not started** is not
+    cut at the deadline while its queue-wait budget is unexpired — it is
+    *held* (returns ``False``, record untouched) because a wait behind another
+    session's prefill is not a failure. Once that budget is spent the release
+    proceeds under the distinct ``prefill_queue_wait_exceeded`` reason rather
+    than ``prefill_deadline``, so the abort is attributable to the queue.
     """
+    release_reason = "prefill_deadline"
+    eviction_reason = "prefill_deadline"
+    try:
+        record = _lookup_dispatch_record(srv, session_key, endpoint)
+        if isinstance(record, dict):
+            gate = _queue_wait_gate(srv, record)
+            if gate == "hold":
+                try:
+                    srv.logger.info(
+                        "prefill_deadline_hold session=%s "
+                        "reason=backend_not_started queue_wait_budget_s=%.0f",
+                        session_key if session_key else "unknown",
+                        _get_queue_wait_budget_seconds(srv),
+                    )
+                except Exception:
+                    pass
+                return False
+            if gate == "expired":
+                # Not started and its budget is spent: the queue is the cause.
+                release_reason = QUEUE_WAIT_EXCEEDED_REASON
+                eviction_reason = QUEUE_WAIT_EXCEEDED_REASON
+    except Exception:
+        pass
     removed, _record = await _release_unserved_dispatch(
         srv,
         session_key,
         endpoint=endpoint,
         request=request,
-        release_reason="prefill_deadline",
-        eviction_reason="prefill_deadline",
+        release_reason=release_reason,
+        eviction_reason=eviction_reason,
         abandoned_slot_id=abandoned_slot_id,
         upstream_stream_cm=upstream_stream_cm,
     )
     return removed
+
+
+def _lookup_dispatch_record(srv, session_key: str | None, endpoint: str | None) -> dict | None:
+    """Return the dispatch record for *session_key* (any key form), or ``None``.
+
+    Best-effort, lock-free read used by the pre-start gate to decide before a
+    release: the release itself re-checks under the records lock, so a racing
+    mutation only changes which path wins, never correctness. Never raises.
+    """
+    if not session_key:
+        return None
+    try:
+        records = getattr(srv, "local_dispatch_records", None)
+        if not isinstance(records, dict):
+            return None
+        record = records.get(_dispatch_lease_key(endpoint, session_key))
+        if isinstance(record, dict):
+            return record
+        if endpoint:
+            record = records.get((endpoint, session_key))
+            if isinstance(record, dict):
+                return record
+        record = records.get(session_key)
+        return record if isinstance(record, dict) else None
+    except Exception:
+        return None
 
 
 async def _release_measured_cache_abort_dispatch(
@@ -7332,6 +7415,123 @@ def _projected_prefill_completion_s(record: dict, now: float) -> float | None:
     return elapsed * estimated / progress
 
 
+#: The distinct reason a not-started dispatch is released for once its queue
+#: wait budget is spent (LP-0MX91FB4U003EV5J AC1/AC4). Mirrors
+#: :data:`proxy.admission_events.EVICTION_PREFILL_QUEUE_WAIT_EXCEEDED`; kept as a
+#: literal here so this hot module takes no import of the eviction sink.
+QUEUE_WAIT_EXCEEDED_REASON = "prefill_queue_wait_exceeded"
+
+
+def _elapsed_since_dispatch_start(record: dict, now: float | None = None) -> float | None:
+    """Return seconds since the dispatch record was created, or ``None``.
+
+    ``started_at`` is stamped when the *proxy* admits the dispatch, so this is
+    the total time the request has existed — queue time plus any prefill. The
+    backend-start gate measures queue wait from here because the record has no
+    separate backend-start stamp: a record that never started has spent its
+    whole life queued.
+    """
+    try:
+        started_at = float(record.get("started_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(started_at):
+        return None
+    current = time.monotonic() if now is None else float(now)
+    return max(0.0, current - started_at)
+
+
+def _dispatch_backend_started(srv, record: dict, now: float | None = None) -> bool:
+    """Whether llama-server has demonstrably begun *record*'s own task.
+
+    Occupancy-derived and read only from the already-cached ``/slots`` snapshot
+    (:func:`proxy.observability.slot_task_id_from_cache`) plus the record's own
+    liveness clock — never a new upstream ``/slots`` call (llama-server holds
+    ``/slots`` for the whole prompt batch, LP-0MUXTW4MD003TVIC).
+
+    Positive evidence, any one of:
+
+    * a first byte has been served;
+    * measured numeric prefill progress (``last_progress > 0``);
+    * the record's own ``last_progress_ts`` was refreshed inside the no-progress
+      window (the prefill extension only refreshes it for *this* dispatch's
+      observed progress or slot liveness);
+    * the record's target slot is processing and its pinned ``llama_task_id``
+      matches the cached ``id_task``.
+
+    Everything else — no pinned slot, no cached snapshot, an idle target slot,
+    a slot running a *different* task, or a task whose ownership cannot be
+    proven — is **not started** (fail closed). That is the parent's Q1(a)
+    decision (LP-0MX91ERJL0002ER9 § 6.4): a not-started dispatch must never be
+    charged prefill attrition it never spent, and an indeterminate record is
+    treated as not started rather than inferred to have started.
+    """
+    if record.get("first_byte_seen"):
+        return True
+    try:
+        if float(record.get("last_progress") or 0.0) > 0.0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    current = time.monotonic() if now is None else float(now)
+    no_progress_timeout = _get_no_progress_timeout_seconds(srv)
+    try:
+        last_progress_ts = record.get("last_progress_ts")
+        if (
+            no_progress_timeout > 0
+            and last_progress_ts is not None
+            and current - float(last_progress_ts) <= no_progress_timeout
+        ):
+            return True
+    except (TypeError, ValueError):
+        pass
+    slot_id = record.get("slot_id")
+    if not _abandoned_slot_is_real_id(slot_id):
+        return False
+    try:
+        from proxy import observability as _observability
+
+        task_id, _reason = _observability.slot_task_id_from_cache(int(slot_id))
+    except Exception:
+        task_id = None
+    if task_id is None:
+        # Idle / not-sampled / unpublished target slot: nothing is running it.
+        return False
+    pinned = record.get("llama_task_id")
+    if pinned is not None:
+        try:
+            return int(pinned) == int(task_id)
+        except (TypeError, ValueError):
+            return False
+    # No pinned id (stamped at admission while the slot was idle): the record's
+    # fresh liveness clock above is the only remaining positive signal, so a
+    # task we cannot attribute to this dispatch is treated as not started.
+    return False
+
+
+def _queue_wait_gate(srv, record: dict, now: float | None = None) -> str | None:
+    """Decide the backend-start gate for *record*.
+
+    Returns:
+
+    * ``"hold"`` — the dispatch has not started and its queue-wait budget is
+      unexpired: the prefill attrition cuts must be suppressed;
+    * ``"expired"`` — the dispatch has not started and its budget is spent:
+      release it with :data:`QUEUE_WAIT_EXCEEDED_REASON`;
+    * ``None`` — the gate does not apply (the dispatch started, has no usable
+      ``started_at``, or the kill switch disables it).
+    """
+    budget = _get_queue_wait_budget_seconds(srv)
+    if budget <= 0:
+        return None  # kill switch: pre-change decision exactly (AC4)
+    if _dispatch_backend_started(srv, record, now=now):
+        return None
+    elapsed = _elapsed_since_dispatch_start(record, now=now)
+    if elapsed is None:
+        return None
+    return "expired" if elapsed > budget else "hold"
+
+
 def _watchdog_release_reason(srv, record: dict) -> str | None:
     """Return the distinct reason a watchdog release applies, or ``None``.
 
@@ -7353,6 +7553,11 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
       trips this).
     - ``prefill_max_exceeded`` — total active time exceeds
       ``local_dispatch_max_prefill_seconds`` (the hard backstop).
+    - ``prefill_queue_wait_exceeded`` — the backend never started the task and
+      the explicit ``local_dispatch_queue_wait_budget_seconds`` was spent
+      (LP-0MX91FB4U003EV5J). While a record is *not started* and that budget is
+      unexpired the prefill attrition cuts below are suppressed entirely; only
+      a finished queue wait releases it.
 
     Returns ``None`` for a record without a ``last_progress_ts`` baseline
     (legacy records) — the pre-existing expiry/orphan path owns those.
@@ -7367,6 +7572,24 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
         return None
 
     started_at = record.get("started_at")
+
+    # Backend-start gate (LP-0MX91FB4U003EV5J): queue time is not prefill time.
+    # While the backend has not started this task, the prefill attrition cuts
+    # (ETA, stall, projected-deadline) are suppressed: a dispatch merely
+    # waiting behind another session's prefill must not lose the local attempt.
+    # The hard lifetime ceiling stays armed below; expiry of the queue-wait
+    # budget is the only way a not-started dispatch is released here.
+    _queue_gate = _queue_wait_gate(srv, record, now=now)
+    if _queue_gate == "hold":
+        if (
+            max_prefill > 0
+            and started_at is not None
+            and now - float(started_at) > max_prefill
+        ):
+            return "prefill_max_exceeded"
+        return None
+    if _queue_gate == "expired":
+        return QUEUE_WAIT_EXCEEDED_REASON
 
     # Runaway ETA bound: the earliest evidence of failure when progress is
     # measured but far slower than priced. Only applies when an ETA exists.
@@ -7612,6 +7835,12 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     # LP-0MVN4LCED00661MX AC1: the record is captured before
                     # deletion so the eviction event carries its evidence.
                     released_record = dict(record)
+                    # LP-0MX91FB4U003EV5J AC1: a queue-wait release reports the
+                    # measured backend queue wait (the whole dispatch lifetime
+                    # spent waiting) under ``queue_wait_s`` on both the release
+                    # and the eviction line, so the expiry is attributable.
+                    if _watchdog_reason == QUEUE_WAIT_EXCEEDED_REASON:
+                        released_record["queue_wait_s"] = round(_elapsed_s, 4)
                     # Decrement counter while still under the lock for
                     # atomicity (LP-0MUCEFB8E003YVFF).
                     try:
@@ -7623,12 +7852,21 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     try:
                         srv.logger.warning(
                             "lease_released session=%s reason=%s "
-                            "endpoint=%s elapsed_s=%.1f stalled_for_s=%.1f",
+                            "endpoint=%s elapsed_s=%.1f stalled_for_s=%.1f"
+                            "%s",
                             session_key if session_key else "unknown",
                             _watchdog_reason,
                             endpoint_from_record or "default",
                             _elapsed_s,
                             _stalled_s,
+                            # Only a queue-wait release carries the measured
+                            # backend queue wait; every pre-existing reason
+                            # keeps its line byte-identical.
+                            (
+                                f" queue_wait_s={_elapsed_s:.1f}"
+                                if _watchdog_reason == QUEUE_WAIT_EXCEEDED_REASON
+                                else ""
+                            ),
                         )
                     except Exception:
                         pass

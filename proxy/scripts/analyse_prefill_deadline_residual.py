@@ -139,6 +139,13 @@ REASON_PREFILL_ETA_EXCEEDED = "prefill_eta_exceeded"
 REASON_PREFILL_STALLED = "prefill_stalled"
 REASON_PREFILL_MAX_EXCEEDED = "prefill_max_exceeded"
 
+#: The queue-wait release (LP-0MX91FB4U003EV5J): an accepted dispatch the
+#: backend never STARTED, released because its explicit queue-wait budget
+#: (``local_dispatch_queue_wait_budget_seconds``) was spent. Counted as its own
+#: bucket so a queue wait is never folded into the prefill ETA cut it replaced
+#: (both used to land under ``prefill_eta_exceeded``).
+REASON_PREFILL_QUEUE_WAIT_EXCEEDED = "prefill_queue_wait_exceeded"
+
 #: The umbrella the watchdog falls back to when no distinct reason applies.
 REASON_NO_PROGRESS_WATCHDOG = "no_progress_watchdog"
 
@@ -147,6 +154,7 @@ WATCHDOG_RELEASE_REASONS: tuple[str, ...] = (
     REASON_PREFILL_ETA_EXCEEDED,
     REASON_PREFILL_STALLED,
     REASON_PREFILL_MAX_EXCEEDED,
+    REASON_PREFILL_QUEUE_WAIT_EXCEEDED,
     REASON_NO_PROGRESS_WATCHDOG,
 )
 

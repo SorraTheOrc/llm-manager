@@ -299,6 +299,11 @@ class TestWatchdogReleaseReason:
                     "active": True,
                     "started_at": now - 200.0,
                     "last_progress_ts": now - 200.0,
+                    # Started-then-wedged: progress was observed once, so the
+                    # backend-start gate does not treat this as a queued
+                    # dispatch (which the queue-wait budget would release at
+                    # 45 s), but the no-progress clock has since run out.
+                    "last_progress": 1,
                 }
             }
         )

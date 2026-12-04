@@ -13,19 +13,41 @@ Observability only: no admission decision, abort policy or threshold changed.
 ## Reason vocabulary
 
 `:mod:`proxy.admission_events` is the single source of truth; these are the
-watchdog's four values.
+watchdog's five values.
 
 | `reason=` | Meaning | Set by |
 |---|---|---|
 | `prefill_eta_exceeded` | Still inside the hard ceiling, and elapsed exceeds `eta_prefill_s * local_prefill_eta_factor` (default factor 2.0). A **runaway prefill**. LP-0MWNRBUUX0015S4A: when measured progress makes completion timeurable, fires only on a **projected miss** of `local_prefill_deadline_seconds`; progress-blind records keep the elapsed bound. | `_watchdog_release_reason` |
 | `prefill_stalled` | No measured progress for `local_dispatch_no_progress_timeout_seconds` (default 180 s). A **genuine wedge**. | `_watchdog_release_reason` |
 | `prefill_max_exceeded` | Total active time exceeds `local_dispatch_max_prefill_seconds` (default 900 s), regardless of progress. The hard backstop. | `_watchdog_release_reason` |
+| `prefill_queue_wait_exceeded` | LP-0MX91FB4U003EV5J: the backend never **started** the dispatch and its explicit `local_dispatch_queue_wait_budget_seconds` (default 45 s) was spent. A queue wait is not a prefill failure; this is the *only* reason a not-started dispatch may be released for. | `_watchdog_release_reason` (and `_release_prefill_deadline_dispatch` once the budget is spent) |
 | `no_progress_watchdog` | **Fallback only** — a watchdog release that no distinct reason attributes. It no longer stands in for a behavioural class. | release path fallback |
 
 Priority order is earliest-abort first: `prefill_eta_exceeded` →
 `prefill_stalled` → `prefill_max_exceeded`. A record without a
 `last_progress_ts` baseline (legacy records) returns no distinct reason and is
 left to the pre-existing expiry/orphan path.
+
+### Backend-start gate (LP-0MX91FB4U003EV5J)
+
+`started_at` is stamped when the **proxy** admits a dispatch, so the prefill
+clock used to charge backend queue time. `_queue_wait_gate` now decides whether
+the backend has demonstrably **started** the dispatch's task, from the cached
+`/slots` snapshot only (`observability.slot_task_id_from_cache`):
+
+- **started** — a first byte has arrived, measured progress (`last_progress >
+  0`) or a fresh `last_progress_ts` exists, or the record's pinned
+  `llama_task_id` matches its slot's cached `id_task`;
+- **not started (fail closed)** — no pinned slot, no snapshot, an idle target
+  slot, or a slot running a different task. An indeterminate record is treated
+  as *not started*, never inferred to have started;
+- while **not started** the ETA/stall/projected-deadline cuts are suppressed and
+  the dispatch is held for `local_dispatch_queue_wait_budget_seconds`; expiry is
+  the only release (`prefill_queue_wait_exceeded`, carrying `queue_wait_s`);
+- the hard backstops (`prefill_max_exceeded`, the first-byte ceiling,
+  `local_dispatch_max_prefill_seconds`) stay armed unchanged;
+- `local_dispatch_queue_wait_budget_seconds: 0` disables the gate and restores
+  the pre-change decision exactly (the kill switch).
 
 ## Eviction line contract
 

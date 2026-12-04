@@ -437,9 +437,15 @@ async def _row_prefill_deadline(ctx: _Ctx) -> None:
 
 
 async def _row_no_progress_watchdog(ctx: _Ctx) -> None:
-    """Row 9 — the no-progress watchdog releases a wedged active lease."""
+    """Row 9 — the no-progress watchdog releases a wedged active lease.
+
+    ``last_progress = 1`` marks the dispatch as *started then wedged* so the
+    backend-start gate (LP-0MX91FB4U003EV5J) does not reclassify it as a queued
+    queue-wait release; the ancient ``last_progress_ts`` is the wedge.
+    """
     await _acquire(ctx)
     record = _only_record(ctx.srv)
+    record["last_progress"] = 1
     record["last_progress_ts"] = time.monotonic() - 10_000
     removed = await helpers._cleanup_stale_local_dispatch(ctx.srv)
     assert removed == 1, (
@@ -1082,9 +1088,15 @@ async def _lease_path_prefill_deadline(ctx: _Ctx) -> None:
 
 
 async def _lease_path_stalled_watchdog(ctx: _Ctx) -> None:
-    """The no-progress watchdog release of a stalled dispatch."""
+    """The no-progress watchdog release of a stalled dispatch.
+
+    ``last_progress = 1`` marks the dispatch as started-then-wedged so the
+    backend-start gate keeps it on the prefill-stall path rather than
+    reclassifying it as a queued queue-wait release (LP-0MX91FB4U003EV5J).
+    """
     await _acquire(ctx)
     record = _only_record(ctx.srv)
+    record["last_progress"] = 1
     record["last_progress_ts"] = time.monotonic() - 10_000
     removed = await helpers._cleanup_stale_local_dispatch(ctx.srv)
     assert removed == 1, (

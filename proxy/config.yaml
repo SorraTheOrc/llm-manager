@@ -2611,6 +2611,7 @@ server:
   # ORDERING (asserted at startup, FATAL on violation by
   # _startup_validate_prefill_timeout_config):
   #   contention_queue_max_wait_seconds (30)
+  #     < local_dispatch_queue_wait_budget_seconds (45)
   #     < local_prefill_deadline_seconds (180)
   #     < local_dispatch_first_byte_timeout_seconds (840)
   #     < local_dispatch_max_prefill_seconds (900)
@@ -2626,6 +2627,26 @@ server:
   # usual process restart. Setting this key back to 120 restores the previous
   # admission behaviour (the comparator derived from that deadline); no code
   # change is needed.
+  # local_dispatch_queue_wait_budget_seconds: How long a local dispatch the
+  #   BACKEND HAS NOT STARTED may wait before it is released (default 45 s;
+  #   0 disables the gate and restores the pre-change decision exactly;
+  #   LP-0MX91FB4U003EV5J, parent LP-0MWM0CR18001SB1U). Being queued behind
+  #   another session's prefill is a WAIT, not a failure: the prefill attrition
+  #   cuts (``prefill_eta_exceeded``, ``prefill_stalled``, the ETA-projected
+  #   deadline test) are suppressed while the task is not started, and expiry
+  #   of this budget is the ONLY way such a dispatch is released — with its own
+  #   countable reason ``prefill_queue_wait_exceeded`` (on ``lease_released``
+  #   and ``local_eviction_after_acceptance``, carrying ``queue_wait_s``). The
+  #   hard backstops (``local_dispatch_max_prefill_seconds``, the first-byte
+  #   ceiling and the prefill deadline) stay armed unchanged.
+  #   Determinism: a dispatch is *not started* while the cached ``/slots``
+  #   snapshot shows its target slot occupied by a different ``id_task``, or
+  #   while the record is unattributable — an indeterminate record is treated
+  #   as not started (fail closed), never inferred to have started. The value
+  #   is derived in the W4 diagnosis (LP-0MX91ERJL0002ER9 § 6): 45 s sits above
+  #   the 30 s proxy-contention queue budget and below the prefill deadline, at
+  #   the measured p50-p75 queue wait (~26-57 s). 0 = disabled.
+  local_dispatch_queue_wait_budget_seconds: 45
   local_prefill_deadline_seconds: 180
   # DEADLINE TOKEN CAPACITY (LP-0MW957RB3000ER79). The deadline above is also
   # expressed as an explicit number of COLD tokens, derived from the same cold

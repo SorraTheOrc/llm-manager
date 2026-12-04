@@ -628,11 +628,11 @@ async def test_no_progress_record_missing_last_progress_ts():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Backend-start gate: never release a dispatch the backend has not started
 #
-# RED rows for LP-0MX91F2A8008TILN (parent LP-0MWM0CR18001SB1U, fix
-# LP-0MX91FB4U003EV5J). The pre-fix watchdog charges backend queue time as
-# prefill time: a dispatch waiting behind another session's prefill is aborted
-# by the ETA/deadline cuts without the backend ever starting its task. These
-# rows pin the contract the fix must implement:
+# GREEN rows for LP-0MX91FB4U003EV5J (parent LP-0MWM0CR18001SB1U), built on the
+# RED rows LP-0MX91F2A8008TILN pinned. The pre-fix watchdog charges backend
+# queue time as prefill time: a dispatch waiting behind another session's
+# prefill is aborted by the ETA/deadline cuts without the backend ever starting
+# its task. These rows pin the contract the fix implements:
 #
 #   * while the target slot is busy with a DIFFERENT backend task (or the
 #     admission view has no free slot) the dispatch is NOT started, and the
@@ -685,13 +685,9 @@ def _never_started_record(*, elapsed: float = 30.0, slot_id: int | None = 0, **o
     return record
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 @pytest.mark.asyncio
 async def test_queue_wait_budget_config_is_logged_and_configurable():
-    """RED: the gate's logged knob does not exist on the pre-fix tip.
+    """The gate's logged knob exists, defaults to 45 s, and is configurable.
 
     The diagnosis decision (LP-0MX91ERJL0002ER9 § 6) fixes the default at
     45 s: above ``contention_queue_max_wait_seconds`` (30 s) and below every
@@ -714,17 +710,13 @@ async def test_queue_wait_budget_config_is_logged_and_configurable():
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 @pytest.mark.asyncio
 async def test_never_started_record_is_not_released_by_prefill_cuts(monkeypatch):
-    """RED: a not-started dispatch is held while the budget is unexpired.
+    """A not-started dispatch is held while the budget is unexpired.
 
     The target slot is occupied by a DIFFERENT backend ``id_task`` (4242), so
     this dispatch has not reached the GPU. Its no-progress clock would fire
-    ``prefill_stalled`` on the pre-fix tip (30 s > the 20 s timeout used here),
+    ``prefill_stalled`` without the gate (30 s > the 20 s timeout used here),
     but the queue-wait budget (45 s) is unexpired — the wait is not a failure.
     """
     from proxy.router_helpers import _watchdog_release_reason
@@ -742,15 +734,11 @@ async def test_never_started_record_is_not_released_by_prefill_cuts(monkeypatch)
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 @pytest.mark.asyncio
 async def test_never_started_record_released_on_queue_wait_budget_expiry(
     monkeypatch, caplog
 ):
-    """RED: budget expiry is the only release, with the distinct token + wait.
+    """Budget expiry is the only release, with the distinct token + wait.
 
     Elapsed (60 s) exceeds the 45 s budget, so the dispatch IS released — but
     with ``prefill_queue_wait_exceeded`` (not the blind ``prefill_stalled``),
@@ -787,15 +775,11 @@ async def test_never_started_record_released_on_queue_wait_budget_expiry(
     assert "queue_wait_s=" in evictions[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 @pytest.mark.asyncio
 async def test_progress_blind_record_fails_closed_until_the_budget_expires(
     monkeypatch,
 ):
-    """RED: indeterminate slot evidence is not evidence of a started prefill.
+    """Indeterminate slot evidence is not evidence of a started prefill.
 
     With no cached ``/slots`` sample the slot is indeterminate: the record must
     be treated as not started (held) while the budget is unexpired, and
@@ -815,3 +799,63 @@ async def test_progress_blind_record_fails_closed_until_the_budget_expires(
 
     expired = _never_started_record(elapsed=60.0, slot_id=None)
     assert _watchdog_release_reason(srv, expired) == "prefill_queue_wait_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_started_wedged_backend_still_hits_the_max_prefill_ceiling():
+    """AC3: the hard lifetime backstop stays armed with the gate active.
+
+    A dispatch the backend DID start (measured progress) that then wedges far
+    past the 900 s lifetime ceiling is still released as
+    ``prefill_max_exceeded`` — the gate only holds *not-started* dispatches, so
+    a genuinely wedged prefill is never protected from the hard backstop.
+    """
+    from proxy.router_helpers import _watchdog_release_reason
+
+    srv = _make_srv()
+    now = time.monotonic()
+    # Started (measured progress, liveness fresh) but 1000 s old: over the
+    # 900 s lifetime ceiling, and not stalled within the 180 s window.
+    record = _never_started_record(
+        elapsed=1000.0,
+        slot_id=0,
+        last_progress=500,
+        last_progress_ts=now - 10.0,
+    )
+
+    assert _get_queue_wait_budget(srv) == 45.0, "the gate must stay armed"
+    assert _watchdog_release_reason(srv, record) == "prefill_max_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_restores_the_pre_change_decision():
+    """AC4: ``local_dispatch_queue_wait_budget_seconds: 0`` restores today.
+
+    With the kill switch set, the SAME not-started record the gate would hold
+    (or release as ``prefill_queue_wait_exceeded``) is decided exactly as
+    before: the stale no-progress clock fires ``prefill_stalled`` at the
+    existing timeout, and the budget plays no part.
+    """
+    from proxy.router_helpers import _get_queue_wait_budget_seconds, _watchdog_release_reason
+
+    srv = _make_srv(
+        {
+            "local_dispatch_no_progress_timeout_seconds": 20,
+            "local_dispatch_queue_wait_budget_seconds": 0,
+        }
+    )
+    assert _get_queue_wait_budget_seconds(srv) == 0.0
+
+    # Same shape as the held/expired rows above: not started, 60 s elapsed.
+    record = _never_started_record(elapsed=60.0, slot_id=0)
+
+    assert _watchdog_release_reason(srv, record) == "prefill_stalled", (
+        "the kill switch must restore the pre-change reason and timing"
+    )
+
+
+def _get_queue_wait_budget(srv) -> float:
+    """Thin local alias so the AC3/AC4 rows read without re-importing."""
+    from proxy.router_helpers import _get_queue_wait_budget_seconds
+
+    return _get_queue_wait_budget_seconds(srv)

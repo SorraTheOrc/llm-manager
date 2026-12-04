@@ -826,6 +826,21 @@ processing, progress is *unobservable*. The proxy then:
   WARNING records the reason plus `elapsed_s` / `stalled_for_s`, and the
   eviction line's `progress_observed` field distinguishes a projected miss
   (`yes`) from a progress-blind fallback (`no`) (parent AC4/AC14).
+- **Backend-start gate** (`_queue_wait_gate`, LP-0MX91FB4U003EV5J): `started_at`
+  is stamped when the *proxy* admits a dispatch, so backend queue time used to
+  be charged as prefill time. The gate reads only the cached `/slots` snapshot
+  (`observability.slot_task_id_from_cache` — never a new upstream call) to
+  decide whether the backend has **started** the dispatch's own task. While it
+  has *not* (target slot idle/busy with a different `id_task`, or the record is
+  unattributable — fail closed), the ETA/stall/projected-deadline cuts are
+  suppressed and the dispatch is held for
+  `local_dispatch_queue_wait_budget_seconds` (default 45 s, above the 30 s
+  contention budget and below the prefill deadline). Expiry is the only way a
+  not-started dispatch is released: `prefill_queue_wait_exceeded`, carrying
+  `queue_wait_s` on both the `lease_released` and eviction lines. The hard
+  backstops (`prefill_max_exceeded`, the first-byte ceiling,
+  `local_dispatch_max_prefill_seconds`) stay armed unchanged; a budget of `0`
+  disables the gate and restores the pre-change decision exactly.
 - **Occupancy** (`measured_occupied_slot_ids`): the union of `/slots`
   `is_processing` and fresh log-derived progress; published additively as
   `measured_in_flight_requests` so the residual analyser no longer under-counts

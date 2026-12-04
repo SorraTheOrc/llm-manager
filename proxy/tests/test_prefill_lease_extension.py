@@ -704,7 +704,7 @@ async def test_extend_lease_on_in_flight_when_slots_unobservable(monkeypatch):
         records={
             "sess-1": {
                 "backend": "local",
-                "started_at": now,
+                "started_at": now - 500.0,
                 "active": True,
                 "expires_at": now + 0.3,
                 "last_progress": 0,
@@ -1330,7 +1330,7 @@ async def test_first_byte_wait_emits_threshold_warning(monkeypatch):
 async def test_accepted_but_never_progressed_released_by_no_progress_watchdog(monkeypatch):
     """LP-0MVKUKFSO008GI6O AC4 (supersedes the hold characterisation in
     LP-0MUXYXZQB002S391): the accepted-but-never-progressed shape is released
-    by the 180s no-progress watchdog, not held until the 900s ceiling.
+    by the watchdog sweep, not held until the 900s ceiling.
 
     Shape: an open in-flight upstream request with no first byte and no
     ``/slots`` state (``progress=None, alive=False``). The in-flight signal
@@ -1338,6 +1338,11 @@ async def test_accepted_but_never_progressed_released_by_no_progress_watchdog(mo
     evict a request that is legitimately waiting), but it is not progress, so
     ``last_progress_ts`` stays stale and ``_watchdog_no_progress`` releases
     the record — cancelling the upstream and freeing the slot/counters.
+
+    LP-0MX91FB4U003EV5J: with no evidence the backend started this task the
+    record is treated as *not started* (fail closed), so the sweep releases it
+    at the queue-wait budget with ``prefill_queue_wait_exceeded`` — earlier
+    than, and instead of, the prefill cut it was never entitled to.
     """
     from proxy.router_helpers import (
         _cleanup_stale_local_dispatch,
@@ -1407,13 +1412,16 @@ async def test_accepted_but_never_progressed_released_by_no_progress_watchdog(mo
     assert srv.local_active_queries == 0
     assert "sess-1" not in srv.local_prefill_in_flight
     warn_lines = [str(call) for call in srv.logger.warning.call_args_list]
-    # LP-0MW8VOKB9002W2C1 AC2: the no-progress release now records the distinct
-    # reason ``prefill_stalled`` (was the generic ``no_progress_watchdog``)
-    # together with the elapsed seconds.
+    # LP-0MW8VOKB9002W2C1 AC2: the no-progress release records a distinct reason
+    # (was the generic ``no_progress_watchdog``) together with the elapsed
+    # seconds. LP-0MX91FB4U003EV5J: a progress-blind, slot-unobservable record is
+    # now treated as NOT started (fail closed), so it is released by the
+    # queue-wait budget as ``prefill_queue_wait_exceeded`` rather than being
+    # charged a prefill it may never have run.
     assert any(
-        "prefill_stalled" in call.args
+        "prefill_queue_wait_exceeded" in call.args
         for call in srv.logger.warning.call_args_list
-    ), f"expected a prefill_stalled release, got: {warn_lines}"
+    ), f"expected a queue-wait release, got: {warn_lines}"
 
 
 @pytest.mark.asyncio

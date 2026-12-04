@@ -762,6 +762,7 @@ before the next one and all of them fire before the client gives up
 (LP-0MVN4LBEQ005QRVL AC3)::
 
         contention_queue_max_wait_seconds (30)
+          < local_dispatch_queue_wait_budget_seconds (45)
           < local_prefill_deadline_seconds (120)
           < local_dispatch_first_byte_timeout_seconds (840)
           < local_dispatch_max_prefill_seconds (900)
@@ -770,7 +771,9 @@ before the next one and all of them fire before the client gives up
 A violating configuration is a startup FATAL: a deadline below the admission
 budget cuts off requests the guard legitimately admitted, and a deadline at or
 above the client's own deadline loses the race it exists to win. A zero
-(disabled) value is skipped rather than ordered — ``0`` means "no bound".
+(disabled) value is skipped rather than ordered — ``0`` means "no bound". The
+backend-start queue-wait budget is ordered only when an operator ships it (its
+absence leaves the pre-change verdict intact).
 """
     server_cfg = _server_config(config)
     # Inert fallback only: an absent queue key defaults the policy to
@@ -788,8 +791,35 @@ above the client's own deadline loses the race it exists to win. A zero
     max_prefill = _float_setting(
         server_cfg, "local_dispatch_max_prefill_seconds", 900.0
     )
+    # The backend-start queue-wait budget (LP-0MX91FB4U003EV5J). It is
+    # INERT when absent: a synthetic/minimal config that never sets it keeps
+    # its pre-change ordering verdict (the queue gate itself falls back to its
+    # 45 s code default at runtime). When an operator ships it, it must sit
+    # strictly above the admission queue budget and strictly below the prefill
+    # deadline — the two bounds it replaces.
+    queue_wait_budget: float | None = None
+    if "local_dispatch_queue_wait_budget_seconds" in server_cfg:
+        queue_wait_budget = _float_setting(
+            server_cfg, "local_dispatch_queue_wait_budget_seconds", 0.0
+        )
 
     problems: list[str] = []
+    if queue_wait_budget is not None and queue_wait_budget > 0:
+        if queue_budget > 0 and queue_budget >= queue_wait_budget:
+            problems.append(
+                "FATAL: contention_queue_max_wait_seconds="
+                f"{queue_budget:g} must be < "
+                "local_dispatch_queue_wait_budget_seconds="
+                f"{queue_wait_budget:g} (the proxy contention queue and the "
+                "backend slot queue are different waits)"
+            )
+        if deadline > 0 and queue_wait_budget >= deadline:
+            problems.append(
+                "FATAL: local_dispatch_queue_wait_budget_seconds="
+                f"{queue_wait_budget:g} must be < local_prefill_deadline_seconds="
+                f"{deadline:g} (a queued dispatch must be released before the "
+                "prefill deadline fires)"
+            )
     if deadline > 0 and queue_budget > 0 and queue_budget >= deadline:
         problems.append(
             "FATAL: contention_queue_max_wait_seconds="

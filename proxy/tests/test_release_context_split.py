@@ -217,16 +217,12 @@ def test_report_includes_the_classification_block(script, log):
 
 
 # ---------------------------------------------------------------------------
-# The queue-wait release token (RED, LP-0MX91F2A8008TILN row 4)
+# The queue-wait release token (LP-0MX91FB4U003EV5J)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 def test_queue_wait_release_token_is_distinct_and_countable(script):
-    """RED: the budget-expiry release has its own token and its own bucket.
+    """The budget-expiry release has its own token and its own bucket.
 
     The fix adds ``prefill_queue_wait_exceeded`` as the *only* reason a
     not-started dispatch may be released for. It must be part of the closed
@@ -253,6 +249,14 @@ def test_queue_wait_release_token_is_distinct_and_countable(script):
         "estimated_tokens=2000 new_tokens=0 eta_prefill_s=unknown "
         "elapsed_s=60.0 slot_id=0 llama_task_id=unknown endpoint=local "
         "task_started=no progress_observed=no queue_wait_s=60.0",
+        # A second queue-wait event with a DIFFERENT wait keeps the two
+        # buckets numerically distinct, so the inequality below proves the
+        # token is counted on its own rather than folded into the ETA cut.
+        "2026-11-20 00:15:00,000 - ERROR - local_eviction_after_acceptance "
+        "session=s-queue-2 reason=prefill_queue_wait_exceeded "
+        "estimated_tokens=800 new_tokens=0 eta_prefill_s=unknown "
+        "elapsed_s=52.0 slot_id=1 llama_task_id=unknown endpoint=local "
+        "task_started=no progress_observed=no queue_wait_s=52.0",
         "2026-11-20 00:20:00,000 - ERROR - local_eviction_after_acceptance "
         "session=s-eta reason=prefill_eta_exceeded estimated_tokens=2000 "
         "new_tokens=2000 eta_prefill_s=10.0 elapsed_s=45.0 slot_id=1 "
@@ -261,6 +265,6 @@ def test_queue_wait_release_token_is_distinct_and_countable(script):
     ]
     log = script.parse_window(lines, WINDOW_START, WINDOW_END)
     split = script.reason_split(log.evictions, 1.0)
-    assert split[token]["total"] == 1
+    assert split[token]["total"] == 2
     assert split["prefill_eta_exceeded"]["total"] == 1
     assert split[token]["total"] != split["prefill_eta_exceeded"]["total"]

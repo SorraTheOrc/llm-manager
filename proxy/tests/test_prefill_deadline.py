@@ -179,17 +179,13 @@ async def test_first_byte_before_the_deadline_is_returned_unchanged(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# Backend-start gate on the deadline path (RED, LP-0MX91F2A8008TILN row 1)
+# Backend-start gate on the deadline path (LP-0MX91FB4U003EV5J)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="RED until LP-0MX91FB4U003EV5J implements the pre-start release gate (LP-0MX91F2A8008TILN)",
-)
 @pytest.mark.asyncio
 async def test_deadline_path_does_not_release_a_never_started_dispatch(monkeypatch):
-    """RED: ``prefill_deadline`` must not release a dispatch the backend has
+    """``prefill_deadline`` must not release a dispatch the backend has
     not started while its queue-wait budget is unexpired.
 
     The target slot is occupied by a different backend ``id_task`` (4242), so
@@ -239,3 +235,58 @@ async def test_deadline_path_does_not_release_a_never_started_dispatch(monkeypat
         "started while its queue-wait budget is unexpired"
     )
     assert "never-started" in srv.local_dispatch_records
+
+
+@pytest.mark.asyncio
+async def test_deadline_path_releases_an_expired_queue_wait_with_its_own_reason(
+    monkeypatch, caplog
+):
+    """AC1: once the queue-wait budget is spent, the deadline path attributes
+    the release to the queue (``prefill_queue_wait_exceeded``), not to a
+    prefill the backend never ran."""
+    import logging
+
+    from proxy import observability
+    from proxy.router_helpers import _release_prefill_deadline_dispatch
+
+    srv = _monitor_srv()
+    srv.config["server"]["local_dispatch_no_progress_timeout_seconds"] = 20
+    srv.logger = logging.getLogger("llama-proxy")
+    monkeypatch.setattr(
+        observability,
+        "_last_slot_details_cache",
+        [{"slot_id": 0, "id_task": 4242, "is_processing": True}],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
+
+    now = time.monotonic()
+    srv.local_dispatch_records["queued-too-long"] = {
+        "backend": "local",
+        "endpoint": "local",
+        "active": True,
+        "first_byte_seen": False,
+        "started_at": now - 60.0,  # > the 45 s queue-wait budget
+        "expires_at": now + 1000.0,
+        "last_progress": 0,
+        "last_progress_ts": now - 60.0,
+        "slot_id": 0,
+        "llama_task_id": None,
+        "eta_prefill_s": None,
+    }
+
+    with caplog.at_level(logging.DEBUG, logger="llama-proxy"):
+        removed = await _release_prefill_deadline_dispatch(
+            srv, "queued-too-long", endpoint=None
+        )
+
+    assert removed is True
+    assert "queued-too-long" not in srv.local_dispatch_records
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        m.startswith("lease_released")
+        and "reason=prefill_queue_wait_exceeded" in m
+        for m in messages
+    ), messages

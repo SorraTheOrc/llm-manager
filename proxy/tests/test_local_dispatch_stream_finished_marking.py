@@ -494,7 +494,10 @@ async def test_watchdog_eviction_counts_until_the_credit_is_released(
     assert srv.local_active_queries == 1
 
     record["last_progress_ts"] = time.monotonic() - 100.0
-    record["last_progress"] = 0
+    # Started-then-wedged: a non-zero measured progress marks the dispatch as
+    # one the backend actually started, so the backend-start gate
+    # (LP-0MX91FB4U003EV5J) does not treat it as a queued dispatch.
+    record["last_progress"] = 1
     monkeypatch.setattr(
         helpers, "_query_slot_processing", AsyncMock(return_value=False)
     )

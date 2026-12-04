@@ -24,9 +24,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from proxy import admission_events, router_helpers
+from proxy import admission_events, observability, router_helpers
 
 LOGGER_NAME = "llama-proxy"
+
+#: A cached ``/slots`` snapshot that says slot 0 is processing backend task 4242.
+#: The stalled record below pins that task id, so the backend-start gate sees a
+#: *started* (then wedged) dispatch rather than a queued one
+#: (LP-0MX91FB4U003EV5J).
+_PROCESSING_SNAPSHOT = [{"slot_id": 0, "id_task": 4242, "is_processing": True}]
 
 
 class _Srv:
@@ -74,6 +80,13 @@ def _record_for(reason: str, **overrides) -> dict:
             started_at=now - 200.0,
             last_progress_ts=now - 200.0,
             eta_prefill_s=None,
+            # Started-then-wedged: the backend did run this dispatch's task
+            # (pinned id matches the cached snapshot published by the autouse
+            # fixture below), but no progress has been observed for the whole
+            # no-progress window. Without this positive evidence the record is
+            # a *queued* dispatch and the queue-wait gate owns it.
+            slot_id=0,
+            llama_task_id=4242,
         )
     elif reason == "prefill_max_exceeded":
         base.update(
@@ -121,8 +134,15 @@ def _lease_released_lines(caplog) -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def _reset_counters():
+def _reset_counters(monkeypatch):
     admission_events.reset_eviction_after_acceptance_counters()
+    monkeypatch.setattr(
+        observability, "_last_slot_details_cache", [dict(s) for s in _PROCESSING_SNAPSHOT],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
     yield
     admission_events.reset_eviction_after_acceptance_counters()
 
