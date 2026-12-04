@@ -1,0 +1,300 @@
+{
+  "bands": {
+    "20k-32k": {
+      "abandoned_share": 0.0,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 0.0
+      },
+      "admission_verdicts": {
+        "admit": 120,
+        "reject": 328
+      },
+      "conversion_share": 0.4412,
+      "converted": 15,
+      "evictions": 1,
+      "queue_abandoned": 0,
+      "queue_abandoned_by_cause": {},
+      "queue_abandoned_by_trigger": {},
+      "queue_dispatched": 1,
+      "queue_dispatched_by_trigger": {
+        "concurrency_limit": 1
+      },
+      "queue_enqueued": 1,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 1
+      },
+      "queue_wait_seconds": 22.13,
+      "queued_waits": 1,
+      "rate_buckets": {
+        "cold": 120,
+        "solitary": 328
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 328
+      },
+      "sessions_admitted": 34,
+      "unconverted": 19
+    },
+    "32k-64k": {
+      "abandoned_share": 0.0,
+      "abandoned_share_by_trigger": {},
+      "admission_verdicts": {
+        "admit": 0,
+        "reject": 889
+      },
+      "conversion_share": 0.0,
+      "converted": 0,
+      "evictions": 5,
+      "queue_abandoned": 0,
+      "queue_abandoned_by_cause": {},
+      "queue_abandoned_by_trigger": {},
+      "queue_dispatched": 0,
+      "queue_dispatched_by_trigger": {},
+      "queue_enqueued": 0,
+      "queue_enqueued_by_trigger": {},
+      "queue_wait_seconds": 0.0,
+      "queued_waits": 0,
+      "rate_buckets": {
+        "solitary": 889
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 889
+      },
+      "sessions_admitted": 0,
+      "unconverted": 0
+    },
+    "8k-20k": {
+      "abandoned_share": 1.0,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 1.0
+      },
+      "admission_verdicts": {
+        "admit": 257,
+        "reject": 201
+      },
+      "conversion_share": 0.8657,
+      "converted": 58,
+      "evictions": 4,
+      "queue_abandoned": 2,
+      "queue_abandoned_by_cause": {
+        "queue_wait_expired": 2
+      },
+      "queue_abandoned_by_trigger": {
+        "concurrency_limit": 2
+      },
+      "queue_dispatched": 0,
+      "queue_dispatched_by_trigger": {},
+      "queue_enqueued": 2,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 2
+      },
+      "queue_wait_seconds": 60.0,
+      "queued_waits": 2,
+      "rate_buckets": {
+        "cold": 80,
+        "contended": 314,
+        "solitary": 57,
+        "solitary_fallback": 7
+      },
+      "reject_reasons": {
+        "eta_exceeds_budget": 2,
+        "eta_exceeds_budget_direct": 98,
+        "prefill_eta_exceeds_deadline": 53,
+        "prefill_eta_exceeds_safety_budget": 48
+      },
+      "sessions_admitted": 67,
+      "unconverted": 9
+    },
+    "<8k": {
+      "abandoned_share": 0.6923,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 1.0,
+        "local_lease_active": 0.6667
+      },
+      "admission_verdicts": {
+        "admit": 1912,
+        "reject": 337
+      },
+      "conversion_share": 0.9669,
+      "converted": 117,
+      "evictions": 68,
+      "queue_abandoned": 9,
+      "queue_abandoned_by_cause": {
+        "queue_wait_expired": 9
+      },
+      "queue_abandoned_by_trigger": {
+        "concurrency_limit": 1,
+        "local_lease_active": 8
+      },
+      "queue_dispatched": 4,
+      "queue_dispatched_by_trigger": {
+        "local_lease_active": 4
+      },
+      "queue_enqueued": 15,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 2,
+        "local_lease_active": 13
+      },
+      "queue_wait_seconds": 357.17,
+      "queued_waits": 13,
+      "rate_buckets": {
+        "cold": 101,
+        "contended": 240,
+        "solitary": 1898,
+        "solitary_fallback": 10
+      },
+      "reject_reasons": {
+        "eta_exceeds_budget": 6,
+        "eta_exceeds_budget_direct": 210,
+        "prefill_eta_exceeds_deadline": 121
+      },
+      "sessions_admitted": 121,
+      "unconverted": 4
+    },
+    ">=64k": {
+      "abandoned_share": 0.0,
+      "abandoned_share_by_trigger": {},
+      "admission_verdicts": {
+        "admit": 0,
+        "reject": 630
+      },
+      "conversion_share": 0.0,
+      "converted": 0,
+      "evictions": 3,
+      "queue_abandoned": 0,
+      "queue_abandoned_by_cause": {},
+      "queue_abandoned_by_trigger": {},
+      "queue_dispatched": 0,
+      "queue_dispatched_by_trigger": {},
+      "queue_enqueued": 0,
+      "queue_enqueued_by_trigger": {},
+      "queue_wait_seconds": 0.0,
+      "queued_waits": 0,
+      "rate_buckets": {
+        "solitary": 630
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 630
+      },
+      "sessions_admitted": 0,
+      "unconverted": 0
+    }
+  },
+  "converted_sessions": 190,
+  "evictions": {
+    "by_reason": {
+      "measured_cache_deficit": 2,
+      "prefill_deadline": 4,
+      "prefill_eta_exceeded": 72,
+      "prefill_stalled": 3
+    },
+    "total": 81
+  },
+  "first_byte_without_admit": 0,
+  "log_dir": "/var/log/llama-proxy",
+  "log_files": [
+    "proxy.log.2026-12-02_00.gz",
+    "proxy.log.2026-12-02_06.gz",
+    "proxy.log.2026-12-02_12.gz",
+    "proxy.log.2026-12-02_214412.gz"
+  ],
+  "log_files_scanned": [
+    "proxy.log",
+    "proxy.log-2026-11-28_00.gz",
+    "proxy.log-2026-11-29_00.gz",
+    "proxy.log-2026-11-30_00.gz",
+    "proxy.log-2026-12-01_00.gz",
+    "proxy.log-2026-12-02_00.gz",
+    "proxy.log-2026-12-03_00.gz",
+    "proxy.log-2026-12-04_00",
+    "proxy.log.2026-11-27_10.gz",
+    "proxy.log.2026-11-27_21.gz",
+    "proxy.log.2026-11-27_212525.gz",
+    "proxy.log.2026-11-28_03.gz",
+    "proxy.log.2026-11-28_09.gz",
+    "proxy.log.2026-11-28_15.gz",
+    "proxy.log.2026-11-28_21.gz",
+    "proxy.log.2026-11-29_03.gz",
+    "proxy.log.2026-11-29_09.gz",
+    "proxy.log.2026-11-29_15.gz",
+    "proxy.log.2026-11-29_23.gz",
+    "proxy.log.2026-11-29_234135.gz",
+    "proxy.log.2026-11-30_101632.gz",
+    "proxy.log.2026-11-30_102441.gz",
+    "proxy.log.2026-11-30_102457.gz",
+    "proxy.log.2026-11-30_102514.gz",
+    "proxy.log.2026-11-30_102531.gz",
+    "proxy.log.2026-11-30_102548.gz",
+    "proxy.log.2026-11-30_14.gz",
+    "proxy.log.2026-11-30_144621.gz",
+    "proxy.log.2026-11-30_20.gz",
+    "proxy.log.2026-12-01_02.gz",
+    "proxy.log.2026-12-01_08.gz",
+    "proxy.log.2026-12-01_14.gz",
+    "proxy.log.2026-12-02_00.gz",
+    "proxy.log.2026-12-02_000216.gz",
+    "proxy.log.2026-12-02_06.gz",
+    "proxy.log.2026-12-02_12.gz",
+    "proxy.log.2026-12-02_21.gz",
+    "proxy.log.2026-12-02_214412.gz",
+    "proxy.log.2026-12-03_03.gz",
+    "proxy.log.2026-12-03_09",
+    "proxy.log.2026-12-03_15",
+    "proxy.log.2026-12-03_22",
+    "proxy.log.2026-12-03_224436",
+    "proxy.log.2026-12-04_090856",
+    "proxy.log.2026-12-04_091046",
+    "proxy.log.2026-12-04_091102",
+    "proxy.log.2026-12-04_091119",
+    "proxy.log.2026-12-04_091136",
+    "proxy.log.2026-12-04_091153"
+  ],
+  "queue_banding": {
+    "own_enqueue": 0,
+    "own_outcome": 16,
+    "session_chain": 0,
+    "unknown": 0
+  },
+  "queued_waits_enqueued": 18,
+  "queued_waits_enqueued_unbanded": 0,
+  "since": "2026-12-02 00:03:00",
+  "totals": {
+    "abandoned_share": 0.6875,
+    "abandoned_share_by_trigger": {
+      "concurrency_limit": 0.75,
+      "local_lease_active": 0.6667
+    },
+    "admission_verdicts": {
+      "admit": 2289,
+      "reject": 2385
+    },
+    "conversion_share": 0.8559,
+    "converted": 190,
+    "evictions": 81,
+    "queue_abandoned": 11,
+    "queue_abandoned_by_cause": {
+      "queue_wait_expired": 11
+    },
+    "queue_abandoned_by_trigger": {
+      "concurrency_limit": 3,
+      "local_lease_active": 8
+    },
+    "queue_dispatched": 5,
+    "queue_dispatched_by_trigger": {
+      "concurrency_limit": 1,
+      "local_lease_active": 4
+    },
+    "queue_enqueued": 18,
+    "queue_enqueued_by_trigger": {
+      "concurrency_limit": 5,
+      "local_lease_active": 13
+    },
+    "queue_wait_seconds": 439.3,
+    "queued_waits": 16,
+    "rate_buckets": {},
+    "reject_reasons": {},
+    "sessions_admitted": 222,
+    "unconverted": 32
+  },
+  "until": "2026-12-02 21:44:00"
+}
