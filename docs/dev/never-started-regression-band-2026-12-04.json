@@ -1,0 +1,230 @@
+{
+  "work_item": "LP-0MX91FJF10023JRN",
+  "parent_work_item": "LP-0MWM0CR18001SB1U",
+  "validation_item": "LP-0MWM0CRPQ000E2LJ",
+  "generated": "2026-12-04",
+  "purpose": "Re-derive the V3 regression band from the post-runaway-ETA-lever measurements (W4 and its same-day pre-lever control) instead of reusing the group-2 band, which predates both the lever and the residency-retention deploys.",
+  "windows": {
+    "post_lever": {
+      "label": "W4 (post-lever, certified restart-free 24 h)",
+      "start": "2026-12-02 21:45:00",
+      "end": "2026-12-03 21:45:00",
+      "hours": 24.0,
+      "loaded_build": "6b036f043",
+      "residual_dataset": "docs/dev/prefill-deadline-residual-w4-runaway-eta-24h.json",
+      "admission_dataset": "docs/dev/prefill-deadline-residual-w4-admission-conversion.json"
+    },
+    "pre_lever_control": {
+      "label": "pre-lever control (same working day, build 0121e6a26)",
+      "start": "2026-12-02 00:03:00",
+      "end": "2026-12-02 21:44:00",
+      "hours": 21.683,
+      "loaded_build": "0121e6a26",
+      "residual_dataset": "docs/dev/prefill-deadline-residual-w4-prelever-control.json",
+      "admission_dataset": "docs/dev/prefill-deadline-residual-w4-prelever-admission-conversion.json"
+    }
+  },
+  "anchor": "post_lever",
+  "tolerance": {
+    "share_pp": 5.0,
+    "share_source": "producer decision 2026-11-08 (Appendix Q2): a share may move by up to 5 percentage points between windows without being a regression",
+    "rate_basis": "same-day envelope: the ceiling of a per-hour rate or a proportion is the larger of the two same-day reference windows, the only measurement of window-to-window variation on one working day",
+    "rate_rationale": "a one- or three-event base cannot support a percentage tolerance, so the envelope of the two adjacent windows is used instead of an invented allowance"
+  },
+  "post_lever_figures": {
+    "hours": 24.0,
+    "post_acceptance_evictions": 94,
+    "never_started": {
+      "basis": "llama_task_id_reason=task_id_not_started",
+      "events": 10,
+      "share": 0.1064,
+      "share_pct": 10.64,
+      "stall_seconds": 1148.9,
+      "stall_seconds_per_hour": 47.871
+    },
+    "prefill_deadline_user": {
+      "events": 2,
+      "per_hour": 0.083,
+      "reason": "prefill_deadline"
+    },
+    "user_class_stall": {
+      "events": 67,
+      "stall_seconds": 3839.8,
+      "stall_seconds_per_hour": 159.992
+    },
+    "local_coverage": {
+      "total_requests": 11911,
+      "local_requests": 2371,
+      "remote_requests": 9540,
+      "local_share_pct": 19.906,
+      "remote_fallback_events": 5332,
+      "remote_fallback_rate_pct": 44.7653,
+      "admission_admits": 2207,
+      "admission_refusals": 1912,
+      "admission_refusal_rate_pct": 16.0524,
+      "admission_refusals_per_hour": 79.667,
+      "local_requests_per_hour": 98.792,
+      "prefill_deadline_exceeded_lines": 5
+    }
+  },
+  "pre_lever_control_figures": {
+    "hours": 21.683,
+    "post_acceptance_evictions": 81,
+    "never_started": {
+      "basis": "llama_task_id_reason=task_id_not_started",
+      "events": 10,
+      "share": 0.1235,
+      "share_pct": 12.35,
+      "stall_seconds": 1089.9,
+      "stall_seconds_per_hour": 50.264
+    },
+    "prefill_deadline_user": {
+      "events": 3,
+      "per_hour": 0.138,
+      "reason": "prefill_deadline"
+    },
+    "user_class_stall": {
+      "events": 65,
+      "stall_seconds": 3918.0,
+      "stall_seconds_per_hour": 180.692
+    },
+    "local_coverage": {
+      "total_requests": 11415,
+      "local_requests": 2051,
+      "remote_requests": 9364,
+      "local_share_pct": 17.9676,
+      "remote_fallback_events": 7606,
+      "remote_fallback_rate_pct": 66.6316,
+      "admission_admits": 1964,
+      "admission_refusals": 2385,
+      "admission_refusal_rate_pct": 20.8936,
+      "admission_refusals_per_hour": 109.994,
+      "local_requests_per_hour": 94.59,
+      "prefill_deadline_exceeded_lines": 7
+    }
+  },
+  "band": {
+    "local_share_pct": {
+      "floor_pct": 14.91,
+      "ceiling_pct": 24.91,
+      "derivation": "post-lever W4 19.906 % +/- the producer's 5.00 pp share tolerance"
+    },
+    "admission_refusal_rate_pct": {
+      "ceiling_pct": 21.05,
+      "one_sided": true,
+      "derivation": "post-lever W4 16.052 % of requests + 5.00 pp; a lower refusal rate is never a regression"
+    },
+    "never_started_share_pct": {
+      "ceiling_pct": 15.64,
+      "derivation": "post-lever W4 10.638 % + 5.00 pp"
+    },
+    "prefill_deadline_user_per_hour": {
+      "ceiling_per_hour": 0.138,
+      "derivation": "same-day envelope: max(W4 2 events / 24 h = 0.083/h, pre-lever control 3 events / 21.683 h = 0.138/h)"
+    },
+    "user_class_stall_seconds_per_hour": {
+      "ceiling_s_per_hour": 180.692,
+      "derivation": "same-day envelope: max(W4 159.992 s/h, pre-lever control 180.692 s/h)"
+    },
+    "event_base": {
+      "minimum_user_class_aborts": 10,
+      "derivation": "V3's own minimum-n guard; the smallest reference base in the W4 family that still admits a per-hour rate"
+    }
+  },
+  "superseded_group2": {
+    "note": "Group-2 figures are shown as superseded where the post-lever measurements moved them; they are still the historical record and are not rewritten.",
+    "local_share": {
+      "group1_pct": 21.88,
+      "group2_pct": 22.92,
+      "group2_floor_pct": 16.88,
+      "superseded": true,
+      "reason": "the floor was anchored on the group-1 window (2026-11-10/11), two implementation builds and three weeks before the lever; the post-lever measurement is 19.91 %"
+    },
+    "prefill_deadline_user": {
+      "group2_events": 1,
+      "group2_per_hour": 0.037,
+      "superseded": true,
+      "reason": "the post-lever measurement is 2-3 events (0.083-0.138/h); the group-2 figure sits below the deployed code's own measured level, so no window on the current code can satisfy it"
+    },
+    "admission_refusals": {
+      "group1_rate_pct": 32.48,
+      "group2_rate_pct": 17.77,
+      "group2_threshold": null,
+      "superseded": false,
+      "reason": "group 2 recorded the rate but set no threshold; this derivation sets one for V3"
+    },
+    "never_started_share": {
+      "v1_pct": 9.18,
+      "group2_premise_pct": 10.87,
+      "superseded": true,
+      "reason": "measured post-lever share is 10.64 % on 10 events; the band is derived from that measurement"
+    },
+    "stall_weighted": {
+      "group1_s_per_hour": 60.572,
+      "group2_s_per_hour": 230.556,
+      "superseded": true,
+      "reason": "group 2's all-reasons user rate is the pre-relabel umbrella era; V3's stall ceiling is derived from the post-lever envelope"
+    }
+  },
+  "pass_fail_line": [
+    {
+      "id": "P1",
+      "metric": "never-started share (evidenced task_id_not_started / post-acceptance evictions)",
+      "boundary": "<= 15.64 %",
+      "direction": "the fix should make this fall from 10.64 %; the boundary is the regression ceiling"
+    },
+    {
+      "id": "P2",
+      "metric": "user-class stall-weighted rate (all reasons, sum elapsed_s / h)",
+      "boundary": "<= 180.692 s/h",
+      "direction": "ceil of the same-day envelope"
+    },
+    {
+      "id": "P3",
+      "metric": "user-class prefill_deadline rate",
+      "boundary": "<= 0.138 / h",
+      "direction": "supersedes the group-2 0.037 / h figure"
+    },
+    {
+      "id": "P4",
+      "metric": "local share of requests",
+      "boundary": "14.91 % <= x <= 24.91 %",
+      "direction": "two-sided"
+    },
+    {
+      "id": "P5",
+      "metric": "admission refusal rate (% of requests)",
+      "boundary": "<= 21.05 %",
+      "direction": "one-sided; fewer refusals is not a regression"
+    },
+    {
+      "id": "P6",
+      "metric": "event base",
+      "boundary": ">= 10 user-class aborts",
+      "direction": "minimum-n guard"
+    },
+    {
+      "id": "P7",
+      "metric": "relabelling contract",
+      "boundary": "prefill_queue_wait_exceeded counted as its own bucket and reconciled against the two-line lease/eviction contract",
+      "direction": "the gate may move events into the new reason; the measurement must show whether the class fell or was relabelled"
+    }
+  ],
+  "commands": {
+    "local_coverage": {
+      "tool": ".pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py",
+      "post_lever": "python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py --log-dir /var/log/llama-proxy --llama-log-dir /var/log/llama-proxy --start \"2026-12-02 21:45:00\" --end \"2026-12-03 21:45:00\" --output-dir /tmp/lt-band/w4 --no-discord --no-metrics-update --json --quiet",
+      "pre_lever_control": "python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py --log-dir /var/log/llama-proxy --llama-log-dir /var/log/llama-proxy --start \"2026-12-02 00:03:00\" --end \"2026-12-02 21:44:00\" --output-dir /tmp/lt-band/control --no-discord --no-metrics-update --json --quiet"
+    },
+    "residual_reasons": {
+      "tool": "proxy/scripts/analyse_prefill_deadline_residual.py",
+      "note": "both residual datasets are committed (see windows.*.residual_dataset); the commands are quoted in docs/dev/prefill-deadline-residual-w4-runaway-eta-24h.md section 2"
+    }
+  },
+  "notes": [
+    "The proxy-usage CLI's prefill_deadline_events counter reads the release-side prefill_deadline_exceeded log line (5 in W4, 7 in the control); the band uses the residual analyser's post-acceptance eviction population (4 and 4), which is the population the b2 criterion and V3 count. The CLI figure is recorded as a cross-check only.",
+    "Local share is local requests / all requests, the usage report's own header figure (the producer's threshold definition).",
+    "No production log is read by the test that pins this artefact; the committed datasets are the input.",
+    "V3 starts on a cold llama-server (pid 151937): the gate deploy restarted the backend because the merged-config hash changed with the new config key, whereas both reference windows ran warm (pid 850802). Cold prefill can raise the stall figures independently of the gate; the measurement must report the cold-to-warm transition and the band is not widened for it."
+  ]
+}
