@@ -17,7 +17,7 @@ watchdog's four values.
 
 | `reason=` | Meaning | Set by |
 |---|---|---|
-| `prefill_eta_exceeded` | Still inside the hard ceiling, but elapsed exceeds `eta_prefill_s * local_prefill_eta_factor` (default factor 2.0). A **runaway prefill** — progressing but far slower than priced. | `_watchdog_release_reason` |
+| `prefill_eta_exceeded` | Still inside the hard ceiling, and elapsed exceeds `eta_prefill_s * local_prefill_eta_factor` (default factor 2.0). A **runaway prefill**. LP-0MWNRBUUX0015S4A: when measured progress makes completion timeurable, fires only on a **projected miss** of `local_prefill_deadline_seconds`; progress-blind records keep the elapsed bound. | `_watchdog_release_reason` |
 | `prefill_stalled` | No measured progress for `local_dispatch_no_progress_timeout_seconds` (default 180 s). A **genuine wedge**. | `_watchdog_release_reason` |
 | `prefill_max_exceeded` | Total active time exceeds `local_dispatch_max_prefill_seconds` (default 900 s), regardless of progress. The hard backstop. | `_watchdog_release_reason` |
 | `no_progress_watchdog` | **Fallback only** — a watchdog release that no distinct reason attributes. It no longer stands in for a behavioural class. | release path fallback |
@@ -100,3 +100,56 @@ The change is label-only. Rolling back is reverting the commit; there is **no
 config value** to change and no restart-side effect. The distinct reasons are
 also emitted on the pre-existing `lease_released` line, which is unchanged by
 this work.
+
+---
+
+## Runaway-ETA lever — policy options and the chosen change (LP-0MWNRBUUX0015S4A)
+
+The runaway-ETA bound (`local_prefill_eta_factor` × the admission
+`eta_prefill_s`) was 85.5 % of post-acceptance evictions in the 2026-12-02
+re-validation window, and **31.6 % of the releases fired with
+`stalled_for_s = 0`** — i.e. the dispatch was measurably progressing at the cut.
+The admission ETA prices best-case throughput, so `2 ×` an optimistic estimate
+lands well before the 180 s deadline. Four levers were considered (AC2); each
+is stated with its expected effect on dead-air duration, fallback rate, slot
+hold time and total stall cost.
+
+| Option | Dead air | Fallback rate | Slot hold | Total stall cost |
+|---|---|---|---|---|
+| **(i) Raise `local_prefill_eta_factor`** (2 → ~4.4) | **Up** ~15 s for every abort (the user waits longer for the same outcome) | Roughly unchanged (fewer, later cuts) | **Up** ~15 s per abort — delays the request queued behind it, feeding occupancy | **Up** — same dispatches still cut, later |
+| **(ii) Projected-completion bound** (chosen) | **Down** for progressing dispatches (kept while on track; cut early only on a projected miss) | **Down** for dispatches that would have finished (fallback avoided); unchanged for scheduled misses | **Down** — no needless ~2× ETA hold of an on-track prefill | **Down** — keeps measured-progress work, cuts genuine misses early |
+| **(iii) Minimum observed-progress age before any ETA cut** | Down for the few with visible progress | Slightly down | Slightly down | Down, but **cannot see the progress-blind majority** (V1: 6 yes / 92 no progress-observed), so it barely helps |
+| **(iv) Admit fewer (pricing)** | N/A (prevents the dispatch) | Down (falls through before dispatch) | Down | Down — but out of scope here (LP-0MWLZGHN50003SKC / LP-0MWM0CT2J006H0RX) |
+
+**Chosen: option (ii)**, because the re-validation shows the defect is precisely
+a progressing dispatch cut on an optimistic ETA, and because option (i) would
+*worsen* the occupancy and dead-air terms the epic is trying to eliminate, while
+(iii) cannot observe the majority and (iv) is a separate pricing lever. Option
+(ii) leaves the progress-blind majority on the conservative elapsed bound
+(unchanged) and is complementary to (iv), which the epic sequences separately.
+
+### Implementation
+
+`_projected_prefill_completion_s` turns measured progress into a completion
+time: `elapsed × estimated_tokens / last_progress` (`last_progress` is the
+measured `n_past`; `estimated_tokens` is the prompt size). The
+`prefill_eta_exceeded` branch now fires only when that projection **misses**
+`local_prefill_deadline_seconds`; a dispatch on track is kept. Progress-blind
+records (`last_progress <= 0`), a missing `estimated_tokens`, no `started_at`, or
+a disabled deadline all fall back to the conservative elapsed bound, so the
+change can only *reduce* cuts, never introduce an earlier one. The reason stays
+`prefill_eta_exceeded` (counted, no new uncounted label — AC4); the existing
+`progress_observed` field already distinguishes a projected miss (`yes`) from a
+progress-blind fallback (`no`), so no log-format change is needed.
+
+### Rollback (AC5)
+
+The change is guarded by the projected-completion helper's `None` fallbacks and
+the `deadline > 0` condition, so it can be reverted by reverting the commit with
+no config change. **Roll it back if** the V4 window (LP-0MWZDLRBH006XCPQ) shows
+the total all-reasons user-class stall cost does **not** fall, or if the
+`prefill_eta_exceeded` `progress_observed=yes` share does not drop (the
+projection is not actually retaining work), or if it re-creates a counted-reason
+improvement by moving work into `prefill_stalled`/`prefill_deadline` (AC4). The
+rollback is safe because the pre-change behaviour is exactly the `projected is
+None` / `deadline <= 0` path.

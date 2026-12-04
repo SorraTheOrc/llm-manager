@@ -1392,7 +1392,7 @@ def _join_abort_row(
 
 
 def _retry_stats(rows: list[dict]) -> dict:
-    """One aggregate row: aborts, retried share, outcome split, latency."""
+    """One aggregate row: aborts, retried share, outcome split, latency, route."""
     total = len(rows)
     outcome = Counter(row["outcome"] for row in rows)
     retried = sum(1 for row in rows if row["retried"])
@@ -1404,6 +1404,12 @@ def _retry_stats(rows: list[dict]) -> dict:
         for row in rows
         if row["completed"] and row["abort_to_first_byte_s"] is not None
     ]
+    providers = Counter(
+        row["first_byte_provider"]
+        for row in rows
+        if row["completed"] and row.get("first_byte_provider")
+    )
+    providers_sorted = dict(sorted(providers.items()))
     return {
         "aborts": total,
         "retried": {"count": retried, "share": _share(retried, total)},
@@ -1416,6 +1422,15 @@ def _retry_stats(rows: list[dict]) -> dict:
             "unknown": same_unknown,
         },
         "abort_to_first_byte_s": _percentiles(latencies, RETRY_JOIN_PERCENTILES),
+        "route_split": {
+            "completed": completed,
+            "by_provider": providers_sorted,
+            "share": {
+                name: _share(count, completed)
+                for name, count in providers_sorted.items()
+            },
+            "not_completed": total - completed,
+        },
         "completed": {"count": completed, "share": _share(completed, total)},
         "never_completed": {
             "count": total - completed,
@@ -1433,8 +1448,10 @@ def retry_join(log: WindowLog, hours: float) -> dict:
     from the abort to the retry's first byte (measured only when the retry
     completed inside the window). Aggregates are published per abort reason
     (share retried, median/p95 extra latency to first byte, share that never
-    completed in the window) beside the overall row. Log-only: nothing here
-    reads or changes proxy configuration (AC4).
+    completed in the window, and the route that served the retry) beside the
+    overall row and the same figures split by session class, so the
+    user-visible cost can be read without the audit population. Log-only:
+    nothing here reads or changes proxy configuration (AC4).
     """
     outcomes = sorted(log.dispatch_outcomes, key=lambda o: (o.ts, o.session))
     first_bytes = sorted(log.first_bytes, key=lambda f: (f.ts, f.session))
@@ -1451,6 +1468,12 @@ def retry_join(log: WindowLog, hours: float) -> dict:
     by_reason: dict[str, dict] = {}
     for reason, group in _group_by(rows, lambda r: r["reason"]).items():
         by_reason[str(reason)] = _retry_stats(group)
+    by_session_class = {
+        session_class_name: _retry_stats(
+            [row for row in rows if session_class(row["session"]) == session_class_name]
+        )
+        for session_class_name in ("user", "audit")
+    }
     return {
         "hours": round(hours, 3),
         "aborts": len(rows),
@@ -1460,6 +1483,7 @@ def retry_join(log: WindowLog, hours: float) -> dict:
         "caveat": RETRY_JOIN_CAVEAT,
         "total": _retry_stats(rows),
         "by_reason": by_reason,
+        "by_session_class": by_session_class,
         "note": RETRY_JOIN_NOTE,
         "rows": rows,
     }
@@ -2841,12 +2865,18 @@ def _text_summary(report: dict) -> str:
             outcome = ", ".join(
                 f"{name}={count}" for name, count in row["outcome"].items() if count
             )
+            route = row["route_split"]
+            routes = ", ".join(
+                f"{name}={count}"
+                for name, count in route["by_provider"].items()
+            )
             lines.append(
                 f"  {reason}: retried {row['retried']['count']}/{row['aborts']} "
                 f"({row['retried']['share']:.1%}) [{outcome or 'none'}]; "
                 f"never completed {row['never_completed']['count']} "
                 f"({row['never_completed']['share']:.1%}); abort→first-byte "
-                f"p50={rlat['p50']} p95={rlat['p95']} s (n={rlat['count']})"
+                f"p50={rlat['p50']} p95={rlat['p95']} s (n={rlat['count']}); "
+                f"retry route {routes or 'none'}"
             )
     basis = report.get("seconds_basis")
     if basis is not None:

@@ -150,8 +150,40 @@ POST_ACCEPTANCE_EVICTIONS_BY_REASON: dict[str, int] = {
 #: section renders a share (``measured_ratio_share``) and a percentage point
 #: number where the section renders ``%`` (``gpu_busy_share``, same unit as
 #: ``gpu_busy.busy_pct``).
+#: AC4(a) measurement-coverage gate, as a fraction of **measurable** decisions
+#: (LP-0MVZ9U8E7007AXPL). Producer decision 2026-12-02: the gate is judged over
+#: measurable decisions only, because a decision that had no slot at all, or no
+#: prior measurement to reuse, has nothing that could have been measured. The
+#: all-decisions share stays published as context and is *not* gated.
+MEASURED_RATIO_GATE = 0.05
+
+#: ``measurement=`` values that describe a genuinely **unmeasurable** decision —
+#: they are excluded from the gate's denominator. Every other unmeasured reason
+#: (``unavailable:stale_view``, ``unrecorded``, …) is a defect on a decision that
+#: *could* have been measured, so it stays in the denominator and counts against
+#: coverage.
+UNMEASURABLE_DECISION_REASONS: tuple[str, ...] = (
+    "unavailable:no_slot",
+    "unavailable:no_prior_measurement",
+)
+
+#: Pre-change counts behind the measurable denominator, from the same archived
+#: report as :data:`BASELINE_VALUES`: 14,043 decisions, 8,090 `no_slot` and 391
+#: `no_prior_measurement` unmeasurable ⇒ 5,562 measurable, 93 measured = 1.67 %.
+BASELINE_MEASURABLE: dict[str, int] = {
+    "decisions": 14_043,
+    "measured": 93,
+    "unmeasurable_no_slot": 8_090,
+    "unmeasurable_no_prior_measurement": 391,
+    "measurable": 14_043 - 8_090 - 391,
+}
+
 BASELINE_VALUES: dict[str, object] = {
     "measured_ratio_share": 0.007,
+    "measured_ratio_share_measurable": (
+        BASELINE_MEASURABLE["measured"] / BASELINE_MEASURABLE["measurable"]
+    ),
+    "measured_ratio_gate": MEASURED_RATIO_GATE,
     "resident_admits": 49,
     "evicted_denials": 8_134,
     "post_acceptance_evictions": 254,

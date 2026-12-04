@@ -1246,6 +1246,28 @@ column reads a *rising* share as the measurement ladder (and the retention
 change itself) working; the baseline's low value is expected and does not by
 itself signal a regression.
 
+**Measurement validity gate (AC4a).** Below the field table the section prints
+the coverage gate explicitly, because a residency verdict is only as good as the
+share of decisions that could actually be measured. The gate is judged over
+**measurable** decisions only (producer decision 2026-12-02): a decision with no
+slot at all (`unavailable:no_slot`) or with no prior measurement to reuse
+(`unavailable:no_prior_measurement`) had nothing that could have been measured
+and leaves the denominator. Every other unmeasured reason **stays in** it — a
+`stale_view` is a freshness defect on a decision that could have been measured,
+so excusing it would let a broken `/slots` surface pass the gate.
+
+| Validity check | Value | Gate | Result |
+|---|---|---|---|
+| Measured-ratio share, **measurable** decisions | `measured_decisions / measurable_decisions` | ≥ `MEASURED_RATIO_GATE` (5 %) | `Met` / `Unmet` |
+| Decisions with nothing to measure | `unmeasurable_decisions` of `residency_decisions` | — | excluded from the denominator |
+| Measured-ratio share, all decisions | `measured_ratio_share` | — | context only, never gated |
+
+Both denominators are always printed, so the reading is auditable and a silent
+re-basing is impossible. On the reference window the gate denominator is
+**5,562** of 14,043 decisions (8,090 `no_slot` + 391 `no_prior_measurement`
+excluded), giving **1.67 %** (93 of 5,562) against 0.7 % over all decisions —
+the two figures are different questions, not a correction.
+
 Below the field table, a **Post-acceptance evictions by cause** table lists
 **every baseline cause** (`prefill_deadline`, `measured_cache_deficit`,
 `no_progress_watchdog`, `idle_timeout`, `lease_evicted`) with its window count
@@ -1264,6 +1286,14 @@ One additive top-level key:
 ```json
 "residency_effectiveness": {
   "measured_ratio_share": 0.5,
+  "residency_decisions": 2,
+  "measured_decisions": 1,
+  "measurable_decisions": 2,
+  "unmeasurable_decisions": 0,
+  "unmeasured_reasons": {"unavailable:no_slot": 0},
+  "measured_ratio_share_measurable": 0.5,
+  "measured_ratio_gate": 0.05,
+  "measured_ratio_gate_met": true,
   "resident_admits": 1,
   "evicted_denials": 2,
   "post_acceptance_evictions": 2,
@@ -1277,6 +1307,8 @@ One additive top-level key:
   "gpu_busy_share": null,
   "baseline": {
     "measured_ratio_share": 0.007,
+    "measured_ratio_share_measurable": 0.016720604099244876,
+    "measured_ratio_gate": 0.05,
     "resident_admits": 49,
     "evicted_denials": 8134,
     "post_acceptance_evictions": 254,
@@ -1299,7 +1331,10 @@ Contract:
 - The top-level fields are the **same figures the rendered section shows**
   (computed by `reporting._residency_effectiveness_metrics`, shared with the
   renderer, so the two views cannot disagree). `measured_ratio_share` is a
-  0–1 ratio; `gpu_busy_share` is a percentage-point number (same unit as
+  0–1 ratio over **all** decisions; `measured_ratio_share_measurable` is the
+  same ratio over the gate's denominator (`measurable_decisions`, which
+  excludes `UNMEASURABLE_DECISION_REASONS`), and `measured_ratio_gate_met`
+  is `null` when there is nothing measurable and `true`/`false` otherwise; `gpu_busy_share` is a percentage-point number (same unit as
   `gpu_busy.busy_pct`); `gpu_busy_share` is `null` (rendered `n/a`) when no
   GPU result was collected.
 - `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`

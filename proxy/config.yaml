@@ -1840,10 +1840,17 @@ server:
   #   by this factor is released EARLY with the distinct reason
   #   ``prefill_eta_exceeded`` (recorded with ``elapsed_s`` and ``stalled_for_s``
   #   on the ``lease_released`` line) instead of waiting out the full hard
-  #   deadline. The ETA bound is the earliest evidence of a runaway; the
-  #   no-progress watchdog (``prefill_stalled``) and the max-prefill ceiling
-  #   (``prefill_max_exceeded``) remain the fallback backstops. A record without
-  #   a positive ``eta_prefill_s`` is unaffected.
+  #   deadline. LP-0MWNRBUUX0015S4A: because the admission ETA prices
+  #   best-case throughput, this factor alone cut dispatches that were
+  #   measurably progressing. When measured progress makes the completion
+  #   timeurable, the factor test is only the *trigger*: the dispatch is cut
+  #   only if its projected completion (elapsed x ``estimated_tokens`` /
+  #   measured ``last_progress``) misses ``local_prefill_deadline_seconds``. A
+  #   dispatch on track for the deadline is kept; a progress-blind record (no
+  #   measured tokens) and a disabled deadline keep the conservative elapsed
+  #   bound. The no-progress watchdog (``prefill_stalled``) and the max-prefill
+  #   ceiling (``prefill_max_exceeded``) remain the fallback backstops. A
+  #   record without a positive ``eta_prefill_s`` is unaffected.
   # local_prefill_deadline_seconds: Prefill deadline — a hard backstop
   #   INDEPENDENT of ETA-estimator quality (default 90 s; 0 disables;
   #   LP-0MVIQ0G2M0006QF6 AC3). If a local dispatch has produced no first byte

@@ -30,6 +30,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -290,6 +292,125 @@ def test_report_renders_on_window_with_no_local_traffic(tmp_path):
     assert "no decisions" in section
     for reason in baseline.POST_ACCEPTANCE_EVICTIONS_BY_REASON:
         assert reason in section, f"cause {reason!r} must stay named on an empty window"
+
+
+def test_measured_ratio_gate_is_judged_over_measurable_decisions(tmp_path):
+    """AC4(a) (LP-0MVZ9U8E7007AXPL): the coverage gate uses the measurable denominator.
+
+    Producer decision 2026-12-02: a decision with no slot at all, or with no
+    prior measurement to reuse, has nothing that could have been measured, so
+    it is excluded from the gate's denominator. This fixture has 5 decisions —
+    2 measured, 2 `no_slot`, 1 `stale_view` — so 3 are measurable and the
+    measurable share is 2/3 = 66.7 % (gate met), while the all-decisions share
+    is 2/5 = 40.0 % and stays published as context only.
+    """
+    metrics = reporting._residency_effectiveness_metrics(_summary())
+
+    assert metrics["residency_decisions"] == 5
+    assert metrics["measured_decisions"] == 2
+    assert metrics["unmeasurable_decisions"] == 2
+    assert metrics["measurable_decisions"] == 3
+    assert metrics["measured_ratio_share_measurable"] == pytest.approx(2 / 3)
+    assert metrics["measured_ratio_share"] == pytest.approx(2 / 5)
+    assert metrics["measured_ratio_gate"] == residency_baseline.MEASURED_RATIO_GATE
+    assert metrics["measured_ratio_gate_met"] is True
+    # A stale view is a defect on a decision that could have been measured, so
+    # it must stay in the denominator and count against coverage.
+    assert metrics["unmeasured_reasons"]["unavailable:stale_view"] == 1
+
+    report = reporting.build_report(
+        _summary(),
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+    section = _section(report, baseline.SECTION_HEADING)
+    gate_block = section.split("Measurement validity gate (AC4a)", 1)[1]
+    assert "66.7 % (2 / 3)" in gate_block
+    assert "2 of 5" in gate_block
+    assert "40.0 % (2 / 5)" in gate_block
+    assert "| Met |" in gate_block
+
+
+def test_unmeasured_stale_views_count_against_the_gate(tmp_path):
+    """A `stale_view` is a defect, not an excuse: it stays in the denominator.
+
+    Twenty-one decisions — one measured, twenty `stale_view` — are all
+    *measurable* (a stale snapshot is a freshness defect, not an absence of
+    anything to measure), so coverage is 1/21 = 4.8 %, below the 5 % gate, and
+    the window reads **Unmet**. If `stale_view` were excused from the
+    denominator the share would be 100 % and the gate would pass — exactly the
+    silent re-basing the published denominator exists to prevent.
+    """
+    lines = [RESIDENT_ADMIT] + [UNMEASURED_STALE_VIEW] * 20
+    events = [
+        event
+        for event in (log_parser.parse_log_line(line) for line in lines)
+        if event is not None
+    ]
+    summary = aggregation.aggregate(events, WINDOW_START, WINDOW_END, _SCHEDULE)
+    metrics = reporting._residency_effectiveness_metrics(summary)
+
+    assert metrics["residency_decisions"] == 21
+    assert metrics["measured_decisions"] == 1
+    assert metrics["unmeasurable_decisions"] == 0
+    assert metrics["measurable_decisions"] == 21
+    assert metrics["measured_ratio_share_measurable"] == pytest.approx(1 / 21)
+    assert metrics["measured_ratio_gate_met"] is False
+
+    report = reporting.build_report(
+        summary,
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+    gate_block = _section(report, baseline.SECTION_HEADING).split(
+        "Measurement validity gate (AC4a)", 1
+    )[1]
+    assert "4.8 % (1 / 21)" in gate_block
+    assert "| **Unmet** |" in gate_block
+
+
+def test_measured_ratio_gate_cannot_be_evaluated_without_measurable_decisions(tmp_path):
+    """All decisions unmeasurable ⇒ no share, no verdict, and the report says so."""
+    events = [
+        event
+        for event in (
+            log_parser.parse_log_line(line)
+            for line in (EVICTED_NO_SLOT, TENANT_LIMIT)
+        )
+        if event is not None
+    ]
+    summary = aggregation.aggregate(events, WINDOW_START, WINDOW_END, _SCHEDULE)
+    metrics = reporting._residency_effectiveness_metrics(summary)
+
+    assert metrics["residency_decisions"] == 2
+    assert metrics["measurable_decisions"] == 0
+    assert metrics["measured_ratio_share_measurable"] is None
+    assert metrics["measured_ratio_gate_met"] is None
+
+    report = reporting.build_report(
+        summary,
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+    section = _section(report, baseline.SECTION_HEADING)
+    assert "no **measurable** decisions" in section
+
+
+def test_measured_ratio_gate_baseline_is_pinned_to_the_archived_window():
+    """The gate's baseline round-trips: 93 measured of 5,562 measurable = 1.7 %."""
+    measurable = residency_baseline.BASELINE_MEASURABLE
+    assert measurable["decisions"] == 14_043
+    assert measurable["unmeasurable_no_slot"] == 8_090
+    assert measurable["unmeasurable_no_prior_measurement"] == 391
+    assert measurable["measurable"] == 5_562
+    assert residency_baseline.BASELINE_VALUES["measured_ratio_share_measurable"] == (
+        pytest.approx(93 / 5_562)
+    )
+    assert residency_baseline.BASELINE_VALUES["measured_ratio_gate"] == 0.05
+    assert (
+        residency_baseline.BASELINE_VALUES["measured_ratio_share_measurable"]
+        > residency_baseline.BASELINE_VALUES["measured_ratio_share"]
+    )
 
 
 def test_summary_json_key_set_is_additive():

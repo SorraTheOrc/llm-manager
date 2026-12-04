@@ -89,6 +89,205 @@ class TestWatchdogReleaseReason:
         )
         assert _watchdog_release_reason(srv, srv.local_dispatch_records["s"]) is None
 
+    # ------------------------------------------------------------------
+    # LP-0MWNRBUUX0015S4A: projected-completion bound (option ii).
+    # When measured progress makes the completion timeurable, the elapsed
+    # bound must NOT cut a dispatch that is projected to finish by the
+    # deadline; it is cut only when the measured rate projects a miss. When
+    # progress is unobservable the conservative elapsed bound is retained.
+    # ------------------------------------------------------------------
+
+    def test_progressing_dispatch_projected_to_meet_deadline_is_not_cut(self):
+        """A dispatch past 2x ETA but on track for the deadline is kept.
+
+        8 000 tokens in 50 s (160 tok/s), 2 000 remaining => projected
+        completion ~62.5 s, well inside the 180 s deadline. Before the fix
+        this was cut at 2 x 10 s ETA.
+        """
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 50.0,
+                    "last_progress": 8000,
+                    "last_progress_ts": now,  # progressing
+                    "estimated_tokens": 10_000,
+                    "eta_prefill_s": 10.0,  # 50 s elapsed > 10 * 2
+                }
+            },
+            local_prefill_deadline_seconds=180.0,
+        )
+        assert _watchdog_release_reason(srv, srv.local_dispatch_records["s"]) is None
+
+    def test_progressing_dispatch_projected_to_miss_deadline_is_cut(self):
+        """A dispatch whose measured rate projects a miss is still cut early.
+
+        2 000 tokens in 100 s (20 tok/s), 38 000 remaining => projected
+        completion ~2 000 s, far past the 180 s deadline, so the early cut
+        is correct and saves dead air.
+        """
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 100.0,
+                    "last_progress": 2000,
+                    "last_progress_ts": now,
+                    "estimated_tokens": 40_000,
+                    "eta_prefill_s": 10.0,  # 100 s > 10 * 2
+                }
+            },
+            local_prefill_deadline_seconds=180.0,
+        )
+        assert (
+            _watchdog_release_reason(srv, srv.local_dispatch_records["s"])
+            == "prefill_eta_exceeded"
+        )
+
+    def test_progress_blind_dispatch_keeps_elapsed_bound(self):
+        """No measured progress => conservative elapsed bound still fires."""
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 50.0,
+                    "last_progress": 0,
+                    "last_progress_ts": now,  # liveness only, not progress
+                    "estimated_tokens": 40_000,
+                    "eta_prefill_s": 10.0,
+                }
+            },
+            local_prefill_deadline_seconds=180.0,
+        )
+        assert (
+            _watchdog_release_reason(srv, srv.local_dispatch_records["s"])
+            == "prefill_eta_exceeded"
+        )
+
+    def test_projection_without_estimate_falls_back_to_elapsed_bound(self):
+        """Progress but no estimated_tokens => cannot project => elapsed bound."""
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 50.0,
+                    "last_progress": 8000,
+                    "last_progress_ts": now,
+                    "eta_prefill_s": 10.0,
+                }
+            },
+            local_prefill_deadline_seconds=180.0,
+        )
+        assert (
+            _watchdog_release_reason(srv, srv.local_dispatch_records["s"])
+            == "prefill_eta_exceeded"
+        )
+
+    def test_projection_with_progress_at_or_past_prompt_is_not_cut(self):
+        """Progress >= estimated means the prefill is effectively complete."""
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 50.0,
+                    "last_progress": 40_000,
+                    "last_progress_ts": now,
+                    "estimated_tokens": 40_000,
+                    "eta_prefill_s": 10.0,
+                }
+            },
+            local_prefill_deadline_seconds=180.0,
+        )
+        assert _watchdog_release_reason(srv, srv.local_dispatch_records["s"]) is None
+
+    def test_projection_disabled_deadline_falls_back_to_elapsed_bound(self):
+        """No deadline to project against => retain the elapsed bound."""
+        from proxy.router_helpers import _watchdog_release_reason
+
+        now = time.monotonic()
+        srv = _srv_with(
+            {
+                "s": {
+                    "active": True,
+                    "started_at": now - 50.0,
+                    "last_progress": 8000,
+                    "last_progress_ts": now,
+                    "estimated_tokens": 10_000,
+                    "eta_prefill_s": 10.0,
+                }
+            },
+            local_prefill_deadline_seconds=0.0,
+        )
+        assert (
+            _watchdog_release_reason(srv, srv.local_dispatch_records["s"])
+            == "prefill_eta_exceeded"
+        )
+
+    def test_projected_completion_helper(self):
+        """The helper projects completion and returns None when unobservable."""
+        from proxy.router_helpers import _projected_prefill_completion_s
+
+        now = time.monotonic()
+        # 8 000 / 50 s rate, 2 000 remaining => 62.5 s projected.
+        assert _projected_prefill_completion_s(
+            {
+                "started_at": now - 50.0,
+                "last_progress": 8000,
+                "estimated_tokens": 10_000,
+            },
+            now,
+        ) == pytest.approx(62.5, rel=1e-3)
+        # Progress at/past the prompt => completion is "now" (elapsed).
+        assert _projected_prefill_completion_s(
+            {
+                "started_at": now - 50.0,
+                "last_progress": 12_000,
+                "estimated_tokens": 10_000,
+            },
+            now,
+        ) == pytest.approx(50.0, rel=1e-3)
+        # No measured progress => unobservable.
+        assert (
+            _projected_prefill_completion_s(
+                {
+                    "started_at": now - 50.0,
+                    "last_progress": 0,
+                    "estimated_tokens": 10_000,
+                },
+                now,
+            )
+            is None
+        )
+        # No estimate => unobservable.
+        assert (
+            _projected_prefill_completion_s(
+                {"started_at": now - 50.0, "last_progress": 8000}, now
+            )
+            is None
+        )
+        # No start baseline => unobservable.
+        assert (
+            _projected_prefill_completion_s(
+                {"last_progress": 8000, "estimated_tokens": 10_000}, now
+            )
+            is None
+        )
+
     def test_stalled_reason_when_no_progress(self):
         """No progress for longer than the timeout releases as prefill_stalled."""
         from proxy.router_helpers import _watchdog_release_reason

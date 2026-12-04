@@ -362,6 +362,80 @@ def test_report_publishes_the_retry_join_block(script):
     assert "cannot correlate across a client restart" in block["caveat"]
 
 
+def test_retry_join_splits_the_join_by_session_class(script):
+    """AC3/AC4: the user cost is not the audit cost, so split the join.
+
+    The analyser already classifies sessions for the stall block (``audit-``
+    prefix); the join publishes the same split so the user-visible conversion
+    factors (retried share, never-completed share, extra wait, route) can be
+    read off the dataset without re-deriving the classifier.
+    """
+    lines = [
+        _eviction_line("audit-LP-1", "prefill_eta_exceeded", elapsed_s=15.0,
+                       prompt_fp="f1", turn="a"),
+        _outcome_line("2026-11-20 00:05:02", "audit-LP-1", "local_accepted",
+                      prompt_fp="f1", turn="b"),
+        _local_first_byte("2026-11-20 00:05:09", "audit-LP-1", turn="b"),
+        _eviction_line("u-1", "prefill_eta_exceeded", elapsed_s=20.0,
+                       prompt_fp="f2", turn="c", ts="2026-11-20 00:20:00"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    joined = script.retry_join(log, 1.0)
+    audit = joined["by_session_class"]["audit"]
+    user = joined["by_session_class"]["user"]
+    assert audit["aborts"] == 1
+    assert audit["route_split"]["by_provider"] == {"local": 1}
+    assert user["aborts"] == 1
+    assert user["never_completed"] == {"count": 1, "share": 1.0}
+    assert user["route_split"]["not_completed"] == 1
+
+
+def test_retry_join_publishes_the_route_that_served_each_retry(script):
+    """AC3 of LP-0MWM0CQDM004M2BQ: name the route each retry landed on.
+
+    A retried share alone cannot say whether the caller paid the abort and then
+    still got local capacity or was pushed remote; the split is per provider
+    (``local`` for a ``dispatch_first_byte_ms`` line, the provider token for a
+    remote ``ttft_seconds`` line) and counts the never-completed separately.
+    """
+    lines = [
+        _eviction_line("r1", "prefill_eta_exceeded", elapsed_s=15.0,
+                       prompt_fp="f1", turn="a"),
+        _outcome_line("2026-11-20 00:05:02", "r1", "local_accepted",
+                      prompt_fp="f1", turn="b"),
+        _local_first_byte("2026-11-20 00:05:09", "r1", turn="b"),
+        _eviction_line("r2", "prefill_eta_exceeded", elapsed_s=20.0,
+                       prompt_fp="f2", turn="c", ts="2026-11-20 00:20:00"),
+        _outcome_line("2026-11-20 00:20:01", "r2", "remote",
+                      prompt_fp="f2", turn="d"),
+        _remote_first_byte("2026-11-20 00:20:03", "r2", turn="d"),
+        _eviction_line("r3", "prefill_stalled", elapsed_s=30.0,
+                       prompt_fp="f3", turn="e", ts="2026-11-20 00:30:00"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    joined = script.retry_join(log, 1.0)
+    split = joined["by_reason"]["prefill_eta_exceeded"]["route_split"]
+    assert split == {
+        "completed": 2,
+        "by_provider": {"local": 1, "openrouter": 1},
+        "share": {"local": 0.5, "openrouter": 0.5},
+        "not_completed": 0,
+    }
+    assert joined["by_reason"]["prefill_stalled"]["route_split"] == {
+        "completed": 0,
+        "by_provider": {},
+        "share": {},
+        "not_completed": 1,
+    }
+    # The overall row carries the same split, so the whole-window route is
+    # readable without summing reasons by hand.
+    assert joined["total"]["route_split"]["by_provider"] == {
+        "local": 1,
+        "openrouter": 1,
+    }
+    assert joined["total"]["route_split"]["not_completed"] == 1
+
+
 def test_empty_retry_join_is_well_formed(script):
     block = script.retry_join(script.WindowLog(), 1.0)
     assert block["aborts"] == 0

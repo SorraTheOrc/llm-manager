@@ -20,6 +20,7 @@ Mirrors ``test_slots_status_read_contract_docs.py``.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -35,6 +36,9 @@ CONFIG = REPO_ROOT / "proxy" / "config.yaml"
 AUDIT_HEADING = "## Cross-host audit admission budget"
 DISPATCH_HEADING = "## Dispatch-lease occupancy and the denial line"
 README_AUDIT_HEADING = "#### Cross-host Audit Admission Budget"
+PER_HOST_PAYLOAD_HEADING = (
+    "### Per-host lease status payload (LP-0MX3VNP2G0011N3Z)"
+)
 STATUS_TABLE_MARKER = "| `local_lease_hosts`"
 SCHEMA_ROW_MARKER = "| `status_schema_version`"
 
@@ -180,3 +184,58 @@ class TestHandlerDocstring:
         assert "process-lifetime" in docstring and "restart" in docstring
         assert "X-Forwarded-For" in docstring
         assert "reverse proxy" in docstring
+
+
+class TestLiveGaugeSemantics:
+    """LP-0MX6OTWO0001CDYY: the gauge-vs-cumulative contract is explicit.
+
+    ``live_local_leases`` is a live gauge (never cumulative), the per-host
+    identity ``leases_opened == live_local_leases + leases_closed`` holds at
+    every instant, ``live_local_leases == 0`` means no dispatch is in flight
+    (not that the host never served work), and the cumulatives reconcile with
+    the ``lease_acquired`` / ``lease_released`` log pairing.
+    """
+
+    IDENTITY = "leases_opened == live_local_leases + leases_closed"
+
+    def test_handler_docstring_states_the_gauge_contract(self):
+        docstring = _normalised(_status_handler_docstring())
+        assert "live gauge" in docstring
+        assert "never cumulative" in docstring
+        assert "only ever increase" in docstring
+        assert self.IDENTITY in docstring
+        assert "live_local_leases == 0" in docstring
+        assert "lease_acquired" in docstring and "lease_released" in docstring
+        assert "observe_start" in docstring and "observe_release" in docstring
+
+    def test_readme_row_states_the_gauge_contract(self):
+        row = _table_row(_text(README), STATUS_TABLE_MARKER)
+        assert "live gauge" in row
+        assert "never cumulative" in row
+        assert "only ever increase" in row
+        assert self.IDENTITY in row
+        assert "live_local_leases == 0" in row
+        assert "lease_acquired" in row and "lease_released" in row
+
+    def test_routing_section_states_the_gauge_contract(self):
+        section = _normalised(_section(_text(ROUTING), PER_HOST_PAYLOAD_HEADING))
+        assert "live gauge" in section
+        assert "never cumulative" in section
+        assert "only ever increase" in section
+        assert self.IDENTITY in section
+        assert "live_local_leases == 0" in section
+        assert "lease_acquired" in section and "lease_released" in section
+        assert "observe_start" in section and "observe_release" in section
+
+    def test_routing_example_payload_satisfies_the_identity(self):
+        section = _section(_text(ROUTING), PER_HOST_PAYLOAD_HEADING)
+        blocks = re.findall(r"```json\n(.*?)```", section, re.S)
+        assert blocks, "the per-host section carries no JSON example payload"
+        for block in blocks:
+            # The example is a payload fragment (the map beside
+            # ``status_schema_version``), so wrap it into an object.
+            payload = json.loads("{" + block + "}")
+            for host, entry in payload["local_lease_hosts"].items():
+                assert entry["leases_opened"] == entry["live_local_leases"] + entry[
+                    "leases_closed"
+                ], f"example payload violates the identity for host {host!r}"

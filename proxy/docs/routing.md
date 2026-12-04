@@ -812,12 +812,20 @@ processing, progress is *unobservable*. The proxy then:
   refreshes `last_progress_ts` and logs
   `lease_extended_on_measured_progress` / `reason=measured_progress`; liveness
   or an in-flight own-session request extends without refreshing the clock.
-- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` when
-  elapsed > `eta_prefill_s * local_prefill_eta_factor` (default 2×),
-  `prefill_stalled` when no progress for
-  `local_dispatch_no_progress_timeout_seconds`, and `prefill_max_exceeded` at
-  the hard ceiling. The `lease_released` WARNING records the reason plus
-  `elapsed_s` / `stalled_for_s` (parent AC4/AC14).
+- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` is
+  gated by a **projected-completion** bound (LP-0MWNRBUUX0015S4A, option ii).
+  When measured progress makes the completion timeurable
+  (`_projected_prefill_completion_s` = `elapsed * estimated_tokens /
+  last_progress`), a dispatch past
+  `eta_prefill_s * local_prefill_eta_factor` (default 2×) is cut **only when
+  the projection misses `local_prefill_deadline_seconds`**; a dispatch on
+  track for the deadline is kept. Progress-blind records (no measured tokens)
+  and a disabled deadline retain the conservative elapsed bound. The
+  `prefill_stalled` timeout and the `prefill_max_exceeded` hard ceiling are
+  unchanged and still fire first when they apply. The `lease_released`
+  WARNING records the reason plus `elapsed_s` / `stalled_for_s`, and the
+  eviction line's `progress_observed` field distinguishes a projected miss
+  (`yes`) from a progress-blind fallback (`no`) (parent AC4/AC14).
 - **Occupancy** (`measured_occupied_slot_ids`): the union of `/slots`
   `is_processing` and fresh log-derived progress; published additively as
   `measured_in_flight_requests` so the residual analyser no longer under-counts
@@ -1747,10 +1755,24 @@ accounting:
   time and **not** the prefill/decode split the usage-analysis skill derives
   from the log; the two are reconcilable in magnitude by design, never
   identical.
+- **`live_local_leases` is a live gauge, never cumulative** — the number of
+  local dispatch leases that host holds *right now*, keyed per host on the
+  dispatch record (not the credit), while `leases_opened` / `leases_closed`
+  are process-lifetime cumulatives that only ever increase.
 - **Cumulatives are process-lifetime** (`leases_opened`, `leases_closed`,
   `slot_seconds`) and reset on proxy restart — the payload is a live counter
   snapshot, not a durable time series; log-derived figures remain the durable
   record.
+- **Reconciliation identity** — per host, at every instant,
+  `leases_opened == live_local_leases + leases_closed` (every acquire counts
+  once in `leases_opened` and resolves to either still-live or closed), so
+  `live_local_leases == 0` means no dispatch is in flight for that host right
+  now — not that the host has never served work. The example payload above
+  satisfies the identity for both hosts (37 == 1 + 36, 2 == 0 + 2).
+- **Log recipe** — the cumulatives reconcile with the log: one
+  `lease_acquired` line per `observe_start` and one `lease_released
+  reason=<path>` line per `observe_release`, so per-host opened/closed can be
+  recounted from the log and compared with this payload.
 - **Bounded cardinality** — at most `server.local_lease_hosts_max` (default
   256) distinct hosts are tracked; new hosts beyond the cap roll into
   `unknown`, so a large or erratic client population cannot grow the payload

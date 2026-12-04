@@ -245,3 +245,66 @@ async def test_lease_renewed_logs_full_session_id(caplog):
     assert f"session={sid} " in msg, (
         f"Expected full session ID ({sid}) in lease_renewed log; got: {msg}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Anonymous acquisition pairing (LP-0MX6OTVYO0004U15)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_anonymous_acquisition_logs_one_paired_lease_acquired(
+    caplog, monkeypatch
+):
+    """AC3: an anonymous acquisition logs one ``lease_acquired`` for its lease.
+
+    The anonymous / non-explicit dispatch path creates its own dispatch record,
+    so it must open exactly one host lease and log the acquisition beside it,
+    mirroring the explicit path — otherwise its release logs a
+    ``lease_released`` for a lease the log never opened. The path stamps no
+    client identity, so both ends of the pair omit it (the lease lands in the
+    explicit ``unknown`` bucket, LP-0MX6OTVYO0004U15 AC5).
+    """
+    import proxy.router as router
+    import proxy.server as srv_module
+    from proxy.router_helpers import _increment_local_active_queries
+    from test_local_active_queries_invariant import _install_server
+
+    _install_server(monkeypatch)
+    monkeypatch.setattr(srv_module, "logger", logging.getLogger("llama-proxy"))
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+
+    sid = "sess-anon-lease-log"
+    await _increment_local_active_queries(
+        srv_module, session_key=sid, backend="local"
+    )
+    await router._cleanup_after_request(
+        srv_module,
+        sid,
+        decrement_local=True,
+        session_explicit=False,
+        model_name=None,
+        backend="local",
+    )
+
+    acquired = [r for r in caplog.records if "lease_acquired" in r.getMessage()]
+    released = [r for r in caplog.records if "lease_released" in r.getMessage()]
+
+    assert len(acquired) == 1, (
+        "exactly one lease_acquired line per opened anonymous lease, got "
+        f"{[r.getMessage() for r in acquired]}"
+    )
+    assert len(released) == 1, (
+        "the anonymous release logs exactly one lease_released line, got "
+        f"{[r.getMessage() for r in released]}"
+    )
+    assert f"session={sid}" in acquired[0].getMessage()
+    assert "endpoint=local" in acquired[0].getMessage()
+    assert f"session={sid}" in released[0].getMessage()
+    assert "reason=non_explicit" in released[0].getMessage()
+
+    for record in (acquired[0], released[0]):
+        assert getattr(record, "client_ip", None) is None, (
+            "the anonymous path resolves no identity, so neither end of the "
+            f"pair carries one; got {record.getMessage()!r}"
+        )

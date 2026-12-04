@@ -62,6 +62,30 @@ class _CaptureLogger:
         self._add(msg, *args)
 
 
+class _HermeticPropsClient:
+    """Deterministic stand-in for the shared ``server._http_client``.
+
+    ``query_llama_status`` derives ``router_mode`` from a live ``GET /props``
+    against the configured llama-server port.  Without a stub the test would
+    make a *real* network call to ``localhost:8080`` (or silently consume an
+    ``_http_client`` leaked by an earlier test module), which made it pass on
+    an operator host running llama-server and fail in the hermetic
+    full-suite gate (LP-0MX58DM0F008X74D).  Return 200 only for ``/props`` so
+    router mode is detected deterministically, and 404 for the metadata
+    discovery endpoints so no values are fabricated.
+    """
+
+    class _Response:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+        def json(self):
+            return {}
+
+    async def get(self, url, timeout=None):  # mirror the httpx.AsyncClient signature
+        return self._Response(200 if str(url).endswith("/props") else 404)
+
+
 @pytest.fixture(autouse=True)
 def _reset_capture():
     dc.reset_death_capture()
@@ -99,6 +123,11 @@ def adopted_env(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(server, "_record_backend_signal", lambda *a: None)
     monkeypatch.setattr(server, "_probe_backend_reachable", AsyncMock(return_value=False))
+    # Hermetic HTTP: never touch a real llama-server and never inherit a
+    # client leaked by another test module (LP-0MX58DM0F008X74D).
+    monkeypatch.setattr(server, "_http_client", _HermeticPropsClient())
+    monkeypatch.setattr(server, "_llama_status_discovered", False)
+    monkeypatch.setattr(server, "_llama_status_endpoint_cache", None)
     monkeypatch.setattr(
         server,
         "config",
