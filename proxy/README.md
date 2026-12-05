@@ -2075,6 +2075,44 @@ The bundled `proxy/scripts/start-proxy.sh` script now prefers the virtualenv Pyt
 
 The script also **detaches the server by default** (LP-0MVGT0E6W000Q8CY): after the checks below it launches uvicorn in its own session with stdout/stderr redirected to a per-invocation log (`/tmp/proxy-startup-<UTC>-<pid>.log`, with `/tmp/proxy-startup.log` as a symlink to the newest — override with `--log-file`), prints one handoff line and exits 0. Startup failures after the handoff are visible only in that log, so poll `/health`. Use `--foreground` (`START_PROXY_FOREGROUND=1` when flags cannot be passed) only for interactive debugging — never under an agent tool call, whose timeout would SIGKILL the server's process group.
 
+### `prometheus_client` import resolution and the repo-root stub (LP-0MXAB72LA0041NM3)
+
+The script is **launch-directory independent**: it resolves its own location,
+`cd`s to the proxy root and resolves `.venv` absolutely, so it may be run from
+the repository root, a worktree root or the proxy directory. This matters
+because `python -m uvicorn` prepends the *working directory* to `sys.path`. If
+the proxy is launched from the repository root, the tracked **test-only stub**
+`<checkout>/prometheus_client.py` shadows the installed `prometheus_client`
+package. The stub satisfies the attribute probes in `proxy/metrics.py` but
+`generate_latest()` returns a fixed four-line payload, so `/metrics` keeps
+answering HTTP 200 while `llama_slots_busy`, the slot-sample heartbeat and every
+genuine proxy series disappear — the GPU-workload recording rule records no
+series (GPU usage reads `unknown`) and every proxy alert silently goes dark.
+
+To make this impossible to ship silently, `start-proxy.sh` runs a preflight
+(the `proxy.prometheus_guard` helper, run as a script so it never imports the
+heavy `proxy` package) after normalising the working directory. It
+**fails closed** with a clear, non-zero-exit error if the resolved
+`prometheus_client` is a shadowing module — a local stub or any module that is
+not the installed distribution — and it prints the resolved path on success so a
+deploy can record which file is actually serving `/metrics`. Honest absence (the
+client is not installed) is *not* treated as fake data: `/metrics` then reports
+metrics disabled, and the Prometheus alert below fires because the slot series
+are absent while the target is up. The server lifespan performs the same check,
+so a direct `python -m uvicorn proxy.server:app` launched from the checkout root
+also refuses to start rather than serving fake metrics. Verify any launch
+location with:
+
+```bash
+proxy/scripts/start-proxy.sh --check-prometheus-client
+# prometheus_client OK: .../site-packages/prometheus_client/__init__.py
+```
+
+A Prometheus alert (`monitoring/metrics_health_alerts.yaml`) also fires when
+`llama_slots_busy` or `llama_slots_sample_timestamp_seconds` is absent while
+`up{job="llama-proxy"} == 1` for 15 minutes, so a silent fake-200 scrape cannot
+recur unnoticed.
+
 ### OOM protection and crash recovery (LP-0MVZ810NG008A3EW)
 
 On 2026-11-02T12:03:08Z a **global** OOM killed the proxy and its llama-server

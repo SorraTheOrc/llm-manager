@@ -1530,6 +1530,20 @@ async def lifespan(app: FastAPI):
     # ------------------------------------------------------------------ #
     # Startup phase
     # ------------------------------------------------------------------ #
+    # LP-0MXAB72LA0041NM3: fail closed if a shadowing prometheus_client module
+    # is active. The repo-root pytest stub satisfies the attribute probes in
+    # proxy.metrics, so without this check the proxy would start and serve a
+    # fixed fake /metrics payload while `up` reports 1 — silently disabling
+    # every proxy alert and the GPU-workload recording rule. Honest absence
+    # (client not installed) keeps the existing "metrics disabled" path.
+    from proxy import prometheus_guard as _prometheus_guard
+
+    _prom_client_status, _prom_client_detail = (
+        _prometheus_guard.assert_real_prometheus_client(allow_absent=True)
+    )
+    logger.info(
+        "prometheus_client (%s): %s", _prom_client_status, _prom_client_detail
+    )
     _startup_config_logging()
     # AC17 (LP-0MVUH9PUU005HVS4): name the active X-Local-Preference vocabulary,
     # its default and the retired values so a deploy can be proven from

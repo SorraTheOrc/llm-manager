@@ -2,9 +2,23 @@
 set -euo pipefail
 
 # Start the proxy application
-# Usage: ./scripts/start-proxy.sh [--restart] [--keep-llama-server] [--reason "<text>"] [--verbose] [--use-env-keys] [--foreground] [--log-file <path>] [uvicorn-args...]
+# Usage: ./scripts/start-proxy.sh [--restart] [--keep-llama-server] [--reason "<text>"] [--verbose] [--use-env-keys] [--foreground] [--log-file <path>] [--check-prometheus-client] [uvicorn-args...]
+#
+# The script is launch-directory independent: it resolves its own location,
+# `cd`s to the proxy root and resolves `.venv` absolutely, so it can be run from
+# the repository root, a worktree root or the proxy directory. It then Fails
+# closed if `prometheus_client` does not resolve to the installed distribution
+# (LP-0MXAB72LA0041NM3): `python -m` prepends the working directory to sys.path,
+# so the tracked pytest stub <checkout>/prometheus_client.py could otherwise
+# shadow the real package and make /metrics serve a fixed fake payload while
+# `up` stayed 1 (blank llama_slots_busy -> GPU usage unmeasurable, all proxy
+# alerts dead).
 #
 # Flags:
+#   --check-prometheus-client
+#               Run only the prometheus_client import-resolution preflight,
+#               print the resolved path and exit (no port/process/API-key work).
+#               Used to verify a launch from any directory is clean.
 #   --foreground
 #               Blocking `exec` of uvicorn for interactive debugging. DEFAULT:
 #               validate, then detach uvicorn into its own session with stdio in
@@ -67,7 +81,22 @@ set -euo pipefail
 # Every resolved provider key is logged as an 8-character fingerprint only;
 # a full key is never printed (LP-0MVF7DRMK001NHT8).
 
-VENV_DIR=".venv"
+# LP-0MXAB72LA0041NM3: resolve the script/checkout root FIRST and make every
+# path below launch-directory independent. `python -m uvicorn` prepends the
+# *working directory* to sys.path, so launching from the checkout root put the
+# tracked pytest stub <checkout>/prometheus_client.py ahead of the installed
+# package. That silently turned /metrics into a fixed fake payload (blank
+# llama_slots_busy -> GPU usage "unknown" for a day) while `up` stayed 1. A
+# cwd-relative `.venv` was the other half of the bug: it only resolved when the
+# script happened to be invoked from the proxy directory.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Normalise cwd: `python -m` prepends cwd to sys.path, so the cwd must be the
+# proxy directory (which has no prometheus_client.py stub), never the checkout
+# root. Does not affect the cwd the operator started in beyond path arguments.
+cd "$REPO_ROOT"
+
+VENV_DIR="$REPO_ROOT/.venv"
 VENV_PY="$VENV_DIR/bin/python3"
 VENV_ACTIVATE="$VENV_DIR/bin/activate"
 PY_BIN=""
@@ -92,9 +121,7 @@ if [ -f "$VENV_ACTIVATE" ]; then
   source "$VENV_ACTIVATE"
 fi
 
-# Determine repo root and set PYTHONPATH if not set
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# Set PYTHONPATH if not set (REPO_ROOT is the proxy package root)
 if [ -z "${PYTHONPATH:-}" ]; then
   export PYTHONPATH="$REPO_ROOT"
   echo "Notice: PYTHONPATH not set, defaulting to repo root: $REPO_ROOT" >&2
@@ -121,6 +148,11 @@ FOREGROUND=0
 if [ "${START_PROXY_FOREGROUND:-}" = "1" ]; then
   FOREGROUND=1
 fi
+# LP-0MXAB72LA0041NM3: --check-prometheus-client runs only the import-resolution
+# preflight (printing the resolved prometheus_client path) and exits, without
+# touching ports, processes or the API-key checks. Used by the regression test
+# that replays a launch from the checkout root.
+CHECK_PROMETHEUS=0
 # Directory holding the default per-invocation startup log (D3). Tests and
 # operators can point it elsewhere without passing --log-file.
 DETACH_LOG_DIR_DEFAULT="${LLAMA_PROXY_STARTUP_LOG_DIR:-/tmp}"
@@ -188,6 +220,10 @@ for arg in "$@"; do
         # detection. Consumed here — uvicorn rejects unknown CLI flags.
         USE_ENV_KEYS=1
         ;;
+      --check-prometheus-client)
+        # LP-0MXAB72LA0041NM3: run only the import-resolution preflight and exit.
+        CHECK_PROMETHEUS=1
+        ;;
       --verbose)
         # Enable verbose per-chunk SSE logging (STREAM CHUNK lines at INFO
         # level). Consumed here rather than passed to uvicorn, which rejects
@@ -205,6 +241,63 @@ done
 if [ "$VERBOSE" -eq 1 ]; then
   export LLAMA_PROXY_VERBOSE=1
   echo "Verbose mode enabled: per-chunk SSE logging at INFO level" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# prometheus_client import guard (LP-0MXAB72LA0041NM3 AC2)
+# ---------------------------------------------------------------------------
+# cwd is normalised to REPO_ROOT above, but a polluted PYTHONPATH could still
+# shadow the installed package with a single-file module. Fail closed here —
+# before any restart or port mutation — so a proxy can never start serving the
+# stub's fixed /metrics payload while `up` reports 1 and every proxy alert is
+# silently dead. The guard prints the resolved path on success so a deploy can
+# record which file is actually serving /metrics.
+_prometheus_guard_check() {
+  # The guard module ships with the proxy package. A sandboxed copy of this
+  # script that mirrors only the helpers it exercises will not have it; a real
+  # checkout always does (and proxy/server.py imports it in the lifespan, so a
+  # proxy cannot start without it either). Skip with a notice in that case.
+  if [ ! -f "$REPO_ROOT/proxy/prometheus_guard.py" ]; then
+    echo "Notice: prometheus_client import guard unavailable; skipping preflight." >&2
+    return 0
+  fi
+  # Fail closed on a *shadowing* module (the repo-root stub): that is what makes
+  # /metrics serve a fixed fake payload while `up` stays 1. Honest absence (the
+  # client is not installed) is not fake data — /metrics then says metrics are
+  # disabled, and the monitoring/metrics_health_alerts.yaml alert fires because
+  # llama_slots_busy is absent while the target is up. Requiring the dependency
+  # here would break sandboxed launches with an isolated HOME, so absence is a
+  # loud warning, not a refusal.
+  #
+  # Invoke the guard as a FILE, not `python -m proxy.prometheus_guard`: the `-m`
+  # form imports proxy/__init__.py -> server.py -> httpx, so a sandbox or a
+  # partially provisioned interpreter would crash the guard itself. The file is
+  # stdlib-only and never imports the proxy package.
+  local guard_rc=0
+  "$PY_BIN" "$REPO_ROOT/proxy/prometheus_guard.py" || guard_rc=$?
+  if [ "$guard_rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$guard_rc" -ne 2 ]; then
+    # Not a shadow verdict (2): the guard itself could not run (e.g. a missing
+    # stdlib dependency in a minimal interpreter). Continue — the server
+    # lifespan guard still fails closed on a shadow in a real deployment.
+    echo "WARNING: prometheus_client preflight could not run (exit $guard_rc); continuing." >&2
+    return 0
+  fi
+  echo "ERROR: refusing to start — prometheus_client resolved to a shadowing module, not the installed distribution." >&2
+  echo "The proxy would otherwise serve a fake /metrics payload: every proxy" >&2
+  echo "alert and the GPU-workload recording rule would silently go dark." >&2
+  echo "Fix one of:" >&2
+  echo "  - launch through this script (it normalises the working directory)," >&2
+  echo "  - remove any prometheus_client.py stub from the working directory or PYTHONPATH," >&2
+  echo "  - install the declared dependency: $PY_BIN -m pip install -r $REPO_ROOT/requirements.txt" >&2
+  return 1
+}
+
+_prometheus_guard_check || exit 1
+if [ "$CHECK_PROMETHEUS" -eq 1 ]; then
+  exit 0
 fi
 
 # Ports used by backend services (llama-server on 8080, TTS on 8081)

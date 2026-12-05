@@ -78,6 +78,18 @@ tail -30 /tmp/proxy-startup.log
   unavailable) with stdout/stderr redirected to the log file, then the script
   prints one handoff line and exits 0. Neither `nohup` nor a background `&` is
   needed around the command — the script already detaches itself.
+- **Launch-directory independent** (LP-0MXAB72LA0041NM3): the script resolves
+  its own location, `cd`s to the proxy root and resolves `.venv` absolutely, so
+  `bash proxy/scripts/start-proxy.sh --restart` is safe from the repository
+  root, a worktree root or the proxy directory. This is required because
+  `python -m uvicorn` prepends the *working directory* to `sys.path`: launching
+  from the checkout root puts the tracked **test-only stub**
+  `<checkout>/prometheus_client.py` ahead of the installed package, so
+  `/metrics` would serve a fixed fake payload while `up` stays 1 (blank
+  `llama_slots_busy` → GPU usage unmeasurable, every proxy alert dead). The
+  script **fails closed** (clear error, non-zero exit) if the resolved
+  `prometheus_client` is a stub or not the installed distribution. Verify any
+  launch location with `bash scripts/start-proxy.sh --check-prometheus-client`.
 - `--restart` kills any running proxy, llama-server, and TTS processes before
   starting fresh.
 - The script auto-resolves API keys from `~/.pi/agent/auth.json`.
