@@ -169,16 +169,19 @@ the abandonment change kept `status_schema_version` at `4`. v5
 `local_route_reason` / `local_route_cooldown_remaining_s` fields (see
 [routing.md](routing.md#the-published-route-fields-status_schema_version-5)),
 v6 added the enumerated `slots_stale_reason`, v7 derived `available_slots` from
-`slots[]` plus `availability_unknown`, and v8
+`slots[]` plus `availability_unknown`, v8
 ([`slots_stale` measures snapshot age](#slots_stale-measures-snapshot-age-lp-0mvvxgm54009toxd))
-redefined `slots_stale` as age-derived. No field described below is removed or
-renamed by those bumps.
+redefined `slots_stale` as age-derived, and v9 (LP-0MW3ED6K5000RT5R) added the
+per-field authority map (`slots_field_sources`), the engine capability flag
+(`slots_metrics_available`) and the ETA freshness markers (`prefill_eta_stale`
+/ `prefill_eta_age_seconds` / `queue_eta_stale` / `queue_eta_age_seconds`).
+No field described below is removed or renamed by those bumps.
 
 ## Payload (new fields)
 
 ```json
 {
-  "status_schema_version": 8,
+  "status_schema_version": 9,
   "total_slots": 2,
   "available_slots": 0,
   "contention_queue_depth": 3,          // existing, elsewhere in the payload
@@ -186,10 +189,18 @@ renamed by those bumps.
   "local_abandoned_slots": 0,
   "prefill_budget_seconds": 120.0,
   "queue_eta_seconds": 240.0,
+  "queue_eta_stale": true,
+  "queue_eta_age_seconds": 1.8,
   "slots_stale": false,
   "slots_stale_reason": null,
   "slots_snapshot_age_seconds": 0.42,
   "slots_snapshot_source": "snapshot",
+  "slots_field_sources": {
+    "total_slots": {"source": "props", "age_seconds": 0.11},
+    "available_slots": {"source": "snapshot", "age_seconds": 0.42},
+    "slots": {"source": "snapshot", "age_seconds": 0.42}
+  },
+  "slots_metrics_available": false,
   "slots_detail_stale": false,
   "slot_counts_stale": false,
   "local_in_flight_requests": 1,
@@ -278,9 +289,16 @@ Every ETA comes from the shared calibration / admission guard in
   dropped `n_past`/`n_prompt_tokens_processed`) — never a misleading `0`.
 - `queue_eta_seconds` / `prefill_eta_seconds` (top level) — unchanged, from
   `prefill_eta.status_estimate()`.
-- `prefill_budget_seconds` — the admission guard's own wait budget
-  (`prefill_eta.wait_budget_seconds()`, i.e. the contention-queue max wait);
-  `null` when no budget is resolvable.
+- `prefill_budget_seconds` / `prefill_queue_wait_budget_seconds` — the
+  admission guard's **queue-wait budget** (`prefill_eta.wait_budget_seconds()`,
+  i.e. the contention-queue max wait) that a default-priority caller is paced
+  against; `null` when no budget is resolvable. `budget_priority` names that
+  priority (`default`).
+- `prefill_admission_budget_seconds` — the guard's **admission bound**, the
+  projected wait at/above which it refuses (`local_prefill_deadline_seconds`,
+  read through `prefill_eta.admission_budget_seconds()`); `null` when
+  unresolvable. Distinct from the queue-wait budget above — see
+  [Dispatch pacing vs admission](../docs/llama-router.md#dispatch-pacing-vs-admission-two-published-budgets-lp-0mxah59sm005a8ll).
 
 ## `capacity_hint` decision table (AC4)
 
@@ -512,8 +530,10 @@ The per-source flags `slot_counts_stale` and `slots_detail_stale` disclose
 which phase was served from the last-known cache; `slots_stale` is the
 age-derived observable above. When the served slot detail is stale,
 **both per-slot and top-level ETA fields are `null`** — a dispatcher never acts
-on a stale wait estimate. `prefill_budget_seconds` is a configuration constant
-(not poll-derived) and stays truthful.
+on a stale wait estimate. `prefill_budget_seconds`,
+`prefill_queue_wait_budget_seconds`, `prefill_admission_budget_seconds` and
+`budget_priority` are configuration constants (not poll-derived) and stay
+truthful.
 
 ### Counts-stale never asserts availability (LP-0MVXSX0TZ00798KA)
 
@@ -604,8 +624,11 @@ optional per-slot `owner_session_id`; extend them to also read:
   slot's own identity matched or the annotation came from the endpoint-wide
   entry, i.e. whether the ghost's identity could be resolved at release time
   (LP-0MVUVHB1V006HA5I).
-- `prefill_budget_seconds` — the admission guard's budget, so the dispatcher
-  paces to the same number the proxy enforces.
+- `prefill_budget_seconds` — the queue-wait budget the guard paces a
+  default-priority caller against (alias `prefill_queue_wait_budget_seconds`),
+  with `prefill_admission_budget_seconds` publishing the number it actually
+  refuses at/above. Use the admission bound for "will it be admitted?"; use
+  the queue-wait budget only for "should I defer?".
 
 **Unknown hint values must be treated as busy.** The hint set is additive
 (`abandoned_busy` was added in `status_schema_version` 4 and more may follow),

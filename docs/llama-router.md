@@ -681,9 +681,13 @@ lifetime ceiling.
 
 The watchdog reports the **distinct** reason it computed, not a single umbrella
 label: `prefill_eta_exceeded` (runaway prefill — elapsed past
-`eta_prefill_s * local_prefill_eta_factor`), `prefill_stalled` (no measured
-progress for the no-progress timeout — a genuine wedge), or
-`prefill_max_exceeded` (the hard ceiling). `no_progress_watchdog` is now only a
+`eta_prefill_s * local_prefill_eta_factor`, but see the projected bound below),
+`prefill_stalled` (no measured progress for the no-progress timeout — a
+genuine wedge), or `prefill_max_exceeded` (the hard ceiling). When measured
+progress makes the completion timeurable, `prefill_eta_exceeded` now fires
+only on a **projected miss** of `local_prefill_deadline_seconds` (elapsed ×
+estimated tokens / measured progress); a progress-blind record keeps the
+conservative elapsed bound (LP-0MWNRBUUX0015S4A). `no_progress_watchdog` is now only a
 fallback for a release no distinct reason attributes. The same value appears on
 the `lease_released` line and on the post-acceptance eviction line, which also
 appends `task_started`, `progress_observed` and `queue_wait_s` so a window can
@@ -717,13 +721,22 @@ nothing, and measured evidence can only raise the symmetric
 `eta * busy_slots` floor.
 
 The guardrail ordering is unchanged: `contention_queue_max_wait_seconds (30)
-< local_prefill_deadline_seconds (120) <
+< local_prefill_deadline_seconds (180) <
 local_dispatch_first_byte_timeout_seconds (840) <
 local_dispatch_max_prefill_seconds (900)`. Rollback is the existing
 `local_admission_guard_policy: observe|off` (or
 `local_prefill_deadline_seconds: 0` for the deadline bound only). Full detail,
 evidence and the per-child cross-reference:
 [docs/dev/contended-prefill-pricing.md](dev/contended-prefill-pricing.md).
+
+The fit itself carries an explicit per-request fixed overhead
+(`base_prefill_ms`) beside the two token rates (LP-0MWLZGHN50003SKC), so a
+99 %-cached follow-up prices at the overhead plus a near-zero cached term
+(~0.5 s for the pinned 7.9 k / 49-new-token shape) instead of the cold rate.
+An all-cold or single-prompt-size window cannot identify the intercept and
+keeps the through-origin fit (`base_prefill_ms: 0.0`), so cold pricing is
+unchanged. The revised cached-rate ceiling, the log fields and the rollback
+story: [proxy/docs/routing.md](../proxy/docs/routing.md#prefill-eta-admission-guard-lp-0mvguv5e005uwbq-lp-0mviq0f8t002fs42).
 
 ## Published prefill-ETA semantics (LP-0MVSD5RJW008F1IB)
 
@@ -767,6 +780,181 @@ state produced each published number.
 pre-change behaviour byte-for-byte (the single most recent dispatch size) and
 leaving `local_admission_guard_reference_max_tokens` absent or `0` leaves the
 reference uncapped.
+
+## Dispatch pacing vs admission: two published budgets (LP-0MXAH59SM005A8LL, LP-0MXAH5B3O001OW1W)
+
+`/llama/local/status` publishes **two different numbers**, and they are not
+interchangeable. One paces a caller; the other is where the proxy actually
+refuses:
+
+| Field | Meaning | Shipped |
+|---|---|---|
+| `prefill_budget_seconds` | the **queue-wait budget** — how long a default-priority caller should be prepared to queue before deferring (`contention_queue_max_wait_seconds`) | 30 s |
+| `prefill_queue_wait_budget_seconds` | the same number under a name that says what it is (an explicit alias; always equal to `prefill_budget_seconds`) | 30 s |
+| `prefill_admission_budget_seconds` | the **admission bound** — the projected wait at or above which `prefill_eta.evaluate_admission` itself refuses (`local_prefill_deadline_seconds`) | 180 s |
+| `budget_priority` | which priority the published queue-wait budget applies to (`default`); a `high` priority session never queues, so its queue budget is `0` | `default` |
+
+### Which number applies when
+
+* A **queuing (default-priority) caller** is subject to both: the queue-wait
+  comparison refuses above `prefill_budget_seconds`, and the deadline refuses
+  at/above `prefill_admission_budget_seconds`. The tighter number is the
+  effective bound.
+* A **never-queuing caller** (`high` priority) has no queue-wait comparison
+  (`budget_priority` tells you the published queue budget is not its number —
+  its own queue budget is `0`), so `prefill_admission_budget_seconds` is the
+  bound that governs it. Pacing such a caller against
+  `prefill_budget_seconds` refuses work the proxy would have admitted.
+* A consumer that wants the verdict for a *specific* request or dispatch class
+  should ask the proxy (`POST /llama/local/reserve`, whose `admission_bound_s`
+  reports the bound the guard actually compared for that decision) rather than
+  re-deriving one from these advisory numbers.
+* A **backlog dispatcher** deciding whether to spawn a pane should use the
+  `dry_run` probe. Until it does, it defers on `prefill_budget_seconds` (the
+  *queue-wait* budget) and must report that as pacing, never as an admission
+  refusal the proxy made.
+
+The guardrail ordering is enforced at startup
+(`contention_queue_max_wait_seconds` < `local_dispatch_queue_wait_budget_seconds`
+< `local_prefill_deadline_seconds` < `local_dispatch_first_byte_timeout_seconds`
+< `local_dispatch_max_prefill_seconds` < the client's 900 s queue deadline):
+pace against the queue budget, refuse at the prefill deadline, and never let
+an admitted dispatch outlive the first-byte ceiling or the lifetime wedge. The
+`proxy/config.yaml` ordering block labels the first of those `PACE here` and
+the deadline `REFUSE here`, so the two roles are readable from the config
+alone.
+
+Both numbers are read from the **same resolver the admission guard uses** (the
+queue config for the queue-wait budget, the guard's deadline helper for the
+admission bound), so a config change moves the published value and the
+enforced threshold together.
+
+### Backlog dispatch pacing (LP-0MXAH5B3O001OW1W)
+
+The published queue-wait budget is also a **dispatch pacing** threshold. The
+herdr downtime dispatcher (`evaluatePrefillPacing` in ContextHub,
+`packages/herdr/src/downtime-worker.idle.ts`) compares the projected occupancy
+wait (`queue_eta_occupancy_seconds` — the wait behind *other* in-flight
+prefills) against `prefill_budget_seconds` and, when the wait is larger, defers
+the spawn with `deferReason=prefill-eta` instead of parking a pane behind a
+doomed wait. Its poll/evidence record carries the same number as
+`prefillBudgetSeconds`.
+
+Two consequences follow, and neither is obvious from the request-side
+reasoning:
+
+* **Lowering `contention_queue_max_wait_seconds` makes backlog dispatch
+  slower** — the dispatcher defers more often and launches fewer panes while a
+  prefill is in flight. Raising it does the opposite. A sweep justified only
+  by chat latency can therefore starve a work queue, so a sweep must measure
+  the dispatch-side deferral volume as well as the request-side queue losses.
+* The dispatcher is paced by a *queue-wait* number while the proxy *enforces*
+  the wider admission bound. When the projected occupancy wait is 146 s and
+  `prefill_budget_seconds` is 30 s, the dispatcher defers while the proxy would
+  have admitted the dispatch inside its 180 s deadline (observed 2026-12-05: a
+  free local slot stayed idle for exactly that reason). Publishing the
+  admission bound is what makes that divergence visible instead of silent.
+
+### Intended end state and the deprecation path
+
+The intended end state is that **the proxy is the single authority on dispatch
+admission**: a consumer asks `POST /llama/local/reserve` with
+`{"dry_run": true, "kind": "<class>", "estimated_tokens": <T>}` and acts on
+`admit` / `reason` / `admission_bound_s`, keeping only its own *eligibility*
+questions (worklog holds, host pane budget, dependency frontier, tier policy).
+Consumer-side re-derivation of a capacity verdict from `/llama/local/status` is
+therefore **deprecated, not removed**:
+
+1. **Now (additive).** The probe exists and the status payload names both
+   budgets; existing consumers keep working unchanged, and a dispatcher may
+   adopt the probe without any other change.
+2. **Adoption.** A consumer that asks the probe stops comparing
+   `queue_eta_occupancy_seconds` against `prefill_budget_seconds` for an
+   admission decision, and records the probe's `admission_bound_s` instead of
+   a re-derived bound.
+3. **Steady state.** The advisory pacing fields stay published as pacing aids,
+   never as verdicts. `prefill_budget_seconds` **keeps its current name and
+   meaning** — the default-priority queue-wait budget — and is never promoted
+   to the admission bound. An admission-bound field
+   (`prefill_admission_budget_seconds`, and the probe's `admission_bound_s`)
+   exists alongside it, so nothing is renamed or removed and an
+   additive-payload consumer is unaffected for ever. A consumer that still
+   paces on `prefill_budget_seconds` is pacing, and must not present that
+   decision as an admission refusal.
+
+### Fail-open rules
+
+* An unresolvable number is published as `null` — never a fabricated `0`. A
+  consumer falls back to its own documented, non-blocking default; `null`
+  never means "refuse".
+* An uncalibrated ETA never paces (the proxy's own guard is inert below
+  `local_admission_guard_min_samples`), and a malformed advisory value degrades
+  to absent rather than blocking dispatch.
+* On the probe, an unknown or absent `kind` applies floor `0` and is never a
+  `400`; an unknown pool size yields `free_slots: null` and cannot fabricate a
+  floor refusal. A floor that cannot be met is a retryable `429`
+  (`reason=min_free_slots_unmet`) — waiting can help, so it defers.
+* A queue-wait or deadline refusal is retryable: follow the proxy's
+  `Retry-After` / `retry_at` rather than treating it as a permanent failure.
+
+## Dispatch-class admission probe (`POST /llama/local/reserve`)
+
+A backlog dispatcher does not have a request body — it has a **pane to spawn**
+— so it cannot use `/llama/local/status` advisory numbers without re-deriving a
+capacity verdict the admission guard already owns. Instead it asks the proxy
+directly, with `dry_run: true` (the pre-dispatch probe; no ticket is claimed):
+
+```json
+POST /llama/local/reserve
+{
+  "estimated_tokens": 25000,
+  "kind": "audit",
+  "dry_run": true
+}
+```
+
+The response carries the verdict (`admit`, `reason`) plus the dispatch-class
+echo fields, so the consumer can log *why* it was refused without polling
+`/llama/local/status`:
+
+| Field | Meaning |
+|---|---|
+| `admit` | the verdict for this dispatch class right now |
+| `reason` | `within_budget` / `eta_exceeds_budget` / `min_free_slots_unmet` / … |
+| `free_slots` | free local pool slots from the same occupancy probe the guard uses (`null` when the pool size is unknown, never a fabricated `0`) |
+| `kind_applied` | the dispatch class the floor was resolved for (or `null`) |
+| `min_free_slots_applied` | the floor applied (`0` when none) |
+| `admission_bound_s` | the bound the guard actually compared the projected wait against for this decision |
+| `queue_eta_s` | projected occupancy-aware wait (refusals) |
+
+### Tier policy lives in the proxy
+
+The per-kind minimum free-slot floor is `server.local_dispatch_kind_min_free_slots`
+in `proxy/config.yaml` (shipped: `audit: 2`, `leaf-audit: 1`, `implement: 1`,
+`plan: 1`). A consumer may override the map for one call with an explicit
+integer `min_free_slots`. The ETA verdict is still produced by
+`prefill_eta.evaluate_admission`; the floor is an additive pool-capacity gate,
+compared against the free-slot count the caller's occupancy probe already
+produced — the proxy holds no second ETA implementation.
+
+### Fail-open semantics
+
+- An **unknown or absent `kind`** (or a kind absent from the map) applies
+  floor `0` and is never a `400` — a consumer can ship before the proxy learns
+  its vocabulary.
+- A **floor that cannot be met** is a retryable `429` with
+  `reason=min_free_slots_unmet` and `Retry-After`: waiting can help, so it
+  defers rather than falling back remote.
+- An **unknown pool size** yields `free_slots: null` and can never fabricate a
+  floor refusal.
+- The dispatch-class fields are **additive**: a caller that sends neither
+  `kind` nor `min_free_slots` gets the same verdict as before.
+
+This is the proxy half of the seam *proxy owns “is there capacity?”, consumer
+owns “is this work allowed?”*. Host-side and worklog-side facts (pane budget,
+CPU/load gate, assignee holds, dependency frontier, tier classification) stay
+with the consumer; the proxy answers only the capacity question, from the same
+estimator the in-flight admission guard enforces.
 
 ## Client-dead mid-prefill recovery (LP-0MVLFVY6K003VYEL)
 

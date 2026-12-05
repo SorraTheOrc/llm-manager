@@ -121,6 +121,22 @@ _UNIT_MIB = {"M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
 _DEFAULT_LARGE_TOKENS = 10_000
 _DEFAULT_LIMIT_MIB = 8192.0
 
+#: ``MemAvailable`` floor fraction, **mirroring**
+#: ``proxy.host_pressure.MEM_AVAILABLE_WARN_FRACTION`` (the host-pressure
+#: warning threshold). The documented fallback for ``cache-ram`` — reduce the
+#: slot count or cap concurrent prompts — must trigger when ``MemAvailable``
+#: falls to this fraction of ``MemTotal``. Kept as a plain constant so this
+#: script stays standalone (it imports nothing from ``proxy/``); the cache
+#: geometry sync test asserts it equals the ``host_pressure`` threshold, so the
+#: two can never drift apart silently.
+MEM_AVAILABLE_FLOOR_FRACTION = 0.12
+
+#: Shipped ``Qwen3.6-35B-A3B`` UD-Q5_K_M weight footprint (measured from the
+#: host GGUF; docs/dev/quantisation-cost-2026-11-11.md). This is the shared
+#: term of the cache derivation: it is resident regardless of how many prompts
+#: the cache holds, so it bounds the total footprint alongside ``cache-ram``.
+QWEN3_WEIGHTS_MIB = 24.629 * 1024  # 25,220.1 MiB
+
 
 @dataclass
 class _Task:
@@ -460,6 +476,8 @@ def recommend(
     host_total_mib: float | None = None,
     host_available_mib: float | None = None,
     reserve_mib: float | None = None,
+    floor_fraction: float | None = None,
+    weights_mib: float = 0.0,
     margin: float = 1.25,
 ) -> dict:
     """Derive a ``--cache-ram`` (and checkpoint) proposal from the measurement.
@@ -479,9 +497,17 @@ def recommend(
     # Safety margin that must remain after the cache is allocated. MemAvailable
     # already excludes the currently-loaded model + KV + other backends, so the
     # margin covers other backends loading later and OS page-cache pressure.
-    # Defaults to ~10% of total RAM (>= 8 GiB).
+    # Defaults to ~10% of total RAM (>= 8 GiB). This is the informational
+    # ``reserve``; the enforceable threshold is the MemAvailable floor below.
     if reserve_mib is None:
         reserve_mib = max(8192.0, total * 0.1) if total else 8192.0
+    # MemAvailable floor (AC2): the documented fallback (reduce slot count / cap
+    # concurrent prompts) triggers at this fraction of MemTotal. It mirrors the
+    # existing host-pressure warning threshold rather than introducing a new
+    # untracked number.
+    if floor_fraction is None:
+        floor_fraction = MEM_AVAILABLE_FLOOR_FRACTION
+    floor_mib = total * floor_fraction if total else 0.0
     if target_prompts is None:
         target_prompts = max(summary.get("cache_prompts_max", 0), 8)
 
@@ -506,7 +532,13 @@ def recommend(
     upstream_per_prompt = checkpoints_per_slot * 100.0
 
     projected_free = (avail - cache_mib) if avail else 0.0
-    safe = (projected_free >= reserve_mib) if avail else None
+    safe = (projected_free >= floor_mib) if avail else None
+    # Largest cache the floor permits from the current headroom: cache-ram may
+    # be raised only as far as ``MemAvailable - floor``.
+    max_cache_under_floor = max(0.0, avail - floor_mib) if avail else 0.0
+    # Checkpoint-geometry supported prompt count: how many full-context prompts
+    # the recommended cache holds (the worst-case, checkpoint-bound reading).
+    supported_prompts = int(cache_mib // per_prompt) if per_prompt else 0
 
     return {
         "per_prompt_state_mib": round(per_prompt, 1),
@@ -521,10 +553,16 @@ def recommend(
         "checkpoints_per_slot": checkpoints_per_slot,
         "checkpoint_size_mib": summary["checkpoint_size_mib"],
         "checkpoint_overhead_per_prompt_mib": ckpt_overhead,
+        "supported_prompts": supported_prompts,
         "upstream_rule_per_prompt_mib": upstream_per_prompt,
+        "weights_mib": round(weights_mib, 1),
+        "total_footprint_mib": round(weights_mib + cache_mib, 1),
         "host_total_mib": round(total, 1),
         "host_available_mib": round(avail, 1),
         "reserve_mib": round(reserve_mib, 1),
+        "mem_available_floor_fraction": floor_fraction,
+        "mem_available_floor_mib": round(floor_mib, 1),
+        "max_cache_ram_under_floor_mib": round(max_cache_under_floor, 1),
         "projected_free_after_cache_mib": round(projected_free, 1),
         "headroom_safe": safe,
         "oom_fallback": (
@@ -539,7 +577,12 @@ def recommend(
             "but coarsens rollback granularity; on a hybrid/recurrent model "
             "fewer checkpoints can itself increase full prefills, so the "
             "primary lever is --cache-ram and the checkpoint count is kept "
-            "unless the host cannot afford the derived cache."
+            "unless the host cannot afford the derived cache. The shared "
+            f"weights term ({weights_mib:.0f} MiB) is resident regardless of "
+            "prompt count, and the MemAvailable floor "
+            f"({floor_fraction:.0%} of MemTotal = {floor_mib:.0f} MiB) caps "
+            "how far cache-ram may be raised; the fallback (reduce slot count "
+            "or cap concurrent prompts) triggers at that floor."
         ),
     }
 
@@ -644,7 +687,12 @@ def render_summary(summary: dict, recommendation: dict | None, projection: dict 
             f"({r['recommended_cache_ram_gib']} GiB, holds ~{r['holdable_prompts']} prompts)",
             f"checkpoint overhead           : {r['checkpoint_overhead_per_prompt_mib']:.0f} MiB "
             f"(upstream rule {r['upstream_rule_per_prompt_mib']:.0f} MiB)",
-            f"host available / reserve      : {r['host_available_mib']:.0f} / {r['reserve_mib']:.0f} MiB",
+            f"supported prompts (geometry)   : {r['supported_prompts']}",
+            f"weights term                   : {r['weights_mib']:.0f} MiB (total footprint {r['total_footprint_mib']:.0f} MiB)",
+            f"host available / reserve       : {r['host_available_mib']:.0f} / {r['reserve_mib']:.0f} MiB",
+            f"MemAvailable floor             : {r['mem_available_floor_fraction']:.0%} of MemTotal "
+            f"= {r['mem_available_floor_mib']:.0f} MiB (fallback triggers below; "
+            f"max cache-ram under floor {r['max_cache_ram_under_floor_mib']:.0f} MiB)",
             f"headroom safe                 : {r['headroom_safe']}",
         ]
     if projection:
@@ -700,6 +748,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--host-total-mib", type=float, default=None, help="override MemTotal (tests)")
     p.add_argument("--host-available-mib", type=float, default=None, help="override MemAvailable (tests)")
     p.add_argument("--reserve-mib", type=float, default=None, help="host RAM reserved for model+KV+other")
+    p.add_argument("--floor-fraction", type=float, default=None,
+                   help="MemAvailable floor as a fraction of MemTotal where the fallback "
+                        "(reduce slots / cap concurrent prompts) triggers (default: 0.12 "
+                        "= proxy.host_pressure.MEM_AVAILABLE_WARN_FRACTION)")
+    p.add_argument("--weights-mib", type=float, default=0.0,
+                   help="shared model-weights term (MiB) added to the footprint; "
+                        "models.ini documents 24.629 GiB = 25220.1 MiB for UD-Q5_K_M")
     return p.parse_args(argv)
 
 
@@ -728,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
             host_total_mib=args.host_total_mib,
             host_available_mib=args.host_available_mib,
             reserve_mib=args.reserve_mib,
+            floor_fraction=args.floor_fraction,
+            weights_mib=args.weights_mib,
         )
     projection = None
     if args.assume_cache_ram_mib is not None:

@@ -550,6 +550,19 @@ ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT = (
     "session=019fc245-cccc-7e5c-871e-57ab32f875f3"
 )
 
+# New grammar, unmeasured: no fresh ``/slots`` snapshot informed the
+# decision (the residency view is absent or stale), so the pool state is
+# genuinely unknown — never a fabricated ratio (LP-0MVT2Q1SD009JLKD).
+ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW = (
+    "2026-08-02 14:02:30,000 - INFO - routing_resident_prefix "
+    "provider=local model=Qwen3 decision=resident_prefix_insufficient "
+    "n_past_actual=none estimated_tokens=49103 reuse_ratio=none "
+    "measurement=unavailable:stale_view "
+    "slot_owner_session=019fc245-cccc-7e5c-871e-57ab32f875f3 "
+    "residency_source=unknown min_ratio=0.50 tenants=2 occupants=2 "
+    "session=019fc245-cccc-7e5c-871e-57ab32f875f3"
+)
+
 # New grammar, unmeasured: measurement capture is switched off
 # (``local_measured_cache_abort_enabled: false``), the documented rollback.
 ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED = (

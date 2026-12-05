@@ -1,0 +1,91 @@
+# promtool unit tests for the proxy /metrics health alerts
+# (LP-0MXAB72LA0041NM3).
+#
+# Run from the repository root:
+#   promtool test rules monitoring/tests/metrics_health_rules_test.yml
+#
+# Behavioural checks:
+#   * up==1 with the slot series absent -> the alert fires after 15m;
+#   * up==1 with the slot series present -> it does not fire (a real idle proxy
+#     publishes llama_slots_busy 0, which is *present*, not absent);
+#   * up==0 with the series absent -> it does not fire (an unreachable target is
+#     the `up` alert's job, not this one's).
+
+rule_files:
+  - ../metrics_health_alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # Target up, llama_slots_busy absent: the 2026-12-04 stub-shadow incident.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="llama-proxy",instance="localhost:8000"}'
+        values: '1x20'
+      # No llama_slots_busy / llama_slots_sample_timestamp_seconds series.
+
+    alert_rule_test:
+      # 14 minutes in: below `for: 15m`.
+      - eval_time: 14m
+        alertname: LlamaProxySlotSeriesMissing
+        exp_alerts: []
+      # 16 minutes in: firing.
+      - eval_time: 16m
+        alertname: LlamaProxySlotSeriesMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: localhost:8000
+              job: llama-proxy
+            exp_annotations:
+              summary: "llama-proxy /metrics is up but does not export llama_slots_busy"
+              description: "The llama-proxy target is up on localhost:8000 but llama_slots_busy has been absent for 15 minutes. That series is registered at startup, so a continuous absence means /metrics is serving a fake or broken payload (e.g. a shadowing prometheus_client stub) rather than a genuine idle GPU (idle publishes the value 0). Consequence: gpu:computing_workload:bool records no series and GPU work reads as unknown for every affected instant, and proxy alerts keyed on this series are dead. Check the proxy startup log for the resolved prometheus_client path and restart via proxy/scripts/start-proxy.sh."
+      - eval_time: 16m
+        alertname: LlamaProxySlotSampleHeartbeatMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: localhost:8000
+              job: llama-proxy
+            exp_annotations:
+              summary: "llama-proxy /metrics is up but does not export the slot-sample heartbeat"
+              description: "The llama-proxy target is up on localhost:8000 but llama_slots_sample_timestamp_seconds has been absent for 15 minutes. This gauge is registered at startup and advances on every successful /slots sample, so its continuous absence means the metrics surface is fake/broken or the occupancy sampler never ran. Check the proxy startup log for the resolved prometheus_client path and confirm the /metrics payload contains llama_slots_sample_timestamp_seconds."
+
+  # ---------------------------------------------------------------------------
+  # Target up, slot series present: never fire (idle publishes 0, not absence).
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="llama-proxy",instance="localhost:8000"}'
+        values: '1x20'
+      - series: 'llama_slots_busy{instance="localhost:8000",job="llama-proxy"}'
+        values: '0x20'
+      - series: 'llama_slots_sample_timestamp_seconds{instance="localhost:8000",job="llama-proxy"}'
+        values: '1700000000x20'
+
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LlamaProxySlotSeriesMissing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LlamaProxySlotSampleHeartbeatMissing
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Target down and series absent: the `up` alert owns this, not the health
+  # rules (otherwise one outage would triple-fire).
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="llama-proxy",instance="localhost:8000"}'
+        values: '0x20'
+
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LlamaProxySlotSeriesMissing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LlamaProxySlotSampleHeartbeatMissing
+        exp_alerts: []

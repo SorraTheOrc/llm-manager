@@ -15,7 +15,7 @@ service latency).
 | `prefill-deadline-residual-postchange-full-2026-11-06.json` | `2026-11-06 14:15:56` → `2026-11-08 11:00:00` (44.73 h) |
 | `prefill-deadline-residual-prechange-matched-2026-10-30.json` | `2026-10-30 16:35:14` → `2026-10-31 16:35:14` |
 | `prefill-deadline-residual-postchange-matched-2026-11-06.json` | `2026-11-06 16:35:14` → `2026-11-07 16:35:14` |
-| `prefill-deadline-residual-warm-path-2026-11-06.json` | warm-path metrics for all four of the above |
+| `prefill-deadline-residual-warm-path-2026-11-06.json` | warm-path metrics for three of the above **plus a pre-change week** (`prechange_week`: `2026-10-30 16:35:14` → `2026-11-06 14:15:56`, 165.678 h, ending at the restart) — see that file's `provenance.correction` for the label it used to carry |
 
 This is an **evidence** document. It reports a measurement; it changes no
 admission decision and no threshold, and it does not re-tune anything to make
@@ -36,8 +36,8 @@ window, not certified if occupancy-attributed ≥ 25 % or capacity-attributed
 | capacity guard (< 50 %) | 13.3 % (8/60) | 16.7 % (6/36) | 34.3 % (23/67) | guard passes |
 | abandoned-window share, **measured** basis (≤ 20 % target) | 3.3 % (2/60) | **2.8 % (1/36)** | **1.5 % (1/67)** | target met |
 | abandoned-window share, **legacy** basis | 96.7 % (58/60) | 75.0 % (27/36) | 68.7 % (46/67) | target **not** met on this basis |
-| zero-progress starvations while draining | not measured (pre-capture) | **1 of 80** | **1 of 122** | target zero → **missed by 1**, listed in §5 |
-| warm-path / throughput (AC5) | no regression on p50, throughput and < 10 s share; **p90 rises in absolute terms**, explained in §6 | | | see §6 |
+| zero-progress starvations while draining, AC3 shape (own session, drain active at expiry) | not measured (pre-capture) | **0 of 80** | **0 of 122** | target zero → **met**; the looser dispatch-start overlap is 1 per window and is triaged in §5 |
+| warm-path / throughput (AC5) | p50 **met** (4 585.1 → 3 967.5 ms), throughput **met** (+346 %), < 10 s share **met** (+3.0 pp), deficit releases/h **met** (−91.6 %); warm/cold p50 ratio **met** (0.142 → 0.072) | | | **met** on the load-normalised basis (producer decision 2026-11-29); the absolute p90 delta (27 819.5 → 38 863.0 ms, +39.7 %) is a reported, owned trade-off (`LP-0MX1UEHSH00163KH`) — see §6.1 |
 
 Reading it in one line: the mechanism this epic fixed is now **rare on the
 measured basis** (2.8 % → 1.5 % of `prefill_deadline` events start inside an
@@ -112,13 +112,19 @@ python3 proxy/scripts/analyse_prefill_deadline_residual.py \
   --llama-log "/var/log/llama-proxy/llama-server.log" --json \
   --output docs/dev/prefill-deadline-residual-postchange-matched-2026-11-06.json
 
-# AC5 warm path / throughput, all four windows
+# AC5 warm path / throughput, the matched pair (the two entries §6 uses)
 python3 scripts/measure_warm_path_window.py \
   --since "2026-10-30 16:35:14" --until "2026-10-31 16:35:14" --label prechange_matched --json
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 16:35:14" --until "2026-11-07 16:35:14" --label postchange_matched --json
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 14:15:56" --until "2026-11-07 14:15:56" --label postchange_24h --json
+# NOTE: the store's `prechange_week` entry (formerly labelled `postchange_full`)
+# was NOT produced by the command below; its own `window` block is
+# 2026-10-30 16:35:14 -> 2026-11-06 14:15:56, i.e. pre-change. Re-running this
+# command now cannot reproduce a post-change week: those raw segments rotated
+# away, so the tool would exit 1 ("no log lines ... rotated away?"). See
+# `provenance.correction` in the warm-path dataset and §6.1.
 python3 scripts/measure_warm_path_window.py \
   --since "2026-11-06 14:15:56" --until "2026-11-08 11:00:00" --label postchange_full --json
 ```
@@ -252,16 +258,36 @@ asserts the basis is 250 tok/s rather than the naive all-lines median of
 Target: **zero** such dispatches. Occurrences are listed individually so they
 can be triaged.
 
-The analyser reports one such event in each post-change window. The two flags
-are produced by the per-window log-order join (the backend log carries no
-wall-clock timestamps, so releases are joined to backend task segments in log
-order, and the abandoned window bounds therefore shift slightly between
-windows). The raw records behind both flags are:
+**Definition under test** (parent AC3 second half, scoped by child
+`LP-0MX1T8X72005F4TO`): an accepted dispatch that expired its lease with no
+`prefill_progress_measured` **while its own session's abandoned work was still
+draining at the expiry instant**. The join is by session, never by slot
+(production eviction lines carry `slot_id=unknown`), and the drain must be open
+*when the lease expires* — a retry that started inside a 6.6 s drain and expired
+172 s later was not starved by that drain.
 
-| Time (UTC) | Session | Reason | Prompt / priced new tokens | `elapsed_s` | Overlap residual | `slot_id` |
-|---|---|---|---|---|---|---|
-| `2026-11-06 19:42:25` | `herdr-1793993268-934013-4929` | `prefill_deadline` | 71 071 / 2 538 | 180.7 | 3.7 s from that session's own `measured_cache_deficit` release at `19:39:19` | `unknown` |
-| `2026-11-07 11:21:40` | `herdr-1794049759-1173564-12330` | `prefill_deadline` | 79 597 / 489 | 180.8 | 7.0 s from that session's own `prefill_deadline` release at `11:15:19` | `unknown` |
+`attribution.zero_progress_while_draining` reports three definitions side by
+side: `count` (`definition=same_session_drain_active_at_expiry`, the AC3 shape),
+`dispatch_start_count` (same session, dispatch start inside the window) and
+`any_session_dispatch_start_count` (the value this figure carried before the
+scoping change):
+
+| Window | AC3 shape (`count`) | Same-session dispatch-start | Any-session dispatch-start | Target (zero) |
+|---|---|---|---|---|
+| 24 h post-change | **0 of 80** | 1 of 80 | 1 of 80 | **met** |
+| 44.73 h post-change | **0 of 122** | 1 of 122 | 1 of 122 | **met** |
+
+The two dispatch-start flags are the events below — kept listed, never dropped.
+Both have the same shape: the dispatch started 3.7 s / 7.0 s inside its own
+session's drain and **expired 180 s later**, ~172 s after the drain had stopped,
+so neither expired "while the slot drains". The window bounds come from the
+per-window log-order join (the backend log carries no wall-clock timestamps), so
+they shift slightly between windows.
+
+| Time (UTC) | Session | Reason | Prompt / priced new tokens | `elapsed_s` | Drain start → observed stop | Expiry − drain stop | `slot_id` |
+|---|---|---|---|---|---|---|---|
+| `2026-11-06 19:42:25` | `herdr-1793993268-934013-4929` | `prefill_deadline` | 71 071 / 2 538 | 180.7 | `19:39:19` → +3.7 s | +171.3 s | `unknown` |
+| `2026-11-07 11:21:40` | `herdr-1794049759-1173564-12330` | `prefill_deadline` | 79 597 / 489 | 180.8 | `11:15:19` → +7.0 s | +172.8 s | `unknown` |
 
 Attribution for both is **predicted-warmth** (`backend_progress_observed=false`,
 priced ratio ≤ 10 % of the prompt), not occupancy: the abandoned residual is a
@@ -271,13 +297,47 @@ own admission ETA was ≈ 166 s. `slot_id=unknown` is the documented
 post-F4 production limitation (no slot id on eviction lines), recorded rather
 than guessed.
 
-Reproduce the raw lines:
+**The deferral gate is live, and it explains why an admission is still
+possible.** `_local_dispatch_gate` refuses local dispatch while the session
+holds a live **real-slot** abandoned entry
+(`routing_skip_local … reason=abandoned_slot_drain`). Over the restart-free
+`2026-11-28 00:00 → 2026-11-29 00:00` window it refused **129** local
+dispatches against **274** `abandoned_slot_recorded` lines — of which **84** are
+`slot_source=assignment` (deferrable) and **187** `slot_source=endpoint_wide`
+(not deferrable: an endpoint-wide ghost cannot name the slot the retry would
+land on). A retry admitted behind an endpoint-wide ghost is therefore possible;
+that, not a missing gate, is the residual this section triages.
+
+**Fresh-window numbers are not usable, and none are quoted.** The analyser was
+re-run over that 24 h window with an updated definition, but the
+release↔backend-segment join is **log-order only** (neither `llama_task_id` nor
+`slot_id` is on production eviction lines) and the day's backend log holds
+3 231 task segments against 86 proxy releases (coverage verdict `mismatch`), so
+its abandoned-window column is indicative: it produced 7 "drain active at
+expiry" rows whose window ends sit a uniform +8 s after the eviction — the
+pairing, not a drain. No dataset is committed for that window and no figure in
+this document uses it. A valid fresh number needs a backend log covering exactly
+its window (one task per release), which the retained logs do not provide over a
+≥ 24 h span; the definition is instead pinned hermetically by
+`proxy/tests/test_abandoned_drain_scope.py`.
+
+Reproduce the raw lines (the proxy log segments survive; the backend segments
+behind the 2026-11-06/07 windows rotated away):
 
 ```bash
 zcat -f /var/log/llama-proxy/proxy.log* \
   | grep local_eviction_after_acceptance \
   | grep -E "session=herdr-1793993268-934013-4929|session=herdr-1794049759-1173564-12330" \
   | grep -E "reason=(prefill_deadline|measured_cache_deficit)"
+```
+
+Rebuild the metric for a window whose backend log covers it exactly:
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py \
+  --start 'YYYY-MM-DD HH:MM:SS' --end 'YYYY-MM-DD HH:MM:SS' \
+  --llama-log /var/log/llama-proxy/llama-server.log-<day> --json \
+  | jq '.attribution.zero_progress_while_draining'
 ```
 
 Per-event attribution of the 36 `prefill_deadline` events in the 24 h window:
@@ -295,8 +355,9 @@ longer window — worth watching, but it does not trip the guard.
 ## 6. No warm-path or throughput regression, with deltas (AC5)
 
 Directions AC4 requires: local completions per hour **up or flat**, large-warm
-completion latency **flat or down**, `measured_cache_deficit` releases per hour
-**down**.
+completion latency **p50 flat or down** (the absolute p90 is reported as a known
+trade-off, not gated — producer decision 2026-11-29, §6.1), `measured_cache_deficit`
+releases per hour **down**.
 
 Both windows of each pair start at the same clock time, one week apart:
 
@@ -344,10 +405,56 @@ what it means:
 
 So AC5's deltas are produced and the required direction is met on throughput,
 warm p50, the fast share and the deficit-releases-per-hour; the **absolute warm
-p90 delta is adverse** and is reported as such. A like-for-like p90 verdict
-would need a load-matched comparison window, which the surviving logs do not
-contain (§7) — recorded as an open point for the closure verdict rather than
-asserted either way.
+p90 delta is adverse** and is reported as such.
+
+### 6.1 AC4 verdict — decided on the load-normalised basis (producer, 2026-11-29)
+
+**Producer decision (2026-11-29, option A):** AC4 is assessed on the
+**load-normalised** basis — warm p50, throughput, first-byte < 10 s share and
+the warm/cold p50 ratio — and the **absolute large-warm p90 delta is reported
+as a known, attributed trade-off rather than a gate**. The epic's AC4 text was
+amended accordingly; this section records the numbers that verdict rests on.
+
+| AC4 half | Required direction | Measured (matched pair) | Verdict |
+|---|---|---|---|
+| local completions / hour | up or flat | 25.708 → 114.625 (+346 %) | met |
+| large-warm service p50 | flat or down | 4 585.1 → 3 967.5 ms (−13.5 %) | met |
+| first byte < 10 s share | up or flat | 70.79 → 73.82 % (+3.03 pp) | met |
+| `measured_cache_deficit` releases / hour | down | 19.875 → 1.667 (−91.6 %) | met |
+| warm/cold p50 ratio (load-normalised) | flat or down | 0.142 → 0.072 | met |
+| large-warm service **p90** (absolute) | reported, not gated | 27 819.5 → 38 863.0 ms (**+11 043.5 ms, +39.7 %**) | **known trade-off** |
+
+Why the absolute p90 delta is reported rather than gated:
+
+- **It moves with load, not with the mechanism this epic changed.** Local
+  completions rose 4.5× (25.7 → 114.6 /h) on a 2-slot pool in the same window,
+  and the same-window large-**cold** control moved **+71.2 %** on p50
+  (32 258.5 → 55 231.9 ms) on the same GPU, untouched by this epic — while the
+  warm p50 *fell* and the warm/cold ratio improved 2×.
+- **A like-for-like p90 comparison does not exist.** The pre-change raw
+  segments rotated away (§7) and the committed warm-path dataset carries
+  percentile summaries only, with no per-dispatch samples to re-band by prompt
+  size or concurrency. No matched number is reconstructed or estimated here.
+- **The tail is owned.** Follow-up **`LP-0MX1UEHSH00163KH`** measures its
+  composition (prompt-size bands, dispatch concurrency) and attributes it, so
+  the adverse delta is tracked rather than merely footnoted.
+
+**Earlier state, for the record.** Until 2026-11-29 this section read that the
+epic carried `needsProducerReview` with a *proposed* amendment. The numbers
+above are unchanged; only the verdict's status changed — from "proposal pending"
+to "decided". `tests/test_warm_path_dataset_provenance.py` pins the decision so
+a later edit cannot silently return the record to "pending".
+
+**Dataset provenance corrected (same work item).** the entry formerly stored
+together with the label `postchange_full` declares the window
+`2026-10-30 16:35:14 → 2026-11-06 14:15:56` — 165.678 h **ending at the
+2026-11-06T14:15:56Z restart**, i.e. entirely pre-change — so its label said
+the opposite of its window. It is now stored as **`prechange_week`** with its
+figures unchanged and a `provenance.correction` record (previous label, reason,
+work item). No figure in §6 was ever taken from it — §6 reads
+`postchange_24h` and `postchange_matched` — but the label alone would have
+misled a reader, and `tests/test_warm_path_dataset_provenance.py` now pins
+every entry's label to its own window and to the restart boundary.
 
 ## 7. Limitations and confounders
 

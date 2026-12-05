@@ -23,7 +23,9 @@ Four things are asserted here:
    fails loudly instead of leaving the report stale.
 4. **Switch list.** Every ``key: old -> new`` entry in the verdict still
    matches the shipped ``proxy/config.yaml``, so the report's instruction list
-   cannot drift away from the config it describes.
+   cannot drift away from the config it describes. The tenancy bound is
+   derived from the pool, so it is asserted to follow the switch rather than
+   listed as a manual edit (LP-0MW3GKX7F006VSJ0).
 
 Nothing here fabricates a runtime measurement: no llama-server, GPU or network
 access is required.
@@ -41,6 +43,7 @@ from proxy.provider import (
     compute_hard_routing_cap,
     effective_per_slot_threshold,
 )
+from proxy.router_helpers import resolve_session_tenants
 
 #: Repo root (``proxy/tests/`` → ``proxy/`` → repo root).
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -355,21 +358,33 @@ class TestSwitchKeyList:
             f"(key, documented old, shipped value): {stale}"
         )
 
-    def test_the_switch_moves_geometry_warm_cap_ratio_and_tenants(self) -> None:
-        """The four keys a coherent switch needs, and nothing else.
+    def test_the_switch_moves_geometry_and_warm_cap_only(self) -> None:
+        """The three keys a coherent switch needs, and nothing else.
 
         ``session_slot_pool_size`` is the switch; the warm cap and the economic
         ratio are the documented co-change (raising the cap alone is a no-op,
-        LP-0MVHSET0A008VU95); ``local_session_tenants`` is explicit, so it does
-        not follow the pool the way its default would (AC3).
+        LP-0MVHSET0A008VU95). ``local_session_tenants`` is **not** listed: the
+        shipped config omits it, so the "N tenants, N slots" derivation follows
+        the pool by itself (LP-0MW3GKX7F006VSJ0). An inventory that listed it as
+        a manual edit would mis-describe the shipped config — and the inventory
+        still carries the row, now classified ``derived-auto``.
         """
         changed = {key for key, old, new in self._switch_pairs() if old != new}
         assert changed == {
             "session_slot_pool_size",
             "local_large_context_economic_ceiling_ratio",
             "local_large_context_warm_cache_threshold",
-            "local_session_tenants",
         }, f"unexpected set of changed keys in the verdict: {sorted(changed)}"
+
+        # ...and the reason it needs no entry: the bound derives from the pool.
+        server_cfg = load_profile("config.yaml")["server"]
+        assert "local_session_tenants" not in server_cfg
+        assert resolve_session_tenants({"server": server_cfg}) == int(
+            server_cfg["session_slot_pool_size"]
+        )
+        assert resolve_session_tenants(
+            {"server": dict(server_cfg, session_slot_pool_size=1)}
+        ) == 1
 
     def test_unchanged_keys_are_documented_as_unchanged(self) -> None:
         """Cold and total context must be listed and must not move."""

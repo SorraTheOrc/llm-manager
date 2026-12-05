@@ -407,7 +407,11 @@ Outputs written to:
   `provider=local`), `Fallbacks` (`Fallback triggered` events), and
   `Local-skip` (`routing_skip_local` events); a **Totals** row gives the
   window-level attributable share plus the sum of each activity column over
-  the window.
+  the window. A window-edge bucket shorter than a minute renders **no row**
+  — its `HH:MM-HH:MM` label would collapse (e.g. `05:00-05:00` for the
+  one-second tail of the daily `05:00:01 → 05:00:01` window) and read as a
+  meaningless `0 %` hour — but its activity is still counted in the **Totals**
+  row and the window-level state (LP-0MX1QGIMP008RTS6).
   **Chain-hold de-duplication (LP-0MUIEO6IP0030CT3):** the `Local-skip`
   columns count only genuine demand — a held request re-emitted across
   chain-hold cycles (`chain_hold_cycle>0`, LP-0MU5AIAAY003KVM0) is counted
@@ -1203,6 +1207,144 @@ Contract:
 Thresholds are the producer-agreed criterion on LP-0MVN3KMGI009BZ0D (option
 b2) and are repeated in the report appendix alongside the window's caveats.
 
+## Residency retention effectiveness (LP-0MW3GL0HY000SOMZ)
+
+`report.md` renders a `## Residency retention effectiveness` section
+**immediately after `## Residency-aware admission`** in every run — including
+a window with no local traffic. It measures whether the residency-retention
+change (parent epic **LP-0MVZ9TQX4000DPTS**, AC9) is actually improving
+prefix reuse: each AC9 field is reported **this window vs the frozen
+pre-change baseline** captured by the test-first slice LP-0MW3GK8MX003LLMH
+over `2026-11-01 11:09:07 → 2026-11-02 11:09:07`. The baseline values, their
+labels and the per-field interpretation lines live once in
+`scripts/residency_baseline.py` — the renderer, the `--json` block and the
+tests read the same copy, so the baseline column and the machine-readable
+figures can never disagree.
+
+One table row per field:
+
+| Field | Source / derivation | Interpretation rule |
+|---|---|---|
+| Measured-ratio share | measured decisions ÷ residency decisions (`_residency_measurement_breakdown`) | low share = most denials were not measured (`no_slot` / `stale_view`); a rise is the AC4 measurement-ladder goal |
+| Resident admits | `routing_resident_prefix decision=admit` | admitted with a measured prefix at/above `min_ratio`; more = retention helping |
+| Evicted denials | `routing_resident_prefix decision=resident_prefix_insufficient` (measured **and** no-slot) | denied because no usable resident prefix; fewer = retention helping |
+| Post-acceptance evictions | `local_eviction_after_acceptance` (defect signal) | **>0 is an alert** — see the by-cause table below |
+| Within-budget ETA/deadline refusals | `local_admission_guard decision=reject` with reason `eta_exceeds_budget` / `prefill_eta_exceeds_deadline` / `eta_exceeds_budget_direct` / `prefill_eta_exceeds_safety_budget` | within-token-budget prompts refused on ETA/deadline grounds; token-budget refusals excluded; a window with none renders **`none`** explicitly |
+| `resident_prefix_insufficient` skips | `routing_skip_local reason=resident_prefix_insufficient` (`routing_skip_reason_counts`) | per skip, not per decision — a **different counter** from evicted denials; never conflated with `tenant_limit` denials or `large_context_bypass` |
+| Wasted prefill tokens | `_wasted_prefill_tokens` — the same priced-tokens-discarded definition `wasted_compute.py` reports | tokens computed then discarded by deadline cancellations; fewer = less burned GPU work |
+| Local tokens processed | `summary.token_by_model` summed over the `provider="local"` row (by-provider attribution) | measured local input + output; the throughput the retention change must not regress |
+| GPU busy | `gpu_busy.busy_pct` (power-based hardware telemetry) | hardware activity share, **not** the log-derived `local_busy` figure; `n/a` when no GPU result was collected |
+
+**Measurement-provenance baseline.** The frozen measured-ratio share is
+**0.7 %** (93 of 14,043 residency decisions in the reference window), its
+**cause** being capture coverage, not retention health: pre-change the
+measurement ladder was not yet the dominant source, so the unmeasured
+remainder splits 8,090 `unavailable:no_slot` (58.0 %) and 5,469
+`unavailable:stale_view` (39.2 %) — overwhelmingly genuine non-residency plus
+an occasionally stale `/slots` view, not an unrecorded field. The interpretation
+column reads a *rising* share as the measurement ladder (and the retention
+change itself) working; the baseline's low value is expected and does not by
+itself signal a regression.
+
+**Measurement validity gate (AC4a).** Below the field table the section prints
+the coverage gate explicitly, because a residency verdict is only as good as the
+share of decisions that could actually be measured. The gate is judged over
+**measurable** decisions only (producer decision 2026-12-02): a decision with no
+slot at all (`unavailable:no_slot`) or with no prior measurement to reuse
+(`unavailable:no_prior_measurement`) had nothing that could have been measured
+and leaves the denominator. Every other unmeasured reason **stays in** it — a
+`stale_view` is a freshness defect on a decision that could have been measured,
+so excusing it would let a broken `/slots` surface pass the gate.
+
+| Validity check | Value | Gate | Result |
+|---|---|---|---|
+| Measured-ratio share, **measurable** decisions | `measured_decisions / measurable_decisions` | ≥ `MEASURED_RATIO_GATE` (5 %) | `Met` / `Unmet` |
+| Decisions with nothing to measure | `unmeasurable_decisions` of `residency_decisions` | — | excluded from the denominator |
+| Measured-ratio share, all decisions | `measured_ratio_share` | — | context only, never gated |
+
+Both denominators are always printed, so the reading is auditable and a silent
+re-basing is impossible. On the reference window the gate denominator is
+**5,562** of 14,043 decisions (8,090 `no_slot` + 391 `no_prior_measurement`
+excluded), giving **1.67 %** (93 of 5,562) against 0.7 % over all decisions —
+the two figures are different questions, not a correction.
+
+Below the field table, a **Post-acceptance evictions by cause** table lists
+**every baseline cause** (`prefill_deadline`, `measured_cache_deficit`,
+`no_progress_watchdog`, `idle_timeout`, `lease_evicted`) with its window count
+(`none` when absent) and baseline count, so a regression in reclaim behaviour
+names its cause even on a quiet window.
+
+Interpretation: a higher measured-ratio share, more resident admits and fewer
+evicted denials, refusals and skips all read as retention improving; an
+increasing wasted-prefill or post-acceptance-eviction figure is a defect
+signal (filed via the skill's triage path), never a trend to watch.
+
+### `--json` block
+
+One additive top-level key:
+
+```json
+"residency_effectiveness": {
+  "measured_ratio_share": 0.5,
+  "residency_decisions": 2,
+  "measured_decisions": 1,
+  "measurable_decisions": 2,
+  "unmeasurable_decisions": 0,
+  "unmeasured_reasons": {"unavailable:no_slot": 0},
+  "measured_ratio_share_measurable": 0.5,
+  "measured_ratio_gate": 0.05,
+  "measured_ratio_gate_met": true,
+  "resident_admits": 1,
+  "evicted_denials": 2,
+  "post_acceptance_evictions": 2,
+  "post_acceptance_evictions_by_reason": {"prefill_deadline": 1, "lease_evicted": 1},
+  "within_budget_refusals": 1,
+  "resident_prefix_insufficient_skips": 1,
+  "wasted_prefill_tokens": 39500,
+  "local_tokens_processed": 30200,
+  "local_input_tokens": 30000,
+  "local_output_tokens": 200,
+  "gpu_busy_share": null,
+  "baseline": {
+    "measured_ratio_share": 0.007,
+    "measured_ratio_share_measurable": 0.016720604099244876,
+    "measured_ratio_gate": 0.05,
+    "resident_admits": 49,
+    "evicted_denials": 8134,
+    "post_acceptance_evictions": 254,
+    "post_acceptance_evictions_by_reason": {
+      "prefill_deadline": 126, "measured_cache_deficit": 99,
+      "no_progress_watchdog": 21, "idle_timeout": 6, "lease_evicted": 2},
+    "within_budget_refusals": 429,
+    "resident_prefix_insufficient_skips": 7764,
+    "wasted_prefill_tokens": 796993,
+    "local_tokens_processed": 37954924,
+    "local_input_tokens": 37517955,
+    "local_output_tokens": 436969,
+    "gpu_busy_share": 66.4
+  }
+}
+```
+
+Contract:
+
+- The top-level fields are the **same figures the rendered section shows**
+  (computed by `reporting._residency_effectiveness_metrics`, shared with the
+  renderer, so the two views cannot disagree). `measured_ratio_share` is a
+  0–1 ratio over **all** decisions; `measured_ratio_share_measurable` is the
+  same ratio over the gate's denominator (`measurable_decisions`, which
+  excludes `UNMEASURABLE_DECISION_REASONS`), and `measured_ratio_gate_met`
+  is `null` when there is nothing measurable and `true`/`false` otherwise; `gpu_busy_share` is a percentage-point number (same unit as
+  `gpu_busy.busy_pct`); `gpu_busy_share` is `null` (rendered `n/a`) when no
+  GPU result was collected.
+- `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
+  (`BASELINE_VALUES`), so the follow-up measurement item
+  (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.
+- The key is **additive**: no existing `--json` key is renamed, removed or
+  retyped (asserted by `test_summary_json_key_set_is_additive`). The section
+  introduces **no new log fields** — every figure derives from already-parsed
+  events.
+
 ## Verifying the daily path is agent-free
 
 The daily report is produced solely by the 05:00 cron — the deterministic
@@ -1921,6 +2063,58 @@ the two figures can always be cross-checked against the series.
 a pool-of-one window of at least 24 h exists. It cannot be produced from the
 shipped two-slot geometry, where a steal is structurally rare.
 
+## Slot save/restore persistence series (LP-0MW3GKZDW000WSKV)
+
+The failure *cause* of a lost warm prefix is split between the steal half above
+(who evicted it and why) and this half: did the save/restore itself fail, and
+was it actually attempted? Before this change a failing
+`slot_save`/`slot_restore` degraded silently into a full cold re-prefill — the
+only evidence was a WARNING log line that a nightly report might fold into an
+aggregate. The proxy now counts the persistence failure surface from the real
+save/restore paths (`proxy/proxy/session.py`: `_call_slot_endpoint` records
+every issued attempt and every failure; `_slot_in_failure_cooldown` records
+each circuit-breaker skip), from `proxy/proxy/metrics.py`:
+
+| Series | Type | Meaning |
+|---|---|---|
+| `llama_slot_persistence_attempts_total{action,outcome}` | counter | slot save/restore HTTP attempts actually issued, by `action` (`save`/`restore`) and `outcome` (`success`/`failure`) |
+| `llama_slot_persistence_failures_total{action,cause}` | counter | failed save/restore calls by `action` and `cause` — the exception class name (`ReadTimeout`, `PoolTimeout`, ...) or `http_<status>` for a non-200 response, exactly the cause the failure log line already carries |
+| `llama_slot_persistence_cooldown_skips_total{slot}` | counter | save/restore calls suppressed by the per-slot circuit breaker (`session_slot_max_consecutive_failures` / `session_slot_failure_cooldown_seconds`), by slot — so a slot stuck in cooldown is visible in `/metrics` without raising the log level |
+
+Reading the surface together:
+
+- a **rising `cooldown_skips_total{slot}`** means the breaker is protecting a
+  wedged slot — persistence is deliberately off for that slot until the
+  cooldown lapses; it is not a per-request failure, but it *is* the only signal
+  that requests are re-prefilling cold while the slot recovers;
+- a **rising `failures_total{action,cause}` with no matching cooldown skips**
+  means the same cause keeps failing without tripping the breaker (below
+  `session_slot_max_consecutive_failures` consecutive failures, or failures
+  spread across slots), i.e. the GPU is degrading, not wedged;
+- `attempts_total{outcome="failure"}` never exceeds
+  `attempts_total{outcome="success"} + attempts_total{outcome="failure"}`
+  summed with the skips' complement — an attempt that never happened is a
+  cooldown skip, never a "phantom failure".
+
+The counters are only created when `prometheus_client` is available; a missing
+series reads as no persistence activity. Per-slot `cooldown_skips_total{slot}`
+has one series per slot id that actually tripped — the slot pool is small and
+bounded, so cardinality stays flat.
+
+Example PromQL (24 h window):
+
+```promql
+# Save failure rate by cause over the window.
+sum(rate(llama_slot_persistence_failures_total{action="save"}[24h])) by (cause)
+
+# Share of save attempts that failed (per-slot cooldown aside).
+sum(rate(llama_slot_persistence_failures_total[24h]))
+  / clamp_min(sum(rate(llama_slot_persistence_attempts_total[24h])), 1)
+
+# Slots currently suppressing persistence (circuit breaker engaged).
+sum(increase(llama_slot_persistence_cooldown_skips_total[10m])) by (slot) > 0
+```
+
 ## Legacy reason normalisation
 
 The parser maps legacy reason spellings to their current names so historical and
@@ -1939,6 +2133,14 @@ healthy provider (see [Interpreting the report](#interpreting-the-report)).
 
 ## Interpreting the report
 
+- **Residency retention effectiveness** — the `## Residency retention
+effectiveness` section (after `## Residency-aware admission`) is the
+**scorecard for the residency-retention change**: each field reads this
+window against the pre-change baseline (see the dedicated section above). A
+rising measured-ratio share, rising resident admits, and falling evicted
+denials / within-budget refusals / `resident_prefix_insufficient` skips mean
+retention is working; a non-zero post-acceptance-eviction or wasted-prefill
+figure is a defect signal, never a trend.
 - **Session classification**: local-only vs fell back (local → remote) vs
   remote-only (never used local). A high remote-only share with
   `context_too_large` reasons usually means routing thresholds are too low

@@ -36,6 +36,15 @@ Design constraints (from the work item):
   cancellable. A stale/missing ticket falls back to the ordinary path — never
   a hard failure.
 - Ticket IDs are unpredictable (24 random bytes).
+- Dispatch-class probe (LP-0MXAH58K7007QJD6): a caller may pass an open
+  vocabulary ``kind`` (``audit``, ``implement``, …) and/or an explicit
+  ``min_free_slots``. The proxy applies a *configured* per-kind minimum
+  free-slot floor and echoes ``kind_applied`` / ``min_free_slots_applied`` /
+  ``free_slots`` / ``admission_bound_s`` on every verdict. An unknown or
+  absent kind applies floor 0 — fail open — so a consumer can ship before the
+  proxy learns its vocabulary. The floor is compared against the free-slot
+  count the caller's occupancy probe already produced; it is not a second
+  capacity model and never re-prices the prompt.
 """
 
 from __future__ import annotations
@@ -49,11 +58,24 @@ from typing import Any
 from proxy.prefill_eta import (
     REASON_DEADLINE_CAPACITY,
     AdmissionDecision,
+    _server_config,
     evaluate_admission,
     suggested_retry_after_seconds,
 )
 
 logger = logging.getLogger("llama-proxy")
+
+#: Config key holding the per-dispatch-class minimum free-slot floor map
+#: (``server.local_dispatch_kind_min_free_slots``). A dispatch class absent from
+#: the map (or an absent/unknown ``kind``) resolves floor 0 — fail open — so a
+#: consumer can ship before the proxy learns its vocabulary (LP-0MXAH58K7007QJD6).
+KIND_FLOORS_KEY = "local_dispatch_kind_min_free_slots"
+
+#: Reason token for a refusal caused solely by a dispatch class's minimum
+#: free-slot floor (the pool has fewer free slots than the class needs). It is
+#: a *temporal* capacity verdict (waiting can help), so the shared
+#: :func:`local_capacity_verdict` classifies it ``deferrable``.
+REASON_SLOT_FLOOR = "min_free_slots_unmet"
 
 #: Default and maximum ticket lifetime (seconds).
 DEFAULT_RESERVE_TTL_SECONDS = 10
@@ -605,6 +627,92 @@ def _new_ticket_id() -> str:
     return secrets.token_hex(24)
 
 
+def _normalise_kind(raw: Any) -> str | None:
+    """Return the body's ``kind`` as a trimmed non-empty string, else ``None``."""
+    if not isinstance(raw, str):
+        return None
+    return raw.strip() or None
+
+
+def _resolve_kind_floor(
+    config: dict | None,
+    kind: str | None,
+    explicit_min_free_slots: int | None,
+) -> tuple[int, str | None]:
+    """Resolve the minimum free-slot floor for a dispatch class.
+
+    Precedence (LP-0MXAH58K7007QJD6 AC1/AC4):
+
+    1. An explicit ``min_free_slots`` body field wins — a consumer with no
+       registered kind can still ask the proxy for a floor.
+    2. Otherwise the configured ``server.local_dispatch_kind_min_free_slots``
+       entry for *kind*.
+    3. Otherwise ``0`` — **fail open**: an unknown or absent ``kind`` never
+       refuses on the floor alone and never turns the probe into a ``400``,
+       so a consumer can ship before the proxy learns its vocabulary.
+
+    Returns ``(min_free_slots_applied, kind_applied)`` where *kind_applied* is
+    the normalised kind the floor was resolved for (or ``None``), echoed so a
+    consumer can log exactly what the proxy applied. The floor is never a
+    second capacity model: it is compared against the free-slot count the
+    caller's occupancy probe already produced.
+    """
+    if explicit_min_free_slots is not None:
+        return max(0, int(explicit_min_free_slots)), kind
+
+    floors = _server_config(config).get(KIND_FLOORS_KEY)
+    if kind is not None and isinstance(floors, dict):
+        raw = floors.get(kind)
+        if raw is not None:
+            try:
+                return max(0, int(raw)), kind
+            except (TypeError, ValueError):
+                # A malformed configured floor fails open to 0 (never a 400).
+                return 0, kind
+    return 0, kind
+
+
+def _free_slots(total_slots: Any, busy_slots: Any) -> int | None:
+    """Free local pool slots, or ``None`` when the pool size is unusable.
+
+    A pure subtraction from the caller's occupancy probe: the pool size and the
+    busy count are supplied by the same probe the admission guard uses, so this
+    is not a second capacity model (AC5). ``None`` (never ``0``) is returned
+    when the pool size is unknown, so a consumer cannot mistake "unknown" for
+    "full".
+    """
+    try:
+        total = int(total_slots or 0)
+        busy = max(0, int(busy_slots or 0))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return max(0, total - busy)
+
+
+def _dispatch_class_fields(
+    *,
+    free_slots: int | None,
+    min_free_slots_applied: int,
+    kind_applied: str | None,
+    admission_bound_s: float | None,
+) -> dict[str, Any]:
+    """Additive dispatch-class echo fields carried by every verdict (AC3).
+
+    ``free_slots``, ``min_free_slots_applied`` and ``kind_applied`` let a
+    consumer log *why* a dispatch was refused without polling
+    ``/llama/local/status``; ``admission_bound_s`` is the bound the guard
+    actually compared the projected wait against for this decision (so a free
+    gate and a busy gate report their own binding threshold). """
+    return {
+        "free_slots": free_slots,
+        "min_free_slots_applied": min_free_slots_applied,
+        "kind_applied": kind_applied,
+        "admission_bound_s": admission_bound_s,
+    }
+
+
 # ---------------------------------------------------------------------------
 # POST /llama/local/reserve
 # ---------------------------------------------------------------------------
@@ -617,6 +725,7 @@ def reserve(
     busy_slots: int = 0,
     in_flight_prefills: int = 0,
     occupant_prefill_seconds: float | None = None,
+    total_slots: int = 0,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate and (unless refused / dry-run) claim a reservation ticket.
 
@@ -624,7 +733,19 @@ def reserve(
     probe so the verdict is identical to the admission guard's (AC7).
     *occupant_prefill_seconds* is the same measured remaining occupant service
     the guard prices (LP-0MVOFVCA2008DQVE) so the two verdicts cannot drift
-    for identical live state.
+    for identical live state. *total_slots* is the pool size reported by the
+    same probe; it is used only to publish ``free_slots`` and to apply a
+    dispatch class's minimum free-slot floor — never to re-derive an ETA
+    (LP-0MXAH58K7007QJD6 AC5).
+
+    A dispatch-class probe (LP-0MXAH58K7007QJD6) passes an optional ``kind``
+    and/or ``min_free_slots``. The floor is resolved from
+    ``server.local_dispatch_kind_min_free_slots`` (explicit ``min_free_slots``
+    wins); an unknown/absent kind resolves floor 0 and is **fail open** — never
+    a ``400`` and never a refusal on the floor alone. When ``free_slots`` is
+    below the applied floor the probe refuses with reason
+    :data:`REASON_SLOT_FLOOR`. With ``dry_run: true`` the verdict is returned
+    and no ticket is claimed.
 
     Returns ``(status_code, payload)``.
     """
@@ -670,6 +791,28 @@ def reserve(
     ttl = max(1, min(MAX_RESERVE_TTL_SECONDS, ttl))
     dry_run = body.get("dry_run") is True
 
+    # Dispatch-class floor (LP-0MXAH58K7007QJD6 AC1/AC4). The floor is resolved
+    # once and echoed back on every verdict so a consumer can log what was
+    # applied. An unknown/absent kind resolves floor 0 (fail open), so this is
+    # purely additive for today's callers.
+    kind = _normalise_kind(body.get("kind"))
+    raw_min_free_slots = body.get("min_free_slots")
+    explicit_min_free_slots: int | None = None
+    if raw_min_free_slots is not None:
+        try:
+            explicit_min_free_slots = int(raw_min_free_slots)
+        except (TypeError, ValueError):
+            explicit_min_free_slots = -1
+        if explicit_min_free_slots < 0:
+            return 400, {
+                "error": "min_free_slots must be a non-negative integer",
+                "admit": False,
+            }
+    min_free_slots_applied, kind_applied = _resolve_kind_floor(
+        config, kind, explicit_min_free_slots
+    )
+    free_slots = _free_slots(total_slots, busy_slots)
+
     decision = evaluate_admission(
         config,
         model,
@@ -690,6 +833,17 @@ def reserve(
         decision.projected_wait_seconds
         if decision.projected_wait_seconds is not None
         else float(decision.eta_prefill_seconds or 0.0)
+    )
+    admission_bound_s = (
+        round(float(decision.bound_seconds), 1)
+        if decision.bound_seconds is not None
+        else None
+    )
+    class_fields = _dispatch_class_fields(
+        free_slots=free_slots,
+        min_free_slots_applied=min_free_slots_applied,
+        kind_applied=kind_applied,
+        admission_bound_s=admission_bound_s,
     )
 
     if not decision.admit:
@@ -714,6 +868,42 @@ def reserve(
             "retry_after_s": retry_after,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **class_fields,
+        }
+
+    # Dispatch-class pool floor (LP-0MXAH58K7007QJD6): the guard's ETA verdict
+    # admitted, but the pool may still have fewer free slots than this class
+    # requires (an audit needs room for the audit *and* the implement it
+    # follows). This is a temporal capacity refusal — waiting can help — so it
+    # defers without panicking a consumer. Floor 0 (unknown/absent kind) or an
+    # unknown pool size never refuses here.
+    if (
+        free_slots is not None
+        and min_free_slots_applied > 0
+        and free_slots < min_free_slots_applied
+    ):
+        retry_after = suggested_retry_after_seconds(
+            decision.eta_prefill_seconds, decision.budget_seconds
+        )
+        logger.info(
+            "local_admission_reserve admit=false reason=%s kind=%s "
+            "free_slots=%d min_free_slots=%d busy_slots=%d session=%s",
+            REASON_SLOT_FLOOR,
+            kind_applied or "none",
+            free_slots,
+            min_free_slots_applied,
+            decision.busy_slots,
+            session_id or "unknown",
+        )
+        return 429, {
+            "admit": False,
+            "reason": REASON_SLOT_FLOOR,
+            "queue_eta_s": round(projected, 1),
+            "budget_s": round(float(decision.budget_seconds or 0.0), 1),
+            "retry_after_s": retry_after,
+            "cached_ratio": round(cached_ratio, 4),
+            "cached_ratio_source": cached_ratio_source,
+            **class_fields,
         }
 
     if dry_run:
@@ -730,6 +920,7 @@ def reserve(
             "busy_slots": decision.busy_slots,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **class_fields,
         }
 
     ticket_id = _new_ticket_id()
@@ -764,6 +955,7 @@ def reserve(
         "ttl_s": ttl,
         "cached_ratio": round(cached_ratio, 4),
         "cached_ratio_source": cached_ratio_source,
+        **class_fields,
     }
 
 

@@ -152,7 +152,13 @@ peek therefore keeps the pre-first-byte monitor's duties:
   client disconnect still releases it) while the peek waits;
 - the wait is bounded by the prefill ceiling **and** the stream loop's
   runtime budget; a completely hung upstream fails open to the loop's
-  heartbeat + synthesised-termination behaviour instead of a 503;
+  heartbeat + synthesised-termination behaviour instead of a 503. When that
+  budget is **already spent** before the peek starts — the pre-peek path was
+  slowed past it, which host load under a full test-suite run does — the peek
+  is skipped and the loop applies its own budget (`LP-0MX3AVZUO006K20G`).
+  Leaving the peek bounded only by the (much longer) first-byte ceiling made
+  the same hung upstream wait out that ceiling and return a 503 instead; the
+  budget must never be silently widened by elapsed pre-peek time.
 - the peek uses its **own** `SSEEventReframer`; the consumed raw reads are
   replayed through a *fresh* reframer in the stream loop, so a chunk that
   carries a complete event plus the start of the next one can never be

@@ -574,6 +574,17 @@ def _slot_in_failure_cooldown(slot_id: int, server_config: dict) -> bool:
             "slot persistence disabled slot=%s consecutive_failures=%s cooldown_remaining=%.0fs",
             slot_id, failures, remaining,
         )
+        # LP-0MW3GKZDW000WSKV AC3: count the skip so a slot stuck in cooldown
+        # is measurable on /metrics (a rising per-slot counter) alongside the
+        # warning line, without raising the log level. A gated save/restore
+        # leaves no slot_save success trace, so the counter is the only
+        # non-log signal of the degradation to full cold re-prefill.
+        try:
+            from proxy.metrics import record_slot_persistence_cooldown_skip
+
+            record_slot_persistence_cooldown_skip(slot_id)
+        except Exception:
+            pass
         return True
     # Cooldown expired - allow retries again
     _slot_failure_state.pop(slot_id, None)
@@ -703,6 +714,7 @@ async def _call_slot_endpoint(
     model: str | None = None,
     endpoint: str | None = None,
     source: str = "unknown",
+    session_id: str | None = None,
 ) -> bool:
     """Make a slot save/restore HTTP call to llama-server.
 
@@ -735,7 +747,23 @@ async def _call_slot_endpoint(
     to a path — the measurement error behind the 2026-10-29..31 "66 %
     router-path failure" reading, which was mostly eviction saves
     (LP-0MVVX6RM3001P4EY).
+
+    Every issued attempt and failure is counted on /metrics
+    (LP-0MW3GKZDW000WSKV): attempts carry ``action``+``outcome``
+    (success/failure), failures carry ``action``+``cause`` (exception class
+    name or ``http_<status>``), and *session_id* — when available — is
+    appended to the failure log lines as an additive ``session=`` field that
+    leaves the existing ``slot_save failed slot=<n> error=<cause>`` prefix
+    parseable by ``scripts/slot_persistence_harness.py`` (the failure line
+    stays backwards-compatible; the new field is purely additive).
     """
+    from proxy.metrics import (
+        SLOT_PERSISTENCE_OUTCOME_FAILURE,
+        SLOT_PERSISTENCE_OUTCOME_SUCCESS,
+        record_slot_persistence_attempt,
+        record_slot_persistence_failure,
+    )
+
     if not filename:
         return False
     url = f"http://localhost:{llama_port}/slots/{slot_id}?action={action}"
@@ -754,7 +782,7 @@ async def _call_slot_endpoint(
             body = getattr(response, "text", "")
             busy = _slot_busy_state_snapshot(slot_id)
             srv.logger.warning(
-                "slot_%s failed slot=%s status=%s body=%s elapsed=%.1fs timeout=%.1fs busy=%s source=%s",
+                "slot_%s failed slot=%s status=%s body=%s elapsed=%.1fs timeout=%.1fs busy=%s source=%s session=%s",
                 action,
                 slot_id,
                 response.status_code,
@@ -763,10 +791,28 @@ async def _call_slot_endpoint(
                 timeout,
                 json.dumps(busy),
                 source,
+                session_id or "unknown",
             )
             _record_slot_failure(slot_id)
+            # LP-0MW3GKZDW000WSKV: count the failure by cause
+            # (``http_<status>``) and the attempt outcome, so a non-200
+            # response is distinguishable from an exception failure on
+            # /metrics and from a successful save.
+            try:
+                record_slot_persistence_failure(
+                    action, f"http_{response.status_code}"
+                )
+                record_slot_persistence_attempt(action, SLOT_PERSISTENCE_OUTCOME_FAILURE)
+            except Exception:
+                pass
             return False
         _record_slot_success(slot_id)
+        # LP-0MW3GKZDW000WSKV: a successful HTTP call counts one success
+        # attempt; it never creates a failure-cause series.
+        try:
+            record_slot_persistence_attempt(action, SLOT_PERSISTENCE_OUTCOME_SUCCESS)
+        except Exception:
+            pass
         # Elapsed-time on success lets the correlation script measure real
         # save/restore latency vs the adaptive timeout (llama-server logs
         # lack timestamps; LP-0MSI1RWLM007N367 F1).
@@ -787,7 +833,7 @@ async def _call_slot_endpoint(
         detail = str(exc) if str(exc) else exc_type
         busy = _slot_busy_state_snapshot(slot_id)
         srv.logger.warning(
-            "slot_%s failed slot=%s error=%s/%s elapsed=%.1fs timeout=%.1fs busy=%s source=%s",
+            "slot_%s failed slot=%s error=%s/%s elapsed=%.1fs timeout=%.1fs busy=%s source=%s session=%s",
             action,
             slot_id,
             exc_type,
@@ -796,9 +842,18 @@ async def _call_slot_endpoint(
             timeout,
             json.dumps(busy),
             source,
+            session_id or "unknown",
         )
         # Feed the circuit breaker so repeated timeouts disable persistence.
         _record_slot_failure(slot_id)
+        # LP-0MW3GKZDW000WSKV: count the failure by cause (the exception class
+        # name the log line already carries) and the attempt outcome. A
+        # failure is never also counted as a success attempt.
+        try:
+            record_slot_persistence_failure(action, exc_type)
+            record_slot_persistence_attempt(action, SLOT_PERSISTENCE_OUTCOME_FAILURE)
+        except Exception:
+            pass
         # Debug log with full traceback for post-hoc diagnosis.
         srv.logger.debug(
             "slot_%s failed slot=%s",
@@ -823,6 +878,7 @@ async def _restore_slot_snapshot(
     model: str | None = None,
     endpoint: str | None = None,
     source: str = "unknown",
+    session_id: str | None = None,
 ) -> bool:
     try:
         if not Path(filename).exists():
@@ -838,6 +894,7 @@ async def _restore_slot_snapshot(
         model=model,
         endpoint=endpoint,
         source=source,
+        session_id=session_id,
     )
 
 
@@ -849,6 +906,7 @@ async def _save_slot_snapshot(
     model: str | None = None,
     endpoint: str | None = None,
     source: str = "unknown",
+    session_id: str | None = None,
 ) -> bool:
     return await _call_slot_endpoint(
         llama_port,
@@ -859,6 +917,7 @@ async def _save_slot_snapshot(
         model=model,
         endpoint=endpoint,
         source=source,
+        session_id=session_id,
     )
 
 
@@ -977,6 +1036,7 @@ async def save_evicted_session_snapshot(
             model=model,
             endpoint=endpoint,
             source="eviction",
+            session_id=session_id,
         )
         report["saved"] = bool(saved)
         try:

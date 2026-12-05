@@ -1,0 +1,68 @@
+{
+  "window": {
+    "start": "2026-11-30T14:47:00+00:00",
+    "end": "2026-12-01T14:47:00+00:00"
+  },
+  "seed_outcomes": {
+    "found": 1912,
+    "missing_sidecar": 478,
+    "missing_snapshot": 64,
+    "prefix_mismatch": 2
+  },
+  "successful_saves": {
+    "eviction": 88,
+    "router": 303
+  },
+  "persistence_skips": {
+    "eviction_save_failed": 22,
+    "slot_busy": 454
+  },
+  "missing_sidecar_seeds": 478,
+  "missing_sidecar_attribution": {
+    "eviction": 238,
+    "no-save-in-window": 163,
+    "router": 77
+  },
+  "distinct_missing_sidecar_sessions": 11,
+  "sessions": {
+    "herdr-17": {
+      "eviction": 102,
+      "router": 76
+    },
+    "audit-PH": {
+      "eviction": 37,
+      "no-save-in-window": 24,
+      "router": 1
+    },
+    "01a22f06": {
+      "no-save-in-window": 55
+    },
+    "01a22efe": {
+      "eviction": 44,
+      "no-save-in-window": 2
+    },
+    "01a22f18": {
+      "no-save-in-window": 44
+    },
+    "audit-WL": {
+      "eviction": 32,
+      "no-save-in-window": 6
+    },
+    "audit-RI": {
+      "eviction": 22,
+      "no-save-in-window": 8
+    },
+    "01a22d84": {
+      "no-save-in-window": 11
+    },
+    "01a22f29": {
+      "no-save-in-window": 10
+    },
+    "01a22f1d": {
+      "no-save-in-window": 3
+    },
+    "audit-VC": {
+      "eviction": 1
+    }
+  }
+}

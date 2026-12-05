@@ -244,6 +244,37 @@ proxy abandoned:
 | 24 h | **2 of 375 releases** | `attribution.zero_progress_while_draining` |
 | 48 h | **1 of 686 releases** | same |
 
+The join to the released dispatch is by **session**, never by slot
+(child `LP-0MX1T8X72005F4TO`): production eviction lines carry
+`slot_id=unknown` (the documented post-F4 limitation), so "the retry returns to
+its own slot" is not directly observable — a release is attributed to the
+session whose work it abandoned, which is the finest identity the corpus
+supports. That scoping matters twice over: a window opened by *another* session
+cannot explain this dispatch, and a dispatch can only be "expiring while the
+drain runs" if the drain was **still open at the expiry instant**, not merely at
+its dispatch start.
+
+`attribution.zero_progress_while_draining` therefore reports three definitions
+side by side, and the post-change windows are restated on the AC3 shape
+([post-change measurement](prefill-deadline-residual-postchange.md) §5):
+
+| Field | Definition | 24 h post-change | 44.73 h post-change |
+|---|---|---|---|
+| `count` | own session's drain **still active at the lease expiry** (`definition=same_session_drain_active_at_expiry` — the parent AC3 shape) | **0 of 80** | **0 of 122** |
+| `dispatch_start_count` | own session's window covers the **dispatch start** | 1 of 80 | 1 of 122 |
+| `any_session_dispatch_start_count` | any session's window covers the dispatch start — the value this figure carried before the scoping change | 1 of 80 | 1 of 122 |
+
+Both post-change flags are the same dispatch shape: a retry that started 3.7 s
+(resp. 7.0 s) inside its own session's ≤ 6.6 s drain but **expired 180 s later**,
+~172 s after the drain had stopped (`2026-11-06 19:39:19` release → expiry
+`19:42:25`; `2026-11-07 11:15:19` → expiry `11:21:40`). Neither expired while
+its slot was draining, so neither is the AC3 starvation shape; their residual
+is capacity / predicted-warmth and is triaged in that record's §5. The
+canonical 10-29 window's 2/375 (24 h) and 1/686 (48 h) figures above are the
+**any-session dispatch-start** definition — the committed datasets predate the
+session-scoped columns, so they are kept for continuity and are not
+re-attributed as the AC3 shape.
+
 The legacy 58/60 is reproduced on the current logs (58/60 exactly, 24 h) — and
 it is almost entirely the legacy estimator's fault: the estimator prices a
 whole remaining prompt (`tokens / 43.1`) as occupancy, which is 3.6× longer
@@ -252,8 +283,11 @@ the observed stop (p90 6.6 s). Once the window end is the **observed** stop,
 the overlap collapses to 1–3 %.
 
 **Verdict:** a retry is **not** starved by the proxy's own abandoned drain on
-this build. The starvation shape the parent assumed exists at a rate of
-**0.15–0.5 %**, not as a systematic mechanism.
+this build. The starvation *shape* the parent assumed — a dispatch expiring
+while its own session's drain is still running — occurs **0 times in 80 and 0
+times in 122** post-change releases; the looser dispatch-start overlap occurs
+once per window (1.25 % / 0.8 %) and is always the "expired long after the
+drain stopped" case above, not a systematic mechanism.
 
 ### H5 — the residual is capacity, not starvation: **SUPPORTED**
 
@@ -325,18 +359,50 @@ missing task id (227 unjoined), not by the code path.
 
 ## 6. Chosen fix mechanism (AC6)
 
-**Decision: mechanism (c) — bound the wait against the drain, using the
-measured stop (p90 6.6 s, one `ubatch`) as the bound.**
+**Decision: mechanism (c) — defer the retry against the session's own drain,
+bounded by the abandoned-slot registry entry rather than a fixed sleep.**
+
+What was implemented (child `LP-0MVW8S8DH008E4W4`,
+`_local_dispatch_gate` in `proxy/proxy/router_helpers.py`): when the session
+about to receive a local dispatch holds a live **real-slot** abandoned entry,
+the gate refuses the local dispatch — `routing_skip_local …
+reason=abandoned_slot_drain` with the remaining seconds — and the provider chain
+falls through to the next provider. The retry therefore consumes **no local
+lease**, so the AC3 shape ("accepted, then expires with zero
+`prefill_progress_measured` while its own slot drains") cannot occur. The bound
+is the remaining registry lifetime (the entry clears earlier when a `/slots`
+observation proves the slot free), and a warm dispatch with no own abandoned
+entry is byte-identical to before (0 remaining ⇒ admitted as before).
+
+Two honest limits, both visible in a day of production logs
+(`2026-11-28`, 129 `routing_skip_local reason=abandoned_slot_drain` deferrals,
+274 `abandoned_slot_recorded` lines):
+
+1. **The deferral is a refusal, not a wait.** A deferred retry is served by the
+   next provider (paid) instead of waiting ≤ 6.6 s for a local slot; the
+   registry ceiling is `ttl_s=900`, so the bound the code actually applies is
+   the entry's lifetime, not the measured stop. That is a deliberate trade for
+   a 1-in-200 event, but it is not the "bounded wait" the earlier draft of this
+   section described.
+2. **It only acts on entries with a resolvable slot identity.** Of that day's
+   274 records, **84 are `slot_source=assignment`** (deferrable) and **187 are
+   `slot_source=endpoint_wide`** (not deferrable: an endpoint-wide ghost cannot
+   name the slot this retry would land on, and refusing on it was rejected as a
+   worse over-refusal by `LP-0MVW8S8DH008E4W4`). A retry can therefore still be
+   admitted behind an endpoint-wide ghost — which is the residual §5 triages,
+   not a gap in the metric.
 
 Justification from the evidence:
 
 - H4 is **refuted**: retries almost never start inside their own abandoned
   drain (measured 1–3 %, vs 97 % on the legacy estimate), so the systematic
   starvation the item was opened for does not exist on this build.
-- The residue that does exist (1–2 zero-progress leases per 686 releases) is
-  the *observed-stop* residual: the dispatch can be admitted in the ≤ 6.6 s
-  window between the proxy's release and the backend actually stopping, and
-  then reports no progress until the drain ends.
+- The residue that does exist (one dispatch-start overlap per post-change
+  window, and **zero** expiries while the drain was still running) is the
+  *observed-stop* residual: the dispatch can be admitted in the ≤ 6.6 s window
+  between the proxy's release and the backend actually stopping — and, with the
+  deferral gate live, it then expires long after that drain has cleared, which
+  is capacity/predicted-warmth rather than drain starvation.
 - The drain is **bounded and measurable** (H2: exactly one ubatch, 6.6 s at
   the measured rate). A bound that waits out the measured remainder is
   therefore calibrated by construction, cheap (≤ 6.6 s against a 120 s lease),
@@ -347,13 +413,14 @@ Alternatives rejected:
 | Alternative | Why rejected |
 |---|---|
 | **(a) Route the retry to a free slot** | The measured starvation rate is 0.15–0.5 %; rerouting every pinned-slot retry would forfeit the session's prefix reuse (`_slot_id_for_session`) for a 1-in-200 event, risking a warm-path regression (parent AC4) for no measured benefit. Revisit only if the post-change window shows the rate rising. |
-| **(b) Hold the dispatch out of "about to prefill" pricing while the drain runs** | Correct in principle, but it changes admission pricing on the hot path for a ≤ 6.6 s condition and would need warmth-pricing coordination (LP-0MVQIT9QY007QU27, explicitly out of scope). A bounded wait achieves the same protection at the dispatch site with a smaller blast radius. |
-| Do nothing (rely on H4 refutation alone) | The parent's refutation path forbids closing on the refutation alone: 1.9 user-class `prefill_deadline` evictions/h remain, and the 1–2 zero-progress leases per window are the mechanism this item owns. |
+| **(b) Hold the dispatch out of "about to prefill" pricing while the drain runs** | Correct in principle, but it changes admission pricing on the hot path for a ≤ 6.6 s condition and would need warmth-pricing coordination (LP-0MVQIT9QY007QU27, explicitly out of scope). The dispatch-side deferral achieves the same protection with a smaller blast radius. |
+| Do nothing (rely on H4 refutation alone) | The parent's refutation path forbids closing on the refutation alone: 1.9 user-class `prefill_deadline` evictions/h remain, and the one dispatch-start overlap per post-change window is the mechanism this item owns. |
 
-Risks of (c): a wait can extend latency by up to one ubatch; it must be capped
-by the *remaining* drain (not a fixed sleep) and must not consume the
-prefill-deadline budget; it must be a no-op when no drain is recorded (the warm
-path must be byte-identical).
+Risks of (c): a deferral moves the retry to the next provider, so its cost is
+latency plus paid tokens rather than a local wait; it must be bounded by the
+*remaining* drain (not a fixed sleep) and must not consume the prefill-deadline
+budget; it must be a no-op when no drain is recorded (the warm path must be
+byte-identical).
 
 ### Batch-size (`-ub`) decision
 
@@ -393,9 +460,10 @@ These are recorded so the contradiction cannot survive without a pointer; the
 | **H1** abandoned prefill runs to completion | **REFUTED** | 748 / 2 581 launches (29 %) stopped before `prompt eval time`; ≤ 4 progress batches and ≤ 1 746 tokens after a cancel |
 | **H2** cancel lands at a batch boundary | **CONFIRMED** (bound = 6.6 s) | p90/max cancel→stop = 6.585 s = 1 024 (`--ubatch-size`) ÷ 155.51 tok/s |
 | **H3** the 26 % is an accounting artefact | **PARTLY CONFIRMED** | completion-vs-consumption gap 215 / 1 833 = 11.7 % (not 26 %); 277 of 2 581 launches (10.7 %) attributable to no proxy dispatch; 748 mid-prompt stops are real waste |
-| **H4** the retry queues behind a draining slot | **REFUTED** | measured overlap 2 / 60 (3.3 %) [48 h: 1 / 105]; zero-progress-while-draining 2 / 375 [48 h: 1 / 686] |
+| **H4** the retry queues behind a draining slot | **REFUTED** | measured overlap 2 / 60 (3.3 %) [48 h: 1 / 105]; zero-progress-while-draining, AC3 shape (session-scoped, drain active at expiry) **0 / 80** and **0 / 122** post-change; looser dispatch-start overlap 1 / 80 and 1 / 122 |
 | **H5** the residual is capacity, not starvation | **SUPPORTED** | p90 17 033 tokens to evaluate = 109.5 s at 155.5 tok/s vs a 120 s deadline; capacity 30 / occupancy 26 / predicted-warmth 49 attribution; 0 own-zero-progress signatures |
 
-**Chosen mechanism:** (c) bound the wait against the observed drain — a
-measured-remainder wait capped at the p90 ubatch tail (6.6 s). No batch-size
-change. Capacity/deadline tuning is linked, not re-scoped.
+**Chosen mechanism:** (c) defer the retry while its session's own abandoned
+drain is recorded — a dispatch-side refusal bounded by the registry entry, not a
+fixed sleep. No batch-size change. Capacity/deadline tuning is linked, not
+re-scoped.

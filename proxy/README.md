@@ -1107,6 +1107,19 @@ saturation kinds are distinguishable in observability.
   keep the flag on with the eligibility fix, not `enable_by_default` until a
   clean no-deadline-abort window after that residual fix. Numbers:
   `docs/dev/idle-window-measurements.md`.
+- **The estimated prefill carries an explicit per-request overhead**
+  (LP-0MWLZGHN50003SKC): `prefill_eta` fits
+  `base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
+  prefill_ms_per_token`, so the fixed dispatch/hand-off cost is paid once
+  instead of being absorbed into the cached per-token rate. A 99 %-cached
+  follow-up (49 new tokens behind a 7.9 k prompt) prices at ~0.5 s against its
+  436 ms measurement rather than the pre-fix 22.6 s, while cold pricing is
+  unchanged (an all-cold window cannot identify the intercept and keeps the
+  through-origin fit). The `local_admission_guard` line's `coded_tokens`,
+  `coded_ms_per_token`, `prefill_ms_per_token` and `base_prefill_ms` fields
+  make that arithmetic auditable from one line; full model, the revised
+  cached-rate ceiling and the rollback story:
+  [docs/routing.md](docs/routing.md#prefill-eta-admission-guard-lp-0mvguv5e005uwbq-lp-0mviq0f8t002fs42).
 
 Behavior:
 - **Streaming requests** (`stream: true`) receive periodic SSE comment lines
@@ -2062,6 +2075,44 @@ The bundled `proxy/scripts/start-proxy.sh` script now prefers the virtualenv Pyt
 
 The script also **detaches the server by default** (LP-0MVGT0E6W000Q8CY): after the checks below it launches uvicorn in its own session with stdout/stderr redirected to a per-invocation log (`/tmp/proxy-startup-<UTC>-<pid>.log`, with `/tmp/proxy-startup.log` as a symlink to the newest — override with `--log-file`), prints one handoff line and exits 0. Startup failures after the handoff are visible only in that log, so poll `/health`. Use `--foreground` (`START_PROXY_FOREGROUND=1` when flags cannot be passed) only for interactive debugging — never under an agent tool call, whose timeout would SIGKILL the server's process group.
 
+### `prometheus_client` import resolution and the repo-root stub (LP-0MXAB72LA0041NM3)
+
+The script is **launch-directory independent**: it resolves its own location,
+`cd`s to the proxy root and resolves `.venv` absolutely, so it may be run from
+the repository root, a worktree root or the proxy directory. This matters
+because `python -m uvicorn` prepends the *working directory* to `sys.path`. If
+the proxy is launched from the repository root, the tracked **test-only stub**
+`<checkout>/prometheus_client.py` shadows the installed `prometheus_client`
+package. The stub satisfies the attribute probes in `proxy/metrics.py` but
+`generate_latest()` returns a fixed four-line payload, so `/metrics` keeps
+answering HTTP 200 while `llama_slots_busy`, the slot-sample heartbeat and every
+genuine proxy series disappear — the GPU-workload recording rule records no
+series (GPU usage reads `unknown`) and every proxy alert silently goes dark.
+
+To make this impossible to ship silently, `start-proxy.sh` runs a preflight
+(the `proxy.prometheus_guard` helper, run as a script so it never imports the
+heavy `proxy` package) after normalising the working directory. It
+**fails closed** with a clear, non-zero-exit error if the resolved
+`prometheus_client` is a shadowing module — a local stub or any module that is
+not the installed distribution — and it prints the resolved path on success so a
+deploy can record which file is actually serving `/metrics`. Honest absence (the
+client is not installed) is *not* treated as fake data: `/metrics` then reports
+metrics disabled, and the Prometheus alert below fires because the slot series
+are absent while the target is up. The server lifespan performs the same check,
+so a direct `python -m uvicorn proxy.server:app` launched from the checkout root
+also refuses to start rather than serving fake metrics. Verify any launch
+location with:
+
+```bash
+proxy/scripts/start-proxy.sh --check-prometheus-client
+# prometheus_client OK: .../site-packages/prometheus_client/__init__.py
+```
+
+A Prometheus alert (`monitoring/metrics_health_alerts.yaml`) also fires when
+`llama_slots_busy` or `llama_slots_sample_timestamp_seconds` is absent while
+`up{job="llama-proxy"} == 1` for 15 minutes, so a silent fake-200 scrape cannot
+recur unnoticed.
+
 ### OOM protection and crash recovery (LP-0MVZ810NG008A3EW)
 
 On 2026-11-02T12:03:08Z a **global** OOM killed the proxy and its llama-server
@@ -2217,15 +2268,26 @@ Response:
 | `current_model`           | `string|null` | Name of the currently loaded model, or `null` when no model is loaded.     |
 | `llama_server_running`    | `bool`        | `true` when the llama-server process is running and responsive.            |
 | `available_slots`         | `int`         | Number of model-serving slots that are currently idle (not processing), derived from the served `slots[]` when a detail list is available. When the served slot data is stale — the per-slot detail **or** the counts pair came from the last-known cache — no availability is asserted: the value is withheld as `0` with `availability_unknown: true`. In particular a cache-served counts pair is never published as a positive `available_slots`, even when the detail snapshot is fresh, so the payload cannot pair a fossil `available_slots>0` with a fresh-detail `saturated` / `abandoned_busy` hint (LP-0MVRMI5HK00558TB, LP-0MW1VDZIX0011D8M, LP-0MVXSX0TZ00798KA). |
-| `total_slots`             | `int`         | Total number of model-serving slots configured on the llama-server.         |
+| `total_slots`             | `int`         | Total number of model-serving slots configured on the llama-server. Geometry is authoritative from the cheap `/props` read (sub-millisecond under load) whenever `/slots` cannot answer or answered from the last-known counts pair; a `/slots` answer is used as-is when it arrives (LP-0MW3ED6K5000RT5R). |
 | `capacity_hint`           | `string`      | `idle` \| `prefill_bound` \| `saturated` \| `abandoned_busy`, from the per-slot decision table; reconciled with live dispatch/activity state when slot detail is stale (LP-0MVGDUVGE0024YAI, LP-0MVKSXR4P001V0CM). `abandoned_busy` means the pool is occupied only by work the proxy has abandoned — busy, not ours (LP-0MVRMI5HK00558TB); **treat any unrecognised value as busy**. |
-| `slots_stale`             | `bool`        | The served slot counts **or** per-slot detail came from the last-known cache. |
-| `slots_detail_stale`      | `bool`        | The per-slot detail (and therefore `capacity_hint` input) is cached.       |
-| `slot_counts_stale`       | `bool`        | The `available_slots` / `total_slots` pair is cached. When true, the cached `available_slots` is withheld as `0` (with `availability_unknown: true`) rather than published beside a fresh-detail hint; `capacity_hint` and `slots[]` still come from the fresh detail (LP-0MVXSX0TZ00798KA). |
+| `slots_stale`             | `bool`        | **Age-derived**: `true` iff the served snapshot is undatable or its age exceeds `slots_max_snapshot_age_seconds` (`local_slots_max_snapshot_age_seconds`). It is **not** a cache flag — a fresh snapshot inside the ceiling reports `false` with `slots_stale_reason: null` even when served from the shared cache; the cache paths are disclosed by `slot_counts_stale` / `slots_detail_stale` (v8, LP-0MVVXGM54009TOXD). |
+| `slots_detail_stale`      | `bool`        | The served per-slot detail (and therefore the `capacity_hint` input) came from the last-known cache — the **expected** state during a long prefill, where `/slots` blocks for seconds (LP-0MW3ED6K5000RT5R). |
+| `slot_counts_stale`       | `bool`        | The `available_slots` / `total_slots` pair is cached. When true, the cached `available_slots` is withheld as `0` (with `availability_unknown: true`) rather than published beside a fresh-detail hint; `capacity_hint` and `slots[]` still come from the fresh detail, while `total_slots` geometry may still be truthful from `/props` (LP-0MVXSX0TZ00798KA, LP-0MW3ED6K5000RT5R). |
+| `local_lease_hosts`      | `object`      | **Additive per-host lease map** (v10, LP-0MX3VNP2G0011N3Z): keyed by resolved client IP (the explicit `unknown` bucket is a normal key), covering the union of the local-dispatch and audit lease registries — a host known to only one of them appears with zeros for the other. Each entry carries `live_local_leases` (**live gauge**, never cumulative — the local dispatch leases that host holds *right now*, keyed per host on the dispatch record, not the credit), `leases_opened` / `leases_closed` (process-lifetime cumulatives that only ever increase) and `slot_seconds` — cumulative local slot-seconds attributed to the host, i.e. the **lease wall-clock duration** (acquire → release / reap / teardown), not measured GPU time and not a prefill/decode split — beside `live_audit_leases` (that host's live audit-tier leases). The cumulatives are **process-lifetime** and reset on proxy restart: the field is a live counter snapshot, never a durable time series (log-derived figures remain the durable record). The per-host identity holds at every instant: `leases_opened == live_local_leases + leases_closed`, so `live_local_leases == 0` means no dispatch is in flight for that host right now — not that the host has never served work. The cumulatives reconcile with the log: one `lease_acquired` line per `observe_start` and one `lease_released reason=<path>` line per `observe_release`, so per-host opened/closed can be recounted from the log and compared with this payload. Cardinality is bounded by `server.local_lease_hosts_max` (default 256) — a new host beyond the cap, or one whose identity does not resolve, rolls into `unknown`. Identity is header-first (`X-Forwarded-For` / `X-Real-IP` when a reverse proxy sets them, else the direct peer address), so attribution is trustworthy only behind a reverse proxy that sets them; this is the pre-existing `_resolve_client_ip` property, not a new trust boundary. Read in-process, non-awaiting and fail-open: an internal error publishes an empty map, never a 5xx. |
 | `local_abandoned_slots`   | `int`         | Slots annotated `abandoned` — dispatches the proxy gave up on that llama-server has not released yet (LP-0MVRMI5HK00558TB). The count is **endpoint-wide aware**: an abandonment recorded without a resolvable slot identity (or whose recorded id no longer matches the draining slot) is stored as one endpoint-wide registry entry and still counts once here, so no abandonment the proxy gave up on is invisible (LP-0MVUVHB1V006HA5I, LP-0MVUVHAQP001IRKK). |
 | `slots[].abandoned`      | `bool`        | `true` when the proxy gave up on the dispatch occupying this slot and llama-server has not released it yet; always paired with `abandonment_reason` (`prefill_deadline`, `session_evicted`, `no_progress_watchdog`, `client_disconnect`, `orphan_cleanup`, `measured_cache_deficit`), `abandoned_session_id` and `abandoned_at_seconds_ago` so a ghost is never a bare boolean (LP-0MVRMI5HK00558TB). |
 | `slots[].abandoned_scope` | `string \| null` | Which registry entry produced a slot's `abandoned` annotation: `"slot"` (the slot's own recorded identity matched), `"endpoint"` (an endpoint-wide entry applied to a processing slot that no lease **and** no live dispatch record owns — i.e. a draining ghost), or `null` when the slot is not abandoned. Additive within `status_schema_version` 4 (LP-0MVUVHB1V006HA5I). |
-| `status_schema_version`   | `int`         | Payload schema version (currently `8`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, and `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, so no field is removed or reinterpreted). |
+| `slots_snapshot_source` | `string` | Which read path produced the served `/slots` snapshot: `upstream` \| `snapshot` \| `ttl_cache` \| `failure_backoff` \| `none` (LP-0MW3ED73W007JYGI). |
+| `slots_snapshot_age_seconds` | `float \| null` | Age of that snapshot, from the fetch that produced it; `null` when no snapshot could be dated (LP-0MVVXGM54009TOXD, LP-0MWECWYWK000U3E1). |
+| `slots_field_sources` | `object` | **Authoritative path per occupancy field + its age** (v9, LP-0MW3ED6K5000RT5R): `{"total_slots": {"source", "age_seconds"}, "available_slots": {…}, "slots": {…}}`. `source` is one of `upstream` \| `ttl_cache` \| `failure_backoff` \| `snapshot` \| `props` \| `counts_cache` \| `config` \| `slots` \| `none`. `total_slots` is the fresh `/props` geometry whenever `/slots` cannot answer (or answered from a fossil pair), so a prefill-blocked read never publishes the configured pool size or a stale count as geometry. Additive: `slots_snapshot_source` / `slots_snapshot_age_seconds` keep describing the `/slots` snapshot itself. |
+| `slots_metrics_available` | `bool \| null` | Whether the engine advertises `/metrics` (`/props` `endpoint_metrics`). The LP-0MW3ED5IC000L82Z measurement rejected the `/metrics` occupancy path (HTTP 501 on the deployed engine, aggregate-only), so the proxy never queries it; `null` means the capability could not be read — never a fabricated `false` (v9, LP-0MW3ED6K5000RT5R). |
+| `prefill_eta_stale` / `queue_eta_stale` | `bool` | `true` when `prefill_eta_seconds` / `queue_eta_seconds` is the **last measured** value republished on a stale-detail poll, rather than a live estimate (v9, LP-0MW3ED6K5000RT5R). |
+| `prefill_eta_age_seconds` / `queue_eta_age_seconds` | `float \| null` | Age of that last measurement in seconds; `null` on a fresh poll. A stale poll never silently nulls a routing ETA: with no measurement ever recorded the value stays `null` (never a fabricated `0`). |
+| `prefill_budget_seconds` | `float \| null` | The **queue-wait budget** a default-priority caller is paced against (`contention_queue_max_wait_seconds`); `null` when no budget is resolvable — never a fabricated `0`. It is *not* the admission refusal bound; see `prefill_admission_budget_seconds` (v11, LP-0MXAH59SM005A8LL). |
+| `prefill_queue_wait_budget_seconds` | `float \| null` | The same queue-wait budget under a name that says what it is — always equal to `prefill_budget_seconds`, which keeps its name and meaning (v11, LP-0MXAH59SM005A8LL). |
+| `prefill_admission_budget_seconds` | `float \| null` | The **admission bound**: the projected wait at or above which `prefill_eta.evaluate_admission` itself refuses (`local_prefill_deadline_seconds`), read from the same helper the guard compares against. It is priority-independent, so it is the bound that governs a caller whose queue-wait comparison is inapplicable; for a queuing caller the tighter of the two numbers is the effective bound. `null` when the bound is disabled/unresolvable — never a fabricated `0` (v11, LP-0MXAH59SM005A8LL). |
+| `budget_priority` | `string \| null` | The priority the published queue-wait budget applies to (`default`); a `high` priority session never queues, so its queue budget is `0` and `prefill_admission_budget_seconds` is what bounds it. `null` when no queue-wait budget is published (v11, LP-0MXAH59SM005A8LL). |
+| `status_schema_version`   | `int`         | Payload schema version (currently `11`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, `9` added `slots_field_sources`, `slots_metrics_available` and the ETA freshness markers and made `/props` the geometry authority when `/slots` cannot answer, `10` added the per-host `local_lease_hosts` map, and `11` added `prefill_admission_budget_seconds` beside the queue-wait budget, its `prefill_queue_wait_budget_seconds` alias and the `budget_priority` label, so no field is removed or reinterpreted). |
 
 **Performance:**
 
@@ -2234,6 +2296,20 @@ The endpoint is designed to remain responsive even under load. The underlying
 (default: 1 second, overridable via the `STATUS_QUERY_TIMEOUT` environment
 variable). If the query times out, safe defaults (mostly `false`/`null`) are
 returned and `llama_server_running` is set to `false`.
+
+The poll budget is chosen from the LP-0MW3ED5IC000L82Z measurement
+(`docs/dev/slots-busy-engine-measurement.md`). `/slots` answers in ~31–124 ms
+under decode but blocks for the whole duration of a long prefill (10 of 11
+reads > 1 s), so the detail read stays bounded at `STATUS_QUERY_TIMEOUT`
+(default **1.0 s**) — raising it to cover a prefill would serialise every 1 s
+status poller behind that prefill. A bounded read that expires serves the
+last-known snapshot with explicit staleness instead of blocking. The counts
+pair and the per-slot detail come from **one** shared, TTL-cached and
+single-flight-coalesced fetch per poll, and the `/props` geometry read is
+bounded at **0.25 s** (measured p95 0.6 ms), TTL-cached for 5 s and coalesced
+the same way, so the documented worst case is **1.25 s** per poll. Liveness
+(`/health`) and cheap model state (`/v1/models`) stay cheap reads; `/metrics`
+is **not** adopted (the measurement rejected it), and is never queried.
 
 Local dispatches the proxy abandons (prefill deadline, session eviction,
 no-progress watchdog, client disconnect, orphan sweep, measured cache deficit)
@@ -2277,10 +2353,27 @@ curl http://localhost:8000/llama/local/audit/availability
 curl -X POST http://localhost:8000/llama/local/audit/lease \
   -H 'Content-Type: application/json' \
   -d '{"session_id": "audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef"}'
+# -> {"admit": true, "lease_id": "...", "cap": 1, "live": 1,
+#     "available": 0, "ttl_s": 3600, "expires_at": "...",
+#     "client_ip": "10.0.0.12", "client_ip_source": "x-forwarded-for"}
 curl -X POST http://localhost:8000/llama/local/audit/lease/renew \
   -d '{"session_id": "audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef"}'
 curl -X DELETE http://localhost:8000/llama/local/audit/lease/audit-LP-0MW0KZUJP0019SLS-ctx-deadbeef
 ```
+
+**Client identity in the responses.** `acquire`, `renew` and `release` echo
+the caller's `client_ip` / `client_ip_source` additively beside the existing
+fields (LP-0MX3VN1UW002TK7V) — resolved by the same `_resolve_client_ip` seam
+the log lines use (`X-Forwarded-For` / `X-Real-IP` when a reverse proxy sets
+them, else the direct peer address). An unresolved identity is reported as
+`"unknown"`, never omitted or fabricated; `release` echoes the released
+lease's identity, falling back to the caller's. Existing keys, status codes
+and headers are unchanged, so an older client that ignores the new fields
+behaves exactly as before. The availability read's `leases[]` entries likewise
+carry `client_ip` and `client_ip_source`; `/llama/local/status` publishes each
+host's live audit leases as `local_lease_hosts[<host>].live_audit_leases` and
+the same counts as `audit_leases_by_host` (see
+[docs/routing.md](docs/routing.md#cross-host-audit-admission-budget-lp-0mw95fymh006xynk)).
 
 A second **different** audit session is refused (`reason:
 audit-budget-saturated` + bounded `retry_after_s`) and waits; the same
@@ -2544,6 +2637,15 @@ the local backend for the owning session and expires after
 `local_dispatch_lease_timeout_seconds` (default `60`; reduced from 180s in
 LP-0MRHV4UYE0013F6P to limit cross-session blocking). While a lease is
 active, competing sessions receive `503 local_lease_active` responses.
+
+Each lease carries the client host it came from: acquisition stamps
+`client_ip` / `client_ip_source` on the record from the same identity seam the
+lease log lines use (`_resolve_client_ip` — reverse-proxy header first, then
+the direct peer). Every release, reaper and teardown path then accrues that
+lease's wall-clock duration to the host's cumulative `slot_seconds` in the
+bounded `proxy.lease_hosts` registry exactly once (LP-0MX3VMF7Z0024SOK). A
+lease acquired with no `Request` in scope (background cleanup) fabricates no
+identity and accounts to the explicit `unknown` bucket.
 
 The lease is refreshed/extended by three mechanisms:
 

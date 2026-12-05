@@ -757,3 +757,134 @@ these counts are recorded here for it.
 - `llama_slots_query_failures_total{reason="timeout"} 12,210` is a
   process-lifetime value (window + overhang) and is reported as an observation
   only.
+
+## Router-500 re-verification of the 2026-11-16 → 2026-11-17 window (LP-0MVVLKPBM007F6U6) — **GREEN**
+
+**Work item:** LP-0MVVLKPBM007F6U6 (re-validates the slot-surface fixes that
+superseded the post-`/health`-probe residual; shares its window with
+LP-0MVP7HX2S008IU57, whose richer evidence is the section above and
+[`router-slots-500-window-2026-11-16-to-17.json`](router-slots-500-window-2026-11-16-to-17.json))
+**Window:** 2026-11-16T15:20:47Z → 2026-11-17T15:20:47Z (anchor: the group-2
+proxy restart, `pid 3720326`, `lstart` 2026-11-16T15:20:47Z)
+**Re-measured:** 2026-11-28T23:05Z (11 days after the window closed) from the
+now-gzipped daily copies — an **independent** re-run of the same method, not a
+copy of the earlier numbers.
+
+### TL;DR — AC1 met: in-window router-responder `/slots ... 500` = **0**
+
+- `llama-server.log-2026-11-17.gz` (content: the whole **2026-11-16** UTC day,
+  i.e. the window's first 8 h 39 m plus a 15 h 20 m pre-window overhang):
+  router 500 = **0** across 61,964 `/slots` events.
+- `llama-server.log-2026-11-18.gz` (content: the whole **2026-11-17** UTC day,
+  i.e. the window's remaining 15 h 20 m plus an 8 h 39 m post-window
+  overhang): the full day carries **one** router 500, and that line is
+  provably **after** the window — see the delta proof below.
+- Therefore the 24 h window itself contains **0** router-responder 500s.
+
+### The post-window 500 — delta proof
+
+The earlier measurement (LP-0MVP7HX2S008IU57, 2026-11-17T18:20:11Z) read the
+then-live `llama-server.log`, which held 2026-11-17 00:00 → 18:20 and
+reported 0 router 500s in 47,366 `/slots` events (47,056 child 200, 310
+router 400). Access lines are timestamp-free, but the file's counters are
+additive, so re-running the same CLI over the completed day file and
+subtracting that snapshot isolates the post-snapshot tail:
+
+| `llama-server.log-2026-11-18` (11-17 day) | `/slots` total | child `44409:200` | router 200 | router 400 | router 500 |
+|---|---|---|---|---|---|
+| Full day (00:00 → 24:00) | 61,355 | 59,779 | 2 | 1,573 | **1** |
+| Snapshot at 18:20:11Z (00:00 → 18:20) | 47,366 | 47,056 | 0 | 310 | **0** |
+| **Delta = 18:20 → 24:00 tail** | **13,989** | **12,723** | **2** | **1,263** | **1** |
+
+The window ended at **15:20:47Z**, i.e. 2 h 59 m *before* the snapshot, so the
+single 500 lives in a tail that starts at least 2 h 59 m after the window
+closed (the line sits inside a distinct post-snapshot burst of 1,263 router
+400s with the probing client's `/model` and `/status` 404s). It is outside
+this item's AC1 scope; it does not disturb the 2026-11-17 daily-trend figure
+in the sidecar, which counts the calendar day rather than the window.
+
+### Reproducible re-run (AC5)
+
+```text
+$ python3 scripts/slots_500_triage.py --log-dir /var/log/llama-proxy --llama-file llama-server.log-2026-11-17.gz --json | jq -c .classification
+{"responder_status":{"44409:200":60893,"router:200":1,"router:400":1070},"proximate_causes":{},"stats":{"slots_total":61964,"slots_200":60894,"slots_400":1070,"slots_500":0,"cancel_events":400,"model_400_events":8,"proxying_events":5391,"prefill_events":4975,"checkpoint_events":5918,"near_proxy_500s":0,"near_cancel_500s":0,"near_prefill_500s":0,"near_checkpoint_500s":0}}
+
+$ python3 scripts/slots_500_triage.py --log-dir /var/log/llama-proxy --llama-file llama-server.log-2026-11-18.gz --json | jq -c .classification
+{"responder_status":{"44409:200":59779,"router:200":2,"router:400":1573,"router:500":1},"proximate_causes":{"router_proxy_cancel":1},"stats":{"slots_total":61355,"slots_200":59781,"slots_400":1573,"slots_500":1,"cancel_events":367,"model_400_events":8,"proxying_events":5575,"prefill_events":4924,"checkpoint_events":5917,"near_proxy_500s":1,"near_cancel_500s":0,"near_prefill_500s":0,"near_checkpoint_500s":0}}
+
+$ zcat /var/log/llama-proxy/llama-server.log-2026-11-17.gz | grep -c 'GET /slots .* 500'
+0
+$ zcat /var/log/llama-proxy/llama-server.log-2026-11-18.gz | grep -c 'GET /slots .* 500'
+1
+$ zcat /var/log/llama-proxy/llama-server.log-2026-11-18.gz | grep -n 'GET /slots' | grep ' 500'
+185780:srv  log_server_r: done request: GET /slots 127.0.0.1 500
+```
+
+Restart integrity (AC3) is the shared measurement's: `pid 3720326`,
+`lstart` = window start, one `Starting LLama Proxy Server` line at
+2026-11-16T15:20:49.786Z (the anchor process's own boot, 2.8 s after `lstart`)
+and no further startup marker in any window `proxy.log` file ⇒ no in-window
+restart, monotonic counters readable. `slots_stale` (18.03 % of 29,053
+`status_request` polls) and the fallback signals (counter delta 1, the
+window-start boot transient tracked by LP-0MWL0R0UT004G9XE) are recorded
+verbatim in the section above; `proxy.log` for this window has since rotated
+out of `/var/log/llama-proxy`, so they are cited from that committed evidence
+rather than re-derived.
+
+### AC verdicts for this item
+
+| AC | Criterion | Verdict |
+|---|---|---|
+| AC1 | In-window router-responder `/slots ... 500` = 0 | **met** (0 in both window files; the single day-level 500 is post-window by the delta proof) |
+| AC2 | 200/400/500 matrix, `slots_stale` share, fallback signals recorded verbatim | **met** (tables above + shared-measurement section) |
+| AC3 | Restart integrity recorded, counter delta availability declared | **met** (`pid 3720326`, no in-window restart, delta available) |
+| AC4 | Non-zero ⇒ attribution + linked bug + RED | **not triggered** (count is 0) |
+| AC5 | Repro commands, window timestamps, raw counts recorded | **met** |
+
+## Busy-engine read policy applied to this triage (LP-0MW3ED6K5000RT5R / LP-0MW3ED7MN002LXLE)
+
+The triage above diagnoses the 500 storm as a **busy-child `/slots` artefact**:
+the router serialises `/slots` behind a prefill, cancels the proxied read, and
+answers 500. The parent item (LP-0MW10EZXX004M7BI) settled that with a measured
+read policy rather than a bigger timeout; this section records what changed, so
+a future window is read against the delivered contract and not the pre-policy
+baseline.
+
+**Measurement.** `docs/dev/slots-busy-engine-measurement.md`
+(LP-0MW3ED5IC000L82Z, 2026-11-09) measured the live engine:
+
+| Read | Under decode | Under a long prefill |
+| --- | --- | --- |
+| `/slots` (child or router) | p50 31–37 ms, p95 ≤ 124 ms | blocks for the prefill: 10 of 11 reads > 1 s, 8 s timeouts |
+| `/health`, `/props`, `/v1/models` | sub-millisecond (p95 ≤ 0.9 ms) | sub-millisecond — answered on the HTTP thread |
+| `/metrics` | HTTP 501 (`endpoint_metrics=false`) | n/a |
+
+**Verdict.** `/metrics` was **rejected** (unavailable on the deployed build,
+aggregate-only); the adopted path is `/props` for slot geometry, `/health` for
+liveness, `/v1/models` for cheap model state, and a **bounded** `/slots` read
+for `available_slots` / `slots[]`.
+
+**Consequences for reading this triage:**
+
+- **A `/slots` 500 during a long prefill is expected input, not a defect to
+  eliminate.** The status poll now serves the last-known snapshot with explicit
+  staleness (`slot_counts_stale` / `slots_detail_stale`) instead of blocking or
+  publishing a fossil as live. `slots_stale` stays `false` while that snapshot
+  is inside `slots_max_snapshot_age_seconds`; it is an age bound, not a cache
+  flag.
+- **The poll budget is 1.0 s and must not be raised to cover prefill.**
+  Raising it would serialise every 1 s status poller behind the prefill; the
+  measured worst case is 1.25 s per poll (`/slots` 1.0 s + `/props` 0.25 s,
+  one shared coalesced fetch each).
+- **Geometry is no longer a casualty of a busy child.** `total_slots` comes
+  from `/props` whenever `/slots` cannot answer, so a prefill-blocked poll
+  reports the engine's real slot count instead of the configured pool size or
+  `0`.
+- **A fossil `generating` slot is a separate defect class**
+  (LP-0MW3ED60P009GXR9): the abandoned-slot annotation and the last-known
+  detail are reconciled against live dispatch records, so a dispatch the proxy
+  released stops reading `generating`.
+
+The full contract — authoritative path per payload field, the three freshness
+fields and the degradation behaviour — is in
+[`proxy/docs/routing.md` → Occupancy read policy under a busy engine](../../proxy/docs/routing.md#occupancy-read-policy-under-a-busy-engine-lp-0mw3ed6k5000rt5r).

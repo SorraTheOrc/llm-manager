@@ -4755,6 +4755,104 @@ class TestHourlyRollingWindow:
         assert len(busy_durations) == len(set(busy_durations))
 
 
+class TestSummaryByHourEdgeSliver:
+    """A sub-minute window-edge bucket renders no row (LP-0MX1QGIMP008RTS6).
+
+    The daily 05:00 report's window is ``05:00:01 -> 05:00:01`` in practice, so
+    its trailing bucket spans a single second: the row's ``HH:MM-HH:MM`` label
+    collapses to ``05:00-05:00`` and always reads a meaningless ``0.0%`` (the
+    hourly GPU share of one instant), which skews any average taken over the
+    rows. Such a sliver is dropped from the rows while its activity is still
+    counted in ``Totals`` and the window-level state, so the window figures
+    stay complete.
+    """
+
+    WINDOW_START = datetime(2026, 11, 27, 5, 0, 1)
+    WINDOW_END = datetime(2026, 11, 28, 5, 0, 1)
+
+    def _lines(self) -> list[str]:
+        # One remote request inside a normal hour, one inside the one-second
+        # trailing sliver (2026-11-28 05:00:00 -> 05:00:01).
+        return [
+            "2026-11-27 06:10:00,000 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=m1 request=[]",
+            "2026-11-27 06:10:10,000 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=m1 provider=opencode-go model=deepseek-v4-flash request=[]",
+            "2026-11-28 05:00:00,300 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=edge request=[]",
+            "2026-11-28 05:00:00,900 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=edge provider=opencode-go model=deepseek-v4-flash request=[]",
+        ]
+
+    def _summary(self):
+        return aggregation.aggregate(
+            _events(self._lines()), self.WINDOW_START, self.WINDOW_END, _schedule()
+        )
+
+    def _rows(self) -> dict[str, list[str]]:
+        md = reporting.build_report(self._summary(), None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        rows: dict[str, list[str]] = {}
+        for line in section.splitlines():
+            if not line.startswith("| ") or "---" in line:
+                continue
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if cells[0] == "Hour":
+                continue
+            rows[cells[0]] = cells
+        return rows
+
+    def test_no_degenerate_hour_row(self):
+        # The 05:00-05:00 sliver row is gone, and no surviving row has a
+        # label whose start and end collapse onto the same ``HH:MM``.
+        rows = self._rows()
+        assert "05:00-05:00" not in rows
+        for label in rows:
+            if label == "Totals":
+                continue
+            start, _, end = label.partition("-")
+            assert start != end, label
+
+    def test_sliver_activity_still_counted_in_totals(self):
+        # 24 real hour rows plus Totals: the sliver's single request is not
+        # lost, it appears in the Totals row only (no row claims it).
+        rows = self._rows()
+        assert len(rows) == 25
+        assert rows["Totals"][3:10] == ["2", "0", "0", "0", "0", "0", "0"]
+        assert rows["06:00-07:00"][3] == "1"
+        assert rows["04:00-05:00"][3] == "0"
+        assert rows["Totals"][1] == "idle"  # window state unchanged by the sliver
+
+    def test_leading_sliver_is_dropped_too(self):
+        # A window starting at 04:59:59 opens with a one-second partial; the
+        # symmetric bug would render ``04:59-04:59``. It is dropped, and the
+        # request inside it still counts in Totals.
+        lines = [
+            "2026-11-27 04:59:59,500 - INFO - Stream started: provider=local model=Qwen3 session=lead request=[]",
+            "2026-11-27 04:59:59,900 - INFO - Stream finished: reason=stop tokens=100/10/110 session=lead provider=local model=Qwen3 request=[]",
+            "2026-11-27 06:10:00,000 - INFO - Stream started: provider=opencode-go model=deepseek-v4-flash session=m2 request=[]",
+            "2026-11-27 06:10:10,000 - INFO - Stream finished: reason=stop tokens=950/200/1150 session=m2 provider=opencode-go model=deepseek-v4-flash request=[]",
+        ]
+        start = datetime(2026, 11, 27, 4, 59, 59)
+        end = datetime(2026, 11, 28, 4, 59, 59)
+        summary = aggregation.aggregate(_events(lines), start, end, _schedule())
+        md = reporting.build_report(summary, None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        assert "04:59-04:59" not in section
+        assert "| 05:00-06:00 | idle | unknown | 0 | 0 | 0 | 0 | 0 | 0 | 0 |" in section
+        assert "| Totals | serving | unknown | 2 | 1 | 1 | 0 | 0 | 0 | 0 |" in section
+
+    def test_multi_minute_edge_partial_still_rendered(self):
+        # A 4-minute leading partial (11:56-12:00) is a meaningful row and
+        # must survive the suppression.
+        lines = [
+            "2026-09-11 11:58:00,000 - INFO - Stream started: provider=local model=Qwen3 session=p1 request=[]",
+            "2026-09-11 11:58:10,000 - INFO - Stream finished: reason=stop tokens=100/10/110 session=p1 provider=local model=Qwen3 request=[]",
+        ]
+        start = datetime(2026, 9, 11, 11, 56, 0)
+        end = datetime(2026, 9, 12, 11, 56, 0)
+        summary = aggregation.aggregate(_events(lines), start, end, _schedule())
+        md = reporting.build_report(summary, None)
+        section = md.split("## Summary by hour", 1)[1].split("## ", 1)[0]
+        assert "| 11:56-12:00 | serving | unknown | 1 | 1 | 1 | 0 | 0 | 0 | 0 |" in section
+
+
 class TestIterEventsMargin:
     def test_margin_yields_events_just_outside_window(self, tmp_path):
         log_dir = tmp_path / "logs"
@@ -8251,6 +8349,7 @@ class TestResidencyAdmission:
 MEASURED = "measured"
 NO_PRIOR = "unavailable:no_prior_measurement"
 NO_SLOT = "unavailable:no_slot"
+STALE_VIEW = "unavailable:stale_view"
 CAPTURE_DISABLED = "unavailable:capture_disabled"
 
 
@@ -8290,6 +8389,7 @@ class TestResidencyMeasurementProvenance:
             [
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT,
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
             ]
         )
@@ -8327,11 +8427,15 @@ class TestResidencyMeasurementProvenance:
             (fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT, NO_SLOT),
             (fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR, NO_PRIOR),
             (
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
+                STALE_VIEW,
+            ),
+            (
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
                 CAPTURE_DISABLED,
             ),
         ],
-        ids=["no_slot", "no_prior_measurement", "capture_disabled"],
+        ids=["no_slot", "no_prior_measurement", "stale_view", "capture_disabled"],
     )
     def test_each_unmeasured_reason_is_distinguishable(self, line, reason):
         """AC2: every unmeasured cause has its own value, not a shared ``none``."""
@@ -8406,14 +8510,15 @@ class TestResidencyMeasurementProvenance:
         """AC: the section shows a per-reason unmeasured breakdown.
 
         "unmeasurable" is not one condition: no slot to measure, no prior
-        measurement for the pair, and capture switched off are three different
-        operator problems with three different remedies. Each must appear with
-        its own count instead of hiding behind a single "no measurement" total.
+        measurement for the pair, no fresh residency view and capture switched
+        off are different operator problems with different remedies. Each must
+        appear with its own count instead of hiding behind a single "no
+        measurement" total.
         """
         summary = self._all_unmeasured_summary()
         section = self._section(reporting.build_report(summary, None))
 
-        for reason in (NO_PRIOR, NO_SLOT, CAPTURE_DISABLED):
+        for reason in (NO_PRIOR, NO_SLOT, STALE_VIEW, CAPTURE_DISABLED):
             rows = [ln for ln in section.splitlines() if reason in ln]
             assert rows, f"per-reason breakdown must name {reason}"
             assert any("1" in ln for ln in rows), (
@@ -8439,7 +8544,7 @@ class TestResidencyMeasurementProvenance:
         # The finding is its own line, not the counts bullet restated.
         assert any("Residency decisions:" not in ln for ln in findings)
         # And the window is still counted truthfully.
-        assert "(measured ratio: 0, no measurement: 3)" in section
+        assert "(measured ratio: 0, no measurement: 4)" in section
 
     # -- aggregation -------------------------------------------------------
 
@@ -8480,20 +8585,41 @@ class TestResidencyMeasurementProvenance:
                 fixtures.ROUTING_RESIDENT_PREFIX_LEGACY,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_PRIOR,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_NO_SLOT,
+                fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW,
                 fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_CAPTURE_DISABLED,
                 fixtures.ROUTING_RESIDENT_PREFIX_LEGACY_UNMEASURED,
             ]
         )
         counters = reporting.summary_to_json(summary)
 
-        assert counters["residency_decisions"] == 6
+        assert counters["residency_decisions"] == 7
         assert counters["residency_measured_decisions"] == 2
         assert counters["residency_unmeasured_reasons"] == {
             NO_PRIOR: 1,
             NO_SLOT: 1,
+            STALE_VIEW: 1,
             CAPTURE_DISABLED: 1,
             "unrecorded": 1,
         }
+
+    def test_stale_view_never_counts_as_measured(self):
+        """AC3 guard: an unmeasured ``stale_view`` decision is never measured.
+
+        A line whose residency view is absent/stale carries ``reuse_ratio=none``
+        and ``measurement=unavailable:stale_view`` — that is a genuinely
+        unmeasurable decision (the pool state is unknown at decision time, e.g.
+        llama-server holding ``/slots`` while processing a batch). It must
+        appear under ``residency_unmeasured_reasons`` only, never inflating
+        ``residency_measured_decisions``: LP-0MVNPZY22008B536 taught the parser
+        that ``reuse_ratio=none`` is *absent*, not a measured 0.
+        """
+        summary = self._summary(
+            [fixtures.ROUTING_RESIDENT_PREFIX_UNMEASURED_STALE_VIEW]
+        )
+        counters = reporting.summary_to_json(summary)
+
+        assert counters["residency_measured_decisions"] == 0
+        assert counters["residency_unmeasured_reasons"] == {STALE_VIEW: 1}
 
 
 # ---------------------------------------------------------------------------

@@ -25,12 +25,14 @@ The counts cache was already bounded (``SLOT_COUNTS_STALE_AFTER_SECONDS``,
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from unittest.mock import patch
 
 import httpx
 import pytest
+from clock_test_utils import FrozenClock, backdated_stamp
 
 from proxy import observability as obs
 
@@ -79,6 +81,25 @@ class TestCeilingKnob:
         default = max(120.0, 10.0 * obs.STATUS_POLL_CADENCE_SECONDS)
         assert obs.local_slots_max_snapshot_age_seconds(config=None) == default
         assert obs.local_slots_max_snapshot_age_seconds(config={"server": None}) == default
+
+
+class TestFabricatedFossilIsHostIndependent:
+    """A back-dated fossil stamp must not depend on host uptime.
+
+    ``time.monotonic()`` starts near zero at boot, so seeding
+    ``time.monotonic() - 29_825`` produced a *negative* stamp on a host up for
+    under 8 h 17 m. The age helpers treat a non-positive stamp as "never
+    fetched", so the fossil silently degraded to "no snapshot" and every
+    ceiling assertion below passed only on long-uptime hosts. These two
+    properties are what ``clock_test_utils`` guarantees.
+    """
+
+    def test_backdated_stamp_stays_positive(self):
+        assert backdated_stamp(29_825.67) > 0.0
+
+    def test_backdated_stamp_reads_back_as_the_intended_age(self):
+        stamp = backdated_stamp(29_825.67)
+        assert FrozenClock().monotonic() - stamp == pytest.approx(29_825.67)
 
 
 class TestTooOldPredicate:
@@ -163,7 +184,10 @@ async def _get_status(client, server_config=None, fossil=None, age_seconds=None,
     """Poll ``/llama/local/status`` against a scripted router-mode server.
 
     ``age_seconds`` back-dates the seeded fossil cache's stamp so the served
-    snapshot has a known, deterministic age without patching ``time``.
+    snapshot has a known, deterministic age: the handler clock is frozen at
+    ``clock_test_utils.CLOCK_BASE_SECONDS`` for the request so the fabricated
+    stamp stays positive regardless of host uptime (a negative stamp is the
+    "never fetched" sentinel and would silently serve no snapshot).
     ``stamp`` seeds the stamp directly (a frozen backend served repeatedly).
     """
     from proxy.server import app
@@ -179,10 +203,13 @@ async def _get_status(client, server_config=None, fossil=None, age_seconds=None,
     }
 
     obs._last_slot_details_cache[:] = list(fossil or [])
+    freeze_clock = age_seconds is not None and stamp is None
     if stamp is not None:
         obs._last_slot_details_at = stamp
+    elif fossil and freeze_clock:
+        obs._last_slot_details_at = backdated_stamp(float(age_seconds))
     elif fossil:
-        obs._last_slot_details_at = time.monotonic() - float(age_seconds or 0.0)
+        obs._last_slot_details_at = time.monotonic()
     else:
         obs._last_slot_details_at = 0.0
 
@@ -190,34 +217,34 @@ async def _get_status(client, server_config=None, fossil=None, age_seconds=None,
         return {"llama_server_running": True}
 
     transport = httpx.ASGITransport(app=app)
-    with patch(
-        "proxy.server.query_llama_status", side_effect=fake_query_llama_status
+    with (
+        (
+            patch("proxy.handlers.time", FrozenClock())
+            if freeze_clock
+            else contextlib.nullcontext()
+        ),
+        patch(
+            "proxy.server.query_llama_status", side_effect=fake_query_llama_status
+        ),
+        patch.object(server, "current_model", "Qwen3"),
+        patch.object(server, "model_switch_refcount", 0),
+        patch.object(server, "model_switch_lock", _NoopLock()),
+        patch.object(server, "background_loads", {}),
+        patch.object(server, "local_dispatch_records", {}),
+        patch.object(server, "local_dispatch_records_lock", _NoopLock()),
+        patch.object(server, "config", config),
+        patch.object(server, "_http_client", client),
+        patch(
+            "proxy.router_helpers._resolve_local_slots_target",
+            lambda *a, **k: (None, 41395),
+        ),
+        patch.object(obs, "httpx", _HttpxShim(client)),
     ):
-        with patch.object(server, "current_model", "Qwen3"):
-            with patch.object(server, "model_switch_refcount", 0):
-                with patch.object(server, "model_switch_lock", _NoopLock()):
-                    with patch.object(server, "background_loads", {}):
-                        with patch.object(server, "local_dispatch_records", {}):
-                            with patch.object(
-                                server, "local_dispatch_records_lock", _NoopLock()
-                            ):
-                                with patch.object(server, "config", config):
-                                    with patch.object(server, "_http_client", client):
-                                        with patch(
-                                            "proxy.router_helpers"
-                                            "._resolve_local_slots_target",
-                                            lambda *a, **k: (None, 41395),
-                                        ):
-                                            with patch.object(
-                                                obs, "httpx", _HttpxShim(client)
-                                            ):
-                                                async with httpx.AsyncClient(
-                                                    transport=transport,
-                                                    base_url="http://test",
-                                                ) as ac:
-                                                    resp = await ac.get(
-                                                        "/llama/local/status"
-                                                    )
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as ac:
+            resp = await ac.get("/llama/local/status")
     assert resp.status_code == 200
     return resp.json(), _last_status_request_record()
 

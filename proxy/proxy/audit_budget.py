@@ -88,6 +88,11 @@ REGISTRY_UNAVAILABLE = "registry_unavailable"
 #: ``audit-<issue>-<context>-<uuid8>``.
 AUDIT_SESSION_PREFIX = "audit-"
 
+#: Wire value for an unresolved client identity: the caller's ``client_ip``
+#: / ``client_ip_source`` is reported as this rather than omitted or
+#: fabricated (LP-0MX3VN1UW002TK7V).
+UNKNOWN_CLIENT = "unknown"
+
 #: Bounded wait hint on the fail-safe path (seconds): the client falls back
 #: to legacy per-host behaviour after waiting this long.
 FAILSAFE_RETRY_AFTER_SECONDS = 10
@@ -100,6 +105,7 @@ class AuditLease:
     lease_id: str
     session_id: str
     client_ip: str
+    client_ip_source: str = UNKNOWN_CLIENT
     acquired_at: float = field(default_factory=time.monotonic)
     ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS
     renewed_at: float = field(default_factory=time.monotonic)
@@ -132,8 +138,14 @@ def reset() -> None:
     _issued = _reclaimed = _released = _refused_saturated = _refused_unavailable = 0
 
 
-def stats() -> dict[str, int]:
-    """Audit-budget counters for the status payload (fail-open)."""
+def stats() -> dict[str, Any]:
+    """Audit-budget counters for the status payload (fail-open).
+
+    ``audit_leases_by_host`` is the per-host live-lease aggregation the status
+    endpoint publishes alongside the scalar counters (LP-0MX3VN1UW002TK7V);
+    it is derived in-process from the same registry, so publishing it costs no
+    extra upstream read or poll.
+    """
     return {
         "audit_leases_live": len(_leases),
         "audit_leases_issued": _issued,
@@ -141,7 +153,29 @@ def stats() -> dict[str, int]:
         "audit_leases_released": _released,
         "audit_refused_saturated": _refused_saturated,
         "audit_refused_unavailable": _refused_unavailable,
+        "audit_leases_by_host": per_host_live_leases(),
     }
+
+
+def per_host_live_leases() -> dict[str, int]:
+    """Aggregate the live audit leases per client host (fail-open).
+
+    Returns ``{client_ip: live_lease_count}`` with the host keys sorted so the
+    status payload is deterministic. An unresolved identity is attributed to
+    the explicit :data:`UNKNOWN_CLIENT` bucket rather than dropped. Expired
+    leases are reclaimed first, so the aggregation agrees with
+    :func:`availability`. Any internal error degrades to an empty map — the
+    status read must never break on the audit registry.
+    """
+    try:
+        _prune_expired()
+        counts: dict[str, int] = {}
+        for lease in _leases.values():
+            host = lease.client_ip or UNKNOWN_CLIENT
+            counts[host] = counts.get(host, 0) + 1
+        return {host: counts[host] for host in sorted(counts)}
+    except Exception:  # pragma: no cover - defensive, never crash the read
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +265,7 @@ def _lease_payload(lease: AuditLease, now: float) -> dict[str, Any]:
     return {
         "session_id": lease.session_id,
         "client_ip": lease.client_ip,
+        "client_ip_source": lease.client_ip_source,
         "acquired_at": _iso(lease.acquired_at),
         "expires_at": _iso(lease.expires_at),
         "expires_in_s": round(max(0.0, lease.expires_at - now), 1),
@@ -295,6 +330,7 @@ def acquire(
     config: dict | None,
     session_id: str | None,
     client_ip: str,
+    client_ip_source: str = UNKNOWN_CLIENT,
     requested_cap: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Acquire (or idempotently renew) an audit-tier lease for *session_id*.
@@ -307,8 +343,16 @@ def acquire(
       partial state change (AC3).
     - ``503`` — internal registry failure, fail-safe token
       ``audit-budget-unavailable`` with a bounded retry hint.
+
+    Every response echoes the caller's ``client_ip`` / ``client_ip_source``
+    (LP-0MX3VN1UW002TK7V); an unresolved identity is reported as
+    ``"unknown"`` rather than omitted. The fields are purely additive — the
+    pre-existing keys, status codes and headers are unchanged.
     """
     global _issued, _refused_saturated, _refused_unavailable
+    client_ip = client_ip or UNKNOWN_CLIENT
+    client_ip_source = client_ip_source or UNKNOWN_CLIENT
+    identity = {"client_ip": client_ip, "client_ip_source": client_ip_source}
     cap, ttl = audit_admission_config(config)
     if cap <= 0:
         # Kill switch (max_audits: 0): refuse everything with the saturated
@@ -321,9 +365,10 @@ def acquire(
             "live": 0,
             "available": 0,
             "retry_after_s": None,
+            **identity,
         }
     if not session_id:
-        return 400, {"admit": False, "error": "session_id is required"}
+        return 400, {"admit": False, "error": "session_id is required", **identity}
     audit_tier = is_audit_session(session_id)
     try:
         _prune_expired()
@@ -337,6 +382,7 @@ def acquire(
                 lease_id=existing.lease_id,
                 session_id=session_id,
                 client_ip=client_ip or existing.client_ip,
+                client_ip_source=client_ip_source or existing.client_ip_source,
                 acquired_at=existing.acquired_at,
                 ttl_seconds=ttl,
                 renewed_at=now,
@@ -364,6 +410,7 @@ def acquire(
                 "ttl_s": ttl,
                 "expires_at": _iso(renewed.expires_at),
                 "expires_in_s": round(max(0.0, renewed.expires_at - now), 1),
+                **identity,
             }
 
         live = len(_leases)
@@ -397,12 +444,14 @@ def acquire(
                     "live": live,
                     "available": 0,
                     "retry_after_s": _retry_hint(ttl),
+                    **identity,
                 }
 
         lease = AuditLease(
             lease_id=_new_lease_id(),
             session_id=session_id,
-            client_ip=client_ip or "unknown",
+            client_ip=client_ip or UNKNOWN_CLIENT,
+            client_ip_source=client_ip_source or UNKNOWN_CLIENT,
             ttl_seconds=ttl,
         )
         _leases[session_id] = lease
@@ -429,6 +478,7 @@ def acquire(
             "ttl_s": ttl,
             "expires_at": _iso(lease.expires_at),
             "expires_in_s": round(max(0.0, lease.expires_at - now), 1),
+            **identity,
         }
     except Exception as exc:  # pragma: no cover - defensive, fail-safe
         _refused_unavailable += 1
@@ -442,34 +492,48 @@ def acquire(
             "admit": False,
             "reason": AUDIT_BUDGET_UNAVAILABLE,
             "retry_after_s": FAILSAFE_RETRY_AFTER_SECONDS,
+            **identity,
         }
 
 
 def renew(
     config: dict | None,
     session_id: str | None,
-    client_ip: str = "unknown",
+    client_ip: str = UNKNOWN_CLIENT,
+    client_ip_source: str = UNKNOWN_CLIENT,
 ) -> tuple[int, dict[str, Any]]:
     """Extend *session_id*'s lease (no-op when no live lease exists).
 
     Returns ``200`` when renewed or when there is nothing to renew (the
-    caller's next acquire starts fresh), ``503`` on internal error.
+    caller's next acquire starts fresh), ``503`` on internal error. The
+    response echoes ``client_ip`` / ``client_ip_source`` additively
+    (LP-0MX3VN1UW002TK7V); an unresolved identity is reported as
+    ``"unknown"``.
     """
     global _refused_unavailable
+    client_ip = client_ip or UNKNOWN_CLIENT
+    client_ip_source = client_ip_source or UNKNOWN_CLIENT
+    identity = {"client_ip": client_ip, "client_ip_source": client_ip_source}
     cap, ttl = audit_admission_config(config)
     if not session_id:
-        return 400, {"admit": False, "error": "session_id is required"}
+        return 400, {"admit": False, "error": "session_id is required", **identity}
     audit_tier = is_audit_session(session_id)
     try:
         _prune_expired()
         now = time.monotonic()
         existing = _leases.get(session_id)
         if existing is None or existing.is_expired(now):
-            return 200, {"renewed": False, "live": len(_leases), "cap": cap}
+            return 200, {
+                "renewed": False,
+                "live": len(_leases),
+                "cap": cap,
+                **identity,
+            }
         renewed = AuditLease(
             lease_id=existing.lease_id,
             session_id=session_id,
             client_ip=client_ip or existing.client_ip,
+            client_ip_source=client_ip_source or existing.client_ip_source,
             acquired_at=existing.acquired_at,
             ttl_seconds=ttl,
             renewed_at=now,
@@ -493,6 +557,7 @@ def renew(
             "cap": cap,
             "expires_at": _iso(renewed.expires_at),
             "expires_in_s": round(max(0.0, renewed.expires_at - now), 1),
+            **identity,
         }
     except Exception as exc:  # pragma: no cover - defensive, fail-safe
         _refused_unavailable += 1
@@ -506,23 +571,42 @@ def renew(
             "admit": False,
             "reason": AUDIT_BUDGET_UNAVAILABLE,
             "retry_after_s": FAILSAFE_RETRY_AFTER_SECONDS,
+            **identity,
         }
 
 
-def release(session_id: str | None) -> tuple[int, dict[str, Any]]:
+def release(
+    session_id: str | None,
+    client_ip: str | None = None,
+    client_ip_source: str = UNKNOWN_CLIENT,
+) -> tuple[int, dict[str, Any]]:
     """Release *session_id*'s lease (clean run exit).
 
     A missing lease is a reported no-op (``200``, ``released: false``) so the
-    audit skill's release-after-crash path degrades gracefully.
+    audit skill's release-after-crash path degrades gracefully. The response
+    echoes the released lease's ``client_ip`` / ``client_ip_source`` (falling
+    back to the caller-supplied identity, then ``"unknown"``) additively
+    (LP-0MX3VN1UW002TK7V).
     """
     global _released, _refused_unavailable
+    client_ip_source = client_ip_source or UNKNOWN_CLIENT
     if not session_id:
-        return 400, {"released": False, "error": "session_id is required"}
+        return 400, {
+            "released": False,
+            "error": "session_id is required",
+            "client_ip": client_ip or UNKNOWN_CLIENT,
+            "client_ip_source": client_ip_source,
+        }
     audit_tier = is_audit_session(session_id)
     try:
         lease = _leases.pop(session_id, None)
         if lease is None:
-            return 200, {"released": False, "live": len(_leases)}
+            return 200, {
+                "released": False,
+                "live": len(_leases),
+                "client_ip": client_ip or UNKNOWN_CLIENT,
+                "client_ip_source": client_ip_source,
+            }
         _released += 1
         logger.info(
             "audit_lease_released lease_id=%s session=%s audit_tier=%s "
@@ -533,7 +617,12 @@ def release(session_id: str | None) -> tuple[int, dict[str, Any]]:
             lease.client_ip,
             len(_leases),
         )
-        return 200, {"released": True, "live": len(_leases)}
+        return 200, {
+            "released": True,
+            "live": len(_leases),
+            "client_ip": lease.client_ip or UNKNOWN_CLIENT,
+            "client_ip_source": lease.client_ip_source or UNKNOWN_CLIENT,
+        }
     except Exception as exc:  # pragma: no cover - defensive, fail-safe
         _refused_unavailable += 1
         logger.error(
@@ -545,6 +634,8 @@ def release(session_id: str | None) -> tuple[int, dict[str, Any]]:
         return 503, {
             "released": False,
             "reason": AUDIT_BUDGET_UNAVAILABLE,
+            "client_ip": client_ip or UNKNOWN_CLIENT,
+            "client_ip_source": client_ip_source,
         }
 
 

@@ -1,0 +1,60 @@
+# llama-proxy /metrics health: a reachable endpoint that stopped exporting
+# the slot series is a *broken* metrics surface, not an idle GPU.
+#
+# LP-0MXAB72LA0041NM3 — incident 2026-12-04/05
+# --------------------------------------------
+# A restart launched from the repository root made `python -m` put the checkout
+# root on sys.path[0], so `import prometheus_client` resolved to the tracked
+# pytest stub <checkout>/prometheus_client.py instead of the installed package.
+# The stub makes proxy.metrics believe metrics are enabled while
+# `generate_latest()` returns a fixed four-line payload, so:
+#
+#   * /metrics kept answering HTTP 200 and up{job="llama-proxy"} stayed 1;
+#   * llama_slots_busy and llama_slots_sample_timestamp_seconds vanished;
+#   * the gpu:computing_workload:bool recording rule (which needs
+#     llama_slots_busy) recorded no series, so the usage report read GPU work as
+#     "unknown" for ~19 h;
+#   * every proxy alert that keys on a missing/zero series was silently dead.
+#
+# No alert could see it because the scraped target was "up". These rules close
+# that blind spot: while the target is up, the slot gauges MUST be present. With
+# the real client they are registered at startup (unset gauges still export),
+# so their continuous absence for N minutes means the metrics surface is fake or
+# broken — never that the GPU is idle (idle publishes llama_slots_busy 0).
+#
+# WHY THE `and on()` JOIN: up{} carries instance="localhost:8000" and
+# job="llama-proxy"; absent() yields a single label-less series. Matching with
+# `and on()` is label-agnostic, so the alert fires regardless of any instance
+# label drift. N = 15m is 60 scrape intervals (15 s), far longer than a transient
+# scrape hiccup and shorter than the ~19 h the 2026-12-04 incident went unseen.
+
+groups:
+  - name: proxy-metrics-health.rules
+    rules:
+      # The workload half of gpu:computing_workload:bool disappeared.
+      - alert: LlamaProxySlotSeriesMissing
+        expr: |
+          (up{job="llama-proxy"} == 1)
+            and on()
+          absent(llama_slots_busy)
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "llama-proxy /metrics is up but does not export llama_slots_busy"
+          description: "The llama-proxy target is up on {{ $labels.instance }} but llama_slots_busy has been absent for 15 minutes. That series is registered at startup, so a continuous absence means /metrics is serving a fake or broken payload (e.g. a shadowing prometheus_client stub) rather than a genuine idle GPU (idle publishes the value 0). Consequence: gpu:computing_workload:bool records no series and GPU work reads as unknown for every affected instant, and proxy alerts keyed on this series are dead. Check the proxy startup log for the resolved prometheus_client path and restart via proxy/scripts/start-proxy.sh."
+
+      # The sampler heartbeat disappeared: the slots sampler is not publishing or
+      # the metric surface is fake. Kept separate from the series above so the
+      # alert names the specific missing signal.
+      - alert: LlamaProxySlotSampleHeartbeatMissing
+        expr: |
+          (up{job="llama-proxy"} == 1)
+            and on()
+          absent(llama_slots_sample_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "llama-proxy /metrics is up but does not export the slot-sample heartbeat"
+          description: "The llama-proxy target is up on {{ $labels.instance }} but llama_slots_sample_timestamp_seconds has been absent for 15 minutes. This gauge is registered at startup and advances on every successful /slots sample, so its continuous absence means the metrics surface is fake/broken or the occupancy sampler never ran. Check the proxy startup log for the resolved prometheus_client path and confirm the /metrics payload contains llama_slots_sample_timestamp_seconds."

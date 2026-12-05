@@ -10,8 +10,8 @@ rung-by-rung behaviour: `proxy/docs/routing.md` →
 |---|---|---|---|
 | `local_resident_prefix_min_ratio` | `0.5` | residency gate disabled (predicted-ratio decision as before) | the broad rollback switch |
 | `local_unmeasured_residency_cold_enabled` | `true` | `false`/`0`/`off` restore the predicted-ratio fallback when nothing was measured | the narrow rollback switch (`LP-0MW81DFML006O5KL` / `LP-0MW81DJZ60049X5W`) |
-| `local_session_tenants` | `2` (= `session_slot_pool_size`) | tenancy bound disabled | same-session re-entry always allowed |
-| `local_session_tenancy_idle_seconds` | `30` (adaptive dispatch-lease base) | — (non-positive falls back to the default) | never ≥ the 180 s no-progress watchdog |
+| `local_session_tenants` | derived = `session_slot_pool_size` (`2` today; the key ships absent) | tenancy bound disabled | same-session re-entry always allowed |
+| `local_session_tenancy_idle_seconds` | `180` (producer-confirmed think-gap hold) | — (non-positive/missing falls back to the 180 s default) | never longer than the 180 s no-progress watchdog; well inside the 900 s lease ceiling |
 
 The ladder runs **only** for prompts above
 `local_large_context_cold_cache_threshold` (38 000 in the base and fast
@@ -301,6 +301,24 @@ whole minute after** the restart, or the anchor's own `Logging initialised`
 line falls inside the window. Full record:
 [`slot-thrashing-investigation/findings.md`](slot-thrashing-investigation/findings.md)
 § *2026-11-17 Addendum (re-arm #6)*.
+
+**Measured outcome (re-arm #7, 2026-11-29).** Re-arm #6's verdict carried two
+qualifiers; both are now closed. The window
+`2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z` (anchor restart
+`2026-11-27T21:25:28Z`, pid 2883701, loaded build `c9c3a2f` — a build that
+carries the orphaned-marker fix `LP-0MWKWGLRT003AUG4`) is 24.0 h, 100 % covered
+with no in-window restart markers and **not one** wedge line, and it passes both
+AC6 gates **unqualified**: scheduling-attributed cancellations **0 of 8** events
+(22 → 0 against re-arm #2), and the longest *stalled* `local_lease_active`
+refusal window is **58 s** — longest window of any class 124 s — against the
+180 s watchdog bound. Gate (ii) is no longer a throwaway script: it is
+`proxy/scripts/analyse_local_lease_refusal_windows.py`, whose productive/stalled
+split follows the producer decision recorded for the neighbouring
+prefill-recovery AC (LP-0MVLHMCN6003GAMD AC1) and whose only number is the
+watchdog bound itself, so the 60 s episode-gap convention the audit rejected is
+gone. Full record:
+[`slot-thrashing-investigation/findings.md`](slot-thrashing-investigation/findings.md)
+§ *2026-11-28 Addendum (re-arm #7)*.
 
 ## Rollback
 

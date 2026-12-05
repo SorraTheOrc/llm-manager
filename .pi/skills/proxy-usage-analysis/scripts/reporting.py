@@ -35,6 +35,7 @@ import llama_log_parser
 import log_parser
 import performance_metrics
 import recommendations
+import residency_baseline
 import wasted_compute
 from aggregation import AnalysisResult, SessionStats
 from llama_log_parser import CHEAP, FAST, TOTAL
@@ -1779,6 +1780,11 @@ def build_report(
     # evidence they explain.
     _append_residency_section(ap, summary)
 
+    # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ): the
+    # window's nine retention fields against the frozen pre-change baseline,
+    # immediately after the admission evidence it interprets.
+    _append_residency_effectiveness_section(ap, summary)
+
     # Prefill-regression checks (LP-0MVOAQDB4002D56G, parent AC4): the four
     # admission-budget numbers the 24 h certification reads, split into user
     # and agent-audit traffic.
@@ -2651,6 +2657,260 @@ def _append_residency_section(ap, summary: AnalysisResult) -> None:
                f"{snapshots} |")
 
 
+#: Admission-guard reasons that refuse a *within-token-budget* prompt on
+#: prompt-eval ETA/deadline grounds (parent AC9). ``prefill_budget_exceeded``
+#: (token budget) and ``resident_prefix_insufficient`` (a routing skip, not an
+#: admission-guard verdict) are deliberately outside this population.
+WITHIN_BUDGET_ETA_DEADLINE_REASONS = frozenset(
+    {
+        "eta_exceeds_budget",
+        "prefill_eta_exceeds_deadline",
+        "eta_exceeds_budget_direct",
+        "prefill_eta_exceeds_safety_budget",
+    }
+)
+
+
+def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
+    """Within-budget ETA/deadline admission-guard refusals in the window.
+
+    Counts ``local_admission_guard decision=reject`` records whose reason is
+    one of :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval
+    ETA/deadline checks (``eta_exceeds_budget``,
+    ``prefill_eta_exceeds_deadline``, ``eta_exceeds_budget_direct``,
+    ``prefill_eta_exceeds_safety_budget``) — sourced from the existing guard
+    fields, never a re-derivation. Token-budget refusals
+    (``prefill_budget_exceeded``) are excluded, and ``tenant_limit`` /
+    ``large_context_bypass`` are different counters entirely.
+    """
+    return sum(
+        1
+        for e in getattr(summary, "local_admission_events", []) or []
+        if getattr(e, "decision", None) == "reject"
+        and (getattr(e, "reason", None) or "") in WITHIN_BUDGET_ETA_DEADLINE_REASONS
+    )
+
+
+def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
+    """Measured local (input, output) tokens via the by-provider attribution.
+
+    Reuses ``summary.token_by_model`` — the same per-(provider, model)
+    attribution the ``## Total tokens`` by-model table renders
+    (LP-0MVMHNVKT003PRIK) — summed over the ``provider="local"`` row. No
+    second computation of token totals; a window with no local stream has no
+    local row and contributes ``(0, 0)``.
+    """
+    inp = out = 0
+    for (provider, _model), (inp_n, out_n, _total) in summary.token_by_model.items():
+        if provider == "local":
+            inp += inp_n
+            out += out_n
+    return inp, out
+
+
+def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
+    """Window-side values for every AC9 retention field.
+
+    The single computation shared by the rendered
+    ``## Residency retention effectiveness`` section and the additive
+    ``residency_effectiveness`` ``summary_to_json`` block, so the two views
+    can never disagree (parent AC9, LP-0MW3GL0HY000SOMZ). Every figure reuses
+    an existing computation — ``_residency_measurement_breakdown``,
+    ``_wasted_prefill_tokens``, the routing-skip reason counts, the
+    by-provider token attribution and ``aggregation.gpu_busy_pct`` — nothing
+    is recomputed a second way.
+    """
+    residency_events = list(getattr(summary, "residency_events", []) or [])
+    measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
+    total_decisions = len(residency_events)
+    # AC4(a) gate denominator (LP-0MVZ9U8E7007AXPL, producer decision
+    # 2026-12-02): decisions with nothing to measure are excluded — no slot, or
+    # no prior measurement to reuse. Every other unmeasured reason is a defect
+    # on a decision that could have been measured, so it stays in the count.
+    unmeasurable = sum(
+        count
+        for reason, count in unmeasured_reasons.items()
+        if reason in residency_baseline.UNMEASURABLE_DECISION_REASONS
+    )
+    measurable = total_decisions - unmeasurable
+    measured_share_measurable = (measured / measurable) if measurable else None
+    evictions = list(
+        getattr(summary, "eviction_after_acceptance_events", []) or []
+    )
+    local_in, local_out = _local_tokens_processed(summary)
+    return {
+        "measured_ratio_share": (
+            (measured / total_decisions) if total_decisions else None
+        ),
+        "residency_decisions": total_decisions,
+        "measured_decisions": measured,
+        "measurable_decisions": measurable,
+        "unmeasurable_decisions": unmeasurable,
+        "unmeasured_reasons": dict(unmeasured_reasons),
+        "measured_ratio_share_measurable": measured_share_measurable,
+        "measured_ratio_gate": residency_baseline.MEASURED_RATIO_GATE,
+        "measured_ratio_gate_met": (
+            None
+            if measured_share_measurable is None
+            else measured_share_measurable >= residency_baseline.MEASURED_RATIO_GATE
+        ),
+        "resident_admits": sum(
+            1 for e in residency_events if getattr(e, "decision", None) == "admit"
+        ),
+        "evicted_denials": sum(
+            1
+            for e in residency_events
+            if getattr(e, "decision", None) == "resident_prefix_insufficient"
+        ),
+        "post_acceptance_evictions": len(evictions),
+        "post_acceptance_evictions_by_reason": dict(
+            Counter(ev.reason or UNKNOWN_LABEL for ev in evictions)
+        ),
+        "within_budget_refusals": _within_budget_eta_deadline_refusals(summary),
+        "resident_prefix_insufficient_skips": int(
+            summary.routing_skip_reason_counts.get(
+                "resident_prefix_insufficient", 0
+            )
+        ),
+        "wasted_prefill_tokens": _wasted_prefill_tokens(summary),
+        "local_tokens_processed": local_in + local_out,
+        "local_input_tokens": local_in,
+        "local_output_tokens": local_out,
+        "gpu_busy_share": aggregation.gpu_busy_pct(summary.gpu_busy),
+    }
+
+
+def _residency_effectiveness_json(summary: AnalysisResult) -> dict:
+    """Additive ``residency_effectiveness`` ``summary_to_json`` block.
+
+    Carries the same window figures the rendered section shows plus the frozen
+    ``baseline`` block, so the follow-up measurement item
+    (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown. Every
+    key is new — no pre-change ``summary_to_json`` key is renamed, removed or
+    retyped (asserted by ``test_summary_json_key_set_is_additive``).
+    """
+    return {
+        **_residency_effectiveness_metrics(summary),
+        "baseline": dict(residency_baseline.BASELINE_VALUES),
+    }
+
+
+def _measured_ratio_gate_block(metrics: dict) -> str:
+    """Render the AC4(a) measurement-coverage gate (LP-0MVZ9U8E7007AXPL).
+
+    The gate is judged over **measurable** decisions only (producer decision
+    2026-12-02): a decision with no slot at all, or with no prior measurement to
+    reuse, had nothing that could have been measured. The all-decisions share
+    is reported beside it as context and is never gated, so a window can be
+    judged on the confirmed denominator without recomputation — and a silent
+    re-basing is impossible because both denominators are always printed.
+    """
+    measured = metrics["measured_decisions"]
+    measurable = metrics["measurable_decisions"]
+    unmeasurable = metrics["unmeasurable_decisions"]
+    total = metrics["residency_decisions"]
+    gate = metrics["measured_ratio_gate"]
+    share = metrics["measured_ratio_share_measurable"]
+    share_all = metrics["measured_ratio_share"]
+
+    if not total:
+        return ("**Measurement validity gate (AC4a):** no residency decisions "
+                "in this window — nothing to gate.")
+    if share is None:
+        return (f"**Measurement validity gate (AC4a):** no **measurable** "
+                f"decisions in this window (all {total:,} had nothing to "
+                f"measure) — the gate cannot be evaluated.")
+
+    verdict = "Met" if metrics["measured_ratio_gate_met"] else "**Unmet**"
+    return "\n".join(
+        [
+            "**Measurement validity gate (AC4a).** Judged over **measurable** "
+            "decisions only (producer decision 2026-12-02): a decision with no "
+            "slot at all, or with no prior measurement to reuse, has nothing "
+            "that could have been measured.",
+            "",
+            "| Validity check | Value | Gate | Result |",
+            "|---|---|---|---|",
+            f"| Measured-ratio share, measurable decisions | "
+            f"{share * 100:.1f} % ({measured:,} / {measurable:,}) | "
+            f"≥ {gate * 100:.1f} % | {verdict} |",
+            f"| Decisions with nothing to measure "
+            f"(`no_slot`, `no_prior_measurement`) | {unmeasurable:,} of "
+            f"{total:,} | — | excluded from the denominator |",
+            f"| Measured-ratio share, all decisions (context, not gated) | "
+            f"{share_all * 100:.1f} % ({measured:,} / {total:,}) | — | — |",
+        ]
+    )
+
+
+def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None:
+    """Append the ``## Residency retention effectiveness`` section (parent AC9).
+
+    One table row per AC9 field — window value against the frozen pre-change
+    baseline from :mod:`residency_baseline` (captured by LP-0MW3GK8MX003LLMH)
+    — each with a short interpretation line, plus a by-cause post-acceptance
+    eviction table that names every baseline cause even when the window has
+    none of it. The section always renders: a quiet local window still shows
+    the measurement surface (explicit ``none``/``no decisions`` rather than a
+    missing row), so retention can never silently stop being measured.
+    """
+    metrics = _residency_effectiveness_metrics(summary)
+    ap("")
+    ap(residency_baseline.SECTION_HEADING)
+    ap("")
+    ap(
+        "_This window's values against the pre-change baseline captured over "
+        f"{residency_baseline.REFERENCE_WINDOW_START} → "
+        f"{residency_baseline.REFERENCE_WINDOW_END} (LP-0MW3GK8MX003LLMH, "
+        "see REFERENCE.md). A higher measured-ratio share, more resident "
+        "admits and fewer evicted denials, refusals and skips all read as "
+        "retention improving._"
+    )
+    ap("")
+    ap("| Field | This window | Baseline | Interpretation |")
+    ap("|---|---|---|---|")
+
+    def _window_value(key: str) -> str:
+        if key == "measured_ratio_share":
+            share = metrics[key]
+            return "no decisions" if share is None else f"{share * 100:.1f} %"
+        if key == "gpu_busy_share":
+            pct = metrics[key]
+            return "n/a" if pct is None else f"{pct:.1f} %"
+        if key in ("post_acceptance_evictions", "within_budget_refusals"):
+            # An explicit "none" rather than a missing row on quiet windows.
+            return "none" if not metrics[key] else f"{metrics[key]:,}"
+        if key in ("wasted_prefill_tokens", "local_tokens_processed"):
+            return f"{metrics[key]:,}"
+        return f"{int(metrics[key]):,}"
+
+    for row_field in residency_baseline.BASELINE_FIELDS:
+        ap(
+            f"| {row_field.label} | {_window_value(row_field.key)} | "
+            f"{row_field.baseline} "
+            f"| {row_field.interpretation} |"
+        )
+
+    ap("")
+    ap(_measured_ratio_gate_block(metrics))
+
+    ap("")
+    ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "
+       "is a defect signal — any accepted local dispatch evicted before its "
+       "first byte):")
+    ap("")
+    ap("| Cause | This window | Baseline |")
+    ap("|---|---|---|")
+    window_causes = metrics["post_acceptance_evictions_by_reason"]
+    for reason, baseline_count in (
+        residency_baseline.POST_ACCEPTANCE_EVICTIONS_BY_REASON.items()
+    ):
+        ap(
+            f"| {reason} | {window_causes.get(reason, 0) or 'none'} | "
+            f"{baseline_count} |"
+        )
+
+
 def _wc_verdict_label(value: str) -> str:
     return {
         "pass": "PASS",
@@ -3433,6 +3693,27 @@ def _fmt_duration(seconds: float) -> str:
     return f"{s}s"
 
 
+# A window-edge hour bucket shorter than this gets no row of its own
+# (LP-0MX1QGIMP008RTS6): its start and end render to the same ``HH:MM`` label
+# (the daily ``05:00:01 -> 05:00:01`` window leaves a one-second trailing
+# bucket, rendered ``05:00-05:00``), so the row can only ever read as a
+# meaningless ``0 %`` hour and skews any average a reader takes over the rows.
+# Its activity is still accumulated into the ``Totals`` row and the
+# window-level state, so no window figure is lost.
+HOUR_ROW_MIN_SECONDS = 60
+
+
+def _is_degenerate_hour_row(start: datetime, end: datetime) -> bool:
+    """True for a sub-minute hour bucket whose ``HH:MM-HH:MM`` label collapses.
+
+    Only a window-edge bucket can be this short (the absolute-hour buckets in
+    between are a full hour), and such a sliver renders a label whose start
+    and end are the same minute — e.g. ``05:00-05:00`` for the one-second tail
+    of the daily ``05:00:01 -> 05:00:01`` window (LP-0MX1QGIMP008RTS6).
+    """
+    return (end - start).total_seconds() < HOUR_ROW_MIN_SECONDS
+
+
 def _busy_cell(busy: float, window: float) -> str:
     return f"{_fmt_duration(busy)} ({busy / window * 100:.1f}%)" if window else f"{_fmt_duration(busy)}"
 
@@ -3545,7 +3826,11 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
     ``Local-skip`` (``routing_skip_local`` events). ``Local dispatch`` (every
     ``[local] POST`` attempt to llama-server, LP-0MVKUKG3F0035I85) and
     ``Lease denials`` (``local_dispatch_denied`` refusals) were added so the
-    ``State`` column's verdict is auditable from the row itself. A **State**
+    ``State`` column's verdict is auditable from the row itself. A window-edge
+    bucket shorter than a minute renders no row — its ``HH:MM-HH:MM`` label
+    would collapse (``05:00-05:00``) and read as a meaningless ``0 %`` hour
+    (LP-0MX1QGIMP008RTS6) — but its activity still counts in the ``Totals``
+    row and the window-level state. A **State**
     column (LP-0MVKUKG3F0035I85) sits next to ``Hour``, carrying the
     availability classification (``serving`` / ``prefill-only-no-decode`` /
     ``lease-blocked`` / ``idle``, ``+``-joined when several apply) so an hour
@@ -3597,7 +3882,6 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
             bucket_key = cursor.replace(minute=0, second=0, microsecond=0)
             bucket_end = min(bucket_key + timedelta(hours=1), end)
             counts = summary.hourly_activity.get(bucket_key, Counter())
-            state = aggregation.hour_availability(bucket_key, counts).label
             for key in aggregation.AVAILABILITY_COUNTERS:
                 window_evidence[key] += counts.get(key, 0)
             cells = []
@@ -3605,6 +3889,14 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
                 value = counts.get(key, 0)
                 activity_totals[key] += value
                 cells.append(str(value))
+            if _is_degenerate_hour_row(cursor, bucket_end):
+                # Sub-minute edge sliver: no row (its label would collapse),
+                # but its activity stays in ``activity_totals`` above and its
+                # evidence in ``window_evidence``, so ``Totals`` and the
+                # window state remain complete (LP-0MX1QGIMP008RTS6).
+                cursor = bucket_end
+                continue
+            state = aggregation.hour_availability(bucket_key, counts).label
             gpu_cell = _hourly_attributable_cell(
                 attributable_by_hour.get(int(bucket_key.timestamp()))
             )
@@ -3641,7 +3933,11 @@ def _append_summary_by_hour(ap, summary: AnalysisResult) -> None:
         "is the same measure as the scorecard's `gpu_busy` row, bucketed per "
         "hour, so the two tables cannot disagree. An hour with no observed "
         "instants reads `unknown` (never a fabricated `0 %`), and the "
-        "`Totals` cell is the window-level attributable share. The `State` "
+        "`Totals` cell is the window-level attributable share. A window-edge "
+        "sliver shorter than a minute is not given a row of its own — its "
+        "`HH:MM-HH:MM` label would collapse (e.g. `05:00-05:00`) and read as a "
+        "meaningless `0 %` hour — but its activity is still included in "
+        "`Totals` and in the window-level state. The `State` "
         "column and the activity columns remain log-derived from proxy events; "
         "the log-derived `local_busy` (`dispatch → finish`) capacity figure is "
         "reported in the Local model utilization section, not here."
@@ -5278,6 +5574,14 @@ def summary_to_json(
         # values; ``unrecorded`` covers lines predating the field.
         "residency_measured_decisions": _measured_decisions,
         "residency_unmeasured_reasons": dict(_unmeasured_reasons),
+        # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ):
+        # the same nine fields the rendered
+        # ``## Residency retention effectiveness`` section shows, plus the
+        # frozen pre-change ``baseline`` block (LP-0MW3GK8MX003LLMH), so the
+        # follow-up measurement item (LP-0MVZ9U8E7007AXPL) compares windows
+        # without parsing Markdown. ADDITIVE — every key above keeps its
+        # value and meaning; no pre-change key is renamed, removed or retyped.
+        "residency_effectiveness": _residency_effectiveness_json(summary),
         "local_evictions": len(getattr(summary, "eviction_events", []) or []),
         # Parent AC7(a), LP-0MVN4LCQJ0034S5S AC2: accepted dispatches evicted
         # before their first byte. Both keys are ADDITIVE — nothing above

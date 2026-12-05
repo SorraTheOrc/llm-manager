@@ -24,9 +24,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from proxy import admission_events, router_helpers
+from proxy import admission_events, observability, router_helpers
 
 LOGGER_NAME = "llama-proxy"
+
+#: A cached ``/slots`` snapshot that says slot 0 is processing backend task 4242.
+#: The stalled record below pins that task id, so the backend-start gate sees a
+#: *started* (then wedged) dispatch rather than a queued one
+#: (LP-0MX91FB4U003EV5J).
+_PROCESSING_SNAPSHOT = [{"slot_id": 0, "id_task": 4242, "is_processing": True}]
 
 
 class _Srv:
@@ -74,6 +80,13 @@ def _record_for(reason: str, **overrides) -> dict:
             started_at=now - 200.0,
             last_progress_ts=now - 200.0,
             eta_prefill_s=None,
+            # Started-then-wedged: the backend did run this dispatch's task
+            # (pinned id matches the cached snapshot published by the autouse
+            # fixture below), but no progress has been observed for the whole
+            # no-progress window. Without this positive evidence the record is
+            # a *queued* dispatch and the queue-wait gate owns it.
+            slot_id=0,
+            llama_task_id=4242,
         )
     elif reason == "prefill_max_exceeded":
         base.update(
@@ -83,6 +96,27 @@ def _record_for(reason: str, **overrides) -> dict:
         )
     else:  # pragma: no cover - guard against typos in parametrisation
         raise ValueError(reason)
+    base.update(overrides)
+    return base
+
+
+def _projecting_record(**overrides) -> dict:
+    """A record with measured progress and a positive admission ETA.
+
+    Used by the LP-0MWNRBUUX0015S4A projected-completion tests: the sweep must
+    keep a dispatch that is projected to finish by the deadline and cut only
+    one whose measured rate projects a miss.
+    """
+    now = time.monotonic()
+    base = {
+        "backend": "local",
+        "endpoint": "local",
+        "active": True,
+        "first_byte_seen": False,
+        "slot_id": None,
+        "llama_task_id": None,
+        "expires_at": now + 1000.0,
+    }
     base.update(overrides)
     return base
 
@@ -100,8 +134,15 @@ def _lease_released_lines(caplog) -> list[str]:
 
 
 @pytest.fixture(autouse=True)
-def _reset_counters():
+def _reset_counters(monkeypatch):
     admission_events.reset_eviction_after_acceptance_counters()
+    monkeypatch.setattr(
+        observability, "_last_slot_details_cache", [dict(s) for s in _PROCESSING_SNAPSHOT],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
     yield
     admission_events.reset_eviction_after_acceptance_counters()
 
@@ -236,6 +277,64 @@ def test_existing_key_positions_are_unchanged(caplog):
     assert line.index("task_started=") > positions[-1]
     assert line.index("progress_observed=") > positions[-1]
     assert line.index("queue_wait_s=") > positions[-1]
+
+
+def test_progressing_dispatch_projected_to_finish_is_not_evicted(caplog):
+    """LP-0MWNRBUUX0015S4A: on-track progress is not cut past 2x ETA.
+
+    8 000 tokens in 50 s, 2 000 remaining => projected ~62.5 s, inside the
+    180 s deadline, so the sweep must leave the record alone.
+    """
+    srv = _Srv()
+    srv.config = {"server": {"local_prefill_deadline_seconds": 180.0}}
+    key = router_helpers._dispatch_lease_key(None, "sess-on-track")
+    srv.local_dispatch_records[key] = _projecting_record(
+        started_at=time.monotonic() - 50.0,
+        last_progress=8000,
+        last_progress_ts=time.monotonic(),
+        estimated_tokens=10_000,
+        new_tokens=10_000,
+        eta_prefill_s=10.0,  # 50 s > 10 * 2
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
+        removed = asyncio.run(router_helpers._cleanup_stale_local_dispatch(srv))
+
+    assert removed == 0
+    assert _lease_released_lines(caplog) == []
+    assert _eviction_lines(caplog) == []
+
+
+def test_progressing_dispatch_projected_to_miss_is_evicted(caplog):
+    """LP-0MWNRBUUX0015S4A: a projected miss is still cut and counted.
+
+    2 000 tokens in 100 s, 38 000 remaining => projected ~2 000 s, far past
+    the 180 s deadline. The cut stays ``prefill_eta_exceeded`` (counted, no
+    new uncounted label) and carries ``progress_observed=yes`` so the window
+    can tell a projected miss from a progress-blind fallback.
+    """
+    srv = _Srv()
+    srv.config = {"server": {"local_prefill_deadline_seconds": 180.0}}
+    key = router_helpers._dispatch_lease_key(None, "sess-projected-miss")
+    srv.local_dispatch_records[key] = _projecting_record(
+        started_at=time.monotonic() - 100.0,
+        last_progress=2000,
+        last_progress_ts=time.monotonic(),
+        estimated_tokens=40_000,
+        new_tokens=40_000,
+        eta_prefill_s=10.0,  # 100 s > 10 * 2
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
+        removed = asyncio.run(router_helpers._cleanup_stale_local_dispatch(srv))
+
+    assert removed == 1
+    releases = _lease_released_lines(caplog)
+    evictions = _eviction_lines(caplog)
+    assert len(releases) == 1
+    assert "reason=prefill_eta_exceeded" in releases[0]
+    assert "reason=prefill_eta_exceeded" in evictions[0]
+    assert "progress_observed=yes" in evictions[0]
 
 
 def test_analyser_reports_the_distinct_watchdog_reasons():

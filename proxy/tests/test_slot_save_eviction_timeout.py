@@ -176,7 +176,7 @@ def test_eviction_save_forwards_its_source(tmp_path, monkeypatch):
     monkeypatch.setattr(session_mod, "_srv", lambda: srv)
     seen = {}
 
-    async def _fake_save(_port, _slot, target, timeout, model=None, endpoint=None, source=None):
+    async def _fake_save(_port, _slot, target, timeout, model=None, endpoint=None, source=None, session_id=None):
         seen.update(target=target, timeout=timeout, source=source)
         return False
 
@@ -269,7 +269,7 @@ def test_source_is_forwarded_to_the_endpoint_call(monkeypatch):
 
     seen = {}
 
-    async def _fake_call(_port, _slot, action, filename, timeout, model=None, endpoint=None, source=None):
+    async def _fake_call(_port, _slot, action, filename, timeout, model=None, endpoint=None, source=None, session_id=None):
         seen["source"] = source
         return True
 

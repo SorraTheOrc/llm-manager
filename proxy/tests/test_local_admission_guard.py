@@ -1,3 +1,4 @@
+
 """Prefill-ETA admission guard wiring (LP-0MVGDUV5E005UWBQ).
 
 The guard sits at the contention-queue decision point (``provider.py``): when
@@ -64,6 +65,13 @@ from unittest.mock import AsyncMock, patch
 import proxy.provider as provider
 import pytest
 from fastapi import Response
+from test_prefill_eta_warm_fit import (
+    PINNED_CACHED_RATIO,
+    PINNED_NEW_TOKENS,
+    PINNED_TOKENS,
+    _seed_failure_mode_window,
+    _seed_sub_second_warm_window,
+)
 
 from proxy import admission_reserve, contention_queue, prefill_eta
 
@@ -3892,3 +3900,203 @@ async def test_capacity_refusal_payload_keeps_reason_and_no_timer():
     assert result.headers.get("Retry-After") is None, (
         "waiting cannot help; a capacity refusal must not advertise a delay"
     )
+
+
+# ---------------------------------------------------------------------------
+# Warm follow-up admission parity and log attribution
+# (LP-0MWLZGH1M001DO8T, parent AC4/AC6)
+#
+# The 18:19:10 regression: a pin-local warm follow-up (7.9 k tokens, 49 new,
+# ``cached_ratio`` ~0.994) was priced at its cold rate (own prefill 22.6 s), so
+# behind a 22.4 s occupant the projected wait was 45.2 s against the 30 s
+# budget and the guard refused it (``eta_exceeds_budget_direct`` on the path
+# that recorded it). With the intercept fit (LP-0MWLZGHN50003SKC) the pinned
+# shape prices at ~0.52 s, so the same occupant leaves the projection at
+# ~22.9 s — inside the budget — and the request is admitted.
+#
+# Both directions are pinned: the same entry point the router uses is driven
+# with an occupant whose measured hold is under the budget (admit) and above it
+# (still refuse), so the fix narrows the own-prefill term without widening any
+# bound. The calibration window is the sibling warm-calibration item's own
+# fixture (LP-0MWLZGGH30032K4E), reused rather than duplicated.
+# ---------------------------------------------------------------------------
+
+#: The 18:19:10 wait budget (shipped ``contention_queue_max_wait_seconds``) and
+#: the occupant's measured hold recorded in that decision.
+WARM_PARITY_BUDGET_S = 30.0
+WARM_PARITY_OCCUPANT_HOLD_S = 22.4
+
+
+def _warm_parity_cfg(**server_overrides) -> dict:
+    """The 18:19:10 admission config: the queue budget is the binding bound."""
+    return _queue_cfg(
+        contention_queue_max_wait_seconds=WARM_PARITY_BUDGET_S,
+        **server_overrides,
+    )
+
+
+def _assert_pinned_warm_shape(decision: prefill_eta.AdmissionDecision) -> None:
+    """The decision priced the pinned warm shape, not an accidental proxy."""
+    assert decision.new_tokens == PINNED_NEW_TOKENS
+    assert decision.new_tokens <= 100
+    assert decision.eta_pricing_ratio is not None
+    assert decision.eta_pricing_ratio >= 0.99
+
+
+def test_warm_follow_up_is_admitted_behind_a_within_budget_occupant():
+    """Parent AC4 (18:19:10): the pinned warm follow-up is admitted.
+
+    Replays the recorded decision inputs through the same
+    ``evaluate_admission`` entry point the router uses: ``busy_slots=1`` and
+    the occupant's **measured** hold of 22.4 s, against the 30 s budget. The
+    post-fix own prefill is ~0.52 s, so the projection is ~22.9 s — inside the
+    bound — and the verdict is an admit rather than ``eta_exceeds_budget``.
+    """
+    _seed_sub_second_warm_window()
+
+    decision = prefill_eta.evaluate_admission(
+        _warm_parity_cfg(),
+        "Qwen3",
+        PINNED_TOKENS,
+        PINNED_CACHED_RATIO,
+        "low",
+        busy_slots=1,
+        occupant_prefill_seconds=WARM_PARITY_OCCUPANT_HOLD_S,
+    )
+
+    assert decision.admit is True, f"expected an admit, got {decision.reason}"
+    assert decision.reason == "within_budget"
+    # The regression reason must not be reachable for this shape.
+    assert decision.reason != "eta_exceeds_budget"
+    _assert_pinned_warm_shape(decision)
+    # The own-prefill term is the warm price, not the 22.6 s cold-rate figure.
+    assert decision.eta_prefill_seconds is not None
+    assert decision.eta_prefill_seconds < 5.0
+    # The occupancy term is the occupant's own measured hold, and the
+    # projection stays inside the budget.
+    assert decision.occupant_hold_seconds == WARM_PARITY_OCCUPANT_HOLD_S
+    assert decision.projected_wait_seconds is not None
+    assert decision.projected_wait_seconds <= WARM_PARITY_BUDGET_S
+
+
+def test_warm_follow_up_still_refused_when_the_occupant_exceeds_the_budget():
+    """The bound was not widened: an over-budget occupant still refuses.
+
+    Same warm prompt, same 30 s budget, but the occupant's measured hold is
+    above the budget on its own (40 s). The projection (~40.5 s) is over the
+    bound, so the guard still refuses with ``eta_exceeds_budget`` — the warm
+    fix only narrows the own-prefill term, never the comparator.
+    """
+    _seed_sub_second_warm_window()
+    occupant_hold_s = WARM_PARITY_BUDGET_S + 10.0
+
+    decision = prefill_eta.evaluate_admission(
+        _warm_parity_cfg(),
+        "Qwen3",
+        PINNED_TOKENS,
+        PINNED_CACHED_RATIO,
+        "low",
+        busy_slots=1,
+        occupant_prefill_seconds=occupant_hold_s,
+    )
+
+    assert decision.admit is False
+    assert decision.reason == "eta_exceeds_budget"
+    _assert_pinned_warm_shape(decision)
+    # The refusal is the occupant's measured hold, not an inflated own ETA.
+    assert decision.eta_prefill_seconds is not None
+    assert decision.eta_prefill_seconds < 5.0
+    assert decision.projected_wait_seconds is not None
+    assert decision.projected_wait_seconds > WARM_PARITY_BUDGET_S
+
+
+def _logged_field(line: str, field: str) -> float:
+    """Read a numeric ``field=`` from a guard log line."""
+    match = re.search(rf"\b{re.escape(field)}=([\d.]+)", line)
+    assert match is not None, f"{field} missing from: {line}"
+    return float(match.group(1))
+
+
+@pytest.mark.asyncio
+async def test_warm_guard_line_attributes_an_over_priced_eta(
+    mixed_model_config, caplog
+):
+    """Parent AC6: one ``local_admission_guard`` line attributes the ETA.
+
+    The failure-mode window (LP-0MWLZGGH30032K4E) pushes the cached rate to the
+    revised ceiling, so the pinned follow-up is priced at ~4.1 s — still far
+    above its 436 ms measured service, i.e. an over-priced ETA. Driving the
+    real direct-dispatch path through ``proxy_with_fallback`` captures the
+    single guard line; because it carries ``coded_tokens``,
+    ``coded_ms_per_token`` and ``prefill_ms_per_token`` next to
+    ``new_tokens``, the over-price is attributable from that line alone: a
+    tiny ``new_tokens`` and a ``coded_ms_per_token`` pinned at the ceiling.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_failure_mode_window()
+
+    async def _local(_req, _path):
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):
+        return _ok_response()
+
+    with (
+        patch("proxy.router.proxy_to_local", _local),
+        patch("proxy.server.proxy_to_remote", _remote),
+        # Free slot: the direct-dispatch guard is the one that emits the line.
+        patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(0, 1)),
+        patch("proxy.provider.request_priority", return_value="low"),
+        _guard_patches(tokens=PINNED_TOKENS, cached_ratio=PINNED_CACHED_RATIO),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(),
+            "v1/chat/completions",
+            mixed_model_config,
+            _warm_parity_cfg(),
+        )
+
+    assert result.status_code == 200
+
+    guard_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("local_admission_guard decision=")
+    ]
+    assert len(guard_lines) == 1, f"expected one guard line, got {guard_lines}"
+    line = guard_lines[0]
+
+    # The priced components travel on the one line, alongside ``new_tokens``.
+    # NB: not named ``field`` — that would shadow the ``dataclasses.field``
+    # import used by the fixtures above (ruff F402).
+    for field_name in (
+        "new_tokens=",
+        "coded_tokens=",
+        "coded_ms_per_token=",
+        "prefill_ms_per_token=",
+        "base_prefill_ms=",
+    ):
+        assert field_name in line, f"{field_name} missing from: {line}"
+
+    new_tokens = _logged_field(line, "new_tokens")
+    coded_tokens = _logged_field(line, "coded_tokens")
+    coded_ms = _logged_field(line, "coded_ms_per_token")
+    prefill_ms = _logged_field(line, "prefill_ms_per_token")
+    base_ms = _logged_field(line, "base_prefill_ms")
+    eta_s = _logged_field(line, "eta_prefill_s")
+
+    # The logged components rebuild the logged ETA — attribution, not a
+    # re-derivation from the calibration.
+    rebuilt_s = (
+        base_ms + coded_tokens * coded_ms + new_tokens * prefill_ms
+    ) / 1000.0
+    assert rebuilt_s == pytest.approx(eta_s, abs=0.1)
+
+    # The over-price is attributable: the ETA is dominated by the cached term
+    # at the revised ceiling while the prompt has only 49 new tokens.
+    assert new_tokens == PINNED_NEW_TOKENS
+    assert coded_tokens > 1_000
+    assert coded_ms == pytest.approx(
+        prefill_eta.MAX_CODED_MS_PER_TOKEN, abs=1e-3
+    )
+    assert coded_tokens * coded_ms / 1000.0 > 0.8 * eta_s

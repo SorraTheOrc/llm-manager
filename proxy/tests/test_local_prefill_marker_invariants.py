@@ -277,10 +277,19 @@ _DELETION_MATRIX: dict[str, dict] = {
         "records": lambda: {(OTHER_ENDPOINT, SESSION): _record(active=True)},
     },
     "no_progress_watchdog": {
-        # Active with a far-out adaptive lease, but no progress for an hour.
+        # Active with a far-out adaptive lease, started an hour ago and never
+        # progressing since. ``last_progress=1`` marks it as started-then-wedged
+        # so the backend-start gate keeps it on the prefill-stall path
+        # (LP-0MX91FB4U003EV5J) instead of reclassifying it as a queue wait.
         "drive": _drive_no_progress_watchdog,
         "records": lambda: {
-            SESSION: _record(active=True, expires_in=600.0, progress_ago=3600.0)
+            SESSION: _record(
+                active=True,
+                expires_in=600.0,
+                started_ago=3600.0,
+                progress_ago=3600.0,
+                last_progress=1,
+            )
         },
     },
     "orphan_sweep": {

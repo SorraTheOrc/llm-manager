@@ -38,13 +38,23 @@ endpoint.
 When the served snapshot's age exceeds the ceiling:
 
 - `slots` is empty — the fossil list is no longer presented as live;
-- `available_slots` and `total_slots` are `0` — availability is **not** claimed
-  from the stale list (the counts fail-open on the configured pool does not
-  apply either);
+- `available_slots` is `0` — availability is **not** claimed from the stale
+  list (the counts fail-open on the configured pool does not apply either);
+- `total_slots` is the engine's configured **geometry**, not a freshness
+  claim: it is served from the cheap `/props` read when that answers (and `0`
+  only when it does not), so a pool of two slots never reports "0 slots"
+  merely because its detail snapshot aged out;
 - `capacity_hint` is `unknown` (never `idle`);
 - `slots_detail_stale` is `true`;
 - `slots_stale` is `true`;
 - `slots_stale_reason` is `snapshot_too_old`.
+
+The **authoritative read path per payload field** — `/props` for slot
+geometry, `/health` for liveness, and the bounded `/slots` read for
+`available_slots` / `slots[]` — the measured poll budget, and the exact
+meaning of `slots_stale` / `slot_counts_stale` / `slots_detail_stale` under
+the busy-engine policy are documented in
+[proxy/docs/routing.md](../proxy/docs/routing.md#occupancy-read-policy-under-a-busy-engine-lp-0mw3ed6k5000rt5r).
 
 Below the ceiling the snapshot is still served with its true age in
 `slots_snapshot_age_seconds` and `slots_snapshot_source="snapshot"`. Since
@@ -61,7 +71,14 @@ LP-0MWRXH13L000UXSA). `slots_stale` is the age-derived observable —
 see [per-slot-status-verification.md](../proxy/docs/per-slot-status-verification.md#slots_stale-measures-snapshot-age-lp-0mvvxgm54009toxd).
 
 An **unset** fetch stamp is treated as an unknown age, not an infinitely old
-one, so an un-initialised cache never trips the ceiling.
+one, so an un-initialised cache never trips the ceiling. "Unset" is a
+*non-positive* stamp (the module caches initialise to `0.0`), so a test — or
+any other caller — that fabricates an old stamp must seed a **positive** one.
+`time.monotonic()` starts near zero at boot, so `time.monotonic() - 29_825` is
+negative on a host up for under 8 h 17 m and silently reads as "no snapshot":
+the ceiling suites back-date through
+`proxy/tests/clock_test_utils.py`, which freezes the clock under test at a
+positive base so the fabricated age stays real on any host uptime.
 
 ## Visibility on `/health`
 
