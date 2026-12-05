@@ -1695,3 +1695,291 @@ async def test_fall_through_on_a_size_refusal_never_calls_the_helper():
     assert result.status_code == 200
     assert calls == ["remote"]
     assert spy.calls == [], f"no helper call on a fall-through; got {spy.calls!r}"
+
+
+# ---------------------------------------------------------------------------
+# Dispatch-class admission probe (LP-0MXAH58K7007QJD6)
+#
+# A backlog dispatcher asks "would you admit a dispatch of class K needing N
+# free slots?" via ``POST /llama/local/reserve`` with ``dry_run: true`` and an
+# optional ``kind`` / ``min_free_slots``. The ETA verdict is still produced by
+# ``prefill_eta.evaluate_admission``; the floor is an additive pool-capacity
+# gate that only ever defers more (never over-admits) and is applied against
+# the free-slot count the caller's occupancy probe already produced.
+# ---------------------------------------------------------------------------
+
+#: Budget wide enough that the ETA guard admits even with an occupied gate, so
+#: a test can isolate the dispatch-class floor from the ETA bound.
+_ROOMY_CFG = dict(
+    contention_queue_max_wait_seconds=1000,
+    local_dispatch_kind_min_free_slots={"audit": 2},
+)
+
+
+def test_existing_path_verdict_unchanged_without_kind_or_floor():
+    """AC1: absent ``kind`` and no ``min_free_slots`` ⇒ today's verdict.
+
+    The dispatch-class fields are additive (AC3); the admission verdict is
+    still ``prefill_eta.evaluate_admission`` from the identical inputs, so a
+    caller that sends neither new field sees the same admit/reason/ETA numbers
+    as before.
+    """
+    _seed_calibration()
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS}, _cfg(), model="Qwen3",
+        busy_slots=1, total_slots=1,
+    )
+    guard = prefill_eta.evaluate_admission(
+        _cfg(), "Qwen3", _TOKENS, 0.0, None, busy_slots=1,
+    )
+
+    assert status == 429
+    assert payload["admit"] is guard.admit is False
+    assert payload["reason"] == guard.reason == "eta_exceeds_budget"
+    assert payload["queue_eta_s"] == pytest.approx(
+        guard.projected_wait_seconds, abs=0.1
+    )
+    assert payload["budget_s"] == pytest.approx(guard.budget_seconds, abs=0.1)
+    assert payload["retry_after_s"] == prefill_eta.suggested_retry_after_seconds(
+        guard.eta_prefill_seconds, guard.budget_seconds
+    )
+    # Fail-open defaults for the additive dispatch-class fields.
+    assert payload["kind_applied"] is None
+    assert payload["min_free_slots_applied"] == 0
+    assert payload["free_slots"] == 0
+
+
+def test_probe_verdict_is_produced_by_evaluate_admission(monkeypatch):
+    """AC5: the ETA verdict comes from ``evaluate_admission`` — exactly once.
+
+    A dispatch-class probe must not introduce a second ETA implementation; the
+    guard is invoked once and its decision is what the probe reports.
+    """
+    _seed_calibration()
+    calls: list[tuple] = []
+    original = prefill_eta.evaluate_admission
+
+    def _spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(admission_reserve, "evaluate_admission", _spy)
+
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=0, total_slots=2,
+    )
+
+    assert status == 200
+    assert len(calls) == 1, "the guard must be the single verdict source"
+
+
+def test_probe_admits_when_capacity_satisfies_kind_floor():
+    """AC3/AC6: with enough free slots the probe admits and echoes the floor."""
+    _seed_calibration()
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=0, total_slots=2,
+    )
+
+    assert status == 200
+    assert payload["admit"] is True
+    assert payload["free_slots"] == 2
+    assert payload["min_free_slots_applied"] == 2
+    assert payload["kind_applied"] == "audit"
+    assert payload["admission_bound_s"] is not None
+
+
+def test_probe_refuses_when_free_slots_below_kind_floor():
+    """AC3/AC6: the pool is below the class floor ⇒ retryable refusal."""
+    _seed_calibration()
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=1, total_slots=2,
+    )
+
+    assert status == 429
+    assert payload["admit"] is False
+    assert payload["reason"] == admission_reserve.REASON_SLOT_FLOOR
+    assert payload["free_slots"] == 1
+    assert payload["min_free_slots_applied"] == 2
+    assert payload["kind_applied"] == "audit"
+    assert payload["retry_after_s"] >= 1
+
+
+def test_probe_refuses_on_eta_even_when_kind_has_a_floor():
+    """AC6: the ETA bound still refuses first when the projected wait is too long."""
+    _seed_calibration()
+    # ``_cfg`` budget is 60 s: an occupied gate projects ~112 s, so the ETA
+    # bound (not the floor) is the binding refusal.
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(local_dispatch_kind_min_free_slots={"audit": 2}),
+        model="Qwen3", busy_slots=1, total_slots=2,
+    )
+
+    assert status == 429
+    assert payload["reason"] == "eta_exceeds_budget"
+    # The dispatch-class echo is still present on an ETA refusal (AC3).
+    assert payload["free_slots"] == 1
+    assert payload["min_free_slots_applied"] == 2
+
+
+def test_unknown_kind_fails_open_with_floor_zero():
+    """AC4: an unconfigured kind applies floor 0 — never a refusal, never a 400."""
+    _seed_calibration()
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "brand-new-class", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=1, total_slots=1,
+    )
+
+    assert status == 200
+    assert payload["admit"] is True
+    assert payload["min_free_slots_applied"] == 0
+    assert payload["kind_applied"] == "brand-new-class"
+    assert payload["free_slots"] == 0
+
+
+def test_explicit_min_free_slots_overrides_the_kind_map():
+    """AC1: a consumer with no registered kind can still ask for a floor."""
+    _seed_calibration()
+    config = _cfg(**_ROOMY_CFG)
+
+    # Explicit floor raises the configured audit floor from 2 to 3.
+    status, payload = admission_reserve.reserve(
+        {
+            "estimated_tokens": _TOKENS,
+            "kind": "audit",
+            "min_free_slots": 3,
+            "dry_run": True,
+        },
+        config, model="Qwen3", busy_slots=0, total_slots=2,
+    )
+    assert status == 429
+    assert payload["reason"] == admission_reserve.REASON_SLOT_FLOOR
+    assert payload["min_free_slots_applied"] == 3
+
+    # Explicit floor for a kind the proxy has never heard of.
+    status, payload = admission_reserve.reserve(
+        {
+            "estimated_tokens": _TOKENS,
+            "kind": "unregistered",
+            "min_free_slots": 1,
+            "dry_run": True,
+        },
+        config, model="Qwen3", busy_slots=0, total_slots=2,
+    )
+    assert status == 200
+    assert payload["min_free_slots_applied"] == 1
+    assert payload["kind_applied"] == "unregistered"
+
+
+def test_dry_run_probe_claims_no_ticket():
+    """AC2: ``dry_run: true`` returns the verdict and leaves the table empty."""
+    _seed_calibration()
+    before = admission_reserve.stats()
+
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=0, total_slots=2,
+    )
+
+    assert status == 200
+    assert payload["dry_run"] is True
+    assert "reservation_id" not in payload
+    assert admission_reserve.stats() == before
+    assert admission_reserve._reservations == {}
+
+
+def test_floor_refusal_claims_no_ticket():
+    """AC2 for the floor path: a refused probe never claims a reservation."""
+    _seed_calibration()
+    before = admission_reserve.stats()
+
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=1, total_slots=2,
+    )
+
+    assert status == 429
+    assert payload["reason"] == admission_reserve.REASON_SLOT_FLOOR
+    assert admission_reserve.stats() == before
+    assert admission_reserve._reservations == {}
+
+
+def test_free_slots_is_none_when_pool_size_is_unknown():
+    """A missing pool size is ``None`` (never ``0``) and cannot fabricate a refusal."""
+    _seed_calibration()
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "kind": "audit", "dry_run": True},
+        _cfg(**_ROOMY_CFG), model="Qwen3", busy_slots=0, total_slots=0,
+    )
+
+    assert status == 200
+    assert payload["free_slots"] is None
+    assert payload["min_free_slots_applied"] == 2
+
+
+@pytest.mark.parametrize("bad", [-1, "nope", "x"])
+def test_invalid_min_free_slots_is_400(bad):
+    """A malformed explicit floor is a 400 (not a silent fail-open)."""
+    status, payload = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS, "min_free_slots": bad}, _cfg()
+    )
+    assert status == 400
+    assert "min_free_slots" in payload["error"]
+
+
+def test_floor_refusal_reason_is_classified_deferrable():
+    """The floor reason is a temporal capacity verdict — waiting can help."""
+    verdict = admission_reserve.local_capacity_verdict(
+        reason=admission_reserve.REASON_SLOT_FLOOR
+    )
+    assert verdict.verdict == admission_reserve.CAPACITY_DEFERRABLE
+
+
+@pytest.mark.asyncio
+async def test_reserve_endpoint_forwards_pool_size_and_applies_floor(monkeypatch):
+    """AC1/AC3 end-to-end: the HTTP handler forwards the pool size.
+
+    The endpoint is a thin wrapper, so this pins that the handler passes the
+    probe's pool size through (``free_slots``) and that a floor refusal surfaces
+    over the wire with the echoed dispatch-class fields.
+    """
+    import proxy.server as server
+
+    from proxy import handlers
+
+    _seed_calibration()
+    config = _cfg(**_ROOMY_CFG)
+    monkeypatch.setattr(server, "config", config, raising=False)
+    monkeypatch.setattr(server, "current_model", "Qwen3", raising=False)
+    monkeypatch.setattr(
+        provider, "_local_concurrency_info", lambda *a, **k: (1, 1), raising=False
+    )
+    monkeypatch.setattr(
+        provider, "_local_gate_occupancy", lambda *a, **k: (1, 0), raising=False
+    )
+    monkeypatch.setattr(
+        provider,
+        "_local_occupant_prefill_seconds",
+        lambda *a, **k: 0.0,
+        raising=False,
+    )
+
+    class _Req:
+        async def json(self):
+            return {
+                "estimated_tokens": _TOKENS,
+                "kind": "audit",
+                "dry_run": True,
+            }
+
+    response = await handlers.reserve_local_slot(_Req())
+    body = json.loads(response.body)
+
+    assert response.status_code == 429
+    assert body["reason"] == admission_reserve.REASON_SLOT_FLOOR
+    assert body["free_slots"] == 0
+    assert body["min_free_slots_applied"] == 2
+    assert body["kind_applied"] == "audit"

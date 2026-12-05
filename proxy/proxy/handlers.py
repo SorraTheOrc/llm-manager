@@ -2248,6 +2248,21 @@ async def reserve_local_slot(request: Request):
     ``dry_run=true`` returns the verdict without claiming a ticket (this is
     also the ``local-only`` preamble). Tickets are TTL-bound, single-use and
     cancellable via ``DELETE /llama/local/reserve/<id>``.
+
+    A **dispatch-class probe** (LP-0MXAH58K7007QJD6) adds the optional body
+    fields ``kind`` and ``min_free_slots``. A backlog dispatcher has no request
+    body — it has a pane to spawn — so it asks "would you admit a dispatch of
+    class *kind* needing *N* free slots?" without re-deriving capacity from
+    ``/llama/local/status``. The proxy applies the configured per-kind floor
+    (``server.local_dispatch_kind_min_free_slots``; an explicit
+    ``min_free_slots`` wins) and echoes ``kind_applied``,
+    ``min_free_slots_applied``, ``free_slots`` and ``admission_bound_s`` on
+    every verdict. Fail open: an unknown/absent ``kind`` applies floor 0 and is
+    never a ``400``, so a consumer can ship before the proxy learns its
+    vocabulary; a floor that cannot be met is a retryable ``429`` with
+    ``reason=min_free_slots_unmet`` (waiting can help). Combined with
+    ``dry_run: true`` this is the pre-dispatch admission probe — no ticket is
+    claimed.
     """
     from proxy import admission_reserve
     from proxy import provider as provider_mod
@@ -2293,6 +2308,10 @@ async def reserve_local_slot(request: Request):
         busy_slots=busy_slots,
         in_flight_prefills=in_flight_prefills,
         occupant_prefill_seconds=occupant_prefill_seconds,
+        # Pool size from the same probe the guard uses, so a dispatch-class
+        # probe can report free slots and apply its minimum floor
+        # (LP-0MXAH58K7007QJD6). ``current_concurrency`` is ``(active, max)``.
+        total_slots=current_concurrency[1],
     )
     headers: dict[str, str] = {
         "Cache-Control": "no-store",

@@ -781,6 +781,65 @@ pre-change behaviour byte-for-byte (the single most recent dispatch size) and
 leaving `local_admission_guard_reference_max_tokens` absent or `0` leaves the
 reference uncapped.
 
+## Dispatch-class admission probe (`POST /llama/local/reserve`)
+
+A backlog dispatcher does not have a request body — it has a **pane to spawn**
+— so it cannot use `/llama/local/status` advisory numbers without re-deriving a
+capacity verdict the admission guard already owns. Instead it asks the proxy
+directly, with `dry_run: true` (the pre-dispatch probe; no ticket is claimed):
+
+```json
+POST /llama/local/reserve
+{
+  "estimated_tokens": 25000,
+  "kind": "audit",
+  "dry_run": true
+}
+```
+
+The response carries the verdict (`admit`, `reason`) plus the dispatch-class
+echo fields, so the consumer can log *why* it was refused without polling
+`/llama/local/status`:
+
+| Field | Meaning |
+|---|---|
+| `admit` | the verdict for this dispatch class right now |
+| `reason` | `within_budget` / `eta_exceeds_budget` / `min_free_slots_unmet` / … |
+| `free_slots` | free local pool slots from the same occupancy probe the guard uses (`null` when the pool size is unknown, never a fabricated `0`) |
+| `kind_applied` | the dispatch class the floor was resolved for (or `null`) |
+| `min_free_slots_applied` | the floor applied (`0` when none) |
+| `admission_bound_s` | the bound the guard actually compared the projected wait against for this decision |
+| `queue_eta_s` | projected occupancy-aware wait (refusals) |
+
+### Tier policy lives in the proxy
+
+The per-kind minimum free-slot floor is `server.local_dispatch_kind_min_free_slots`
+in `proxy/config.yaml` (shipped: `audit: 2`, `leaf-audit: 1`, `implement: 1`,
+`plan: 1`). A consumer may override the map for one call with an explicit
+integer `min_free_slots`. The ETA verdict is still produced by
+`prefill_eta.evaluate_admission`; the floor is an additive pool-capacity gate,
+compared against the free-slot count the caller's occupancy probe already
+produced — the proxy holds no second ETA implementation.
+
+### Fail-open semantics
+
+- An **unknown or absent `kind`** (or a kind absent from the map) applies
+  floor `0` and is never a `400` — a consumer can ship before the proxy learns
+  its vocabulary.
+- A **floor that cannot be met** is a retryable `429` with
+  `reason=min_free_slots_unmet` and `Retry-After`: waiting can help, so it
+  defers rather than falling back remote.
+- An **unknown pool size** yields `free_slots: null` and can never fabricate a
+  floor refusal.
+- The dispatch-class fields are **additive**: a caller that sends neither
+  `kind` nor `min_free_slots` gets the same verdict as before.
+
+This is the proxy half of the seam *proxy owns “is there capacity?”, consumer
+owns “is this work allowed?”*. Host-side and worklog-side facts (pane budget,
+CPU/load gate, assignee holds, dependency frontier, tier classification) stay
+with the consumer; the proxy answers only the capacity question, from the same
+estimator the in-flight admission guard enforces.
+
 ## Client-dead mid-prefill recovery (LP-0MVLFVY6K003VYEL)
 
 A client that disappears while its local dispatch is still prefilling (agent

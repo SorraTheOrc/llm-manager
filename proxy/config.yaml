@@ -2171,6 +2171,37 @@ server:
   contention_queue_lease_grace_seconds: 300
 
   # -----------------------------------------------------------------------
+  # Dispatch-class admission probe (LP-0MXAH58K7007QJD6)
+  # -----------------------------------------------------------------------
+  # A backlog dispatcher does not have a request body — it has a pane to
+  # spawn — so it asks the proxy "would you admit a dispatch of class *kind*
+  # needing *N* free slots?" via ``POST /llama/local/reserve`` with
+  # ``{"dry_run": true, "kind": "<class>", "estimated_tokens": <T>}``. The
+  # proxy answers with ``admit``/``reason`` plus ``free_slots``,
+  # ``kind_applied``, ``min_free_slots_applied`` and ``admission_bound_s``, so
+  # the dispatcher never re-derives capacity from ``/llama/local/status``.
+  #
+  # This map is the tier policy: the minimum number of FREE local slots a
+  # dispatch of that class requires. An unknown or absent ``kind`` (or a kind
+  # absent from this map) applies floor 0 — FAIL OPEN — so a consumer can ship
+  # a new class before the proxy learns its vocabulary, and the probe never
+  # 400s. A caller may override the map for one call with an explicit
+  # integer ``min_free_slots`` body field.
+  #
+  # The shipped floors mirror the downtime dispatcher's historical constants
+  # (``audit`` needs two free slots: the audit pane plus the implement it
+  # follows; a ``leaf-audit``, ``implement`` or ``plan`` dispatch needs one).
+  # Tuning this is safe in the deferral direction: a floor that cannot be met
+  # only defers a dispatch (``429 reason=min_free_slots_unmet``); it never
+  # over-admits. Remove an entry to fall back to floor 0. Server restart
+  # required to change.
+  local_dispatch_kind_min_free_slots:
+    audit: 2
+    leaf-audit: 1
+    implement: 1
+    plan: 1
+
+  # -----------------------------------------------------------------------
   # Prefill-ETA admission guard (LP-0MVGDUV5E005UWBQ,
   # LP-0MVIQ0F8T002FS42)
   # -----------------------------------------------------------------------
