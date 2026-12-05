@@ -1,9 +1,4 @@
 
-# <!-- REFACTOR-LP-0MX38D9980008VL9
-# smell: unused_import
-# severity: critical
-# description: Import `field` from line 59 shadowed by loop variable
-# -->
 """Prefill-ETA admission guard wiring (LP-0MVGDUV5E005UWBQ).
 
 The guard sits at the contention-queue decision point (``provider.py``): when
@@ -4072,14 +4067,16 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
     line = guard_lines[0]
 
     # The priced components travel on the one line, alongside ``new_tokens``.
-    for field in (
+    # NB: not named ``field`` — that would shadow the ``dataclasses.field``
+    # import used by the fixtures above (ruff F402).
+    for field_name in (
         "new_tokens=",
         "coded_tokens=",
         "coded_ms_per_token=",
         "prefill_ms_per_token=",
         "base_prefill_ms=",
     ):
-        assert field in line, f"{field} missing from: {line}"
+        assert field_name in line, f"{field_name} missing from: {line}"
 
     new_tokens = _logged_field(line, "new_tokens")
     coded_tokens = _logged_field(line, "coded_tokens")
