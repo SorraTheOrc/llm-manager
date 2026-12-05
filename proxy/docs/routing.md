@@ -812,12 +812,35 @@ processing, progress is *unobservable*. The proxy then:
   refreshes `last_progress_ts` and logs
   `lease_extended_on_measured_progress` / `reason=measured_progress`; liveness
   or an in-flight own-session request extends without refreshing the clock.
-- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` when
-  elapsed > `eta_prefill_s * local_prefill_eta_factor` (default 2×),
-  `prefill_stalled` when no progress for
-  `local_dispatch_no_progress_timeout_seconds`, and `prefill_max_exceeded` at
-  the hard ceiling. The `lease_released` WARNING records the reason plus
-  `elapsed_s` / `stalled_for_s` (parent AC4/AC14).
+- **Early abort** (`_watchdog_release_reason`): `prefill_eta_exceeded` is
+  gated by a **projected-completion** bound (LP-0MWNRBUUX0015S4A, option ii).
+  When measured progress makes the completion timeurable
+  (`_projected_prefill_completion_s` = `elapsed * estimated_tokens /
+  last_progress`), a dispatch past
+  `eta_prefill_s * local_prefill_eta_factor` (default 2×) is cut **only when
+  the projection misses `local_prefill_deadline_seconds`**; a dispatch on
+  track for the deadline is kept. Progress-blind records (no measured tokens)
+  and a disabled deadline retain the conservative elapsed bound. The
+  `prefill_stalled` timeout and the `prefill_max_exceeded` hard ceiling are
+  unchanged and still fire first when they apply. The `lease_released`
+  WARNING records the reason plus `elapsed_s` / `stalled_for_s`, and the
+  eviction line's `progress_observed` field distinguishes a projected miss
+  (`yes`) from a progress-blind fallback (`no`) (parent AC4/AC14).
+- **Backend-start gate** (`_queue_wait_gate`, LP-0MX91FB4U003EV5J): `started_at`
+  is stamped when the *proxy* admits a dispatch, so backend queue time used to
+  be charged as prefill time. The gate reads only the cached `/slots` snapshot
+  (`observability.slot_task_id_from_cache` — never a new upstream call) to
+  decide whether the backend has **started** the dispatch's own task. While it
+  has *not* (target slot idle/busy with a different `id_task`, or the record is
+  unattributable — fail closed), the ETA/stall/projected-deadline cuts are
+  suppressed and the dispatch is held for
+  `local_dispatch_queue_wait_budget_seconds` (default 45 s, above the 30 s
+  contention budget and below the prefill deadline). Expiry is the only way a
+  not-started dispatch is released: `prefill_queue_wait_exceeded`, carrying
+  `queue_wait_s` on both the `lease_released` and eviction lines. The hard
+  backstops (`prefill_max_exceeded`, the first-byte ceiling,
+  `local_dispatch_max_prefill_seconds`) stay armed unchanged; a budget of `0`
+  disables the gate and restores the pre-change decision exactly.
 - **Occupancy** (`measured_occupied_slot_ids`): the union of `/slots`
   `is_processing` and fresh log-derived progress; published additively as
   `measured_in_flight_requests` so the residual analyser no longer under-counts
@@ -1391,6 +1414,61 @@ documented upward reconciliation with live in-flight work when the served
 *detail* is stale. A second derivation from lease records would let the two
 views drift apart silently again; there is exactly one.
 
+### Occupancy read policy under a busy engine (LP-0MW3ED6K5000RT5R)
+
+The policy is settled by measurement, not preference:
+`docs/dev/slots-busy-engine-measurement.md` (LP-0MW3ED5IC000L82Z) measured
+`/slots` at p50 31–37 ms / p95 ≤ 124 ms under **decode**, but blocking for the
+whole duration of a long **prefill** (10 of 11 reads > 1 s), while `/props`,
+`/health` and `/v1/models` answered in under a millisecond on the HTTP thread
+even with the GPU saturated.
+
+| Payload field(s) | Authoritative path | Why |
+| --- | --- | --- |
+| `total_slots` (geometry) | `/props`, when `/slots` cannot answer or answered from the last-known counts pair; otherwise the `/slots` answer itself | Sub-ms under load; never blocks behind a prefill. A `/slots` answer is used as-is so `total_slots >= len(slots[])` always holds. |
+| `llama_server_running` (liveness) | `/health` + the process/adopted-handle probe (`query_llama_status`) | Never blocks behind prefill. |
+| `available_slots`, `slots[]`, per-slot phase/ETA | the bounded `/slots` read, else the last-known detail snapshot | The only per-slot source. |
+| coarse occupancy (`requests_processing`) | `/metrics` — **not adopted** | HTTP 501 on the deployed engine (`endpoint_metrics=false`) and aggregate-only; rejected by the measurement. The proxy never queries it and publishes the capability as `slots_metrics_available`. |
+
+Every response states which path served each occupancy field and how old that
+evidence is: the additive `slots_field_sources` map carries one entry per
+occupancy field: `total_slots`, `available_slots` and `slots` — each with
+`source` and `age_seconds` — beside the unchanged `slots_snapshot_source` /
+`slots_snapshot_age_seconds`, which keep describing the served `/slots`
+snapshot itself.
+
+**Poll budget.** The detail read stays at `STATUS_QUERY_TIMEOUT` (default
+**1.0 s**) and must not be raised to cover a prefill — a budget that long would
+serialise every 1 s status poller behind the prefill. The counts pair and the
+detail come from **one** shared fetch per poll (TTL-cached, single-flight
+coalesced, a fetch that outlives the budget keeps running for later polls), so
+counts and detail cannot disagree. The `/props` geometry read is bounded at
+**0.25 s** (measured p95 0.6 ms), TTL-cached for 5 s and coalesced the same
+way: documented worst case **1.25 s** per poll, against the legacy 2.0 s +
+1.0 s serialised pair.
+
+**Degradation contract.** A `/slots` timeout or 500 serves the last-known counts
+and per-slot detail with explicit staleness, never blocking the request. The
+three freshness fields are independent; under this policy they mean:
+
+| Field | `true` when | What a consumer should do |
+| --- | --- | --- |
+| `slot_counts_stale` | the counts pair was served from the last-known **counts** cache because the fresh read failed or returned nothing. | Treat the counts as a fossil: `available_slots` is withheld (`0` + `availability_unknown: true`) even when the detail is fresh, while `total_slots` geometry may still be truthful from `/props`. |
+| `slots_detail_stale` | the served `slots[]` list came from the last-known **detail** cache — the fresh detail read failed/returned nothing, or the snapshot aged past `slots_max_snapshot_age_seconds`. | The per-slot `is_processing` / `phase` are a fossil: `capacity_hint` is reconciled fail-closed (`unknown` / withheld availability). This is the **expected** state during a long prefill — honest staleness, not a defect to hide. |
+| `slots_stale` | the served snapshot is **undatable**, or its age exceeds `slots_max_snapshot_age_seconds`. | Fail closed on the slot surface. It is **not** "served from cache": a fresh snapshot inside the ceiling reports `slots_stale=false` with `slots_stale_reason=null`, and the cache paths are disclosed by the two fields above. |
+
+The per-field authority is repeated in the payload itself:
+`slots_field_sources[<field>].source` names the path that served it (`props` |
+`upstream` | `ttl_cache` | `failure_backoff` | `snapshot` | `counts_cache` |
+`config` | `slots` | `none`) and `.age_seconds` gives that evidence's age.
+
+**ETA contract.** `prefill_eta_seconds` / `queue_eta_seconds` are either a live
+estimate (fresh detail) or the **last measured** value with
+`*_stale=true` and `*_age_seconds`; they are never silently `null` for a whole
+generation. With no measurement ever recorded they stay `null` — never a
+fabricated `0`. The measurement is keyed by model and reference prompt size
+because the value is a cache-cold bound for that reference prompt.
+
 ### Stale records never block (AC1)
 
 Before counting, the admission path runs `_prune_stale_dispatch_records`: a
@@ -1483,6 +1561,31 @@ documented manual fallback (see [Lease Release](../README.md#lease-release)),
 but it is no longer the only recovery — the sweep above reclaims an orphan
 within one tick. Together these three changes are what let the
 `prefill_in_flight` evidence field mean "live prefill" again.
+
+### Measuring refusal windows (the 180 s watchdog property)
+
+`local_lease_active` refusals are the operator-visible symptom of a held lease,
+and the AC that gates the resident-prefix ladder asks that no *refusal window*
+exceed the 180 s `local_prefill_deadline_seconds` watchdog bound. Measure it with
+
+```bash
+python3 proxy/scripts/analyse_local_lease_refusal_windows.py \
+  --start "YYYY-MM-DD HH:MM:SS" --end "YYYY-MM-DD HH:MM:SS" \
+  --log <every proxy log file overlapping the window, plain or .gz> [--json]
+```
+
+The script counts each refusal once (`local_preference_resolved
+… reason=local_lease_active`, `local_only_refused reason=local_lease_active`,
+and a `local_dispatch_denied` whose `owner=` names a *different* session),
+groups a session's refusals into windows with the watchdog bound itself as the
+continuity threshold (no tuned gap constant), and splits them into
+**productive** windows (the denied route was decoding, measurably prefilling or
+already streaming — capacity contention, which can legitimately outlast 180 s)
+and **stalled** windows (a lease held with nothing progressing — what the
+deadline exists to terminate). Gate (ii) is the stalled maximum. The
+orphaned-marker wedge signature above is flagged on the windows it covers and
+still counts, so a wedge can never be quietly exempted. Contract and unit tests:
+`proxy/tests/test_local_lease_refusal_windows.py`.
 
 ### The denial line carries its evidence (AC2)
 
@@ -1609,6 +1712,104 @@ server:
   disagree), `local_max_concurrent_prefills` and `prefill_gate_waiters` (the
   contention queue depth).
 
+### Per-host lease log attribution (LP-0MX3LRGWF008CTK0 / LP-0MX3VMQHB000DQJ4)
+
+Every local dispatch-lease event carries the **client host** it belongs to, so
+an operator or the usage-analysis skill can attribute local GPU slot-seconds
+per host from `proxy.log` alone — no status poll needed.
+
+| Line | Emitted when | Identity fields |
+| --- | --- | --- |
+| `lease_acquired session=… endpoint=…` | a **new** dispatch record is created in `_try_acquire_local_dispatch` | `client_ip`, `client_ip_source`, `client_port` |
+| `lease_released session=… reason=… endpoint=…` | the lease is released, reaped or torn down | same as acquisition |
+| `local_dispatch_outcome session=… prompt_fp=… outcome=… endpoint=…` | a local dispatch is accepted/refused, or served remotely | same as acquisition |
+
+Identity comes from the existing `_resolve_client_ip` seam (via
+`_client_identity_extra`): the reverse-proxy header value when set, else the
+direct peer address. Pairing each `lease_acquired` with its session's
+`lease_released` gives that lease's **wall-clock duration**, summed per
+`client_ip` — the same quantity `lease_hosts.snapshot()` reports (`slot_seconds`
+is lease wall-clock, not prefill/decode split).
+
+A background acquisition or cleanup release has **no `Request` in scope**: the
+identity fields are omitted (never fabricated as `unknown`), the line is still
+emitted, and the lease's slot-seconds account to the explicit `unknown` bucket.
+A release whose acquisition line is outside the log window cannot be paired and
+is therefore not attributed by a log-only parser — the in-process counter still
+records it.
+
+The contract is pinned by `proxy/tests/test_log_parse_per_host.py`, which parses
+the rendered production lines (not in-process objects) and asserts the
+log-derived totals match `lease_hosts.snapshot()` within tolerance.
+
+### Per-host lease status payload (LP-0MX3VNP2G0011N3Z)
+
+`GET /llama/local/status` publishes the same attribution as a bounded per-host
+map, so the log-derived figures can be checked against the in-process
+accounting:
+
+```json
+"local_lease_hosts": {
+  "10.0.0.12": {"live_local_leases": 1, "leases_opened": 37,
+                "leases_closed": 36, "slot_seconds": 18422.5,
+                "live_audit_leases": 0},
+  "unknown":  {"live_local_leases": 0, "leases_opened": 2,
+                "leases_closed": 2, "slot_seconds": 611.0,
+                "live_audit_leases": 0}
+},
+"status_schema_version": 10
+```
+
+- **Keys are hosts** — the resolved client IP (`_resolve_client_ip`:
+  `X-Forwarded-For` / `X-Real-IP` first when set, else the direct peer
+  address), with the explicit `unknown` bucket as a normal key. A lease whose
+  identity does not resolve, or a *new* host beyond the cardinality cap, is
+  attributed there.
+- **`slot_seconds` is lease wall-clock duration** (acquisition → release / reap
+  / teardown), the proxy's own occupancy accounting. It is **not** measured GPU
+  time and **not** the prefill/decode split the usage-analysis skill derives
+  from the log; the two are reconcilable in magnitude by design, never
+  identical.
+- **`live_local_leases` is a live gauge, never cumulative** — the number of
+  local dispatch leases that host holds *right now*, keyed per host on the
+  dispatch record (not the credit), while `leases_opened` / `leases_closed`
+  are process-lifetime cumulatives that only ever increase.
+- **Cumulatives are process-lifetime** (`leases_opened`, `leases_closed`,
+  `slot_seconds`) and reset on proxy restart — the payload is a live counter
+  snapshot, not a durable time series; log-derived figures remain the durable
+  record.
+- **Reconciliation identity** — per host, at every instant,
+  `leases_opened == live_local_leases + leases_closed` (every acquire counts
+  once in `leases_opened` and resolves to either still-live or closed), so
+  `live_local_leases == 0` means no dispatch is in flight for that host right
+  now — not that the host has never served work. The example payload above
+  satisfies the identity for both hosts (37 == 1 + 36, 2 == 0 + 2).
+- **Log recipe** — the cumulatives reconcile with the log: one
+  `lease_acquired` line per `observe_start` and one `lease_released
+  reason=<path>` line per `observe_release`, so per-host opened/closed can be
+  recounted from the log and compared with this payload.
+- **Bounded cardinality** — at most `server.local_lease_hosts_max` (default
+  256) distinct hosts are tracked; new hosts beyond the cap roll into
+  `unknown`, so a large or erratic client population cannot grow the payload
+  without bound.
+- **Additive wire contract** — `status_schema_version` is bumped to 10 for the
+  map; no existing field is renamed, removed or re-typed, so a client that
+  ignores it behaves exactly as before. The `status_request` poll line carries
+  `local_lease_hosts_tracked` (the number of hosts in the map) so an existing
+  `key=value` parser keeps working without parsing the nested map.
+- **Identity trust caveat** — `X-Forwarded-For` / `X-Real-IP` are
+  client-controlled when the proxy is reachable directly, so per-host
+  attribution is trustworthy only behind a reverse proxy that sets them. This
+  is the pre-existing `_resolve_client_ip` property shared with
+  `status_request` and `lease_released`, not a new trust boundary.
+
+The map spans both registries: each entry's `live_audit_leases` is that host's
+live audit-tier lease count — the same quantity published as
+[`audit_leases_by_host`](#cross-host-audit-admission-budget-lp-0mw95fymh006xynk)
+— and a host known to only one registry appears with zeros for the other. Read
+in-process, non-awaiting and fail-open: an internal error publishes an empty
+map (or the surviving half), never a 5xx.
+
 ## Residency-aware admission ladder (LP-0MVN1IQTF0037WTG)
 
 Local admission used to be priced **per request** from a *prediction*
@@ -1653,7 +1854,7 @@ server:
   local_resident_prefix_min_ratio: 0.5   # 0 disables the residency gate
   local_unmeasured_residency_cold_enabled: true  # false restores the predicted-ratio fallback
   local_session_tenants: 2               # default: the slot count; 0 disables
-  local_session_tenancy_idle_seconds: 30 # default: the adaptive dispatch lease
+  local_session_tenancy_idle_seconds: 180 # 180 s think-gap hold (LP-0MVZ9TQX4000DPTS AC1)
   local_large_append_bytes_threshold: 32768  # 0 disables the large-append rule
 ```
 
@@ -2241,7 +2442,10 @@ proxy costs the projected prefill and compares the **occupancy-aware projected
 wait** with the caller's wait budget:
 
 ```
-eta_prefill = coded_tokens * coded_ms_per_token + new_tokens * prefill_ms_per_token
+eta_prefill = base_prefill_ms / 1000
+            + coded_tokens * coded_ms_per_token / 1000
+            + new_tokens   * prefill_ms_per_token / 1000
+  base_prefill_ms = per-request fixed prefill overhead (the fitted intercept)
   coded_tokens = est_tokens * cached_ratio          # served from the prompt cache
   new_tokens   = est_tokens * (1 - cached_ratio)    # must actually be prefilled
 
@@ -2598,11 +2802,67 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   the service time from the existing `dispatch_first_byte_ms` line, queue wait
   excluded — in a rolling window (default 200 samples) keyed by
   `(model, context bucket)` (buckets: <16k, 16k–64k, 64k–128k, ≥128k). A
-  two-coefficient least-squares fit produces the per-bucket coefficients,
-  which pass through a conservatism factor (1.2 — over-estimating prefers the
-  fast remote call) and are clamped to plausible bounds. Defaults (0.5 ms per
+  **three-coefficient least-squares fit** (LP-0MWLZGHN50003SKC) produces the
+  per-bucket coefficients:
+
+  ```
+  eta_ms = base_prefill_ms
+         + coded_tokens * coded_ms_per_token
+         + new_tokens   * prefill_ms_per_token
+  ```
+
+  `base_prefill_ms` is the **per-request fixed overhead** — process, queue
+  hand-off and first-byte cost, paid once per dispatch regardless of prompt
+  size. The intercept is identified by centring the token columns before the
+  least-squares solve. A window that cannot identify it (an all-cold window,
+  an all-warm window, or varying cache ratios at one fixed prompt size) falls
+  back to the legacy through-origin two-coefficient fit with
+  `base_prefill_ms: 0.0`, whose rates absorb the overhead exactly as before,
+  so cold pricing is byte-for-byte the pre-change estimate. Coefficients pass
+  through a conservatism factor (1.2 — over-estimating prefers the fast
+  remote call) and are clamped to plausible bounds. Defaults (0.5 ms per
   cached token, 3.9 ms per fresh token ≈ 254 tok/s solitary) apply until a
-  bucket is calibrated.
+  bucket is calibrated; an uncalibrated bucket keeps `base_prefill_ms: 0.0`,
+  so it too is byte-for-byte the pre-change estimate.
+- **Why the cached-rate ceiling moved from 3.0 to 0.5 ms/token**
+  (`MAX_CODED_MS_PER_TOKEN`, LP-0MWLZGHN50003SKC): once the regression carries
+  an intercept, a fitted cached rate above the cheap 0.5 ms/token default
+  means the window cannot separate cached service from overhead — the
+  intercept now owns that term. The old ceiling (3.0 ms/token, ~77 % of the
+  3.9 ms/token cold rate) let warm-dominated windows push
+  `coded_ms_per_token` to ~2.4 ms/token (2.9 ms/token after the 1.2 factor),
+  which priced a 99 %-cached follow-up (49 new tokens behind a 7.9 k prompt)
+  at `eta_prefill_s=22.6` against a **measured 436 ms** first byte. Cached
+  service is near-instant (< 0.1 ms/token measured), so 0.5 ms/token stays
+  conservative; the floor (`MIN_CODED_MS_PER_TOKEN`, 0.05 ms/token) is
+  unchanged.
+- **Warm-prompt bound and the fixed-overhead ceiling**: with the intercept
+  fitted, that same follow-up prices at **~0.52 s** — the 1.2 conservatism
+  factor of its own 436 ms measurement. A *fully* cached prompt
+  (`cached_ratio: 1.0`, `new_tokens: 0`) pays the fixed overhead plus its
+  cheap cached term only — **~0.47 s** for a 7.9 k prompt in that calibrated
+  warm window, inside the **2 s** documented bound for a fully cached prompt
+  (the `MAX_BASE_PREFILL_MS` intercept ceiling is 2 000 ms, so the overhead
+  component alone can never exceed it). Doubling the prompt at identical
+  `new_tokens` adds only the cached term, never a second overhead, so its ETA
+  does not double. A fitted intercept that is numerically unusable falls back
+  to `DEFAULT_BASE_PREFILL_MS` (150 ms) rather than a fabricated 0, and the
+  fitted value is clamped to `[MIN_BASE_PREFILL_MS, MAX_BASE_PREFILL_MS]`
+  (`0`–`2 000` ms).
+- **Conservative percentile uplift applies to the token terms only**
+  (LP-0MWLZGHN50003SKC): the percentile uplift scales
+  `coded_ms_per_token` / `prefill_ms_per_token`, never `base_prefill_ms`. The
+  fixed overhead is paid once and is not part of a per-token conservative
+  inflation, so a warm prompt priced at the percentile floor cannot be
+  re-inflated by the intercept.
+- **Rollback**: the intercept is structural, not a config knob — there is
+  nothing to switch off. An all-cold window (the large-prompt cold window
+  included) cannot identify it and keeps `base_prefill_ms: 0.0`, so cold and
+  uncalibrated pricing is byte-for-byte the pre-change estimate.
+  `local_admission_guard_eta_percentile: 0` still disables the conservative
+  uplift (back to the un-uplifted point estimate), and
+  `local_admission_guard_policy: observe|off` still removes the guard from the
+  admission decision.
 - **Inert until calibrated**: with fewer than
   `local_admission_guard_min_samples` (5) observations a bucket, the guard is
   inert — today's queueing behaviour is byte-for-byte unchanged. It can never
@@ -2641,7 +2901,20 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   busy_slots=… in_flight_prefills=… free_slot=…`, i.e. the own prefill, the
   occupancy contribution, the projected wait actually compared against the
   budget and the occupancy evidence behind it — a refusal (or a surprising
-  admit) is diagnosable from the log line alone. The 24h report counts them as
+  admit) is diagnosable from the log line alone. The line ends with the
+  **priced components** of the own-prefill term — `new_tokens=…
+  coded_tokens=… coded_ms_per_token=… prefill_ms_per_token=…
+  base_prefill_ms=…` — so an over-priced estimate is reconciled
+  arithmetically from that one line, milliseconds against seconds:
+  `base_prefill_ms + coded_tokens × coded_ms_per_token + new_tokens ×
+  prefill_ms_per_token ≈ eta_prefill_s × 1000`. The components carry four
+  decimals while `eta_prefill_s` is logged to `0.1 s`, so the reconciliation
+  matches to within its ±50 ms rounding. `coded_tokens` is
+  `prompt_tokens × eta_pricing_ratio`, `base_prefill_ms` is `0.0` when the
+  window could not identify an intercept (the legacy through-origin fit), and
+  all four components are `0.0` on a decision that never costed the prompt
+  (no priced ETA). `eta_prefill_s`
+  keeps its historical meaning. The 24h report counts them as
   `local_admission_reject` / `local_admission_reject_enforced` /
   `local_admission_admit`. `/llama/local/status` publishes
   `prefill_eta_seconds` (cost of the reference prompt, cache-cold) and
@@ -3501,20 +3774,41 @@ of competing:
 GET /llama/local/audit/availability
   -> {cap: 1, live: 0, available: 1, leases: []}
   -> {cap: 1, live: 1, available: 0,
-     leases: [{session_id, client_ip, acquired_at, expires_at, expires_in_s}]}
+     leases: [{session_id, client_ip, client_ip_source,
+               acquired_at, expires_at, expires_in_s}]}
 
 POST /llama/local/audit/lease  {"session_id": "audit-...", "cap": 1}
-  -> 200 {admit: true, lease_id, cap, live, available, ttl_s, expires_at, ...}
+  -> 200 {admit: true, lease_id, cap, live, available, ttl_s, expires_at,
+         client_ip, client_ip_source, ...}
   -> 429 {admit: false, reason: "audit-budget-saturated", cap, live,
-         available: 0, retry_after_s: <bounded>}
+         available: 0, retry_after_s: <bounded>, client_ip, client_ip_source}
 
 POST   /llama/local/audit/lease/renew   {"session_id": "audit-..."}
-  -> 200 {renewed: true, lease_id, live, cap, expires_at, ...}
-       # no live lease -> 200 {renewed: false} (next acquire starts fresh)
+  -> 200 {renewed: true, lease_id, live, cap, expires_at,
+         client_ip, client_ip_source, ...}
+       # no live lease -> 200 {renewed: false, client_ip, client_ip_source}
 
 DELETE /llama/local/audit/lease/<session_id>
-  -> 200 {released: true, live}   |   200 {released: false} (no-op)
+  -> 200 {released: true, live, client_ip, client_ip_source}
+  |  200 {released: false, client_ip, client_ip_source} (no-op)
 ```
+
+- **Client identity in every response.** Acquire, renew and release echo the
+  caller's `client_ip` / `client_ip_source` additively beside the existing
+  fields (LP-0MX3VN1UW002TK7V); the availability read's `leases[]` entries
+  carry the same pair. Identity comes from `_resolve_client_ip` — the
+  `X-Forwarded-For` / `X-Real-IP` header value when a reverse proxy sets it,
+  else the direct peer address. An unresolved identity is reported as
+  `"unknown"`, never omitted or fabricated; `release` echoes the released
+  lease's identity, falling back to the caller's. Purely additive: no existing
+  key, status code or header changes shape, so a client that ignores the new
+  fields behaves exactly as before.
+- **Trust caveat.** `X-Forwarded-For` / `X-Real-IP` are client-controlled when
+  the proxy is reachable directly, so the echoed (and per-host attributed)
+  identity is trustworthy only behind a reverse proxy that sets them. This is
+  the pre-existing `_resolve_client_ip` property — the same one
+  `status_request` and `lease_released` already carry — not a new trust
+  boundary.
 
 - **Single mutation path.** Acquire/renew/release are the only ways to change
 the live lease set; a refused acquire performs no partial state change.
@@ -3547,7 +3841,15 @@ servers. `budget.json` is read for a startup migration warning only
 `/llama/local/status` publishes the audit-budget counters
 (`audit_leases_live`, `audit_leases_issued`, `audit_leases_reclaimed`,
 `audit_leases_released`, `audit_refused_saturated`,
-`audit_refused_unavailable`).
+`audit_refused_unavailable`) plus `audit_leases_by_host` — the per-host live
+lease counts, keyed by resolved client IP with the explicit `unknown` bucket
+(LP-0MX3VN1UW002TK7V). The same counts appear inside the additive
+`local_lease_hosts` map as each host's `live_audit_leases`, beside that host's
+local-dispatch leases and cumulative `slot_seconds` (the **lease wall-clock
+duration**, not a prefill/decode split — see
+[Per-host lease status payload](#per-host-lease-status-payload-lp-0mx3vnp2g0011n3z)
+below). The audit counters are **process-lifetime** and reset on proxy restart.
+Every read is in-process and fail-open.
 
 ## Stream Error Handling (recovery-first + informative-error fallback)
 

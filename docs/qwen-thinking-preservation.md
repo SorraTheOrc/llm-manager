@@ -45,13 +45,21 @@ Notes:
 The tests in `tests/test_qwen_thinking_config.py` validate:
 
 - the canonical overrides file covers every Qwen variant with the correct
-  thinking config (AC1, AC3), and
+  thinking config (AC1, AC3) — always-on, hermetic tests;
 - the live `~/.pi/agent/models.json` matches the canonical overrides when
-  present (drift detection; skipped when the file is absent, e.g. CI).
+  present (drift detection). This is **opt-in** operator verification because
+  the live file is ambient, mutable state rewritten outside the repo (model
+  discovery / manual sync): run it with `RUN_LIVE_CONFIG_PARITY=1 pytest
+  tests/test_qwen_thinking_config.py`. It is skipped by default so a stale
+  operator config cannot turn the dev-push gate red (LP-0MX58DM0F008X74D);
+- the parity comparison logic itself detects drift (missing variants, wrong
+  `thinkingFormat`, mismatched `thinkingLevelMap`) via always-on, hermetic
+  tests that do not read the ambient file.
 
 To (re)apply the canonical overrides to the live file, merge the
 `providers.*.modelOverrides` keys into `~/.pi/agent/models.json` by hand or
-with a small JSON merge — the test suite will confirm parity afterwards.
+with a small JSON merge, then run the opt-in live check above to confirm
+parity.
 
 ## 2. Proxy configuration review (AC2)
 

@@ -54,6 +54,7 @@ class _CountingClient:
 @pytest.fixture(autouse=True)
 def _fresh_cache(monkeypatch):
     obs.reset_slots_poll_cache()
+    obs.reset_props_geometry_cache()
     # The single-flight registry is process-global too: a future left behind
     # by one test (e.g. the orphan-injection test below) must not make a
     # later test a follower of a dead leader.
@@ -62,6 +63,7 @@ def _fresh_cache(monkeypatch):
     monkeypatch.delenv("SLOTS_POLL_FAILURE_BACKOFF_SECONDS", raising=False)
     yield
     obs.reset_slots_poll_cache()
+    obs.reset_props_geometry_cache()
     obs._slots_poll_inflight.clear()
     obs.reset_slots_snapshot_state()
 
@@ -1060,3 +1062,68 @@ async def test_join_that_serves_no_payload_publishes_no_age(monkeypatch):
         "a joining poll served nothing must keep slots_snapshot_source='none', "
         f"got {joiner_rec.slots_snapshot_source!r}"
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Cheap geometry read: /props TTL + single-flight (LP-0MW3ED6K5000RT5R)
+#
+# The occupancy-source policy chosen from LP-0MW3ED5IC000L82Z's measurement is
+# `/props` for geometry, `/health` for liveness, `/v1/models` for cheap state
+# and a bounded `/slots` read for the rich per-slot fields (`/metrics`
+# rejected). A new upstream read must not add per-poll load, so `/props` gets
+# the same TTL + single-flight discipline as `/slots`.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+_PROPS_BODY = {
+    "total_slots": 2,
+    "is_sleeping": False,
+    "endpoint_slots": True,
+    "endpoint_metrics": False,
+}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_props_reads_share_one_upstream_request():
+    """N concurrent pollers produce one upstream /props request."""
+    client = _CountingClient(data=_PROPS_BODY, delay=0.05)
+
+    results = await asyncio.gather(
+        *[obs.read_props_geometry(8080, client=client) for _ in range(10)]
+    )
+
+    assert len(client.calls) == 1, (
+        f"10 concurrent geometry reads must coalesce to 1 upstream request, "
+        f"got {len(client.calls)}"
+    )
+    assert all(result.total_slots == 2 for result in results)
+    assert all(result.endpoint_metrics is False for result in results)
+
+
+@pytest.mark.asyncio
+async def test_props_read_within_ttl_is_cached():
+    """A second geometry read inside the TTL does not touch the backend."""
+    client = _CountingClient(data=_PROPS_BODY)
+
+    first = await obs.read_props_geometry(8080, client=client)
+    second = await obs.read_props_geometry(8080, client=client)
+
+    assert len(client.calls) == 1
+    assert first.source == "upstream"
+    assert second.source == "ttl_cache"
+    assert second.total_slots == first.total_slots
+
+
+@pytest.mark.asyncio
+async def test_props_failure_is_cached_for_backoff():
+    """A failed geometry read backs off instead of hammering a busy engine."""
+    client = _CountingClient(status_code=503, data=None)
+
+    first = await obs.read_props_geometry(8080, client=client)
+    second = await obs.read_props_geometry(8080, client=client)
+
+    assert len(client.calls) == 1
+    assert first.total_slots is None
+    assert first.reason == "http_503"
+    assert second.source == "failure_backoff"
+    assert second.total_slots is None

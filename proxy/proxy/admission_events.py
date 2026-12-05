@@ -86,6 +86,15 @@ EVICTION_PREFILL_STALLED = "prefill_stalled"
 #: lifetime ceiling) regardless of observed progress.
 EVICTION_PREFILL_MAX_EXCEEDED = "prefill_max_exceeded"
 
+#: The backend never STARTED an accepted dispatch and its explicit queue-wait
+#: budget (``local_dispatch_queue_wait_budget_seconds``) was spent
+#: (LP-0MX91FB4U003EV5J AC1/AC4). Being queued behind another session's
+#: prefill is a wait, not a failure, so this is the ONLY reason a not-started
+#: dispatch may be released for — distinct from ``prefill_stalled`` /
+#: ``prefill_eta_exceeded`` (which describe a prefill the backend actually ran)
+#: so the post-deploy window can count the two apart.
+EVICTION_PREFILL_QUEUE_WAIT_EXCEEDED = "prefill_queue_wait_exceeded"
+
 #: An inactive dispatch record expired past ``expires_at``.
 EVICTION_IDLE_TIMEOUT = "idle_timeout"
 
@@ -108,6 +117,7 @@ EVICTION_REASONS_AFTER_ACCEPTANCE: tuple[str, ...] = (
     EVICTION_PREFILL_ETA_EXCEEDED,
     EVICTION_PREFILL_STALLED,
     EVICTION_PREFILL_MAX_EXCEEDED,
+    EVICTION_PREFILL_QUEUE_WAIT_EXCEEDED,
     EVICTION_IDLE_TIMEOUT,
     EVICTION_ORPHAN_CLEANUP,
     EVICTION_LEASE_EVICTED,
@@ -127,6 +137,7 @@ EVICTION_REASONS: tuple[str, ...] = (
     EVICTION_PREFILL_ETA_EXCEEDED,
     EVICTION_PREFILL_STALLED,
     EVICTION_PREFILL_MAX_EXCEEDED,
+    EVICTION_PREFILL_QUEUE_WAIT_EXCEEDED,
     EVICTION_IDLE_TIMEOUT,
     EVICTION_ORPHAN_CLEANUP,
     EVICTION_BACKEND_RESTART,

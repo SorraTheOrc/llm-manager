@@ -1,0 +1,611 @@
+{
+ "meta": {
+  "work_item": "LP-0MVZ9U8E7007AXPL",
+  "generated_at": "2026-12-02T00:45:29Z",
+  "window_start": "2026-11-30 23:42:00",
+  "window_end": "2026-12-01 23:42:00",
+  "window_hours": 24.0,
+  "log_dir": "/var/log/llama-proxy",
+  "cli": ".pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py --log-dir /var/log/llama-proxy --start \"2026-11-30 23:42:00\" --end \"2026-12-01 23:42:00\" --output-dir ~/proxy-usage-reports/residency-retention-postdeploy-2026-12-01 --no-metrics-update --no-discord --json",
+  "report_path": "/home/rgardler/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/report.md",
+  "report_archive": "/home/rgardler/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/2026-12-02",
+  "raw_archive": "/home/rgardler/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/raw",
+  "baseline_report": "/home/rgardler/proxy-usage-reports/2026-11-03/report.md",
+  "deploy_anchor": {
+   "process_start": "2026-11-29T23:41:37Z",
+   "pid": 4126901,
+   "loaded_build": "e37e3da30"
+  },
+  "measurement_anchor": {
+   "process_start": "2026-11-30T14:46:24Z",
+   "pid": 230038,
+   "loaded_build": "2373b5181"
+  },
+  "producer_decision_2026_12_02": "the AC4(a) coverage gate is judged over measurable decisions only (no_slot and no_prior_measurement excluded)"
+ },
+ "residency_effectiveness": {
+  "baseline": {
+   "evicted_denials": 8134,
+   "gpu_busy_share": 66.4,
+   "local_input_tokens": 37517955,
+   "local_output_tokens": 436969,
+   "local_tokens_processed": 37954924,
+   "measured_ratio_gate": 0.05,
+   "measured_ratio_share": 0.007,
+   "measured_ratio_share_measurable": 0.016720604099244876,
+   "post_acceptance_evictions": 254,
+   "post_acceptance_evictions_by_reason": {
+    "idle_timeout": 6,
+    "lease_evicted": 2,
+    "measured_cache_deficit": 99,
+    "no_progress_watchdog": 21,
+    "prefill_deadline": 126
+   },
+   "resident_admits": 49,
+   "resident_prefix_insufficient_skips": 7764,
+   "wasted_prefill_tokens": 796993,
+   "within_budget_refusals": 429
+  },
+  "evicted_denials": 3539,
+  "gpu_busy_share": 45.7,
+  "local_input_tokens": 57218220,
+  "local_output_tokens": 402592,
+  "local_tokens_processed": 57620812,
+  "measurable_decisions": 1375,
+  "measured_decisions": 118,
+  "measured_ratio_gate": 0.05,
+  "measured_ratio_gate_met": true,
+  "measured_ratio_share": 0.018365758754863813,
+  "measured_ratio_share_measurable": 0.08581818181818182,
+  "post_acceptance_evictions": 115,
+  "post_acceptance_evictions_by_reason": {
+   "idle_timeout": 3,
+   "lease_evicted": 1,
+   "measured_cache_deficit": 3,
+   "prefill_deadline": 3,
+   "prefill_eta_exceeded": 103,
+   "prefill_stalled": 2
+  },
+  "residency_decisions": 6425,
+  "resident_admits": 1627,
+  "resident_prefix_insufficient_skips": 3528,
+  "unmeasurable_decisions": 5050,
+  "unmeasured_reasons": {
+   "unavailable:no_prior_measurement": 1546,
+   "unavailable:no_slot": 3504,
+   "unavailable:stale_view": 1257
+  },
+  "wasted_prefill_tokens": 104109,
+  "within_budget_refusals": 766
+ },
+ "local_tokens": {
+  "input": 57218220,
+  "output": 402592,
+  "total": 57620812,
+  "baseline_input": 37517955,
+  "baseline_output": 436969,
+  "baseline_total": 37954924
+ },
+ "volume": {
+  "requests": 16798,
+  "local_requests": 3051,
+  "remote_requests": 13747,
+  "sessions": 378,
+  "local_only_sessions": 44,
+  "remote_only_sessions": 116,
+  "baseline_requests": 30230,
+  "baseline_sessions": 569,
+  "baseline_local_requests": 1814
+ },
+ "local_busy": {
+  "busy_pct": 44.4,
+  "busy_seconds": 38355.0,
+  "decode_busy_seconds": 14089.9,
+  "prefill_busy_seconds": 24265.1,
+  "definition": "dispatch_to_finish",
+  "avg_concurrency": 1.09,
+  "avg_stream_duration_seconds": 15.4
+ },
+ "gpu_busy": {
+  "busy_pct": 45.7,
+  "busy_seconds": 39458.1,
+  "computing_fraction": 0.4567,
+  "coverage": {
+   "computing_samples": 2631,
+   "expected_samples": 5761,
+   "idle_samples": 3130,
+   "observed_samples": 5761,
+   "unknown_samples": 0
+  }
+ },
+ "residency": {
+  "decisions": 6425,
+  "measured": 118,
+  "measurable": 1375,
+  "unmeasurable": 5050,
+  "measured_share_pct": 1.8366,
+  "measured_share_measurable_pct": 8.5818,
+  "unmeasured_reasons": {
+   "unavailable:no_prior_measurement": 1546,
+   "unavailable:no_slot": 3504,
+   "unavailable:stale_view": 1257
+  },
+  "resident_admits": 1627,
+  "evicted_denials": 3539,
+  "tenant_limit_denials": 0
+ },
+ "supporting": {
+  "post_acceptance_evictions": 115,
+  "post_acceptance_evictions_by_reason": {
+   "idle_timeout": 3,
+   "lease_evicted": 1,
+   "measured_cache_deficit": 3,
+   "prefill_deadline": 3,
+   "prefill_eta_exceeded": 103,
+   "prefill_stalled": 2
+  },
+  "local_evictions": 498,
+  "prefill_budget_refusals": 3204,
+  "prefill_deadline_events": 4,
+  "wasted_prefill_tokens": 104109,
+  "streams_with_usage": 15809,
+  "streams_without_usage": 733,
+  "streams_without_usage_by_provider": {
+   "MunitoAI": 47,
+   "OpenCode": 682,
+   "local": 4
+  },
+  "errors_by_type": {
+   "slot_save_error": 33,
+   "stream_error": 330,
+   "stream_finish_error": 335,
+   "upstream_http_error": 16
+  },
+  "errors_by_provider_model": {
+   "slot_save_error": {
+    "local": {
+     "(unknown)": 33
+    }
+   },
+   "stream_error": {
+    "local": {
+     "Qwen3": 330
+    }
+   },
+   "stream_finish_error": {
+    "OpenCode": {
+     "deepseek-v4.1-flash": 5
+    },
+    "local": {
+     "Qwen3": 330
+    }
+   },
+   "upstream_http_error": {
+    "api.munito.ai": {
+     "(unknown)": 4
+    },
+    "deepseek": {
+     "(unknown)": 3
+    },
+    "opencode-go": {
+     "(unknown)": 9
+    }
+   }
+  },
+  "stream_error_rate_pct": 3.9
+ },
+ "validity": {
+  "measured_share_measurable_pct": 8.5818,
+  "measured_share_gate_pct": 5.0,
+  "gate_met": true,
+  "measured_share_all_pct": 1.8366,
+  "denominator": "measurable decisions only (producer decision 2026-12-02)",
+  "restart_free": true,
+  "proxy_restarts_in_window": 0,
+  "backend_restarts_in_window": 0,
+  "local_routing_config_changed": false,
+  "local_streams_without_usage": 4,
+  "slots_stale": {
+   "count": 1,
+   "denominator": 16273,
+   "passed": true,
+   "rate": 0.0001,
+   "status_polls": 16273,
+   "target": 0.05
+  }
+ },
+ "hourly_activity": [
+  {
+   "fallbacks": 275,
+   "hour": "2026-11-30 23:00:00",
+   "lease_active_fallbacks": 2,
+   "local_attempts": 20,
+   "local_denials": 2,
+   "local_dispatch_attempts": 22,
+   "local_served": 16,
+   "local_skip": 240,
+   "requests_started": 298,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 1055,
+   "hour": "2026-12-01 00:00:00",
+   "lease_active_fallbacks": 27,
+   "local_attempts": 120,
+   "local_denials": 27,
+   "local_dispatch_attempts": 177,
+   "local_served": 97,
+   "local_skip": 469,
+   "requests_started": 1336,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 31,
+   "hour": "2026-12-01 01:00:00",
+   "lease_active_fallbacks": 1,
+   "local_attempts": 108,
+   "local_denials": 2,
+   "local_dispatch_attempts": 130,
+   "local_served": 95,
+   "local_skip": 39,
+   "requests_started": 155,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 0,
+   "hour": "2026-12-01 02:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 4,
+   "local_denials": 0,
+   "local_dispatch_attempts": 7,
+   "local_served": 2,
+   "local_skip": 9,
+   "requests_started": 4,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 0,
+   "hour": "2026-12-01 03:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 332,
+   "local_denials": 0,
+   "local_dispatch_attempts": 335,
+   "local_served": 328,
+   "local_skip": 8,
+   "requests_started": 332,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 234,
+   "hour": "2026-12-01 04:00:00",
+   "lease_active_fallbacks": 5,
+   "local_attempts": 34,
+   "local_denials": 5,
+   "local_dispatch_attempts": 51,
+   "local_served": 28,
+   "local_skip": 140,
+   "requests_started": 360,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 329,
+   "hour": "2026-12-01 05:00:00",
+   "lease_active_fallbacks": 2,
+   "local_attempts": 113,
+   "local_denials": 2,
+   "local_dispatch_attempts": 125,
+   "local_served": 102,
+   "local_skip": 263,
+   "requests_started": 496,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 1,
+   "hour": "2026-12-01 06:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 83,
+   "local_denials": 0,
+   "local_dispatch_attempts": 83,
+   "local_served": 82,
+   "local_skip": 25,
+   "requests_started": 84,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 0,
+   "hour": "2026-12-01 07:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 16,
+   "local_denials": 0,
+   "local_dispatch_attempts": 19,
+   "local_served": 15,
+   "local_skip": 4,
+   "requests_started": 16,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 0,
+   "hour": "2026-12-01 08:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 51,
+   "local_denials": 0,
+   "local_dispatch_attempts": 54,
+   "local_served": 45,
+   "local_skip": 4,
+   "requests_started": 51,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 0,
+   "hour": "2026-12-01 09:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 127,
+   "local_denials": 2,
+   "local_dispatch_attempts": 141,
+   "local_served": 117,
+   "local_skip": 19,
+   "requests_started": 127,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 1385,
+   "hour": "2026-12-01 10:00:00",
+   "lease_active_fallbacks": 13,
+   "local_attempts": 166,
+   "local_denials": 13,
+   "local_dispatch_attempts": 188,
+   "local_served": 146,
+   "local_skip": 914,
+   "requests_started": 1666,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 968,
+   "hour": "2026-12-01 11:00:00",
+   "lease_active_fallbacks": 15,
+   "local_attempts": 210,
+   "local_denials": 15,
+   "local_dispatch_attempts": 232,
+   "local_served": 191,
+   "local_skip": 701,
+   "requests_started": 1289,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 1125,
+   "hour": "2026-12-01 12:00:00",
+   "lease_active_fallbacks": 20,
+   "local_attempts": 244,
+   "local_denials": 20,
+   "local_dispatch_attempts": 265,
+   "local_served": 210,
+   "local_skip": 672,
+   "requests_started": 1373,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 825,
+   "hour": "2026-12-01 13:00:00",
+   "lease_active_fallbacks": 11,
+   "local_attempts": 179,
+   "local_denials": 13,
+   "local_dispatch_attempts": 200,
+   "local_served": 152,
+   "local_skip": 467,
+   "requests_started": 1080,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 686,
+   "hour": "2026-12-01 14:00:00",
+   "lease_active_fallbacks": 18,
+   "local_attempts": 156,
+   "local_denials": 18,
+   "local_dispatch_attempts": 193,
+   "local_served": 139,
+   "local_skip": 364,
+   "requests_started": 1080,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 922,
+   "hour": "2026-12-01 15:00:00",
+   "lease_active_fallbacks": 13,
+   "local_attempts": 170,
+   "local_denials": 13,
+   "local_dispatch_attempts": 187,
+   "local_served": 140,
+   "local_skip": 528,
+   "requests_started": 1111,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 879,
+   "hour": "2026-12-01 16:00:00",
+   "lease_active_fallbacks": 10,
+   "local_attempts": 170,
+   "local_denials": 10,
+   "local_dispatch_attempts": 179,
+   "local_served": 142,
+   "local_skip": 610,
+   "requests_started": 1125,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 529,
+   "hour": "2026-12-01 17:00:00",
+   "lease_active_fallbacks": 7,
+   "local_attempts": 189,
+   "local_denials": 7,
+   "local_dispatch_attempts": 212,
+   "local_served": 175,
+   "local_skip": 321,
+   "requests_started": 782,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 241,
+   "hour": "2026-12-01 18:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 55,
+   "local_denials": 0,
+   "local_dispatch_attempts": 71,
+   "local_served": 48,
+   "local_skip": 133,
+   "requests_started": 356,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 117,
+   "hour": "2026-12-01 19:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 85,
+   "local_denials": 0,
+   "local_dispatch_attempts": 84,
+   "local_served": 82,
+   "local_skip": 113,
+   "requests_started": 202,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  },
+  {
+   "fallbacks": 349,
+   "hour": "2026-12-01 20:00:00",
+   "lease_active_fallbacks": 1,
+   "local_attempts": 95,
+   "local_denials": 1,
+   "local_dispatch_attempts": 98,
+   "local_served": 88,
+   "local_skip": 291,
+   "requests_started": 444,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 820,
+   "hour": "2026-12-01 21:00:00",
+   "lease_active_fallbacks": 13,
+   "local_attempts": 115,
+   "local_denials": 13,
+   "local_dispatch_attempts": 135,
+   "local_served": 106,
+   "local_skip": 359,
+   "requests_started": 992,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 911,
+   "hour": "2026-12-01 22:00:00",
+   "lease_active_fallbacks": 5,
+   "local_attempts": 121,
+   "local_denials": 5,
+   "local_dispatch_attempts": 153,
+   "local_served": 98,
+   "local_skip": 99,
+   "requests_started": 1192,
+   "state": "serving+lease-blocked",
+   "states": [
+    "serving",
+    "lease-blocked"
+   ]
+  },
+  {
+   "fallbacks": 412,
+   "hour": "2026-12-01 23:00:00",
+   "lease_active_fallbacks": 0,
+   "local_attempts": 88,
+   "local_denials": 0,
+   "local_dispatch_attempts": 112,
+   "local_served": 80,
+   "local_skip": 243,
+   "requests_started": 847,
+   "state": "serving",
+   "states": [
+    "serving"
+   ]
+  }
+ ]
+}

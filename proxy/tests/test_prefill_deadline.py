@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -175,3 +176,117 @@ async def test_first_byte_before_the_deadline_is_returned_unchanged(monkeypatch)
     )
     assert result == ("cm", "response")
     assert not srv.logger.warning.called
+
+
+# ---------------------------------------------------------------------------
+# Backend-start gate on the deadline path (LP-0MX91FB4U003EV5J)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_deadline_path_does_not_release_a_never_started_dispatch(monkeypatch):
+    """``prefill_deadline`` must not release a dispatch the backend has
+    not started while its queue-wait budget is unexpired.
+
+    The target slot is occupied by a different backend ``id_task`` (4242), so
+    this dispatch is still queued, not prefilling: the prefill deadline is
+    charging time the backend never spent on this request. On the pre-fix tip
+    the release path deletes the record and returns ``True``.
+    """
+    from proxy.router_helpers import _release_prefill_deadline_dispatch
+
+    from proxy import observability
+
+    srv = _monitor_srv()
+    srv.config["server"]["local_dispatch_no_progress_timeout_seconds"] = 20
+    srv.local_prefill_in_flight = {}
+    srv.local_prefill_in_flight_lock = asyncio.Lock()
+    monkeypatch.setattr(
+        observability,
+        "_last_slot_details_cache",
+        [{"slot_id": 0, "id_task": 4242, "is_processing": True}],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
+
+    now = time.monotonic()
+    srv.local_dispatch_records["never-started"] = {
+        "backend": "local",
+        "endpoint": "local",
+        "active": True,
+        "first_byte_seen": False,
+        "started_at": now - 30.0,
+        "expires_at": now + 1000.0,
+        "last_progress": 0,
+        "last_progress_ts": now - 30.0,
+        "slot_id": 0,
+        "llama_task_id": None,
+        "eta_prefill_s": None,
+    }
+
+    removed = await _release_prefill_deadline_dispatch(
+        srv, "never-started", endpoint=None
+    )
+
+    assert removed is False, (
+        "the deadline path must not release a dispatch the backend has not "
+        "started while its queue-wait budget is unexpired"
+    )
+    assert "never-started" in srv.local_dispatch_records
+
+
+@pytest.mark.asyncio
+async def test_deadline_path_releases_an_expired_queue_wait_with_its_own_reason(
+    monkeypatch, caplog
+):
+    """AC1: once the queue-wait budget is spent, the deadline path attributes
+    the release to the queue (``prefill_queue_wait_exceeded``), not to a
+    prefill the backend never ran."""
+    import logging
+
+    from proxy import observability
+    from proxy.router_helpers import _release_prefill_deadline_dispatch
+
+    srv = _monitor_srv()
+    srv.config["server"]["local_dispatch_no_progress_timeout_seconds"] = 20
+    srv.logger = logging.getLogger("llama-proxy")
+    monkeypatch.setattr(
+        observability,
+        "_last_slot_details_cache",
+        [{"slot_id": 0, "id_task": 4242, "is_processing": True}],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        observability, "_last_slot_details_at", time.monotonic(), raising=False
+    )
+
+    now = time.monotonic()
+    srv.local_dispatch_records["queued-too-long"] = {
+        "backend": "local",
+        "endpoint": "local",
+        "active": True,
+        "first_byte_seen": False,
+        "started_at": now - 60.0,  # > the 45 s queue-wait budget
+        "expires_at": now + 1000.0,
+        "last_progress": 0,
+        "last_progress_ts": now - 60.0,
+        "slot_id": 0,
+        "llama_task_id": None,
+        "eta_prefill_s": None,
+    }
+
+    with caplog.at_level(logging.DEBUG, logger="llama-proxy"):
+        removed = await _release_prefill_deadline_dispatch(
+            srv, "queued-too-long", endpoint=None
+        )
+
+    assert removed is True
+    assert "queued-too-long" not in srv.local_dispatch_records
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        m.startswith("lease_released")
+        and "reason=prefill_queue_wait_exceeded" in m
+        for m in messages
+    ), messages

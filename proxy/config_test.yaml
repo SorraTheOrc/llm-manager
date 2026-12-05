@@ -7,3 +7,4 @@ server:
   port: 8000
   llama_server_port: 8080
   llama_router_mode: false
+  local_lease_hosts_max: 256

@@ -70,11 +70,41 @@ Acceptance-criterion map
   barrier-driven, not timed: the single-flight queue step waits on the
   coordinator's waiter counter under a bounded deadline rather than sleeping
   for a fixed interval.
+
+Live-lease exactly-once matrix (LP-0MX6OTUL0008528M, parent LP-0MX6NKOX0009YKU8)
+------------------------------------------------------------------------------
+
+The ``local_active_queries`` rows above pin the counter; the sibling gauge
+(``proxy.lease_hosts``) needs the same per-path treatment. For every release
+path one acquisition must produce **exactly one** ``observe_release`` — a
+missing close leaves ``live_local_leases`` cumulative (the measured 1500-live
+leak), and a double close makes ``leases_closed`` outrun ``leases_opened``.
+``test_release_path_closes_exactly_one_lease_per_acquisition`` therefore spies
+on ``lease_hosts.observe_start`` / ``observe_release`` and asserts both the call
+counts and the published counters per path.
+
+Two paths were pinned ``xfail(strict=True)`` on the red-test item because they
+were defective on the pre-fix tree, and the fix item
+(``LP-0MX6OTV8W002LW1D``: ``Close each lease once at retirement``) removed the
+markers in the commit that made them pass:
+
+* ``completion`` — the measured leak: one acquisition, zero closes, so
+  ``live_local_leases`` becomes cumulative. The retirement point
+  (``_claim_local_dispatch_credit``) now closes the record's lease.
+* ``session-eviction`` — the opposite failure: the eviction path closed the
+  record through ``_release_local_dispatch`` and then closed it again through
+  its own ``_note_local_dispatch_release`` loop, so one acquisition reported
+  two closes (``leases_closed`` > ``leases_opened``). The per-record
+  ``lease_closed`` marker makes the later close a no-op.
+
+The remaining paths pass before and after the fix, so the matrix also catches a
+fix that turns one leak into a double close on a path that was already correct.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -407,9 +437,15 @@ async def _row_prefill_deadline(ctx: _Ctx) -> None:
 
 
 async def _row_no_progress_watchdog(ctx: _Ctx) -> None:
-    """Row 9 — the no-progress watchdog releases a wedged active lease."""
+    """Row 9 — the no-progress watchdog releases a wedged active lease.
+
+    ``last_progress = 1`` marks the dispatch as *started then wedged* so the
+    backend-start gate (LP-0MX91FB4U003EV5J) does not reclassify it as a queued
+    queue-wait release; the ancient ``last_progress_ts`` is the wedge.
+    """
     await _acquire(ctx)
     record = _only_record(ctx.srv)
+    record["last_progress"] = 1
     record["last_progress_ts"] = time.monotonic() - 10_000
     removed = await helpers._cleanup_stale_local_dispatch(ctx.srv)
     assert removed == 1, (
@@ -949,5 +985,254 @@ async def test_every_ac2_release_path_has_a_matrix_row():
     }
     assert required <= covered, (
         "the matrix no longer covers every release path AC1 enumerates: "
+        f"missing {sorted(required - covered)}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Live-lease exactly-once matrix — one acquisition, one observe_release
+# ---------------------------------------------------------------------------
+
+#: The fix item that closed each lease once at its record's retirement.
+LEASE_FIX_ITEM = "LP-0MX6OTV8W002LW1D"
+
+
+@dataclass
+class _LeaseLedger:
+    """Count real ``observe_start`` / ``observe_release`` calls for one path."""
+
+    module: Any
+    starts: list[str] = field(default_factory=list)
+    completions: list[tuple[Any, Any]] = field(default_factory=list)
+
+    def totals(self) -> dict:
+        """Aggregate the published per-host counters across every host."""
+        entries = list(self.module.snapshot().values())
+        return {
+            "leases_opened": sum(e["leases_opened"] for e in entries),
+            "leases_closed": sum(e["leases_closed"] for e in entries),
+            "live_local_leases": sum(
+                e["live_local_leases"] for e in entries
+            ),
+        }
+
+
+@pytest.fixture
+def lease_ledger(monkeypatch):
+    """Install a clean registry plus spies on its two observation seams.
+
+    The spy delegates to the shipped implementation, so the published counters
+    still reflect real accounting: the assertions on the call count and on the
+    snapshot therefore cannot disagree without a genuine double count.
+    """
+    module = importlib.import_module("proxy.lease_hosts")
+    module.reset()
+    module.configure(None)
+    ledger = _LeaseLedger(module=module)
+    real_start = module.observe_start
+    real_release = module.observe_release
+
+    def _observe_start(host):
+        ledger.starts.append(str(host))
+        return real_start(host)
+
+    def _observe_release(host, slot_seconds):
+        ledger.completions.append((str(host), slot_seconds))
+        return real_release(host, slot_seconds)
+
+    monkeypatch.setattr(module, "observe_start", _observe_start)
+    monkeypatch.setattr(module, "observe_release", _observe_release)
+    try:
+        yield ledger
+    finally:
+        module.reset()
+        module.configure(None)
+
+
+async def _lease_path_completion(ctx: _Ctx) -> None:
+    """A successful turn's end-of-request completion (explicit session)."""
+    await _acquire(ctx)
+    await router._cleanup_after_request(
+        ctx.srv,
+        ctx.session,
+        decrement_local=True,
+        session_explicit=True,
+        model_name=MODEL,
+        backend=ctx.endpoint,
+    )
+
+
+async def _lease_path_session_eviction(ctx: _Ctx) -> None:
+    """Session eviction releases the record together with its lease."""
+    await _acquire(ctx)
+    await server._release_lease_on_session_eviction(ctx.session)
+
+
+async def _lease_path_idle_timeout(ctx: _Ctx) -> None:
+    """The reaper's idle-timeout reclaim of an inactive, expired record."""
+    await _acquire(ctx)
+    record = _only_record(ctx.srv)
+    record["active"] = False
+    record["expires_at"] = time.monotonic() - 1
+    removed = await helpers._cleanup_stale_local_dispatch(ctx.srv)
+    assert removed == 1, "the idle-timeout sweep must reap the inactive record"
+
+
+async def _lease_path_prefill_deadline(ctx: _Ctx) -> None:
+    """The prefill-ETA deadline release of an accepted, unserved dispatch."""
+    await _acquire(ctx)
+    released = await helpers._release_prefill_deadline_dispatch(
+        ctx.srv, ctx.session, endpoint=ctx.endpoint
+    )
+    assert released is True, "the prefill deadline must release the lease"
+
+
+async def _lease_path_stalled_watchdog(ctx: _Ctx) -> None:
+    """The no-progress watchdog release of a stalled dispatch.
+
+    ``last_progress = 1`` marks the dispatch as started-then-wedged so the
+    backend-start gate keeps it on the prefill-stall path rather than
+    reclassifying it as a queued queue-wait release (LP-0MX91FB4U003EV5J).
+    """
+    await _acquire(ctx)
+    record = _only_record(ctx.srv)
+    record["last_progress"] = 1
+    record["last_progress_ts"] = time.monotonic() - 10_000
+    removed = await helpers._cleanup_stale_local_dispatch(ctx.srv)
+    assert removed == 1, (
+        "the no-progress watchdog must release the wedged record (it is the "
+        "only record)"
+    )
+
+
+async def _lease_path_client_disconnect(ctx: _Ctx) -> None:
+    """The pre-first-byte client-disconnect teardown."""
+    await _acquire(ctx)
+    released = helpers._release_client_disconnect_dispatch(
+        ctx.srv, ctx.session, endpoint=ctx.endpoint
+    )
+    assert released is True, (
+        "the pre-first-byte disconnect release must pop the dispatch record"
+    )
+
+
+async def _lease_path_explicit_release(ctx: _Ctx) -> None:
+    """The explicit ``POST /v1/leases/release`` equivalent."""
+    await _acquire(ctx)
+    removed = await helpers._release_local_dispatch(
+        ctx.srv, ctx.session, endpoint=ctx.endpoint
+    )
+    assert removed is True, "an explicit release must drop the lease record"
+
+
+@dataclass(frozen=True)
+class _LeasePath:
+    """One release path: an id, its name and its driver."""
+
+    id: str
+    summary: str
+    drive: Callable[[_Ctx], Awaitable[None]]
+
+
+LEASE_MATRIX: tuple[_LeasePath, ...] = (
+    _LeasePath(
+        "completion",
+        "normal turn completion (explicit session)",
+        _lease_path_completion,
+    ),
+    _LeasePath(
+        "session-eviction",
+        "session eviction",
+        _lease_path_session_eviction,
+    ),
+    _LeasePath(
+        "idle-timeout",
+        "reaper / idle-timeout reclaim",
+        _lease_path_idle_timeout,
+    ),
+    _LeasePath(
+        "prefill-deadline",
+        "prefill ETA / deadline release",
+        _lease_path_prefill_deadline,
+    ),
+    _LeasePath(
+        "stalled-watchdog",
+        "stalled / no-progress watchdog release",
+        _lease_path_stalled_watchdog,
+    ),
+    _LeasePath(
+        "client-disconnect",
+        "client disconnect teardown",
+        _lease_path_client_disconnect,
+    ),
+    _LeasePath(
+        "explicit-release",
+        "explicit lease release",
+        _lease_path_explicit_release,
+    ),
+)
+
+
+def _lease_params() -> list:
+    """Render the lease matrix (every row runs unmarked since the fix)."""
+    return [pytest.param(path, id=path.id) for path in LEASE_MATRIX]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _lease_params())
+async def test_release_path_closes_exactly_one_lease_per_acquisition(
+    path, monkeypatch, lease_ledger
+):
+    """AC3: every release path closes exactly one lease per acquisition.
+
+    A missing close leaves ``live_local_leases`` cumulative (the defect); a
+    double close makes ``leases_closed`` outrun ``leases_opened`` and drives
+    ``live`` below zero. Both fail here, so a fix that trades the leak for a
+    double decrement cannot pass by satisfying the aggregate invariant alone.
+    """
+    ctx = await _context(monkeypatch, f"sess-lease-{path.id}")
+    await path.drive(ctx)
+
+    assert len(lease_ledger.starts) == 1, (
+        f"{path.id}: the path must open exactly one lease, got "
+        f"{lease_ledger.starts!r}"
+    )
+    assert len(lease_ledger.completions) == 1, (
+        f"{path.id}: exactly one lease close must accompany the acquisition, "
+        f"got {len(lease_ledger.completions)} "
+        f"({lease_ledger.completions!r})"
+    )
+
+    totals = lease_ledger.totals()
+    assert totals["leases_opened"] == 1, (
+        f"{path.id}: one acquisition means one opened lease, got {totals!r}"
+    )
+    assert totals["leases_closed"] == 1, (
+        f"{path.id}: one acquisition must close exactly one lease, got "
+        f"{totals!r}"
+    )
+    assert totals["live_local_leases"] == 0, (
+        f"{path.id}: no live lease may survive its release path, got "
+        f"{totals!r} (snapshot={lease_ledger.module.snapshot()!r})"
+    )
+    assert totals["leases_opened"] == (
+        totals["live_local_leases"] + totals["leases_closed"]
+    ), f"{path.id}: the gauge invariant broke: {totals!r}"
+
+
+def test_lease_matrix_covers_every_release_path():
+    """Guard the lease matrix: deleting a path silently shrinks coverage."""
+    covered = {path.id for path in LEASE_MATRIX}
+    required = {
+        "completion",
+        "session-eviction",
+        "idle-timeout",
+        "prefill-deadline",
+        "stalled-watchdog",
+        "client-disconnect",
+        "explicit-release",
+    }
+    assert required <= covered, (
+        "the lease matrix no longer covers every release path: "
         f"missing {sorted(required - covered)}"
     )

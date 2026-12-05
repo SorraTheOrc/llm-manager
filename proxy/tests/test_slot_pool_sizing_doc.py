@@ -220,24 +220,25 @@ class TestCitationsStillResolve:
         ("proxy/proxy/session.py", 1648, "effective_per_slot_threshold"),
         # 5 — dispatch-lease cap
         ("proxy/proxy/router.py", 240, "def _get_local_max_concurrent_queries"),
-        ("proxy/proxy/router.py", 1674, "_try_acquire_local_dispatch"),
-        ("proxy/proxy/router_helpers.py", 4834, "async def _try_acquire_local_dispatch"),
+        ("proxy/proxy/router.py", 1738, "_try_acquire_local_dispatch"),
+        ("proxy/proxy/router_helpers.py", 4973, "async def _try_acquire_local_dispatch"),
         ("proxy/proxy/provider.py", 8311, "def _get_local_concurrency_info"),
         # 6 — slot-ID space
         ("proxy/proxy/session.py", 1210, "def _slot_id_for_session"),
         # 7 — persistence on/off gate + eviction planner
         ("proxy/proxy/session.py", 488, "def _slot_persistence_enabled"),
         ("proxy/proxy/session.py", 1604, "session_slot_pool_size"),
-        ("proxy/proxy/session.py", 848, "def plan_eviction_snapshot"),
+        ("proxy/proxy/session.py", 956, "def plan_eviction_snapshot"),
         # 8 — tenancy default
-        ("proxy/proxy/router_helpers.py", 4453, "def _default_tenants"),
+        ("proxy/proxy/router_helpers.py", 4537, "def _default_tenants"),
         ("proxy/config.yaml", 1583, "session_slot_pool_size"),
         ("proxy/config.yaml", 1591, "local_session_tenants: 2"),
         # 9 — capacity admission + status fail-open
         ("proxy/proxy/capacity_admission.py", 124, "def _slots"),
-        ("proxy/proxy/handlers.py", 482, "session_slot_pool_size"),
-        ("proxy/proxy/handlers.py", 862, "session_slot_pool_size"),
-        ("proxy/proxy/handlers.py", 914, "session_slot_pool_size"),
+        ("proxy/proxy/handlers.py", 665, "session_slot_pool_size"),
+        ("proxy/proxy/handlers.py", 294, "DEFAULT_SESSION_SLOT_POOL"),
+        ("proxy/proxy/handlers.py", 1116, "_configured_session_slot_pool"),
+        ("proxy/proxy/handlers.py", 1232, "_configured_session_slot_pool"),
         # the fourth handlers.py occurrence (the stale-detail pool reconciliation)
         # was removed by LP-0MW1VDZIX0011D8M — a stale list no longer fabricates
         # a pool size beside available_slots=0.

@@ -42,6 +42,11 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+# Bounded per-host local lease accounting (LP-0MX3VLSBB004VPNR), moved by this
+# module's dispatch-lease lifecycle (LP-0MX3VMF7Z0024SOK): acquisition opens a
+# host's live lease, every release/reap/teardown accumulates its slot-seconds.
+from proxy import lease_hosts
+
 # Per-turn correlation id stamped on every structured line these helpers emit
 # (LP-0MVMBM467005BT4A). Read from the request's bound context so the shared
 # helpers keep their existing signatures.
@@ -1225,6 +1230,33 @@ def _get_prefill_eta_factor(srv) -> float:
         return float(raw) if raw is not None else 2.0
     except Exception:
         return 2.0
+
+
+def _get_queue_wait_budget_seconds(srv) -> float:
+    """Return the not-started queue-wait budget in seconds (default 45).
+
+    Being queued behind another session's prefill is a wait, not a failure
+    (LP-0MX91FB4U003EV5J). While a dispatch's backend task has not started, the
+    prefill attrition cuts are suppressed and the dispatch is held for at most
+    this budget; expiry releases it with the distinct reason
+    ``prefill_queue_wait_exceeded``. ``0`` (or any malformed/non-positive
+    value) **disables the gate** and restores the pre-change decision exactly —
+    the kill switch AC4 requires.
+
+    The shipped value (45 s) sits above ``contention_queue_max_wait_seconds``
+    (30 s) and below ``local_prefill_deadline_seconds`` (180 s shipped / 90 s
+    documented) so it is the bound that fires for a queued dispatch, never a
+    prefill cut (LP-0MX91ERJL0002ER9 § 6).
+    """
+    try:
+        server_cfg = srv.config.get("server", {})
+        raw = server_cfg.get("local_dispatch_queue_wait_budget_seconds", 45)
+        value = float(raw)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return value
 
 
 def _get_first_byte_timeout_seconds(srv, request=None) -> float:
@@ -3548,6 +3580,14 @@ async def _claim_local_dispatch_credit(
     With neither, the call is a no-op — never a second decrement for a credit
     another path already released.
 
+    LP-0MX6OTV8W002LW1D **AC1/AC2/AC4**: the record's *retirement* (the last
+    credit claimed, or the legacy single-credit transition) also closes the
+    host lease its acquisition opened, through the idempotent
+    :func:`_close_record_lease`. Retirement is the only point that can close
+    it — never an individual credit claim while another dispatch still holds
+    the record — so ``live_local_leases`` measures in-flight records rather
+    than accumulating one live lease per completed turn.
+
     Returns the record when this call released a credit, otherwise ``None``.
     Legacy state without a dispatch-record registry falls back to the pre-fix
     unconditional decrement (there is no record to pair it with).
@@ -3590,6 +3630,19 @@ async def _claim_local_dispatch_credit(
                         record["expires_at"] = (
                             time.monotonic() + _get_lease_timeout_seconds(srv)
                         )
+                    # LP-0MX6OTV8W002LW1D AC1/AC2/AC4: the record has just
+                    # **retired** — ``credits`` is empty above, so no sibling
+                    # dispatch still holds it — and the host lease opened by
+                    # its acquisition is closed here, in the same critical
+                    # section that retires the record. The lease unit is the
+                    # record, not the credit: an overlapping sibling that
+                    # joined the live record released its credit above without
+                    # closing the lease, so only the last credit retires (and
+                    # closes) it. The shared close helper marks the record, so
+                    # a later eviction / reaper / teardown that reaches
+                    # :func:`_note_local_dispatch_release` cannot double-close
+                    # or inflate ``leases_closed``.
+                    _close_record_lease(record)
                     return record
                 if (
                     isinstance(record, dict)
@@ -3605,6 +3658,10 @@ async def _claim_local_dispatch_credit(
                         record["expires_at"] = (
                             time.monotonic() + _get_lease_timeout_seconds(srv)
                         )
+                    # LP-0MX6OTV8W002LW1D AC1/AC2: the legacy record retires
+                    # with its single credit, so its host lease closes here
+                    # exactly once (idempotent on the record's marker).
+                    _close_record_lease(record)
                     return record
                 if int(getattr(srv, "local_active_queries", 0)) > (
                     _outstanding_dispatch_credits(srv)
@@ -3752,6 +3809,14 @@ async def _increment_local_active_queries(
     / ``local_generating_queries reclaimed 1`` recoveries. The explicit-session
     path (``_try_acquire_local_dispatch``) already preserved the record and
     appended its credit; this anonymous path was the missing counterpart.
+
+    LP-0MX6OTVYO0004U15 AC1/AC2/AC3: a **new** record also opens its host lease
+    (:func:`lease_hosts.observe_start`) and logs the paired ``lease_acquired``
+    line, mirroring the explicit acquisition path. The lease unit is the record,
+    so a sibling that only appends a credit opens nothing. The record stamps no
+    ``client_ip`` (nothing here resolves an identity), so the lease lands in
+    :data:`lease_hosts.UNKNOWN_HOST` — the bucket that makes unattributable
+    work visible instead of releasing a lease that was never opened.
     """
     try:
         async with srv.local_active_queries_lock:
@@ -3799,7 +3864,7 @@ async def _increment_local_active_queries(
                         # No live sibling, or a legacy record that cannot
                         # express a second credit: create a fresh record (the
                         # pre-change behaviour).
-                        srv.local_dispatch_records[record_key] = {
+                        new_record = {
                             "backend": backend,
                             "started_at": now,
                             "active": True,
@@ -3846,6 +3911,40 @@ async def _increment_local_active_queries(
                             # wait is release-context evidence for the V1 window.
                             "queue_wait_s": _queue_wait_seconds_from_request(request),
                         }
+                        srv.local_dispatch_records[record_key] = new_record
+                        # LP-0MX6OTVYO0004U15 AC1/AC2: a *new* record opens its
+                        # host lease, paired with the single
+                        # ``observe_release`` its retirement records (the
+                        # sibling fix LP-0MX6OTV8W002LW1D closes it in
+                        # ``_claim_local_dispatch_credit``). The lease unit is
+                        # the record, so a sibling that joined an existing
+                        # record above opens nothing. The host is the record's
+                        # ``client_ip`` when one was threaded and the explicit
+                        # ``unknown`` bucket otherwise — this path stamps no
+                        # identity, so unattributable work stays visible in
+                        # ``unknown`` instead of releasing a lease that was
+                        # never opened (the phantom ``opened=0, closed>0``
+                        # bucket).
+                        _anonymous_lease_host = (
+                            new_record.get("client_ip")
+                            or lease_hosts.UNKNOWN_HOST
+                        )
+                        lease_hosts.observe_start(_anonymous_lease_host)
+                        # LP-0MX6OTVYO0004U15 AC3: the acquisition side of the
+                        # lease pair, emitted once per opened lease at the same
+                        # site as the ``observe_start`` above and mirroring the
+                        # explicit path's line, so a log-only consumer can pair
+                        # ``lease_acquired`` with the ``lease_released`` line its
+                        # release logs and derive slot-seconds per host.
+                        try:
+                            srv.logger.info(
+                                "lease_acquired session=%s endpoint=%s",
+                                session_key if session_key else "unknown",
+                                backend or "default",
+                                extra=_client_identity_extra(request),
+                            )
+                        except Exception:
+                            pass
                     _pin_dispatch_slot(
                         srv, record_key, session_key, backend
                     )
@@ -4419,12 +4518,15 @@ async def _decrement_generating_only_slot(srv, session_key: str | None = None) -
 #: Skip reason emitted when the tenancy bound refuses a new session.
 TENANCY_SKIP_REASON: str = "tenant_limit"
 
-#: Default idle-lapse for a tenancy (seconds). Derived from the adaptive
-#: dispatch lease (``local_dispatch_lease_timeout_seconds``, 30 s base) so a
-#: tenancy is bounded by the same lifecycle that already governs slot
-#: ownership; in every case it stays well inside the 180 s no-progress
-#: watchdog and the 900 s lifetime ceiling (AC6).
-DEFAULT_TENANCY_IDLE_SECONDS: float = 30.0
+#: Default idle-lapse for a tenancy (seconds). **180 s** — the
+#: producer-confirmed think-gap hold (LP-0MVZ9TQX4000DPTS AC1): long enough to
+#: cover a typical agent think-gap (the old 30 s lost the resident prefix on
+#: every pause), yet never longer than the 180 s no-progress watchdog that
+#: reclaims a wedged lease and far inside the 900 s lifetime ceiling (AC6).
+#: Deliberately *not* derived from the 30 s adaptive dispatch lease
+#: (``local_dispatch_lease_timeout_seconds``): a missing or renamed config key
+#: must not silently restore the old hold.
+DEFAULT_TENANCY_IDLE_SECONDS: float = 180.0
 
 
 @dataclass(frozen=True)
@@ -4440,6 +4542,9 @@ class TenancyDecision:
 def resolve_session_tenants(config: dict | None, max_local: int | None = None) -> int:
     """Resolve ``server.local_session_tenants`` (default: the slot count).
 
+    The shipped config omits the key, so the bound *is* the resolved slot
+    count ("N tenants, N slots") and cannot drift from it
+    (LP-0MW3GKX7F006VSJ0); an explicit value still overrides the derivation.
     ``0`` disables the bound (unlimited tenants), matching the
     "0 disables" convention of the other admission knobs. Malformed values
     fall back to the slot count so a typo can never widen the bound silently.
@@ -4457,7 +4562,12 @@ def resolve_session_tenants(config: dict | None, max_local: int | None = None) -
 
 
 def _default_tenants(server_cfg: dict, max_local: int | None) -> int:
-    """Slot count used as the tenancy default ("N tenants, N slots")."""
+    """Slot count used as the tenancy default ("N tenants, N slots").
+
+    This is the shipped path: ``proxy/config.yaml`` deliberately omits
+    ``local_session_tenants`` so the bound follows ``session_slot_pool_size``
+    (LP-0MW3GKX7F006VSJ0).
+    """
     slots = max_local
     if slots is None:
         try:
@@ -4470,17 +4580,17 @@ def _default_tenants(server_cfg: dict, max_local: int | None) -> int:
 def resolve_tenancy_idle_seconds(config: dict | None) -> float:
     """Resolve ``server.local_session_tenancy_idle_seconds``.
 
-    Defaults to the adaptive dispatch-lease base
-    (``server.local_dispatch_lease_timeout_seconds``, itself defaulting to
-    :data:`DEFAULT_TENANCY_IDLE_SECONDS`) so tenancy lapses on the same clock
-    as the lease that holds the slot. A non-positive/malformed value falls back
-    to the default (a zero would otherwise make tenancy lapse instantly and
-    silently disable the bound).
+    A missing, non-positive or malformed value falls back to
+    :data:`DEFAULT_TENANCY_IDLE_SECONDS` — the shipped 180 s think-gap hold.
+    It deliberately does **not** chain to
+    ``server.local_dispatch_lease_timeout_seconds`` (30 s): that derivation
+    silently restored the old 30 s hold whenever the tenancy key was missing
+    or renamed, which is exactly the regression the 180 s hold replaced. A
+    zero would otherwise make tenancy lapse instantly and silently disable
+    the bound, so it falls back too.
     """
     server_cfg = (config or {}).get("server") or {}
     raw = server_cfg.get("local_session_tenancy_idle_seconds")
-    if raw is None:
-        raw = server_cfg.get("local_dispatch_lease_timeout_seconds")
     if raw is None:
         return DEFAULT_TENANCY_IDLE_SECONDS
     try:
@@ -5165,6 +5275,19 @@ async def _try_acquire_local_dispatch(
                 else:
                     dispatch_token = _new_dispatch_token()
                     _credit_taken = True
+                    # LP-0MX3VMF7Z0024SOK: stamp the *resolved* client identity
+                    # on the lease record (the existing ``_resolve_client_ip``
+                    # seam, via ``_client_identity_extra``) and open the host's
+                    # live count, so per-host attribution exists in-process
+                    # without a second scheduler or an extra upstream read. A
+                    # background acquisition has no Request in scope and so
+                    # fabricates nothing; its release accounts to
+                    # ``lease_hosts.UNKNOWN_HOST``.
+                    _lease_identity = _client_identity_extra(request)
+                    _lease_host = (
+                        _lease_identity.get("client_ip")
+                        or lease_hosts.UNKNOWN_HOST
+                    )
                     srv.local_dispatch_records[record_key] = {
                         "backend": backend,
                         "started_at": now,
@@ -5207,7 +5330,34 @@ async def _try_acquire_local_dispatch(
                         # LP-0MWKQJHSM000CI6W: the measured contention-queue
                         # wait is release-context evidence for the V1 window.
                         "queue_wait_s": _queue_wait_seconds_from_request(request),
+                        # LP-0MX3VMF7Z0024SOK AC1: the host this lease belongs
+                        # to, so every release path can attribute its
+                        # slot-seconds without a Request in scope. ``None``
+                        # when the acquisition had none (never fabricated).
+                        "client_ip": _lease_identity.get("client_ip"),
+                        "client_ip_source": _lease_identity.get("client_ip_source"),
                     }
+                    # One ``observe_start`` per acquired lease, paired with the
+                    # single ``observe_release`` its release path records
+                    # (LP-0MX3VMF7Z0024SOK AC1).
+                    lease_hosts.observe_start(_lease_host)
+                    # LP-0MX3VMQHB000DQJ4 AC3: the acquisition side of the lease
+                    # pair. Emitted once per opened lease (next to the single
+                    # ``observe_start``) with the same request-scoped identity
+                    # the ``lease_released`` lines carry, so per-host
+                    # slot-seconds are derivable from the ``lease_acquired`` /
+                    # ``lease_released`` timestamp pair alone. A background
+                    # acquisition has no Request in scope, so identity is
+                    # simply omitted and the line is still emitted.
+                    try:
+                        srv.logger.info(
+                            "lease_acquired session=%s endpoint=%s",
+                            session_key if session_key else "unknown",
+                            backend or "default",
+                            extra=_client_identity_extra(request),
+                        )
+                    except Exception:
+                        pass
                 if _credit_taken:
                     srv.local_active_queries += 1
                 # LP-0MVYZEYZY003IQAH: stamp the owning request so its
@@ -6272,18 +6422,74 @@ async def _release_prefill_deadline_dispatch(
     passes the captured upstream stream (*upstream_stream_cm*) and the slot id
     it dispatched to (*abandoned_slot_id*), so the shared core cancels the
     real task and records the abandoned slot for the status annotation.
+
+    LP-0MX91FB4U003EV5J AC1: a dispatch the backend has **not started** is not
+    cut at the deadline while its queue-wait budget is unexpired — it is
+    *held* (returns ``False``, record untouched) because a wait behind another
+    session's prefill is not a failure. Once that budget is spent the release
+    proceeds under the distinct ``prefill_queue_wait_exceeded`` reason rather
+    than ``prefill_deadline``, so the abort is attributable to the queue.
     """
+    release_reason = "prefill_deadline"
+    eviction_reason = "prefill_deadline"
+    try:
+        record = _lookup_dispatch_record(srv, session_key, endpoint)
+        if isinstance(record, dict):
+            gate = _queue_wait_gate(srv, record)
+            if gate == "hold":
+                try:
+                    srv.logger.info(
+                        "prefill_deadline_hold session=%s "
+                        "reason=backend_not_started queue_wait_budget_s=%.0f",
+                        session_key if session_key else "unknown",
+                        _get_queue_wait_budget_seconds(srv),
+                    )
+                except Exception:
+                    pass
+                return False
+            if gate == "expired":
+                # Not started and its budget is spent: the queue is the cause.
+                release_reason = QUEUE_WAIT_EXCEEDED_REASON
+                eviction_reason = QUEUE_WAIT_EXCEEDED_REASON
+    except Exception:
+        pass
     removed, _record = await _release_unserved_dispatch(
         srv,
         session_key,
         endpoint=endpoint,
         request=request,
-        release_reason="prefill_deadline",
-        eviction_reason="prefill_deadline",
+        release_reason=release_reason,
+        eviction_reason=eviction_reason,
         abandoned_slot_id=abandoned_slot_id,
         upstream_stream_cm=upstream_stream_cm,
     )
     return removed
+
+
+def _lookup_dispatch_record(srv, session_key: str | None, endpoint: str | None) -> dict | None:
+    """Return the dispatch record for *session_key* (any key form), or ``None``.
+
+    Best-effort, lock-free read used by the pre-start gate to decide before a
+    release: the release itself re-checks under the records lock, so a racing
+    mutation only changes which path wins, never correctness. Never raises.
+    """
+    if not session_key:
+        return None
+    try:
+        records = getattr(srv, "local_dispatch_records", None)
+        if not isinstance(records, dict):
+            return None
+        record = records.get(_dispatch_lease_key(endpoint, session_key))
+        if isinstance(record, dict):
+            return record
+        if endpoint:
+            record = records.get((endpoint, session_key))
+            if isinstance(record, dict):
+                return record
+        record = records.get(session_key)
+        return record if isinstance(record, dict) else None
+    except Exception:
+        return None
 
 
 async def _release_measured_cache_abort_dispatch(
@@ -7164,6 +7370,168 @@ async def _query_slot_processing(srv, session_id: str, model_name: str | None, e
         return False
 
 
+def _projected_prefill_completion_s(record: dict, now: float) -> float | None:
+    """Project seconds from dispatch start to prefill completion, or ``None``.
+
+    LP-0MWNRBUUX0015S4A (option ii): the projected-completion bound must only
+    cut a dispatch that the *measured* rate says cannot finish by the prefill
+    deadline. This helper turns the record's measured progress into that
+    projection::
+
+        rate                 = last_progress / elapsed
+        projected_completion = elapsed + (estimated_tokens - last_progress) / rate
+
+    which simplifies to ``elapsed * estimated_tokens / last_progress``. Returns
+    ``None`` when the projection is unobservable -- no measured token progress
+    (``last_progress <= 0``; liveness-only extensions are not progress), no
+    admission ``estimated_tokens``, or no ``started_at`` baseline -- so the
+    caller keeps the conservative elapsed bound. Measured progress at or past
+    the prompt means the prefill is effectively complete, so the projection is
+    the elapsed time itself.
+    """
+    try:
+        progress = float(record.get("last_progress"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(progress) or progress <= 0.0:
+        return None
+    try:
+        estimated = float(record.get("estimated_tokens"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(estimated) or estimated <= 0.0:
+        return None
+    try:
+        started_at = float(record.get("started_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(started_at):
+        return None
+    elapsed = max(0.0, now - started_at)
+    if elapsed <= 0.0:
+        return None
+    if progress >= estimated:
+        return elapsed
+    return elapsed * estimated / progress
+
+
+#: The distinct reason a not-started dispatch is released for once its queue
+#: wait budget is spent (LP-0MX91FB4U003EV5J AC1/AC4). Mirrors
+#: :data:`proxy.admission_events.EVICTION_PREFILL_QUEUE_WAIT_EXCEEDED`; kept as a
+#: literal here so this hot module takes no import of the eviction sink.
+QUEUE_WAIT_EXCEEDED_REASON = "prefill_queue_wait_exceeded"
+
+
+def _elapsed_since_dispatch_start(record: dict, now: float | None = None) -> float | None:
+    """Return seconds since the dispatch record was created, or ``None``.
+
+    ``started_at`` is stamped when the *proxy* admits the dispatch, so this is
+    the total time the request has existed — queue time plus any prefill. The
+    backend-start gate measures queue wait from here because the record has no
+    separate backend-start stamp: a record that never started has spent its
+    whole life queued.
+    """
+    try:
+        started_at = float(record.get("started_at"))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(started_at):
+        return None
+    current = time.monotonic() if now is None else float(now)
+    return max(0.0, current - started_at)
+
+
+def _dispatch_backend_started(srv, record: dict, now: float | None = None) -> bool:
+    """Whether llama-server has demonstrably begun *record*'s own task.
+
+    Occupancy-derived and read only from the already-cached ``/slots`` snapshot
+    (:func:`proxy.observability.slot_task_id_from_cache`) plus the record's own
+    liveness clock — never a new upstream ``/slots`` call (llama-server holds
+    ``/slots`` for the whole prompt batch, LP-0MUXTW4MD003TVIC).
+
+    Positive evidence, any one of:
+
+    * a first byte has been served;
+    * measured numeric prefill progress (``last_progress > 0``);
+    * the record's own ``last_progress_ts`` was refreshed inside the no-progress
+      window (the prefill extension only refreshes it for *this* dispatch's
+      observed progress or slot liveness);
+    * the record's target slot is processing and its pinned ``llama_task_id``
+      matches the cached ``id_task``.
+
+    Everything else — no pinned slot, no cached snapshot, an idle target slot,
+    a slot running a *different* task, or a task whose ownership cannot be
+    proven — is **not started** (fail closed). That is the parent's Q1(a)
+    decision (LP-0MX91ERJL0002ER9 § 6.4): a not-started dispatch must never be
+    charged prefill attrition it never spent, and an indeterminate record is
+    treated as not started rather than inferred to have started.
+    """
+    if record.get("first_byte_seen"):
+        return True
+    try:
+        if float(record.get("last_progress") or 0.0) > 0.0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    current = time.monotonic() if now is None else float(now)
+    no_progress_timeout = _get_no_progress_timeout_seconds(srv)
+    try:
+        last_progress_ts = record.get("last_progress_ts")
+        if (
+            no_progress_timeout > 0
+            and last_progress_ts is not None
+            and current - float(last_progress_ts) <= no_progress_timeout
+        ):
+            return True
+    except (TypeError, ValueError):
+        pass
+    slot_id = record.get("slot_id")
+    if not _abandoned_slot_is_real_id(slot_id):
+        return False
+    try:
+        from proxy import observability as _observability
+
+        task_id, _reason = _observability.slot_task_id_from_cache(int(slot_id))
+    except Exception:
+        task_id = None
+    if task_id is None:
+        # Idle / not-sampled / unpublished target slot: nothing is running it.
+        return False
+    pinned = record.get("llama_task_id")
+    if pinned is not None:
+        try:
+            return int(pinned) == int(task_id)
+        except (TypeError, ValueError):
+            return False
+    # No pinned id (stamped at admission while the slot was idle): the record's
+    # fresh liveness clock above is the only remaining positive signal, so a
+    # task we cannot attribute to this dispatch is treated as not started.
+    return False
+
+
+def _queue_wait_gate(srv, record: dict, now: float | None = None) -> str | None:
+    """Decide the backend-start gate for *record*.
+
+    Returns:
+
+    * ``"hold"`` — the dispatch has not started and its queue-wait budget is
+      unexpired: the prefill attrition cuts must be suppressed;
+    * ``"expired"`` — the dispatch has not started and its budget is spent:
+      release it with :data:`QUEUE_WAIT_EXCEEDED_REASON`;
+    * ``None`` — the gate does not apply (the dispatch started, has no usable
+      ``started_at``, or the kill switch disables it).
+    """
+    budget = _get_queue_wait_budget_seconds(srv)
+    if budget <= 0:
+        return None  # kill switch: pre-change decision exactly (AC4)
+    if _dispatch_backend_started(srv, record, now=now):
+        return None
+    elapsed = _elapsed_since_dispatch_start(record, now=now)
+    if elapsed is None:
+        return None
+    return "expired" if elapsed > budget else "hold"
+
+
 def _watchdog_release_reason(srv, record: dict) -> str | None:
     """Return the distinct reason a watchdog release applies, or ``None``.
 
@@ -7173,15 +7541,23 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
     AC2/AC3). Reasons, in earliest-abort priority order:
 
     - ``prefill_eta_exceeded`` — elapsed since ``started_at`` exceeds the
-      admission ``eta_prefill_s`` bound by ``local_prefill_eta_factor``. A
-      runaway prefill (progressing but far over its priced duration) is cut
-      early rather than at the full wait (parent AC14).
+      admission ``eta_prefill_s`` bound by ``local_prefill_eta_factor``.
+      LP-0MWNRBUUX0015S4A: when measured progress makes the completion
+      timeurable, this now cuts only on a *projected miss* of the prefill
+      deadline (``local_prefill_deadline_seconds``) -- an optimistic best-case
+      ETA is not, on its own, evidence of failure. Progress-blind records
+      (and a disabled deadline) keep the conservative elapsed bound.
     - ``prefill_stalled`` — no observed progress for
       ``local_dispatch_no_progress_timeout_seconds`` (measured progress now
       refreshes ``last_progress_ts``, so a genuinely progressing prefill never
       trips this).
     - ``prefill_max_exceeded`` — total active time exceeds
       ``local_dispatch_max_prefill_seconds`` (the hard backstop).
+    - ``prefill_queue_wait_exceeded`` — the backend never started the task and
+      the explicit ``local_dispatch_queue_wait_budget_seconds`` was spent
+      (LP-0MX91FB4U003EV5J). While a record is *not started* and that budget is
+      unexpired the prefill attrition cuts below are suppressed entirely; only
+      a finished queue wait releases it.
 
     Returns ``None`` for a record without a ``last_progress_ts`` baseline
     (legacy records) — the pre-existing expiry/orphan path owns those.
@@ -7197,6 +7573,24 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
 
     started_at = record.get("started_at")
 
+    # Backend-start gate (LP-0MX91FB4U003EV5J): queue time is not prefill time.
+    # While the backend has not started this task, the prefill attrition cuts
+    # (ETA, stall, projected-deadline) are suppressed: a dispatch merely
+    # waiting behind another session's prefill must not lose the local attempt.
+    # The hard lifetime ceiling stays armed below; expiry of the queue-wait
+    # budget is the only way a not-started dispatch is released here.
+    _queue_gate = _queue_wait_gate(srv, record, now=now)
+    if _queue_gate == "hold":
+        if (
+            max_prefill > 0
+            and started_at is not None
+            and now - float(started_at) > max_prefill
+        ):
+            return "prefill_max_exceeded"
+        return None
+    if _queue_gate == "expired":
+        return QUEUE_WAIT_EXCEEDED_REASON
+
     # Runaway ETA bound: the earliest evidence of failure when progress is
     # measured but far slower than priced. Only applies when an ETA exists.
     if eta_factor > 0:
@@ -7206,7 +7600,22 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
             eta = 0.0
         if math.isfinite(eta) and eta > 0 and started_at is not None:
             if now - float(started_at) > eta * eta_factor:
-                return "prefill_eta_exceeded"
+                # LP-0MWNRBUUX0015S4A: the elapsed>factor*ETA test alone cut
+                # dispatches that were measurably progressing (the admission
+                # ETA is a best-case throughput estimate). When progress makes
+                # the completion timeurable, only a projected miss of the
+                # prefill deadline is evidence of failure. Progress-blind
+                # records (no measured tokens) and a disabled deadline keep
+                # the conservative elapsed bound. Skipping the ETA cut here
+                # still lets the stall and max-prefill bounds below fire.
+                _eta_cut = True
+                projected = _projected_prefill_completion_s(record, now)
+                if projected is not None:
+                    deadline = _get_prefill_deadline_seconds(srv)
+                    if deadline > 0.0 and projected <= deadline:
+                        _eta_cut = False
+                if _eta_cut:
+                    return "prefill_eta_exceeded"
 
     # No-progress timeout: no observed progress for longer than the timeout.
     if no_progress_timeout > 0 and now - last_progress_ts > no_progress_timeout:
@@ -7371,6 +7780,18 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     # AC (LP-0MWL5KLN1003E990): every record deletion pops the
                     # marker — the completed-record reaping included.
                     _pop_prefill_marker(srv, session_key)
+                    # LP-0MX3VMF7Z0024SOK AC3: a disposed lease whose release
+                    # was missed still closes its host's live count here — the
+                    # record is being destroyed, so its attribution must not
+                    # leak into a phantom ``live_local_leases``.
+                    _note_local_dispatch_release(
+                        srv,
+                        session_key,
+                        reason="completed_record_in_sweep",
+                        record=record,
+                        record_key=sid,
+                        endpoint=endpoint_from_record,
+                    )
                     continue
 
                 # LP-0MUCEFB8E003YVFF: no-progress watchdog. Runs on every
@@ -7414,6 +7835,12 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     # LP-0MVN4LCED00661MX AC1: the record is captured before
                     # deletion so the eviction event carries its evidence.
                     released_record = dict(record)
+                    # LP-0MX91FB4U003EV5J AC1: a queue-wait release reports the
+                    # measured backend queue wait (the whole dispatch lifetime
+                    # spent waiting) under ``queue_wait_s`` on both the release
+                    # and the eviction line, so the expiry is attributable.
+                    if _watchdog_reason == QUEUE_WAIT_EXCEEDED_REASON:
+                        released_record["queue_wait_s"] = round(_elapsed_s, 4)
                     # Decrement counter while still under the lock for
                     # atomicity (LP-0MUCEFB8E003YVFF).
                     try:
@@ -7425,12 +7852,21 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     try:
                         srv.logger.warning(
                             "lease_released session=%s reason=%s "
-                            "endpoint=%s elapsed_s=%.1f stalled_for_s=%.1f",
+                            "endpoint=%s elapsed_s=%.1f stalled_for_s=%.1f"
+                            "%s",
                             session_key if session_key else "unknown",
                             _watchdog_reason,
                             endpoint_from_record or "default",
                             _elapsed_s,
                             _stalled_s,
+                            # Only a queue-wait release carries the measured
+                            # backend queue wait; every pre-existing reason
+                            # keeps its line byte-identical.
+                            (
+                                f" queue_wait_s={_elapsed_s:.1f}"
+                                if _watchdog_reason == QUEUE_WAIT_EXCEEDED_REASON
+                                else ""
+                            ),
                         )
                     except Exception:
                         pass
@@ -8125,6 +8561,70 @@ def _local_dispatch_record_identity(
     return _local_dispatch_identifier(session)
 
 
+def _close_record_lease(record: dict) -> bool:
+    """Close a dispatch record's host lease **exactly once**.
+
+    LP-0MX6OTV8W002LW1D AC1/AC2: the lease unit is the *record*, not the
+    credit — an acquisition opens one lease (one ``observe_start``) and the
+    record's retirement must close it exactly once, whatever path retires it.
+    The record carries an explicit marker (``lease_closed``) set inside the
+    caller's critical section, so the two call sites cannot double-close:
+    the retirement point (:func:`_claim_local_dispatch_credit`) and the
+    accumulation point that every other release / reaper / teardown path
+    funnels through (:func:`_account_local_dispatch_release`). Whichever runs
+    first closes the lease; the other is a no-op, so ``leases_closed`` can
+    never outrun ``leases_opened`` (the session-eviction double close).
+
+    ``record`` is the dispatch record being retired. The host is the
+    ``client_ip`` its acquisition stamped (LP-0MX3VMF7Z0024SOK AC1); a lease
+    with no resolvable identity accounts to ``lease_hosts.UNKNOWN_HOST``
+    rather than being dropped or fabricated. ``slot_seconds`` is the lease
+    wall-clock duration measured from the record's ``started_at`` (the same
+    measure the release history uses); an unusable timestamp passes ``None``
+    so the accounting module falls back to its acquisition ring.
+
+    Returns ``True`` when this call closed the lease, ``False`` for a no-op
+    (an empty/absent record and an already-closed one included). Fail-open:
+    the accounting module never raises, and neither does this helper.
+    """
+    try:
+        if not isinstance(record, dict) or not record:
+            # No record in scope (a background release): nothing to attribute,
+            # and no phantom live count to close.
+            return False
+        if record.get("lease_closed"):
+            # Already closed at the record's retirement point (or by an
+            # earlier release path): closing again would double count.
+            return False
+        # Mark before observing, so even a re-entrant observation cannot
+        # produce a second close.
+        record["lease_closed"] = True
+        host = record.get("client_ip") or lease_hosts.UNKNOWN_HOST
+        try:
+            slot_seconds = max(0.0, time.monotonic() - float(record.get("started_at")))
+        except (TypeError, ValueError):
+            slot_seconds = None
+        lease_hosts.observe_release(host, slot_seconds)
+        return True
+    except Exception:
+        return False
+
+
+def _account_local_dispatch_release(record: dict) -> None:
+    """Attribute one released lease's slot-seconds to its acquiring host.
+
+    The single accumulation point for every release / reaper / teardown path
+    (called from :func:`_note_local_dispatch_release`). LP-0MX6OTV8W002LW1D
+    AC3: the slot-seconds history and the *lease* close share one idempotent
+    close (:func:`_close_record_lease`), so a record retired by the completion
+    claim — which already closed its lease — is not closed a second time here.
+    """
+    try:
+        _close_record_lease(record)
+    except Exception:
+        pass
+
+
 def _note_local_dispatch_release(
     srv,
     session=None,
@@ -8145,6 +8645,16 @@ def _note_local_dispatch_release(
     """
     try:
         record = record if isinstance(record, dict) else {}
+        # LP-0MX3VMF7Z0024SOK AC2/AC4: this helper is the single accumulation
+        # point — every release / reaper / teardown path calls it exactly once
+        # per released lease, so the host's slot-seconds land here and nowhere
+        # else (a second ``observe_release`` in a caller would double count).
+        # LP-0MX6OTV8W002LW1D AC2/AC3: the *lease* close itself is idempotent
+        # per record (``_close_record_lease`` honours the retirement marker),
+        # so a record whose lease was already closed when it retired does not
+        # close (or count) again here, while every path that retires a record
+        # without the claim still closes exactly one lease.
+        _account_local_dispatch_release(record)
         entry = {
             "session": _local_dispatch_identifier(
                 session or record.get("session")

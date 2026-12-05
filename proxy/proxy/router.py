@@ -51,6 +51,11 @@ def _note_dispatch_outcome(
     abort of the same session/prompt can be joined to what followed.
     Measurement-only — wrapped so it can never raise into a dispatch path and
     never changes an admission decision, abort policy or threshold (AC4).
+
+    *request* is forwarded as evidence (LP-0MX3VMQHB000DQJ4): the helper
+    resolves ``client_ip`` / ``client_ip_source`` through the existing
+    ``_client_identity_extra`` seam, so per-host local slot-seconds are
+    derivable from the proxy log alone (see :mod:`proxy.retry_outcome`).
     """
     try:
         from proxy import retry_outcome as _retry_outcome
@@ -68,6 +73,7 @@ def _note_dispatch_outcome(
             prompt_fp,
             outcome,
             endpoint=endpoint,
+            request=request,
         )
     except Exception:
         pass
@@ -775,6 +781,7 @@ async def _update_session_and_slot(
                 slot_timeout,
                 model=slot_model_payload,
                 endpoint=endpoint,
+                session_id=session_id,
             )
             if saved:
                 srv.logger.info(
@@ -1990,6 +1997,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             slot_timeout,
                             model=slot_model_payload,
                             endpoint=endpoint,
+                            session_id=session_id,
                         )
 
                         if restored:
@@ -2182,6 +2190,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     _peek_remaining_runtime = (
                                         _peek_runtime_budget - _peek_elapsed
                                     )
+                                    if _peek_remaining_runtime <= 0:
+                                        # The runtime budget is already spent before
+                                        # the peek could start (the pre-peek path was
+                                        # slowed past the whole budget, e.g. by host
+                                        # load). Fail open to the stream loop NOW:
+                                        # the loop applies its own budget and
+                                        # heartbeats, whereas leaving the peek
+                                        # bounded only by the much longer first-byte
+                                        # ceiling turns a hung upstream into an
+                                        # 840 s wait followed by a 503 detour instead
+                                        # of the budget's heartbeats + synthesised
+                                        # termination (LP-0MX3AVZUO006K20G).
+                                        _peek_bound_is_deadline = False
+                                        raise TimeoutError()
                                     if _prefetch_timeout <= 0 or (
                                         0 < _peek_remaining_runtime < _prefetch_timeout
                                     ):
@@ -4020,6 +4042,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             model=slot_model_payload,
                             endpoint=endpoint,
                             source="router",
+                            session_id=session_id,
                         )
 
                         if restored:

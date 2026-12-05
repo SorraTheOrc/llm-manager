@@ -441,6 +441,12 @@ async def test_genuinely_stalled_dispatch_is_still_evicted(clock, caplog):
     """
     srv = _make_srv()
     await _acquire(srv)
+    # Represent a dispatch the backend DID start and then wedged: measured
+    # progress was observed once (so the backend-start gate sees it as started),
+    # then the no-progress clock ran out. A record with no such evidence is a
+    # *queued* dispatch and is released by the queue-wait budget instead
+    # (LP-0MX91FB4U003EV5J).
+    srv.local_dispatch_records[(LOCAL_ENDPOINT, SESSION)]["last_progress"] = 1
 
     with caplog.at_level(logging.DEBUG, logger="llama-proxy"):
         await _sweep_past_every_horizon(srv, clock)

@@ -12,6 +12,16 @@ load-aware save gating + timeout rebalance, using a mocked llama-server
 - stalled-save no-wedge: a never-responding transport proves the breaker
   trips and the slot lock releases within a bounded window
 - context gating: oversized context -> persistence skipped
+
+Extended by LP-0MW3GKYUG007VIT5 (AC5 test-first slice): the per-slot circuit
+breaker's contract is pinned directly against ``_slot_in_failure_cooldown``
+(threshold from ``session_slot_max_consecutive_failures``, cooldown window,
+expiry-driven retry restore, success-driven reset) and the cooldown *skip* is
+proved observable — the existing ``slot persistence disabled`` warning plus a
+counted ``llama_slot_persistence_cooldown_skips_total{slot}`` increment — so a
+degradation to full cold re-prefill can never be silent or mistaken for a
+successful save. The counter assertions were ``xfail(strict=True)`` red tests
+until the implementation slice (LP-0MW3GKZDW000WSKV) landed.
 """
 
 import asyncio
@@ -20,12 +30,15 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import proxy.metrics as metrics
 import pytest
 from proxy.session import (
     _build_slot_context,
     _call_slot_endpoint,
     _record_slot_failure,
+    _record_slot_success,
     _slot_failure_state,
+    _slot_in_failure_cooldown,
     _slot_persistence_skip_when_busy,
     slot_lock_coordinator,
 )
@@ -412,3 +425,168 @@ class TestContextGating:
             )
         assert slot_id is not None
         assert filename is not None
+
+
+# ---------------------------------------------------------------------------
+# AC2 — the per-slot circuit breaker's stated contract (LP-0MW3GKYUG007VIT5)
+# ---------------------------------------------------------------------------
+#
+# The breaker is the *bound* half of parent AC5: a slot whose saves keep
+# failing must stop being tried, and it must start being tried again once the
+# cooldown lapses. ``_slot_in_failure_cooldown`` is the single gate that
+# decides this, so its contract is pinned directly rather than only through
+# ``_build_slot_context``.
+
+class TestCircuitBreakerCooldownContract:
+    @pytest.mark.parametrize("max_consecutive_failures", [1, 3, 5])
+    def test_threshold_comes_from_config(self, max_consecutive_failures):
+        """The breaker trips on the ``max``-th consecutive failure, not before.
+
+        The threshold is read from
+        ``session_slot_max_consecutive_failures`` — never hard-coded — so the
+        shipped setting is the one that governs the slot.
+        """
+        config = _make_config(
+            session_slot_max_consecutive_failures=max_consecutive_failures
+        )
+        slot_id = 7
+        for _ in range(max_consecutive_failures - 1):
+            _record_slot_failure(slot_id)
+        assert _slot_in_failure_cooldown(slot_id, config) is False
+
+        _record_slot_failure(slot_id)
+        assert _slot_in_failure_cooldown(slot_id, config) is True
+
+    def test_expiry_restores_retries_and_drops_the_state(self):
+        """Once the cooldown window lapses the slot is retried and the
+        breaker state is discarded (a fresh failure count starts)."""
+        config = _make_config(session_slot_failure_cooldown_seconds=60)
+        slot_id = 5
+        _slot_failure_state[slot_id] = (3, time.time() - 61)
+
+        assert _slot_in_failure_cooldown(slot_id, config) is False
+        assert slot_id not in _slot_failure_state
+
+        # A fresh save decision therefore proceeds (not gated by the breaker).
+        slot, filename, _ = _build_slot_context(config, "cooldown-expiry-session")
+        assert slot is not None
+        assert filename is not None
+
+    def test_success_resets_the_consecutive_failure_counter(self):
+        """One success clears the slot's failure count, so a later run of
+        failures must build up from zero again before tripping."""
+        config = _make_config()
+        slot_id = 4
+        _record_slot_failure(slot_id)
+        _record_slot_failure(slot_id)
+        assert _slot_failure_state[slot_id][0] == 2
+
+        _record_slot_success(slot_id)
+        assert slot_id not in _slot_failure_state
+
+        # Two more failures after the reset are still below the 3-failure
+        # threshold — the pre-reset pair must not count.
+        _record_slot_failure(slot_id)
+        _record_slot_failure(slot_id)
+        assert _slot_in_failure_cooldown(slot_id, config) is False
+
+    def test_cooldown_blocks_persistence_and_warns_once(self, caplog):
+        """In cooldown no slot/file is returned and the skip is logged.
+
+        ``slot persistence disabled`` is the existing operator-visible warning
+        (``scripts/slot_persistence_harness.py`` already parses it as a
+        ``persistence_cooldown`` event), so a stuck slot is visible in the log
+        without raising the log level.
+        """
+        caplog.set_level(logging.WARNING)
+        config = _make_config()
+
+        slot_id, _, _ = _build_slot_context(config, "cooldown-warning-session")
+        assert slot_id is not None
+        for _ in range(3):
+            _record_slot_failure(slot_id)
+
+        with patch("proxy.session._srv", return_value=_make_mock_srv()):
+            gated_slot, gated_filename, _timeout = _build_slot_context(
+                config, "cooldown-warning-session"
+            )
+
+        assert gated_slot is None
+        assert gated_filename is None
+
+        disabled = [
+            r for r in caplog.records
+            if "slot persistence disabled" in r.getMessage()
+        ]
+        assert len(disabled) == 1
+        message = disabled[0].getMessage()
+        assert f"slot={slot_id}" in message
+        assert "consecutive_failures=3" in message
+        assert "cooldown_remaining=" in message
+        assert disabled[0].levelname == "WARNING"
+
+
+# ---------------------------------------------------------------------------
+# AC3 — a cooldown skip is counted, never silently swallowed
+# ---------------------------------------------------------------------------
+#
+# A gated save/restore leaves no ``slot_save ok``/``slot_save success`` trace,
+# so without a counter the only evidence of the degradation is a warning line.
+# These tests pin the counter half of the contract; the warning half is pinned
+# by ``TestCircuitBreakerCooldownContract.test_cooldown_blocks_persistence_and_warns_once``.
+
+COOLDOWN_SKIPS_TOTAL = "llama_slot_persistence_cooldown_skips_total"
+ATTEMPTS_TOTAL = "llama_slot_persistence_attempts_total"
+
+
+def _counter_value(name: str, **labels) -> float:
+    """Read one labelled sample from :mod:`proxy.metrics`."""
+    counter = getattr(metrics, name, None)
+    assert counter is not None, (
+        f"{name} is not registered on proxy.metrics — the implementation slice "
+        "LP-0MW3GKZDW000WSKV adds it (red assertion of LP-0MW3GKYUG007VIT5)"
+    )
+    return float(counter.labels(**labels)._value.get())
+
+
+class TestCooldownSkipObservability:
+    def test_cooldown_skip_increments_its_counter(self):
+        """Each gated save/restore decision in cooldown counts one skip."""
+        config = _make_config()
+        slot_id, _, _ = _build_slot_context(config, "cooldown-counter-session")
+        assert slot_id is not None
+        for _ in range(3):
+            _record_slot_failure(slot_id)
+
+        before = _counter_value(COOLDOWN_SKIPS_TOTAL, slot=str(slot_id))
+        with patch("proxy.session._srv", return_value=_make_mock_srv()):
+            gated_slot, _, _ = _build_slot_context(
+                config, "cooldown-counter-session"
+            )
+        assert gated_slot is None
+        assert _counter_value(COOLDOWN_SKIPS_TOTAL, slot=str(slot_id)) == before + 1
+
+    def test_cooldown_skip_is_distinguishable_from_a_successful_save(self, caplog):
+        """A skip produces no success attempt and no success debug line."""
+        caplog.set_level(logging.DEBUG)
+        config = _make_config()
+        slot_id, _, _ = _build_slot_context(config, "cooldown-distinct-session")
+        assert slot_id is not None
+        for _ in range(3):
+            _record_slot_failure(slot_id)
+
+        successes_before = _counter_value(
+            ATTEMPTS_TOTAL, action="save", outcome="success"
+        )
+        with patch("proxy.session._srv", return_value=_make_mock_srv()):
+            gated_slot, _, _ = _build_slot_context(
+                config, "cooldown-distinct-session"
+            )
+        assert gated_slot is None
+        assert (
+            _counter_value(ATTEMPTS_TOTAL, action="save", outcome="success")
+            == successes_before
+        )
+        assert not [
+            r for r in caplog.records if "slot_save ok" in r.getMessage()
+        ]

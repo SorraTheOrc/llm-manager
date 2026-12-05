@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from clock_test_utils import FrozenClock, backdated_stamp
 
 from proxy import observability as obs
 
@@ -147,11 +148,15 @@ class TestStaleSurface:
         obs._last_slot_details_cache[:] = [
             {"slot_id": 0, "is_processing": False, "n_decoded": None}
         ]
-        obs._last_slot_details_at = time.monotonic() - 29_825.67
+        # Freeze the clock the evaluator reads so the back-dated stamp stays
+        # positive on a freshly booted host (clock_test_utils explains why a
+        # negative stamp is the "never fetched" sentinel).
+        with patch.object(obs, "time", FrozenClock()):
+            obs._last_slot_details_at = backdated_stamp(29_825.67)
 
-        health = await _get_health(
-            server_config={"local_slots_max_snapshot_age_seconds": 300}
-        )
+            health = await _get_health(
+                server_config={"local_slots_max_snapshot_age_seconds": 300}
+            )
 
         assert health["slots_surface_status"] == "stale"
         assert health["slots_stale"] is True
@@ -209,11 +214,12 @@ class TestReadyIsUnchanged:
         obs._last_slot_details_cache[:] = [
             {"slot_id": 0, "is_processing": False, "n_decoded": None}
         ]
-        obs._last_slot_details_at = time.monotonic() - 29_825.67
+        with patch.object(obs, "time", FrozenClock()):
+            obs._last_slot_details_at = backdated_stamp(29_825.67)
 
-        health = await _get_health(
-            server_config={"local_slots_max_snapshot_age_seconds": 300}
-        )
+            health = await _get_health(
+                server_config={"local_slots_max_snapshot_age_seconds": 300}
+            )
 
         assert health["slots_surface_status"] == "stale"
         # The admission gate is unaffected by an unobservable slot surface.

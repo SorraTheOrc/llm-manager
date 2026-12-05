@@ -16,13 +16,21 @@ The guard
 ---------
 
 Before entering the queue (and before a dispatch that would start another
-concurrent prefill), the proxy costs the projected prefill from *observed*
-local dispatches and compares it with the caller's wait budget::
+concurrent prefill), the proxy costs the projected prefill (in milliseconds)
+from *observed* local dispatches and compares it with the caller's wait
+budget::
 
-    eta_prefill = coded_tokens * coded_ms_per_token
-                + new_tokens   * prefill_ms_per_token
+    eta_prefill = base_prefill_ms + coded_tokens * coded_ms_per_token
+                + new_tokens * prefill_ms_per_token
 
-where ``coded_tokens = est_tokens * cached_ratio`` (the prompt prefix served
+where ``base_prefill_ms`` is a per-request **fixed overhead** fitted as the
+regression intercept (LP-0MWLZGHN50003SKC): process, queue hand-off and
+first-byte cost are paid once per dispatch, independent of prompt size. Before
+the intercept existed that cost was absorbed into ``coded_ms_per_token``, so a
+99 %-cached follow-up inherited a near-cold price (22.6 s for 49 new tokens
+behind a 7.9 k prompt, against a measured 436 ms first byte); with the
+intercept it prices at the overhead plus a near-zero cached term (~0.5 s).
+``coded_tokens = est_tokens * cached_ratio`` (the prompt prefix served
 from the prompt cache) and ``new_tokens = est_tokens * (1 - cached_ratio)``
 (the tokens that must actually be prefilled). A cache-warm prompt therefore
 stays admissible — its expensive ``new_tokens`` term is small — while a large
@@ -82,8 +90,14 @@ when one exists and the routing prediction only when none does
 (LP-0MWRWBJPP001Q5JX): a cross-session prompt-cache hit is therefore recorded
 as a hit, not as a whole-prompt cold prefill that drags the fitted cold rate
 down. The sample's basis (``measured`` / ``predicted``) is logged so the
-window's composition is attributable. A
-two-coefficient least-squares fit produces the per-bucket coefficients. When
+window's composition is attributable. A **three-coefficient** least-squares fit
+produces the per-bucket coefficients — a per-request fixed overhead
+(``base_prefill_ms``, the intercept) plus the two token rates. The intercept
+is identified by centring the token columns; a window that cannot identify it
+(an all-cold window, an all-warm window, or varying cache ratios at one fixed
+prompt size) falls back to the legacy through-origin two-coefficient fit with
+``base_prefill_ms == 0.0``, whose rates absorb the overhead exactly as before,
+so cold and uncalibrated pricing is byte-for-byte unchanged. When
 a bucket has too few samples the guard is **inert** — it admits, i.e. today's
 queueing behaviour is unchanged — so the guard can never reject on a guess.
 Fitted coefficients pass through a conservatism factor (an over-estimate
@@ -105,6 +119,12 @@ C2 deadline bound (``local_prefill_deadline_seconds``, LP-0MVKUKEU80022C3U)
 an infeasible large prompt is refused at admission instead of starting a
 prefill the deadline will cancel. Setting the percentile to 0 restores the
 point estimate byte-for-byte (documented rollback).
+
+The percentile uplift is applied to the **token terms only**
+(LP-0MWLZGHN50003SKC): ``base_prefill_ms`` is added once and is never inflated,
+because the per-request fixed overhead is not a per-token quantity. A warm
+prompt priced at the percentile floor therefore cannot be re-inflated by the
+intercept.
 
 Rollout control
 ---------------
@@ -318,9 +338,35 @@ CONSERVATISM_FACTOR = 1.2
 
 # Clamps applied to fitted coefficients (fail-safe against outliers).
 MIN_CODED_MS_PER_TOKEN = 0.05
-MAX_CODED_MS_PER_TOKEN = 3.0
+#: Cached-token rate ceiling, revised by LP-0MWLZGHN50003SKC. Once the
+#: regression carries a per-request fixed overhead (``base_prefill_ms``), a
+#: fitted cached rate above the cheap default (0.5 ms/token) means the window
+#: cannot separate cached service from overhead — the intercept now owns that
+#: term. The pre-change ceiling (3.0 ms/token, ~77 % of the cold rate) let warm
+#: samples push the cached coefficient towards the cold rate, which is what
+#: mis-priced a 99 %-cached follow-up at 22.6 s. Cached service is near-instant
+#: (< 0.1 ms/token measured), so 0.5 ms/token is still a conservative cap.
+MAX_CODED_MS_PER_TOKEN = 0.5
 MIN_PREFILL_MS_PER_TOKEN = 1.0
 MAX_PREFILL_MS_PER_TOKEN = 30.0
+
+# Per-request fixed prefill overhead (milliseconds), the intercept of the
+# per-``(model, bucket)`` regression (LP-0MWLZGHN50003SKC).
+#
+# Process/queue/hand-off cost is paid once per dispatch, independent of prompt
+# size; without an intercept term it is absorbed into the cached per-token rate
+# and a warm (99 %-cached) follow-up inherits a near-cold price. The intercept
+# is fitted when the window can identify it (see :func:`_fit`); a window whose
+# centred token columns are collinear cannot, and falls back to the legacy
+# two-coefficient through-origin fit (``base_prefill_ms == 0.0``, the structural
+# value of the no-intercept model, whose slopes absorb the overhead exactly as
+# before — this keeps cold pricing and uncalibrated buckets byte-for-byte
+# unchanged). ``DEFAULT_BASE_PREFILL_MS`` is the sane fallback for an otherwise
+# identifiable fit whose intercept is numerically unusable: never a fabricated
+# 0.
+DEFAULT_BASE_PREFILL_MS = 150.0
+MIN_BASE_PREFILL_MS = 0.0
+MAX_BASE_PREFILL_MS = 2_000.0
 
 # Default local-prefill deadline (seconds).  0 disables the bound.
 #: When the projected first-byte ETA is >= this value the guard refuses
@@ -716,6 +762,7 @@ before the next one and all of them fire before the client gives up
 (LP-0MVN4LBEQ005QRVL AC3)::
 
         contention_queue_max_wait_seconds (30)
+          < local_dispatch_queue_wait_budget_seconds (45)
           < local_prefill_deadline_seconds (120)
           < local_dispatch_first_byte_timeout_seconds (840)
           < local_dispatch_max_prefill_seconds (900)
@@ -724,7 +771,9 @@ before the next one and all of them fire before the client gives up
 A violating configuration is a startup FATAL: a deadline below the admission
 budget cuts off requests the guard legitimately admitted, and a deadline at or
 above the client's own deadline loses the race it exists to win. A zero
-(disabled) value is skipped rather than ordered — ``0`` means "no bound".
+(disabled) value is skipped rather than ordered — ``0`` means "no bound". The
+backend-start queue-wait budget is ordered only when an operator ships it (its
+absence leaves the pre-change verdict intact).
 """
     server_cfg = _server_config(config)
     # Inert fallback only: an absent queue key defaults the policy to
@@ -742,8 +791,35 @@ above the client's own deadline loses the race it exists to win. A zero
     max_prefill = _float_setting(
         server_cfg, "local_dispatch_max_prefill_seconds", 900.0
     )
+    # The backend-start queue-wait budget (LP-0MX91FB4U003EV5J). It is
+    # INERT when absent: a synthetic/minimal config that never sets it keeps
+    # its pre-change ordering verdict (the queue gate itself falls back to its
+    # 45 s code default at runtime). When an operator ships it, it must sit
+    # strictly above the admission queue budget and strictly below the prefill
+    # deadline — the two bounds it replaces.
+    queue_wait_budget: float | None = None
+    if "local_dispatch_queue_wait_budget_seconds" in server_cfg:
+        queue_wait_budget = _float_setting(
+            server_cfg, "local_dispatch_queue_wait_budget_seconds", 0.0
+        )
 
     problems: list[str] = []
+    if queue_wait_budget is not None and queue_wait_budget > 0:
+        if queue_budget > 0 and queue_budget >= queue_wait_budget:
+            problems.append(
+                "FATAL: contention_queue_max_wait_seconds="
+                f"{queue_budget:g} must be < "
+                "local_dispatch_queue_wait_budget_seconds="
+                f"{queue_wait_budget:g} (the proxy contention queue and the "
+                "backend slot queue are different waits)"
+            )
+        if deadline > 0 and queue_wait_budget >= deadline:
+            problems.append(
+                "FATAL: local_dispatch_queue_wait_budget_seconds="
+                f"{queue_wait_budget:g} must be < local_prefill_deadline_seconds="
+                f"{deadline:g} (a queued dispatch must be released before the "
+                "prefill deadline fires)"
+            )
     if deadline > 0 and queue_budget > 0 and queue_budget >= deadline:
         problems.append(
             "FATAL: contention_queue_max_wait_seconds="
@@ -1124,6 +1200,11 @@ class Coefficients:
     prefill_ms_per_token: float
     samples: int
     calibrated: bool
+    #: Per-request fixed prefill overhead (milliseconds), the regression
+    #: intercept (LP-0MWLZGHN50003SKC). Paid once per dispatch regardless of
+    #: prompt size; ``0.0`` on the legacy two-coefficient fallback (its slopes
+    #: absorb the overhead, exactly as before this coefficient existed).
+    base_prefill_ms: float = 0.0
     eta_percentile: float = 0.0
     percentile_ms: float | None = None
     floor_ms: float | None = None
@@ -1156,28 +1237,90 @@ def _solve(
     return a, b
 
 
-def _fit(samples: list[tuple[int, int, float]]) -> tuple[float | None, float | None] | None:
-    """Fit ``(coded_ms, prefill_ms)`` from *samples*, or None when impossible.
+def _fit(
+    samples: list[tuple[int, int, float]],
+) -> tuple[float | None, float | None, float | None] | None:
+    """Fit per-bucket prefill coefficients from *samples*.
 
-    A coefficient that the window cannot identify (every sample cache-cold, or
-    every sample fully cache-warm) is returned as ``None`` so the caller keeps
-    the sane default *unscaled* for it.
+    Model (LP-0MWLZGHN50003SKC)::
+
+        eta_ms = base_prefill_ms
+               + coded_tokens * coded_ms_per_token
+               + new_tokens   * prefill_ms_per_token
+
+    Least squares on the normal equations. The intercept is identified by
+    **centring** the token columns: with ``c' = c - mean(c)`` and
+    ``n' = n - mean(n)`` the intercept column is orthogonal to both, so
+    ``base = mean(ms) - a*mean(c) - b*mean(n)`` and ``(a, b)`` solve the 2x2
+    centred system. Centring also keeps the normal matrix well conditioned for
+    token counts that span four orders of magnitude (the raw intercept column
+    would mix scales of 1 and 1e10).
+
+    A window whose centred token columns are collinear — an all-cold window
+    (``coded == 0``), an all-warm window (``new == 0``), or varying cache
+    ratios at one fixed prompt size — cannot identify the intercept. It falls
+    back to the legacy two-coefficient through-origin fit with
+    ``base_prefill_ms == 0.0``: the structural value of the no-intercept model,
+    whose slopes absorb the overhead exactly as before this change. That keeps
+    cold and identical-size windows byte-for-byte unchanged.
+
+    Returns ``(coded_ms, prefill_ms, base_prefill_ms)``; a coefficient the
+    window cannot identify is returned as ``None`` so the caller keeps the sane
+    default *unscaled* for it. ``base_prefill_ms`` is ``0.0`` on the legacy
+    two-coefficient fallback (its structural intercept) and ``None`` when an
+    otherwise identifiable solve produced a numerically unusable intercept, so
+    the caller can keep ``DEFAULT_BASE_PREFILL_MS`` rather than a fabricated 0.
+    Returns ``None`` when nothing is identifiable.
     """
+    count = len(samples)
+    if count == 0:
+        return None
+    sum_c = sum_n = sum_m = 0.0
     sum_cc = sum_cn = sum_nn = sum_cm = sum_nm = 0.0
     for coded, new, ms in samples:
+        sum_c += coded
+        sum_n += new
+        sum_m += ms
         sum_cc += coded * coded
         sum_cn += coded * new
         sum_nn += new * new
         sum_cm += coded * ms
         sum_nm += new * ms
+    # Three-coefficient fit in centred coordinates (the intercept column is
+    # then orthogonal to both token columns).
+    mean_c = sum_c / count
+    mean_n = sum_n / count
+    mean_m = sum_m / count
+    centred_cc = centred_nn = centred_cn = 0.0
+    centred_cm = centred_nm = 0.0
+    for coded, new, ms in samples:
+        dc = coded - mean_c
+        dn = new - mean_n
+        dm = ms - mean_m
+        centred_cc += dc * dc
+        centred_nn += dn * dn
+        centred_cn += dc * dn
+        centred_cm += dc * dm
+        centred_nm += dn * dm
+    det = centred_cc * centred_nn - centred_cn * centred_cn
+    scale = max(centred_cc * centred_nn, 1e-9)
+    if abs(det) > 1e-6 * scale:
+        a = (centred_cm * centred_nn - centred_nm * centred_cn) / det
+        b = (centred_cc * centred_nm - centred_cm * centred_cn) / det
+        if math.isfinite(a) and math.isfinite(b):
+            base = mean_m - a * mean_c - b * mean_n
+            # ``None`` when the intercept is numerically unusable: the caller
+            # substitutes DEFAULT_BASE_PREFILL_MS (never a fabricated 0).
+            return a, b, (base if math.isfinite(base) else None)
+    # Degenerate window: only the legacy two-coefficient model is identified.
+    # Its intercept is structurally absent (0.0), never a fabricated estimate.
     solved = _solve(sum_cc, sum_cn, sum_nn, sum_cm, sum_nm)
     if solved is not None:
-        return solved
-    # Degenerate window: only one coefficient is identifiable.
+        return solved[0], solved[1], 0.0
     if sum_nn > 0 and sum_cc <= 0:
-        return (None, sum_nm / sum_nn)
+        return (None, sum_nm / sum_nn, 0.0)
     if sum_cc > 0 and sum_nn <= 0:
-        return (sum_cm / sum_cc, None)
+        return (sum_cm / sum_cc, None, 0.0)
     return None
 
 
@@ -1223,9 +1366,13 @@ def _fit_coefficients_from_samples(
     count for diagnosis (Q410), independent of ``rate_bucket``.
     """
     if len(samples) < guard_cfg.min_samples:
+        # Uncalibrated bucket: the legacy defaults model has no intercept term,
+        # so this path is byte-for-byte the pre-change estimate (the item's
+        # "uncalibrated buckets preserved byte-for-byte" constraint).
         return Coefficients(
             coded_ms_per_token=DEFAULT_CODED_MS_PER_TOKEN,
             prefill_ms_per_token=DEFAULT_PREFILL_MS_PER_TOKEN,
+            base_prefill_ms=0.0,
             samples=len(samples),
             calibrated=False,
             eta_percentile=guard_cfg.eta_percentile,
@@ -1238,6 +1385,7 @@ def _fit_coefficients_from_samples(
         return Coefficients(
             coded_ms_per_token=DEFAULT_CODED_MS_PER_TOKEN,
             prefill_ms_per_token=DEFAULT_PREFILL_MS_PER_TOKEN,
+            base_prefill_ms=0.0,
             samples=len(samples),
             calibrated=False,
             eta_percentile=guard_cfg.eta_percentile,
@@ -1245,7 +1393,7 @@ def _fit_coefficients_from_samples(
             contended_samples=contended_samples,
             cold_samples=cold_samples,
         )
-    fitted_coded, fitted_prefill = fitted
+    fitted_coded, fitted_prefill, fitted_base = fitted
     coded_ms = (
         fitted_coded * CONSERVATISM_FACTOR
         if fitted_coded is not None
@@ -1255,6 +1403,16 @@ def _fit_coefficients_from_samples(
         fitted_prefill * CONSERVATISM_FACTOR
         if fitted_prefill is not None
         else DEFAULT_PREFILL_MS_PER_TOKEN
+    )
+    # The intercept is scaled by the same conservatism factor as the token
+    # terms (an over-estimate is the safe direction). ``fitted_base`` is 0.0 on
+    # the legacy two-coefficient fallback, so that path stays byte-for-byte; an
+    # identifiable solve whose intercept is numerically unusable keeps the sane
+    # default (never a fabricated 0).
+    base_ms = (
+        fitted_base * CONSERVATISM_FACTOR
+        if fitted_base is not None
+        else DEFAULT_BASE_PREFILL_MS * CONSERVATISM_FACTOR
     )
     coded_ms = _clamp(
         coded_ms,
@@ -1266,6 +1424,11 @@ def _fit_coefficients_from_samples(
         MIN_PREFILL_MS_PER_TOKEN,
         MAX_PREFILL_MS_PER_TOKEN,
     )
+    base_ms = _clamp(
+        base_ms,
+        MIN_BASE_PREFILL_MS,
+        MAX_BASE_PREFILL_MS,
+    )
     # Conservative pricing for large prompts (LP-0MVKUKF65008D5UN): cost the
     # projected prefill from a conservative percentile of the observed
     # first-byte times rather than the optimistic point estimate. The uplift is
@@ -1274,6 +1437,11 @@ def _fit_coefficients_from_samples(
     # and a prompt at that size never prices below the window's p50. An
     # identical-sample window (p50 == p75 == point estimate) yields uplift 1.0,
     # so calibration windows without variance are byte-for-byte unchanged.
+    #
+    # The uplift scales the TOKEN terms only (LP-0MWLZGHN50003SKC): the
+    # per-request fixed overhead is paid once and is never part of a per-token
+    # conservative inflation, so a warm prompt at the percentile floor cannot
+    # be re-inflated by the intercept.
     percentile_ms = None
     floor_ms = None
     uplift = 1.0
@@ -1283,13 +1451,16 @@ def _fit_coefficients_from_samples(
     ):
         ref_coded = _median([float(c) for c, _, _ in samples])
         ref_new = _median([float(n) for _, n, _ in samples])
-        pred_ref_ms = ref_coded * coded_ms + ref_new * prefill_ms
+        token_ms = ref_coded * coded_ms + ref_new * prefill_ms
+        pred_ref_ms = base_ms + token_ms
         service = sorted(float(ms) for _, _, ms in samples)
         percentile_ms = _percentile(service, guard_cfg.eta_percentile)
         floor_ms = _percentile(service, 50.0)
         target_ms = max(percentile_ms, floor_ms)
-        if pred_ref_ms > 0.0 and target_ms > pred_ref_ms:
-            uplift = target_ms / pred_ref_ms
+        if token_ms > 0.0 and target_ms > pred_ref_ms:
+            # Scale the token terms so ``base + token_ms*uplift == target``;
+            # the intercept itself is added once and never inflated.
+            uplift = (target_ms - base_ms) / token_ms
             coded_ms *= uplift
             prefill_ms *= uplift
             coded_ms = _clamp(
@@ -1307,6 +1478,7 @@ def _fit_coefficients_from_samples(
         prefill_ms_per_token=prefill_ms,
         samples=len(samples),
         calibrated=True,
+        base_prefill_ms=base_ms,
         eta_percentile=guard_cfg.eta_percentile,
         percentile_ms=percentile_ms,
         floor_ms=floor_ms,
@@ -1329,6 +1501,15 @@ def coefficients(
     Falls back to the sane defaults (``calibrated=False``) when the bucket has
     fewer than ``min_samples`` observations or the fit is unusable — in which
     case the guard stays inert and today's behaviour is preserved.
+
+    The coefficients come from the three-coefficient fit
+    (``base_prefill_ms + coded*coded_ms_per_token + new*prefill_ms_per_token``,
+    LP-0MWLZGHN50003SKC): the intercept prices the per-request fixed overhead
+    separately from the cached rate, so a 99 %-cached follow-up prices at the
+    overhead plus a near-zero cached term instead of near the cold rate. A
+    window that cannot identify the intercept (all-cold, all-warm, or one fixed
+    prompt size) falls back to the legacy through-origin fit with
+    ``base_prefill_ms == 0.0``, keeping cold pricing byte-for-byte.
 
     For large prompts (``prompt_tokens >= CONSERVATIVE_MIN_TOKENS``) with a
     configured ``eta_percentile > 0`` the fitted coefficients are uplifted so
@@ -1509,10 +1690,13 @@ def estimate_prefill_seconds(
 
     Returns ``(seconds, coefficients)``. Coefficients come from the rolling
     per-``(model, bucket)`` calibration when available, otherwise from the
-    defaults (``coefficients.calibrated is False``). For large prompts the
-    estimate is priced conservatively (see :func:`coefficients`): at or above
-    the configured percentile of observed first-byte times, and never below
-    the window's p50 (LP-0MVKUKF65008D5UN).
+    defaults (``coefficients.calibrated is False``). The price is the fitted
+    per-request fixed overhead plus the two per-token terms
+    (``base_prefill_ms + coded*coded_ms_per_token + new*prefill_ms_per_token``);
+    ``base_prefill_ms`` is ``0.0`` on the legacy two-coefficient fallback. For
+    large prompts the estimate is priced conservatively (see
+    :func:`coefficients`): at or above the configured percentile of observed
+    first-byte times, and never below the window's p50 (LP-0MVKUKF65008D5UN).
 
     *contended* (LP-0MVS9Y76R004B5M8) prices from the contended co-residency
     window when it is calibrated; it is threaded through to
@@ -1530,8 +1714,13 @@ def estimate_prefill_seconds(
     coeffs = coefficients(model, tokens, config, contended=contended, cached_ratio=ratio)
     coded = tokens * ratio
     new = tokens - coded
+    # The per-request fixed overhead is paid once and added to the two
+    # per-token terms (LP-0MWLZGHN50003SKC). ``base_prefill_ms`` is 0.0 on the
+    # legacy two-coefficient fallback, so cold pricing is byte-for-byte.
     seconds = (
-        coded * coeffs.coded_ms_per_token + new * coeffs.prefill_ms_per_token
+        coeffs.base_prefill_ms
+        + coded * coeffs.coded_ms_per_token
+        + new * coeffs.prefill_ms_per_token
     ) / 1000.0
     return max(0.0, seconds), coeffs
 
@@ -1609,6 +1798,10 @@ def projected_wait_seconds(
     the solitary window. Warm prompts (``cached_ratio >= WARM_CACHE_RATIO``)
     are always priced on the solitary path so their pricing is unchanged by
     co-residency (parent scope guardrail).
+
+    ``own_prefill_seconds`` includes the fitted per-request fixed overhead
+    (``base_prefill_ms``, LP-0MWLZGHN50003SKC), so the projected wait and the
+    admission verdict count it exactly once alongside the per-token terms.
     """
     try:
         ratio_float = min(1.0, max(0.0, float(cached_ratio or 0.0)))
@@ -1735,6 +1928,27 @@ class AdmissionDecision:
     #: reads this so the dispatch record's ``cached_ratio`` / ``new_tokens``
     #: match the price ``prefill_eta_accuracy`` scores.
     eta_pricing_ratio: float | None = None
+    #: Per-request fixed prefill overhead (milliseconds) the own-prefill price
+    #: included (LP-0MWLZGHN50003SKC). ``0.0`` on the legacy two-coefficient
+    #: fallback and on inert decisions that never costed the prompt, so a
+    #: reconciliation of the priced terms never invents an overhead.
+    base_prefill_ms: float = 0.0
+    #: The prompt's **coded** (cache-reused) token term the own-prefill price
+    #: costed (LP-0MWLZGI7B0097D15): ``prompt_tokens * eta_pricing_ratio`` —
+    #: the exact ``coded`` term :func:`estimate_prefill_seconds` multiplies by
+    #: ``coded_ms_per_token``. Float, not an int, so the logged line
+    #: reconciles: ``base_prefill_ms + coded_tokens * coded_ms_per_token +
+    #: new_tokens * prefill_ms_per_token == eta_prefill_s * 1000``. ``0.0`` on
+    #: a decision that never costed the prompt (every path with no priced
+    #: ETA: ``policy_off``, ``no_budget``, the token-count refusals).
+    coded_tokens: float = 0.0
+    #: The per-token rates (milliseconds) the own-prefill price was actually
+    #: computed with (LP-0MWLZGI7B0097D15), copied from the priced
+    #: :class:`Coefficients` (so the calibration bucket and its conservative
+    #: uplift are already baked in). ``0.0`` when the prompt was never costed,
+    #: so a reconciliation never invents a rate.
+    coded_ms_per_token: float = 0.0
+    prefill_ms_per_token: float = 0.0
 
     @property
     def active(self) -> bool:
@@ -1776,6 +1990,39 @@ def wait_budget_seconds(config: dict | None, priority: str | None = None) -> flo
             _get_contention_queue_config(_server_config(config))["max_wait_seconds"]
         )
     except Exception:
+        return 0.0
+
+
+def _admission_bound_seconds(guard_cfg: GuardConfig) -> float:
+    """The guard's projected-wait admission bound (0 disables the bound).
+
+    Single derivation of the number ``evaluate_admission`` compares the
+    projected wait against: the prefill deadline
+    (``local_prefill_deadline_seconds``). The guard and the published status
+    payload both read it from here, so the advertised admission bound can
+    never drift from the enforced one (LP-0MXAH59SM005A8LL AC1/AC3).
+    """
+    try:
+        return float(guard_cfg.prefill_deadline_seconds or 0.0)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return 0.0
+
+
+def admission_budget_seconds(config: dict | None) -> float:
+    """The projected-wait bound at/above which the admission guard REFUSES.
+
+    This is the *admission* number (today the prefill deadline,
+    ``local_prefill_deadline_seconds``), distinct from the *queue-wait*
+    budget a caller is paced against (:func:`wait_budget_seconds`,
+    ``contention_queue_max_wait_seconds``). A default-priority caller is
+    subject to both; the queue comparison is inapplicable to a caller that
+    never queues (``high`` priority), for which this bound is the governing
+    one. Returns ``0.0`` when the bound is disabled or unresolvable — callers
+    publish ``None`` rather than a fabricated ``0``.
+    """
+    try:
+        return _admission_bound_seconds(resolve_config(config))
+    except Exception:  # pragma: no cover - defensive
         return 0.0
 
 
@@ -1942,6 +2189,17 @@ def evaluate_admission(
             )
         except (TypeError, ValueError):
             new_tokens = 0
+    # The coded term the price is built from (LP-0MWLZGI7B0097D15): the exact
+    # ``prompt_tokens * priced_ratio`` that :func:`estimate_prefill_seconds`
+    # multiplies by ``coded_ms_per_token``, so the two per-token terms and the
+    # intercept reconstruct ``eta_prefill_s`` from the decision and the log
+    # line alone. Reported only where the prompt was actually costed (see the
+    # ``AdmissionDecision`` field docs).
+    try:
+        prompt_token_count = max(0, int(prompt_tokens or 0))
+    except (TypeError, ValueError):
+        prompt_token_count = 0
+    coded_tokens = prompt_token_count * priced_ratio
 
     try:
         occupancy = max(0, int(busy_slots or 0))
@@ -1999,6 +2257,20 @@ def evaluate_admission(
             ),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            base_prefill_ms=(
+                adjudicated.base_prefill_ms if adjudicated else 0.0
+            ),
+            # The priced components travel with the coeffs that produced
+            # ``eta``: an inert decision that still costed the prompt (an
+            # uncalibrated bucket priced from the defaults) stays reconcilable,
+            # while a never-priced inert decision reports zeros.
+            coded_tokens=coded_tokens if adjudicated is not None else 0.0,
+            coded_ms_per_token=(
+                adjudicated.coded_ms_per_token if adjudicated else 0.0
+            ),
+            prefill_ms_per_token=(
+                adjudicated.prefill_ms_per_token if adjudicated else 0.0
+            ),
             deadline_capacity_tokens=capacity.tokens,
             deadline_capacity_calibrated=capacity.calibrated,
             cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2140,7 +2412,7 @@ def evaluate_admission(
         if capacity_exceeded:
             return _capacity_refusal()
         return _inert("insufficient_samples", eta, budget, coeffs, projected)
-    deadline = guard_cfg.prefill_deadline_seconds
+    deadline = _admission_bound_seconds(guard_cfg)
     deadline_budget = _deadline_budget_seconds(guard_cfg)
     # A FREE prefill gate means the request never queues: its only wait is its
     # own prefill, so the deadline-relative safety budget is the honest bound
@@ -2230,6 +2502,10 @@ def evaluate_admission(
         occupant_hold_seconds=projected.measured_occupancy_seconds,
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
+        base_prefill_ms=coeffs.base_prefill_ms,
+        coded_tokens=coded_tokens,
+        coded_ms_per_token=coeffs.coded_ms_per_token,
+        prefill_ms_per_token=coeffs.prefill_ms_per_token,
         deadline_capacity_tokens=capacity.tokens,
         deadline_capacity_calibrated=capacity.calibrated,
         cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2401,6 +2677,26 @@ def status_estimate(
     uses, so the published number and the enforced verdict cannot drift apart
     (LP-0MVICD2YW004DJPV AC2).
 
+    **Two budgets, published under different names** (LP-0MXAH59SM005A8LL).
+    They answer different questions and are never interchangeable:
+
+    * ``prefill_budget_seconds`` (and its explicit alias
+      ``prefill_queue_wait_budget_seconds``) is the **queue-wait budget**: how
+      long a *default-priority* caller is paced against before it should
+      defer (``contention_queue_max_wait_seconds``). ``budget_priority`` says
+      which priority that number applies to (``"default"``); a ``high``
+      priority session never queues, so its queue budget is ``0``. Both are
+      ``None`` when no budget is resolvable — never a fabricated ``0``.
+    * ``prefill_admission_budget_seconds`` is the **admission bound**: the
+      projected wait at or above which :func:`evaluate_admission` itself
+      refuses (today the prefill deadline, ``local_prefill_deadline_seconds``).
+      It is the bound that governs a caller whose queue-wait comparison is
+      inapplicable (one that never queues), and the tighter of the two numbers
+      is the effective bound for a queuing caller. It is read from the same
+      helper the guard compares against (:func:`admission_budget_seconds`), so
+      a config change moves the published bound and the enforced threshold
+      together. ``None`` when the bound is disabled or unresolvable.
+
     Fail-open: any error yields ``None`` fields rather than a broken payload.
     """
     try:
@@ -2434,6 +2730,18 @@ def status_estimate(
         except Exception:  # pragma: no cover - defensive
             budget = 0.0
         budget_published = round(float(budget), 1) if float(budget) > 0 else None
+        # The ADMISSION bound (LP-0MXAH59SM005A8LL): the projected wait the
+        # guard itself refuses at/above, read from the same helper the guard
+        # compares against (``local_prefill_deadline_seconds``), so the
+        # published bound and the enforced threshold cannot drift. ``None``
+        # when the bound is disabled/unresolvable — never a fabricated ``0``.
+        admission_published = None
+        try:
+            admission = admission_budget_seconds(config)
+        except Exception:  # pragma: no cover - defensive
+            admission = 0.0
+        if float(admission) > 0:
+            admission_published = round(float(admission), 1)
         # Deadline token capacity (LP-0MW957RB3000ER79): the deadline expressed
         # as an explicit number of cold tokens, derived from the same cold
         # calibration the guard prices with, so a dispatcher can compare a
@@ -2455,6 +2763,20 @@ def status_estimate(
             "prefill_eta_contended_samples": coeffs.contended_samples,
             "prefill_eta_cold_samples": coeffs.cold_samples,
             "prefill_budget_seconds": budget_published,
+            # The same queue-wait budget under a name that says what it is
+            # (LP-0MXAH59SM005A8LL): the number a default-priority caller is
+            # PACED against, never the number the guard refuses above.
+            "prefill_queue_wait_budget_seconds": budget_published,
+            # The ADMISSION bound: the projected wait the guard refuses
+            # at/above (the prefill deadline). Distinct from the queue-wait
+            # budget above; priority-independent, so it is what governs a
+            # caller that never queues.
+            "prefill_admission_budget_seconds": admission_published,
+            # Which priority the published queue-wait budget applies to. The
+            # asymmetry is documented rather than changed: ``high`` never
+            # queues (budget 0), so a consumer must not pace it against the
+            # default-priority number. ``None`` when no budget is published.
+            "budget_priority": "default" if budget_published is not None else None,
             # Deadline token capacity (LP-0MW957RB3000ER79 AC1): published next
             # to the reference prompt so a dispatcher can see how many cold
             # tokens the deadline buys. ``deadline_capacity_calibrated`` says
@@ -2484,6 +2806,9 @@ def status_estimate(
             "prefill_eta_contended_samples": 0,
             "prefill_eta_cold_samples": 0,
             "prefill_budget_seconds": None,
+            "prefill_queue_wait_budget_seconds": None,
+            "prefill_admission_budget_seconds": None,
+            "budget_priority": None,
             "deadline_capacity_tokens": None,
             "deadline_capacity_calibrated": False,
             "deadline_capacity_cold_ms_per_token": None,
@@ -2622,7 +2947,9 @@ def record_guard_decision(
         "rate_bucket=%s contended_samples=%d cold_samples=%d "
         "busy_slots=%d in_flight_prefills=%d gate_occupancy=%d "
         "free_slot=%s priority=%s policy=%s model=%s samples=%d provider=%s "
-        "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s",
+        "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s "
+        "coded_tokens=%.1f coded_ms_per_token=%.4f "
+        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f",
         verdict,
         reason_logged,
         reason_suffix,
@@ -2676,4 +3003,12 @@ def record_guard_decision(
             if decision.eta_pricing_ratio is not None
             else "unknown"
         ),
+        # Priced components (LP-0MWLZGI7B0097D15): additive, after every
+        # pre-existing field, so an over-priced ETA is reconciled
+        # arithmetically from this one line. ``eta_prefill_s`` keeps its
+        # historical meaning (the own-prefill term).
+        float(decision.coded_tokens or 0.0),
+        float(decision.coded_ms_per_token or 0.0),
+        float(decision.prefill_ms_per_token or 0.0),
+        float(decision.base_prefill_ms or 0.0),
     )

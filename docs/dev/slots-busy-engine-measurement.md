@@ -185,3 +185,44 @@ The controlled measurements are two files kept outside the tree during the run
 degraded status payload is the committed harness from LP-0MW3ED3XN003TPXI
 (`proxy/tests/test_slots_busy_engine_policy.py`, commit `7059cc651`). This report records the
 live-engine measurement; the harness pins the payload contract in CI.
+
+---
+
+## 7. Applied in code and documentation (LP-0MW3ED6K5000RT5R, LP-0MW3ED7MN002LXLE)
+
+This report is the decision record; it is not rewritten when the implementation
+lands. This section records where the verdict was applied, so a reader can go
+from the measurement to the delivered behaviour.
+
+- **`/metrics` is not adopted.** The deployed preset still launches without
+  `--metrics`, and `models.ini` now records that absence as a measured decision
+  (with the thresholds that would have to be re-run under decode before it
+  could be revisited). The proxy never queries `/metrics`; it publishes the
+  engine capability as `slots_metrics_available` (`null` when the `/props`
+  read failed — never a fabricated `false`).
+- **`/props` is the geometry authority.** When `/slots` cannot answer (or the
+  counts pair came from the last-known cache), `total_slots` is served from the
+  bounded, 5 s-TTL, single-flight-coalesced `/props` read (0.25 s bound;
+  measured p95 0.6 ms). A `/slots` answer is used as-is when it arrives.
+- **The detail budget is unchanged at `STATUS_QUERY_TIMEOUT` (1.0 s)** and is
+  now a named constant (`observability.STATUS_QUERY_TIMEOUT_DEFAULT_SECONDS`)
+  so the prose and the code cannot drift. The documented worst case per status
+  poll is 1.25 s (1.0 s `/slots` + 0.25 s `/props`).
+- **Every payload states its own authority.** `slots_field_sources` (additive,
+  `status_schema_version: 9`) names the source and age behind `total_slots`,
+  `available_slots` and `slots[]`; the unchanged
+  `slots_snapshot_source` / `slots_snapshot_age_seconds` keep describing the
+  served `/slots` snapshot itself.
+- **Degradation is honest, not silent.** A prefill-blocked poll serves the
+  last-known snapshot with `slot_counts_stale` / `slots_detail_stale` (and
+  `slots_stale` only when undatable or past the age ceiling), and republishes
+  the last measured ETA with `prefill_eta_stale` / `queue_eta_stale` rather
+  than nulling it.
+- **The contract is pinned.** `proxy/docs/routing.md` →
+  *Occupancy read policy under a busy engine* is the operator-facing contract;
+  `proxy/tests/test_slots_status_read_contract_docs.py` fails the suite if the
+  documented field set, budget or source table drift from the code.
+
+§5's "owned by LP-0MW3ED6K5000RT5R" notes are superseded by this section: the
+`--metrics` rollout they anticipated does not happen because the verdict
+rejects that path, and the fallback in §4.1 is what shipped.

@@ -909,6 +909,10 @@ async def proxy_to_remote(
     # LP-0MWM0CPQN009SHJR: the request is dispatched remotely — record the
     # next-dispatch outcome so an earlier local abort of this session/prompt can
     # be joined to what the caller actually got. Measurement-only (AC4).
+    # LP-0MX3VMQHB000DQJ4: the request is forwarded as evidence, so the line
+    # carries ``client_ip`` / ``client_ip_source`` (resolved by the helper via
+    # ``_client_identity_extra``) and per-host slot-seconds are derivable from
+    # the proxy log alone.
     try:
         from proxy import retry_outcome as _retry_outcome
 
@@ -918,6 +922,7 @@ async def proxy_to_remote(
             _prompt_fp,
             _retry_outcome.OUTCOME_REMOTE,
             endpoint=endpoint or None,
+            request=request,
         )
     except Exception:
         pass

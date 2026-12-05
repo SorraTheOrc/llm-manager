@@ -82,7 +82,10 @@ def _create_stalled_record(
     """Create a dispatch record with a stalled (never-progressing) stream_cm.
 
     Simulates the 2026-09-25 incident: a huge prompt (68k tokens) that
-    stalled during prefill — no progress for the entire duration.
+    stalled during prefill. ``last_progress = 1`` marks the dispatch as one the
+    backend DID start before wedging, so the backend-start gate
+    (LP-0MX91FB4U003EV5J) keeps it on the prefill-stall path rather than
+    reclassifying it as a queued queue-wait release.
     """
     record = {
         "backend": "local",
@@ -90,7 +93,7 @@ def _create_stalled_record(
         "active": True,
         "expires_at": time.monotonic() + 1500,  # adaptive lease, still valid
         "model_name": "test-model",
-        "last_progress": 0,
+        "last_progress": 1,
         "last_progress_ts": time.monotonic() - elapsed_since_start,
         "stream_cm": AsyncMock(),  # stalled stream — never produces data
     }

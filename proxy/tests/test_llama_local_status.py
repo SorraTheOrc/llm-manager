@@ -347,8 +347,55 @@ class TestFailOpenSlotCapacity:
         slots_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_running_no_model_defaults_to_three_when_unconfigured(self):
-        """Without session_slot_pool_size in config the default (3) is used."""
+    async def test_running_no_model_reports_the_shipped_two_slot_pool(self):
+        """Shipped config: ``session_slot_pool_size: 2`` is what the endpoint serves.
+
+        Pins the shipped geometry end to end: with llama-server up and no
+        model loaded, ``/llama/local/status`` reports the configured two-slot
+        pool — never a literal 3 the engine does not serve
+        (WL-0MX4TH1IZ002M5DU AC4).
+        """
+        from unittest.mock import AsyncMock
+
+        from proxy.server import app
+
+        from proxy import server
+
+        async def fake_query():
+            return {"llama_server_running": True}
+
+        transport = httpx.ASGITransport(app=app)
+        slots_mock = AsyncMock(return_value=(0, 0))
+        with patch("proxy.server.query_llama_status", side_effect=fake_query):
+            with patch.object(server, "current_model", None):
+                with patch.object(server, "model_switch_refcount", 0):
+                    with patch.object(server, "model_switch_lock", self._FakeLock()):
+                        with patch.object(server, "background_loads", {}):
+                            with patch.object(
+                                server,
+                                "config",
+                                {"server": {"session_slot_pool_size": 2, "llama_server_port": 8080}},
+                            ):
+                                with patch("proxy.observability._query_slots", slots_mock):
+                                    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                                        resp = await ac.get("/llama/local/status")
+
+        assert resp.status_code == 200
+        j = resp.json()
+        assert j["total_slots"] == 2
+        assert j["available_slots"] == 2
+        slots_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_running_no_model_defaults_to_launch_parallel_when_unconfigured(self):
+        """Unconfigured pool falls back to the ``--parallel`` launch default (1).
+
+        The status endpoint must never advertise more slots than llama-server
+        serves. ``lifecycle.py`` exports ``--parallel`` from
+        ``session_slot_pool_size`` with a fallback of 1, so an unconfigured
+        server is a ONE-slot server — not the historical literal 3
+        (WL-0MX4TH1IZ002M5DU AC4).
+        """
         from unittest.mock import AsyncMock
 
         from proxy.server import app
@@ -372,8 +419,8 @@ class TestFailOpenSlotCapacity:
 
         assert resp.status_code == 200
         j = resp.json()
-        assert j["total_slots"] == 3
-        assert j["available_slots"] == 3
+        assert j["total_slots"] == 1
+        assert j["available_slots"] == 1
         slots_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -805,7 +852,11 @@ class TestPerSlotDetails:
         # ``slots[]`` + ``availability_unknown``.
         # v8 (LP-0MVVXGM54009TOXD): ``slots_stale`` derived from the served
         # snapshot's age against the ceiling (additive: no field renamed).
-        assert j["status_schema_version"] == 8  # AC1: additive + versioned
+        # v10 (LP-0MX3VNP2G0011N3Z): additive per-host ``local_lease_hosts``.
+        # v11 (LP-0MXAH59SM005A8LL): additive ``prefill_admission_budget_seconds``
+        # beside the queue-wait budget, its ``prefill_queue_wait_budget_seconds``
+        # alias and the ``budget_priority`` label.
+        assert j["status_schema_version"] == 11  # AC1: additive + versioned
 
 
 # ======================================================================
@@ -906,6 +957,58 @@ async def test_status_publishes_the_shipped_swept_budget(_eta_calibration):
 
 
 @pytest.mark.asyncio
+async def test_status_publishes_the_admission_bound_beside_the_queue_budget(
+    _eta_calibration,
+):
+    """AC1/AC5 (LP-0MXAH59SM005A8LL): two budgets, explicitly named.
+
+    The queue-wait budget (what a default-priority caller is paced against)
+    keeps its existing name and shipped value, is repeated under an
+    unambiguous alias, and is labelled with the priority it applies to. The
+    admission bound — the projected wait the guard itself refuses at/above —
+    is published beside it from the same value the guard compares against
+    (``local_prefill_deadline_seconds``).
+    """
+    from config_test_utils import get_merged_config
+
+    merged = get_merged_config("fast")["server"]
+    server_config = {"server": dict(merged)}
+    j = await _EtaStatusHarness().get(server_config)
+
+    assert j["prefill_budget_seconds"] == 30.0
+    assert j["prefill_queue_wait_budget_seconds"] == 30.0
+    assert j["budget_priority"] == "default"
+    assert j["prefill_admission_budget_seconds"] == pytest.approx(
+        float(merged["local_prefill_deadline_seconds"])
+    )
+    # The two numbers are genuinely distinct knobs in the shipped config; a
+    # consumer can no longer mistake one for the other.
+    assert (
+        j["prefill_admission_budget_seconds"]
+        > j["prefill_budget_seconds"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_status_admission_budget_is_null_when_the_deadline_is_disabled():
+    """AC2: an unresolvable bound publishes ``None``, never a fabricated 0."""
+    server_config = {
+        "server": {
+            "llama_server_port": 8080,
+            "local_prefill_deadline_seconds": 0,
+            "contention_queue_max_wait_seconds": 30,
+        }
+    }
+    j = await _EtaStatusHarness().get(server_config)
+
+    assert j["prefill_admission_budget_seconds"] is None
+    # The queue-wait budget is unaffected by the disabled deadline bound.
+    assert j["prefill_budget_seconds"] == 30.0
+    assert j["prefill_queue_wait_budget_seconds"] == 30.0
+    assert j["budget_priority"] == "default"
+
+
+@pytest.mark.asyncio
 async def test_status_labels_the_prefill_eta_as_a_cache_cold_reference_bound():
     """AC2 (LP-0MVSD5RJW008F1IB): the published bound is unmistakable.
 
@@ -999,6 +1102,24 @@ def test_docs_state_the_published_field_is_a_cache_cold_reference_bound():
     assert "prefill_eta_reference_tokens" in docs
 
 
+def test_docs_define_the_queue_wait_budget_and_the_admission_bound():
+    """AC6 (LP-0MXAH59SM005A8LL): the docs name both numbers and their scopes.
+
+    The payload labelling only helps a consumer that reads it; the router docs
+    are where an operator/dispatcher author learns which number to pace
+    against and which one the proxy refuses above.
+    """
+    docs = (REPO_ROOT / "docs" / "llama-router.md").read_text(encoding="utf-8")
+
+    assert "prefill_admission_budget_seconds" in docs
+    assert "prefill_queue_wait_budget_seconds" in docs
+    assert "local_prefill_deadline_seconds" in docs
+    assert "contention_queue_max_wait_seconds" in docs
+    assert "budget_priority" in docs
+    assert "queue-wait budget" in docs
+    assert "admission bound" in docs
+
+
 @pytest.mark.asyncio
 async def test_status_eta_fields_are_well_formed_without_calibration():
     from proxy import prefill_eta
@@ -1030,6 +1151,11 @@ async def test_status_eta_failure_is_fail_open():
     assert j["prefill_eta_seconds"] is None
     assert j["queue_eta_seconds"] is None
     assert j["prefill_eta_calibrated"] is False
+    # The budget fields fail open too: an estimator failure publishes ``None``
+    # rather than a fabricated number (LP-0MXAH59SM005A8LL AC2).
+    assert j["prefill_admission_budget_seconds"] is None
+    assert j["prefill_queue_wait_budget_seconds"] is None
+    assert j["budget_priority"] is None
 
 
 # ======================================================================
@@ -1218,7 +1344,7 @@ async def test_new_capacity_fields_are_additive_and_versioned():
     # v7 (LP-0MW1VDZIX0011D8M): ``available_slots`` derived from ``slots[]``,
     # ``availability_unknown`` and the additive ``unknown`` capacity hint.
     # v8 (LP-0MVVXGM54009TOXD): age-derived ``slots_stale``.
-    assert j["status_schema_version"] == 8
+    assert j["status_schema_version"] == 11
     assert j["capacity_hint"] in (
         "idle",
         "prefill_bound",
@@ -1986,8 +2112,9 @@ async def test_unloaded_model_is_fresh_absence_not_stale_saturation():
     assert j["slots_detail_stale"] is False
     assert j["slots"] == []
     assert j["capacity_hint"] == "idle"
-    assert j["total_slots"] == 3
-    assert j["available_slots"] == 3
+    # Unconfigured pool -> the launch ``--parallel`` fallback (1), never 3.
+    assert j["total_slots"] == 1
+    assert j["available_slots"] == 1
 
 
 @pytest.mark.asyncio
@@ -2094,7 +2221,7 @@ async def test_endpoint_wide_entry_annotates_the_draining_slot(
         slots_detail=[_slot(1, is_processing=True, n_decoded=7)],
     )
 
-    assert j["status_schema_version"] == 8
+    assert j["status_schema_version"] == 11
     assert j["capacity_hint"] == "abandoned_busy"
     assert j["capacity_hint"] != "saturated"
     assert j["capacity_hint"] != "idle"
@@ -2271,7 +2398,7 @@ class TestLocalRouteAvailability:
             config=_route_config(), current_model="Qwen3"
         )
 
-        assert j["status_schema_version"] == 8
+        assert j["status_schema_version"] == 11
         assert j["local_route_available"] is True
         assert j["local_route_reason"] is None
         # ``None`` — a fabricated ``0`` would read as "armed and expiring now".
@@ -2403,7 +2530,7 @@ class TestLocalRouteAvailability:
         """AC10b: a config with no resolvable local entry stays well-formed."""
         j = await _CapacityStatusHarness().get(config=_route_config(with_models=False))
 
-        assert j["status_schema_version"] == 8
+        assert j["status_schema_version"] == 11
         assert j["local_route_available"] is True
         assert j["local_route_reason"] is None
         assert j["local_route_cooldown_remaining_s"] is None

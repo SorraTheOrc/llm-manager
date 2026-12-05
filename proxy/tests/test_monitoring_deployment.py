@@ -54,6 +54,7 @@ REQUIRED_RULE_FILES = {
         "gpu_memory_alerts.yaml",
         "host_memory_alerts.yaml",
         "llama_memory_alerts.yaml",
+        "metrics_health_alerts.yaml",
         "proxy_5xx_alerts.yaml",
         "slots_query_alerts.yaml",
         "remote_stream_alerts.yaml",
@@ -2060,21 +2061,29 @@ class TestPrometheusRuleValidation:
         )
 
     def test_rule_unit_tests_pass(self):
-        """Behavioural tests: threshold semantics, alert firing, duration."""
+        """Behavioural tests: threshold semantics, alert firing, duration.
+
+        Every ``monitoring/tests/*_test.yml`` is executed, so a new rule file's
+        behavioural test (e.g. the /metrics health alerts,
+        LP-0MXAB72LA0041NM3) is enforced by the suite rather than only when run
+        by hand.
+        """
         promtool = _promtool()
         if promtool is None:
             pytest.skip("promtool not installed")
-        test_file = MONITORING_DIR / "tests" / "gpu_rules_test.yml"
-        assert test_file.exists(), f"Missing {test_file}"
-        result = subprocess.run(
-            [promtool, "test", "rules", str(test_file)],
-            capture_output=True,
-            text=True,
-            cwd=PROJECT_ROOT,
-        )
-        assert result.returncode == 0, (
-            "promtool test rules failed:\n" f"{result.stdout}\n{result.stderr}"
-        )
+        test_files = sorted((MONITORING_DIR / "tests").glob("*_test.yml"))
+        assert test_files, "no promtool rule unit tests found under monitoring/tests"
+        for test_file in test_files:
+            result = subprocess.run(
+                [promtool, "test", "rules", str(test_file)],
+                capture_output=True,
+                text=True,
+                cwd=PROJECT_ROOT,
+            )
+            assert result.returncode == 0, (
+                f"promtool test rules failed for {test_file.name}:\n"
+                f"{result.stdout}\n{result.stderr}"
+            )
 
 
 class TestRocmExporterRouteUnavailable:
