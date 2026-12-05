@@ -418,6 +418,112 @@ def test_status_estimate_publishes_admission_budget():
     )
 
 
+def test_status_estimate_publishes_two_explicitly_named_budgets():
+    """AC1/AC5 (LP-0MXAH59SM005A8LL): pacing budget vs admission bound.
+
+    ``prefill_budget_seconds`` is the *queue-wait* budget a default-priority
+    caller is paced against; ``prefill_admission_budget_seconds`` is the
+    *projected wait* the guard itself refuses at/above (its prefill
+    deadline). The queue budget keeps its existing name, value and type, is
+    also published under the unambiguous alias, and the ``budget_priority``
+    label states that the queue budget is the default-priority number rather
+    than a priority-agnostic one.
+    """
+    cfg = _cfg(local_prefill_deadline_seconds=180)
+    fields = prefill_eta.status_estimate(
+        cfg, "Qwen3", total_slots=1, available_slots=1
+    )
+
+    assert fields["prefill_budget_seconds"] == 60.0
+    assert fields["prefill_queue_wait_budget_seconds"] == 60.0
+    assert fields["prefill_admission_budget_seconds"] == 180.0
+    assert fields["budget_priority"] == "default"
+    # The asymmetry is documented, not fixed: ``high`` never queues, so its
+    # queue budget is 0 and the admission bound is what bounds it. That is
+    # exactly why the admission bound is published under its own name.
+    assert prefill_eta.wait_budget_seconds(cfg, "high") == 0.0
+
+
+def test_status_estimate_admission_budget_is_null_when_unresolvable():
+    """AC2 (LP-0MXAH59SM005A8LL): no bound ⇒ ``None``, never a fabricated 0."""
+    fields = prefill_eta.status_estimate(
+        _cfg(local_prefill_deadline_seconds=0),
+        "Qwen3",
+        total_slots=1,
+        available_slots=1,
+    )
+
+    # The deadline bound is disabled, so no admission bound is resolvable.
+    assert fields["prefill_admission_budget_seconds"] is None
+    # The queue-wait budget is a different number and stays published.
+    assert fields["prefill_budget_seconds"] == 60.0
+    assert fields["prefill_queue_wait_budget_seconds"] == 60.0
+    assert fields["budget_priority"] == "default"
+
+
+def test_status_estimate_queue_budget_follows_the_none_convention():
+    """An unresolvable queue-wait budget publishes ``None`` and no label."""
+    with patch.object(prefill_eta, "wait_budget_seconds", return_value=0.0):
+        fields = prefill_eta.status_estimate(_cfg(), "Qwen3")
+
+    assert fields["prefill_budget_seconds"] is None
+    assert fields["prefill_queue_wait_budget_seconds"] is None
+    assert fields["budget_priority"] is None
+
+
+def test_published_admission_bound_is_the_guard_refusal_threshold():
+    """AC3 (LP-0MXAH59SM005A8LL): the published bound is the enforced one.
+
+    The published ``prefill_admission_budget_seconds`` is pinned to the
+    guard's own refusal threshold for a calibrated pool: a ``high``-priority
+    request (no queue budget — the queue-wait comparator is skipped) priced
+    just under the published bound is admitted, and one priced at/above it is
+    refused with the deadline reason. The deadline-relative safety budget is
+    disabled so the deadline is the only comparator in play, and the loop
+    over two deadlines proves a config change moves the published number and
+    the enforced threshold together.
+    """
+    _seed_cold(tokens=46_000, ratio=0.0, ms_per_token=3.9, count=6)
+    # Seed the solitary window too: a small prompt priced below the percentile
+    # floor reads that window, and the pin is stronger when both are calibrated.
+    _seed_samples(tokens=46_000, ratio=0.0, ms_per_token=3.9, count=6)
+    for deadline in (120, 180):
+        cfg = _cfg(
+            local_prefill_deadline_seconds=deadline,
+            local_admission_guard_budget_safety_fraction=0.0,
+            local_cold_prefill_budget_tokens=0,
+        )
+        published = prefill_eta.status_estimate(
+            cfg, "Qwen3", total_slots=1, available_slots=1
+        )["prefill_admission_budget_seconds"]
+        assert published == float(deadline)
+
+        probe_tokens = 46_000
+        probe_seconds, probe_coeffs = prefill_eta.estimate_prefill_seconds(
+            "Qwen3", probe_tokens, 0.0, cfg
+        )
+        # The seeded window is single-size and all-cold, so the fit is
+        # through-origin and priced seconds scale linearly with tokens.
+        assert probe_coeffs.base_prefill_ms == 0.0
+
+        def _tokens_for(seconds: float) -> int:
+            return max(1, int(round(probe_tokens * seconds / probe_seconds)))
+
+        under = prefill_eta.evaluate_admission(
+            cfg, "Qwen3", _tokens_for(deadline - 2.0), 0.0, "high"
+        )
+        over = prefill_eta.evaluate_admission(
+            cfg, "Qwen3", _tokens_for(deadline + 2.0), 0.0, "high"
+        )
+
+        assert under.admit is True
+        assert under.reason == "within_budget"
+        assert under.projected_wait_seconds < published
+        assert over.admit is False
+        assert over.reason == "prefill_eta_exceeds_deadline"
+        assert over.projected_wait_seconds >= published
+
+
 # ---------------------------------------------------------------------------
 # Retry hint + log line (AC2)
 # ---------------------------------------------------------------------------

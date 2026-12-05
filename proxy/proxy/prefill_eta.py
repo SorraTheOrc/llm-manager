@@ -1993,6 +1993,39 @@ def wait_budget_seconds(config: dict | None, priority: str | None = None) -> flo
         return 0.0
 
 
+def _admission_bound_seconds(guard_cfg: GuardConfig) -> float:
+    """The guard's projected-wait admission bound (0 disables the bound).
+
+    Single derivation of the number ``evaluate_admission`` compares the
+    projected wait against: the prefill deadline
+    (``local_prefill_deadline_seconds``). The guard and the published status
+    payload both read it from here, so the advertised admission bound can
+    never drift from the enforced one (LP-0MXAH59SM005A8LL AC1/AC3).
+    """
+    try:
+        return float(guard_cfg.prefill_deadline_seconds or 0.0)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return 0.0
+
+
+def admission_budget_seconds(config: dict | None) -> float:
+    """The projected-wait bound at/above which the admission guard REFUSES.
+
+    This is the *admission* number (today the prefill deadline,
+    ``local_prefill_deadline_seconds``), distinct from the *queue-wait*
+    budget a caller is paced against (:func:`wait_budget_seconds`,
+    ``contention_queue_max_wait_seconds``). A default-priority caller is
+    subject to both; the queue comparison is inapplicable to a caller that
+    never queues (``high`` priority), for which this bound is the governing
+    one. Returns ``0.0`` when the bound is disabled or unresolvable — callers
+    publish ``None`` rather than a fabricated ``0``.
+    """
+    try:
+        return _admission_bound_seconds(resolve_config(config))
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
 def evaluate_admission(
     config: dict | None,
     model: str | None,
@@ -2379,7 +2412,7 @@ def evaluate_admission(
         if capacity_exceeded:
             return _capacity_refusal()
         return _inert("insufficient_samples", eta, budget, coeffs, projected)
-    deadline = guard_cfg.prefill_deadline_seconds
+    deadline = _admission_bound_seconds(guard_cfg)
     deadline_budget = _deadline_budget_seconds(guard_cfg)
     # A FREE prefill gate means the request never queues: its only wait is its
     # own prefill, so the deadline-relative safety budget is the honest bound
@@ -2644,6 +2677,26 @@ def status_estimate(
     uses, so the published number and the enforced verdict cannot drift apart
     (LP-0MVICD2YW004DJPV AC2).
 
+    **Two budgets, published under different names** (LP-0MXAH59SM005A8LL).
+    They answer different questions and are never interchangeable:
+
+    * ``prefill_budget_seconds`` (and its explicit alias
+      ``prefill_queue_wait_budget_seconds``) is the **queue-wait budget**: how
+      long a *default-priority* caller is paced against before it should
+      defer (``contention_queue_max_wait_seconds``). ``budget_priority`` says
+      which priority that number applies to (``"default"``); a ``high``
+      priority session never queues, so its queue budget is ``0``. Both are
+      ``None`` when no budget is resolvable — never a fabricated ``0``.
+    * ``prefill_admission_budget_seconds`` is the **admission bound**: the
+      projected wait at or above which :func:`evaluate_admission` itself
+      refuses (today the prefill deadline, ``local_prefill_deadline_seconds``).
+      It is the bound that governs a caller whose queue-wait comparison is
+      inapplicable (one that never queues), and the tighter of the two numbers
+      is the effective bound for a queuing caller. It is read from the same
+      helper the guard compares against (:func:`admission_budget_seconds`), so
+      a config change moves the published bound and the enforced threshold
+      together. ``None`` when the bound is disabled or unresolvable.
+
     Fail-open: any error yields ``None`` fields rather than a broken payload.
     """
     try:
@@ -2677,6 +2730,18 @@ def status_estimate(
         except Exception:  # pragma: no cover - defensive
             budget = 0.0
         budget_published = round(float(budget), 1) if float(budget) > 0 else None
+        # The ADMISSION bound (LP-0MXAH59SM005A8LL): the projected wait the
+        # guard itself refuses at/above, read from the same helper the guard
+        # compares against (``local_prefill_deadline_seconds``), so the
+        # published bound and the enforced threshold cannot drift. ``None``
+        # when the bound is disabled/unresolvable — never a fabricated ``0``.
+        admission_published = None
+        try:
+            admission = admission_budget_seconds(config)
+        except Exception:  # pragma: no cover - defensive
+            admission = 0.0
+        if float(admission) > 0:
+            admission_published = round(float(admission), 1)
         # Deadline token capacity (LP-0MW957RB3000ER79): the deadline expressed
         # as an explicit number of cold tokens, derived from the same cold
         # calibration the guard prices with, so a dispatcher can compare a
@@ -2698,6 +2763,20 @@ def status_estimate(
             "prefill_eta_contended_samples": coeffs.contended_samples,
             "prefill_eta_cold_samples": coeffs.cold_samples,
             "prefill_budget_seconds": budget_published,
+            # The same queue-wait budget under a name that says what it is
+            # (LP-0MXAH59SM005A8LL): the number a default-priority caller is
+            # PACED against, never the number the guard refuses above.
+            "prefill_queue_wait_budget_seconds": budget_published,
+            # The ADMISSION bound: the projected wait the guard refuses
+            # at/above (the prefill deadline). Distinct from the queue-wait
+            # budget above; priority-independent, so it is what governs a
+            # caller that never queues.
+            "prefill_admission_budget_seconds": admission_published,
+            # Which priority the published queue-wait budget applies to. The
+            # asymmetry is documented rather than changed: ``high`` never
+            # queues (budget 0), so a consumer must not pace it against the
+            # default-priority number. ``None`` when no budget is published.
+            "budget_priority": "default" if budget_published is not None else None,
             # Deadline token capacity (LP-0MW957RB3000ER79 AC1): published next
             # to the reference prompt so a dispatcher can see how many cold
             # tokens the deadline buys. ``deadline_capacity_calibrated`` says
@@ -2727,6 +2806,9 @@ def status_estimate(
             "prefill_eta_contended_samples": 0,
             "prefill_eta_cold_samples": 0,
             "prefill_budget_seconds": None,
+            "prefill_queue_wait_budget_seconds": None,
+            "prefill_admission_budget_seconds": None,
+            "budget_priority": None,
             "deadline_capacity_tokens": None,
             "deadline_capacity_calibrated": False,
             "deadline_capacity_cold_ms_per_token": None,

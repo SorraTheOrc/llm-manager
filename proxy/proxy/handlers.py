@@ -547,6 +547,9 @@ async def get_llama_local_status(request: Request):
          "prefill_eta_reference_tokens": int | None,
          "queue_eta_seconds": float | None,
          "prefill_budget_seconds": float | None,
+         "prefill_queue_wait_budget_seconds": float | None,
+         "prefill_admission_budget_seconds": float | None,
+         "budget_priority": str | None,
          "deadline_capacity_tokens": int | None,
          "deadline_capacity_calibrated": bool,
          "capacity_hint": str,
@@ -657,8 +660,26 @@ async def get_llama_local_status(request: Request):
     measurement ever recorded both stay ``null`` — never a fabricated ``0``
     and never a stale number without its marker. The measurement is keyed by
     model and reference prompt size because the value is a cache-cold bound for
-    that reference prompt; ``prefill_budget_seconds`` and the deadline capacity
-    are configuration/calibration constants and stay truthful either way.
+    that reference prompt; ``prefill_budget_seconds`` (with its explicit alias
+    ``prefill_queue_wait_budget_seconds``), ``prefill_admission_budget_seconds``
+    and the deadline capacity are configuration/calibration constants and stay
+    truthful either way.
+
+    **Two budgets, not one** (``status_schema_version: 11``,
+    LP-0MXAH59SM005A8LL). ``prefill_budget_seconds``
+    — repeated by the alias ``prefill_queue_wait_budget_seconds`` — is the
+    *queue-wait* budget a **default-priority** caller is paced against
+    (``contention_queue_max_wait_seconds``); ``budget_priority`` names that
+    priority (``default``), and a ``high`` priority session never queues, so
+    its queue budget is ``0``. ``prefill_admission_budget_seconds`` is the
+    *admission bound*: the projected wait at or above which the guard itself
+    refuses (the prefill deadline, ``local_prefill_deadline_seconds``). It is
+    priority-independent and is the number that governs a caller whose
+    queue-wait comparison is inapplicable; for a queuing caller the tighter of
+    the two is the effective bound. Both come from the same resolver the guard
+    reads, so a config change moves the published numbers and the enforced
+    thresholds together, and both are ``null`` (never a fabricated ``0``) when
+    unresolvable.
 
     **``prefill_eta_seconds`` is a cache-cold reference-prompt bound, not a
     per-request estimate** (LP-0MVSD5RJW008F1IB AC2): it assumes *nothing* is
@@ -798,7 +819,9 @@ async def get_llama_local_status(request: Request):
     prefill or decode is in flight.
 
     The top level publishes the same calibration's ``prefill_budget_seconds``
-    (the admission guard's wait budget) and a ``capacity_hint`` summarising
+    (the queue-wait budget a default-priority caller is paced against, beside
+    the guard's own ``prefill_admission_budget_seconds`` refusal bound) and a
+    ``capacity_hint`` summarising
     the pool, evaluated in order: ``idle`` when a slot is free or every
     occupied slot is ``idle_leased``; ``prefill_bound`` when nothing is free
     and at least one slot is prefilling; ``saturated`` when nothing is free
@@ -1990,7 +2013,7 @@ async def get_llama_local_status(request: Request):
         # nested map itself stays in the payload; the poll line carries the
         # count so an existing key=value parser keeps working).
         "local_lease_hosts_tracked": len(per_host_leases),
-        "status_schema_version": 10,
+        "status_schema_version": 11,
     }
     # Stable client identifier from session headers — omitted (not "unknown")
     # when absent so the log stays additive (LP-0MSKV3IEQ004ZV88).
@@ -2094,6 +2117,24 @@ async def get_llama_local_status(request: Request):
         # shared prefill_eta calibration: the wait a prefill must fit inside
         # (``None`` when unresolvable — never a fabricated 0).
         "prefill_budget_seconds": prefill_eta.get("prefill_budget_seconds"),
+        # Two explicitly-named budgets (LP-0MXAH59SM005A8LL, ``status_schema_version:
+        # 11``): ``prefill_queue_wait_budget_seconds`` is the same queue-wait
+        # budget under a name that says what it is, and
+        # ``prefill_admission_budget_seconds`` is the projected wait the guard
+        # itself REFUSES at/above (its prefill deadline) — a different number
+        # from the pacing budget, so a consumer can no longer mistake one for
+        # the other. ``budget_priority`` names the priority the queue-wait
+        # budget applies to (``default``; a ``high`` priority session never
+        # queues, so its queue budget is 0). Additive: no established field is
+        # renamed, removed or re-typed, and both new numbers are ``None``
+        # rather than a fabricated 0 when unresolvable.
+        "prefill_queue_wait_budget_seconds": prefill_eta.get(
+            "prefill_queue_wait_budget_seconds"
+        ),
+        "prefill_admission_budget_seconds": prefill_eta.get(
+            "prefill_admission_budget_seconds"
+        ),
+        "budget_priority": prefill_eta.get("budget_priority"),
         # ETA freshness (LP-0MW3ED6K5000RT5R AC5): ``prefill_eta_seconds`` /
         # ``queue_eta_seconds`` are either a live measurement or the last
         # measured value; when the latter, these additive markers say so and
@@ -2189,7 +2230,14 @@ async def get_llama_local_status(request: Request):
         # — live local-dispatch leases, cumulative opened/closed and lease
         # wall-clock ``slot_seconds`` per resolved client IP, beside each
         # host's ``live_audit_leases``. No established field changes.
-        "status_schema_version": 10,
+        # v11 (LP-0MXAH59SM005A8LL): additive
+        # ``prefill_admission_budget_seconds`` (the projected wait the guard
+        # refuses at/above — its prefill deadline) beside the queue-wait
+        # budget, that budget's explicit alias
+        # ``prefill_queue_wait_budget_seconds``, and ``budget_priority`` naming
+        # the priority the queue-wait budget applies to. No established field
+        # is renamed, removed or re-typed.
+        "status_schema_version": 11,
         "local_owner_session_id": local_owner_session_id,
         "local_owner_lease_remaining_seconds": local_owner_lease_remaining_seconds,
         # Idle-aware local admission (LP-0MVGD9Z8Z0055Y5J): how long the local

@@ -1471,7 +1471,9 @@ class TestAdditiveStatusContract:
         )
 
         # v10 (LP-0MX3VNP2G0011N3Z): additive per-host ``local_lease_hosts``.
-        assert payload["status_schema_version"] == 10
+        # v11 (LP-0MXAH59SM005A8LL): additive admission-bound fields beside
+        # the queue-wait budget — no established field renamed or removed.
+        assert payload["status_schema_version"] == 11
         # Existing names and meanings are unchanged.
         for field in (
             "slots_stale",

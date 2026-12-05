@@ -781,6 +781,49 @@ pre-change behaviour byte-for-byte (the single most recent dispatch size) and
 leaving `local_admission_guard_reference_max_tokens` absent or `0` leaves the
 reference uncapped.
 
+## Dispatch pacing vs admission: two published budgets (LP-0MXAH59SM005A8LL)
+
+`/llama/local/status` publishes **two different numbers**, and they are not
+interchangeable. One paces a caller; the other is where the proxy actually
+refuses:
+
+| Field | Meaning | Shipped |
+|---|---|---|
+| `prefill_budget_seconds` | the **queue-wait budget** — how long a default-priority caller should be prepared to queue before deferring (`contention_queue_max_wait_seconds`) | 30 s |
+| `prefill_queue_wait_budget_seconds` | the same number under a name that says what it is (an explicit alias; always equal to `prefill_budget_seconds`) | 30 s |
+| `prefill_admission_budget_seconds` | the **admission bound** — the projected wait at or above which `prefill_eta.evaluate_admission` itself refuses (`local_prefill_deadline_seconds`) | 180 s |
+| `budget_priority` | which priority the published queue-wait budget applies to (`default`); a `high` priority session never queues, so its queue budget is `0` | `default` |
+
+### Which number applies when
+
+* A **queuing (default-priority) caller** is subject to both: the queue-wait
+  comparison refuses above `prefill_budget_seconds`, and the deadline refuses
+  at/above `prefill_admission_budget_seconds`. The tighter number is the
+  effective bound.
+* A **never-queuing caller** (`high` priority) has no queue-wait comparison
+  (`budget_priority` tells you the published queue budget is not its number —
+  its own queue budget is `0`), so `prefill_admission_budget_seconds` is the
+  bound that governs it. Pacing such a caller against
+  `prefill_budget_seconds` refuses work the proxy would have admitted.
+* A consumer that wants the verdict for a *specific* request or dispatch class
+  should ask the proxy (`POST /llama/local/reserve`, whose `admission_bound_s`
+  reports the bound the guard actually compared for that decision) rather than
+  re-deriving one from these advisory numbers.
+
+The guardrail ordering is enforced at startup
+(`contention_queue_max_wait_seconds` < `local_dispatch_queue_wait_budget_seconds`
+< `local_prefill_deadline_seconds` < `local_dispatch_first_byte_timeout_seconds`
+< `local_dispatch_max_prefill_seconds` < the client's 900 s queue deadline):
+pace against the queue budget, refuse at the prefill deadline, and never let
+an admitted dispatch outlive the first-byte ceiling or the lifetime wedge.
+
+Both numbers are read from the **same resolver the admission guard uses** (the
+queue config for the queue-wait budget, the guard's deadline helper for the
+admission bound), so a config change moves the published value and the
+enforced threshold together. Fail-open: an unresolvable number is published as
+`null` — never a fabricated `0` — and a consumer must fall back to its own
+documented, non-blocking default rather than treating `null` as "refuse".
+
 ## Dispatch-class admission probe (`POST /llama/local/reserve`)
 
 A backlog dispatcher does not have a request body — it has a **pane to spawn**

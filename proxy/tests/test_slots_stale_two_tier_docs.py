@@ -95,8 +95,8 @@ class TestSchemaVersionIsCurrent:
 
     def test_readme_states_the_current_version(self):
         readme = _text(README)
-        assert "currently `10`" in readme, (
-            "proxy/README.md must state the current status_schema_version (10)"
+        assert "currently `11`" in readme, (
+            "proxy/README.md must state the current status_schema_version (11)"
         )
         assert "currently `9`" not in readme, (
             "proxy/README.md still presents status_schema_version 9 as current"
@@ -115,7 +115,7 @@ class TestSchemaVersionIsCurrent:
         documented = record["deployed_build"]["status_schema_version_in_window"]
         assert documented == 8
         assert '"status_schema_version": 9' in _payload_example(_text(DOC))
-        assert "currently `10`" in _text(README)
+        assert "currently `11`" in _text(README)
 
 
 class TestTwoTierFraming:

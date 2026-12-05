@@ -115,6 +115,17 @@ _BASELINE_KEY_TYPES: dict[str, type | tuple[type, ...]] = {
 #: bumps it *forward*; it must never regress below this baseline.
 _BASELINE_SCHEMA_VERSION = 9
 
+#: Additive fields introduced by LP-0MXAH59SM005A8LL: the admission bound
+#: (the projected wait the guard itself refuses at/above) published distinctly
+#: from the queue-wait budget, with the queue budget also available under an
+#: unambiguous alias and a label naming the priority it applies to. These are
+#: *additions*: every baseline key above keeps its name, type and meaning.
+_ADDITIVE_ADMISSION_BUDGET_KEYS: dict[str, type | tuple[type, ...]] = {
+    "prefill_admission_budget_seconds": (float, type(None)),
+    "prefill_queue_wait_budget_seconds": (float, type(None)),
+    "budget_priority": (str, type(None)),
+}
+
 
 def _allowed_types(expected: type | tuple[type, ...]) -> tuple[type, ...]:
     """Normalise a contract entry to a tuple of exact Python types."""
@@ -216,6 +227,58 @@ async def test_status_only_adds_keys_never_removes_them(transport):
         f"missing={sorted(set(_BASELINE_KEY_TYPES) - set(payload))} "
         f"added={sorted(added)}"
     )
+
+
+@pytest.mark.asyncio
+async def test_admission_budget_fields_are_additive_beside_the_established_surface(
+    transport,
+):
+    """AC4 (LP-0MXAH59SM005A8LL): the new budgets never disturb old readers.
+
+    A consumer parsing only the pre-existing fields is unaffected: every
+    baseline key still has its name and type, ``prefill_budget_seconds``
+    keeps its value semantics (the queue-wait budget, here repeated by the
+    unambiguous alias), and the admission bound is published *beside* it.
+    """
+    payload = (await _get_status(transport)).json()
+
+    # The additive fields are present with the documented types.
+    for key, expected in _ADDITIVE_ADMISSION_BUDGET_KEYS.items():
+        assert key in payload, f"additive admission-budget key missing: {key}"
+        assert type(payload[key]) in _allowed_types(expected), (
+            f"{key} has type {type(payload[key]).__name__}, "
+            f"expected {[t.__name__ for t in _allowed_types(expected)]}"
+        )
+
+    # The pre-existing field is untouched and the alias names the same number.
+    assert "prefill_budget_seconds" in _BASELINE_KEY_TYPES
+    assert payload["prefill_queue_wait_budget_seconds"] == payload[
+        "prefill_budget_seconds"
+    ]
+    if payload["prefill_budget_seconds"] is None:
+        assert payload["budget_priority"] is None
+    else:
+        assert payload["budget_priority"] == "default"
+
+    # The admission bound is read from the same helper the guard compares
+    # against — never a second derivation of the queue-wait budget.
+    import proxy.server as srv
+
+    from proxy import prefill_eta as eta_module
+
+    resolved_config = srv.config if isinstance(srv.config, dict) else {}
+    admission = eta_module.admission_budget_seconds(resolved_config)
+    expected_admission = round(admission, 1) if admission > 0 else None
+    assert payload["prefill_admission_budget_seconds"] == expected_admission
+
+    # An old reader sees an unchanged established surface.
+    retyped = {
+        key: type(payload[key]).__name__
+        for key, expected in _BASELINE_KEY_TYPES.items()
+        if type(payload[key]) not in _allowed_types(expected)
+    }
+    assert not retyped, f"admission-budget fields re-typed established keys: {retyped}"
+    assert set(_BASELINE_KEY_TYPES).issubset(payload)
 
 
 @pytest.mark.asyncio
