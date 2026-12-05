@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.2.0 (2026-12-05)
+### Features
+- Expose per-host lease counts and client identity in /llama/local/status and lease responses (LP-0MX3LRGWF008CTK0)
+- Keep local prompt prefixes resident: tenancy hold, tenant bound, cache headroom, save/restore reliability (LP-0MVZ9TQX4000DPTS)
+- High-priority local dispatches skip every prefill bound (admission guard inert on no_budget) (LP-0MVZF3JZ9009LTN2)
+- /slots cannot answer while a local generation runs: 36% HTTP 500 and a 393 s stale detail snapshot that reports released dispatches as generating (LP-0MW10EZXX004M7BI)
+- Fix status builder live-work attribution during prefill (72 residual saturated-without-live-work polls) (LP-0MVYZEYZY003IQAH)
+- Warm 99%-cached prompt priced near cold rate (22.6 s of own prefill for 49 new tokens), so pinned follow-ups are refused behind any occupant (LP-0MWL0VHOY0065EI8)
+- Per-host local lease counters leak: live_local_leases grows monotonically (LP-0MX3VMF7Z0024SOK accounting) (LP-0MX6NKOX0009YKU8)
+### Bug Fixes
+- [bug] Early-released local dispatch keeps prefilling in llama-server and starves the next dispatch (26% of prefill compute thrown away) (LP-0MVVEQW5Y00962T2)
+- dev-push gate red: 4 pre-existing failures block landing (qwen live-config parity, adopted-backend status) (LP-0MX58DM0F008X74D)
+- Proxy /metrics silently serves the pytest stub for prometheus_client when launched from the repo root (blanks llama_slots_busy, GPU usage reads unknown) (LP-0MXAB72LA0041NM3)
+- Writer-side sidecar still absent at seed time post-fix (0 found/restored over >=24h) — LP-0MVTJVNSO008IZEB verdict (LP-0MVVI8TEU006KTOZ)
+### Other
+- Verify router:500 == 0 over 24 h after the slot-surface /slots fixes — re-anchored window 2026-11-16T15:20:47Z → 2026-11-17T15:20:47Z (first window 2026-11-01/02 measured RED) (LP-0MVVLKPBM007F6U6)
+- Remove 05:00-05:00 from usage report (LP-0MX1QGIMP008RTS6)
+- 24 h AC4 verification of resident-prefix admission — re-arm #7 MEASURED: 2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z, PASS (both gates unqualified) (LP-0MVN44XB0009M33K)
+- Proxy owns the local-LLM dispatch admission verdict (single source of truth for capacity) (LP-0MXAH53HX00693UZ)
+- Refactor: Unused Import in proxy/tests/test_local_admission_guard.py (LP-0MX38D9980008VL9)
+- Measure residency-retention impact over a 24 h post-deploy window (local tokens + GPU busy %) (LP-0MVZ9U8E7007AXPL)
+- Quality Improvement - Refactoring (LP-0MW2ZH4JA0058DS5)
+
 ## v0.1.31 (2026-11-28)
 ### Features
 - slots_stale 29.59 % over a 24 h window — /slots refresh still misses its freshness budget under load (LP-0MVVCO1N7004TNGY)
