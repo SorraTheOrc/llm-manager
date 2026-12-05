@@ -2076,6 +2076,39 @@ server:
   # prefill-ETA admission guard and ``/llama/local/reserve`` compare against
   # that same number — no second constant, no per-reason budget.
   #
+  # DUAL ROLE — REQUEST QUEUEING *AND* BACKLOG DISPATCH PACING
+  # (LP-0MXAH5B3O001OW1W). This key is not only a request-side wait budget:
+  # the proxy publishes it on ``GET /llama/local/status`` as
+  # ``prefill_budget_seconds`` (explicit alias
+  # ``prefill_queue_wait_budget_seconds``), and a backlog dispatcher consumes
+  # that published number as a DISPATCH PACING threshold — it defers spawning
+  # a pane while the projected occupancy wait is larger.
+  #
+  # Known consumers of the published pacing number:
+  #   - the herdr downtime dispatcher's ``evaluatePrefillPacing`` (ContextHub,
+  #     ``packages/herdr/src/downtime-worker.idle.ts``): it compares
+  #     ``queue_eta_occupancy_seconds`` (the wait behind OTHER in-flight
+  #     prefills) against ``prefill_budget_seconds`` and records
+  #     ``deferReason=prefill-eta`` when the wait is larger;
+  #   - the same dispatcher's poll/evidence record
+  #     (``prefillBudgetSeconds`` in ``downtime-worker.constants.ts``).
+  # Any other consumer that defers or refuses on ``prefill_budget_seconds``
+  # inherits the same coupling.
+  #
+  # SO: does lowering this number make backlog dispatch slower? YES. It makes
+  # a queuing request give up sooner AND makes backlog dispatch MORE
+  # conservative — the dispatcher defers more often, so fewer panes are
+  # launched while a prefill is in flight. Raising it does the opposite on
+  # both sides. A sweep must therefore account for BOTH effects before it is
+  # kept: the request-side queue-loss criteria below AND the backlog-dispatch
+  # volume (dispatches deferred with ``prefill-eta``) over the same window. A
+  # change justified only by chat latency can silently starve a work queue.
+  #
+  # This key is NOT the proxy's admission refusal bound. The admission guard
+  # refuses at ``local_prefill_deadline_seconds`` (published as
+  # ``prefill_admission_budget_seconds``); see the ordering block under that
+  # key below, which reads as "pace here / refuse there".
+  #
   # SWEEP EVIDENCE (LP-0MVIKPRMD000Y97R / LP-0MVT1146V007WXA4), pre-sweep
   # budget:
   #   - 3.3 h intake window 2026-10-22 19:00→22:18: 180 queue events, 38
@@ -2640,10 +2673,15 @@ server:
   # keyed to it.
   #
   # ORDERING (asserted at startup, FATAL on violation by
-  # _startup_validate_prefill_timeout_config):
-  #   contention_queue_max_wait_seconds (30)
+  # _startup_validate_prefill_timeout_config) — read as "pace here / refuse
+  # there" (LP-0MXAH5B3O001OW1W):
+  #   contention_queue_max_wait_seconds (30)   <- PACE here: the request
+  #       queue-wait budget, also published as ``prefill_budget_seconds`` for
+  #       a backlog dispatcher to pace against
   #     < local_dispatch_queue_wait_budget_seconds (45)
-  #     < local_prefill_deadline_seconds (180)
+  #     < local_prefill_deadline_seconds (180)   <- REFUSE here: the proxy's
+  #       own admission refusal bound, published as
+  #       ``prefill_admission_budget_seconds``
   #     < local_dispatch_first_byte_timeout_seconds (840)
   #     < local_dispatch_max_prefill_seconds (900)
   #     < the client's 900 s queue deadline.
