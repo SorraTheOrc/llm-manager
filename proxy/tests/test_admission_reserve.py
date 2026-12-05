@@ -1469,7 +1469,7 @@ def _refusal_builder_calls(spy: _CapacityVerdictSpy) -> list[dict]:
     while the pin predicate passes the routing evidence positionally (the
     guard decision) or as a sub-set of the same keywords.
     """
-    _BUILDER_KWARGS = frozenset(
+    _builder_kwargs = frozenset(
         {
             "reason",
             "new_tokens",
@@ -1482,7 +1482,7 @@ def _refusal_builder_calls(spy: _CapacityVerdictSpy) -> list[dict]:
     return [
         call
         for call in spy.calls
-        if call["args"] == () and set(call["kwargs"]) == _BUILDER_KWARGS
+        if call["args"] == () and set(call["kwargs"]) == _builder_kwargs
     ]
 
 
