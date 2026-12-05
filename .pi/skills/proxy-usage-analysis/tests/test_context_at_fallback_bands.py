@@ -614,6 +614,54 @@ class TestTopTwoReasons:
             "zebra_reason",
         ]
 
+    def test_three_way_band_shares_sum_to_100_after_rounding(self):
+        # Three reasons of one session each: 33.3 + 33.3 + 33.3 would render
+        # 99.9 %. The `other` remainder absorbs the rounding instead.
+        data = self._bands_for({"alpha_reason": 1, "beta_reason": 1, "gamma": 1})
+        band = _populated_band(data)
+        assert band["sessions"] == 3
+        assert [row["pct_of_band_sessions"] for row in band["reasons"]] == [
+            33.3,
+            33.3,
+        ]
+        assert band["other"]["pct_of_band_sessions"] == pytest.approx(33.4)
+        total = sum(row["pct_of_band_sessions"] for row in band["reasons"])
+        total += band["other"]["pct_of_band_sessions"]
+        assert round(total, 1) == 100.0
+
+    def test_rendered_three_way_row_sums_to_100_after_rounding(self):
+        """The rendered row (not just the JSON) reads as shares of 100 %."""
+        lines: list[str] = []
+        offset = 0.0
+        for i, reason in enumerate(
+            ["alpha_reason", "beta_reason", "gamma_reason"]
+        ):
+            lines += _session(
+                f"sess-{i}",
+                offset,
+                context=10000,
+                new_tokens=500,
+                reason=reason,
+            )
+            offset += 10
+        section = _report(lines).split(f"## {HEADING}", 1)[1].split(
+            REASONS_HEADING, 1
+        )[1]
+        populated = [
+            line
+            for line in section.splitlines()
+            if line.startswith("| P") and "alpha_reason" in line
+        ]
+        assert len(populated) == 1, section
+        cells = [cell.strip() for cell in populated[0].strip("|").split("|")]
+        shares = [
+            float(cell.rsplit("(", 1)[1].rstrip("%)"))
+            for cell in cells[2:]
+            if cell != "-"
+        ]
+        assert shares == [33.3, 33.3, 33.4]
+        assert round(sum(shares), 1) == 100.0
+
     def test_band_with_no_shared_reason_has_an_empty_remainder(self):
         data = self._bands_for({"context_too_large": 1})
         band = _populated_band(data)
@@ -825,5 +873,20 @@ class TestDocumentationSync:
             "linear interpolation",
             "final turn",
             "excluded",
+            "sums to exactly",
         ):
             assert fact in section, f"REFERENCE.md banding subsection omits {fact!r}"
+
+    def test_reference_names_the_only_documentation_surfaces(self):
+        """AC10: no wiki/docs-site copy exists, so there is no third surface."""
+        reference = (SKILL_ROOT / "REFERENCE.md").read_text(encoding="utf-8")
+        section = reference.split(
+            "### Context size at fallback by percentile band", 1
+        )[1].split("\n### Archival", 1)[0]
+        assert "no wiki or docs-site copy" in section
+        for doc in sorted(SKILL_ROOT.glob("*.md")):
+            text = doc.read_text(encoding="utf-8")
+            mentions = HEADING in text
+            assert mentions == (doc.name in {"SKILL.md", "REFERENCE.md"}), (
+                f"{doc.name} unexpectedly mentions the section heading"
+            )

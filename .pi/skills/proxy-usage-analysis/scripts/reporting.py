@@ -721,6 +721,10 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
     at fallback, mean final-turn new tokens with its ``n/a`` tally) and the
     per-band top-two fallback-reason shares with an ``other`` remainder, so the
     Markdown section and the ``--json`` key can never disagree.
+
+    The reason shares of a populated band are rounded to one decimal and the
+    ``other`` remainder absorbs the rounding, so the shares always sum to
+    exactly 100 % — a row is never reported as 99.9 %.
     """
     rows = local_turn_rows(summary.sessions)
     with_local = len(rows)
@@ -765,6 +769,23 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
         top = ordered[:CONTEXT_BAND_TOP_REASONS]
         other = len(band_rows) - sum(count for _, count in top)
         band_size = len(band_rows)
+        top_shares = [
+            (reason, count, round(count / band_size * 100.0, 1))
+            for reason, count in top
+        ]
+        # Shares are rounded to one decimal, so the ``other`` remainder is the
+        # rounded remainder of 100 % rather than an independently rounded
+        # share of its own: a three-way band would otherwise render
+        # 33.3 + 33.3 + 33.3 = 99.9 % and read as an accounting error. Every
+        # populated band row therefore sums to exactly 100 % on both surfaces
+        # (Markdown and ``--json``).
+        other_share = (
+            0.0
+            if not other
+            else max(
+                0.0, round(100.0 - sum(share for _, _, share in top_shares), 1)
+            )
+        )
         bands.append(
             {
                 "label": _band_label(lower, upper),
@@ -789,17 +810,13 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
                     {
                         "reason": reason,
                         "sessions": count,
-                        "pct_of_band_sessions": round(
-                            count / band_size * 100.0, 1
-                        ),
+                        "pct_of_band_sessions": share,
                     }
-                    for reason, count in top
+                    for reason, count, share in top_shares
                 ],
                 "other": {
                     "sessions": other,
-                    "pct_of_band_sessions": (
-                        round(other / band_size * 100.0, 1) if band_size else 0.0
-                    ),
+                    "pct_of_band_sessions": other_share,
                 },
             }
         )
@@ -1099,8 +1116,9 @@ def _append_context_at_fallback_band_section(
         ap(f"| {cell} | {band['sessions']} | " + " | ".join(reason_cells) + " |")
     ap("")
     ap(
-        "Percentages are shares of that band's sessions and sum to 100 % with "
-        "the `other` remainder; ties break alphabetically. A reason is "
+        "Percentages are shares of that band's sessions, rounded to one "
+        "decimal and summed to exactly 100 % by the `other` remainder; ties "
+        "break alphabetically. A reason is "
         "categorical, so it is reported as counts and shares only — no "
         "percentiles. The reason is the session's own attribution "
         "(`no_remote_fallback` when it never used remote, `unattributed` when "

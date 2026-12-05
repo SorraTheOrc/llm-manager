@@ -626,8 +626,12 @@ Operational definitions:
 - **Top-two fallback reasons per band** — the two most common reasons among
   that band's sessions (deterministic tie-break: higher count, then
   alphabetical), each as a count and a percentage **of that band's sessions**,
-  plus an explicit `other` remainder so every row reads as shares of 100 %.
-  Reasons are categorical: counts and shares only, no percentiles.
+  plus an explicit `other` remainder. Percentages are rounded to one decimal
+  and the remainder is the **rounded remainder of 100 %**, not an
+  independently rounded share, so every populated band row sums to exactly
+  100 % (a three-way band renders `33.3 + 33.3 + 33.4`, never
+  `33.3 + 33.3 + 33.3 = 99.9`). Reasons are categorical: counts and shares
+  only, no percentiles.
 - **Empty and sparse windows** — an empty band renders `-` (no fabricated
   mean, no 0). When the cohort is empty (no local turns at all) the whole
   section is **omitted**, so the unattended 05:00 cron exits 0 on an empty
@@ -638,7 +642,10 @@ Operational definitions:
 
 The machine-readable projection is the `context_at_fallback_by_percentile`
 `--json` key (shape documented in the outputs list above), so the Markdown
-table and `jq` cannot drift.
+table and `jq` cannot drift. The section is documented **only** in `SKILL.md`
+(the operator-facing summary) and in this subsection (plus the key's shape in
+the outputs list above) — the repository keeps no wiki or docs-site copy of
+the usage report, so there is no third surface to keep in sync.
 
 ### Archival
 

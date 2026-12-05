@@ -749,8 +749,8 @@ model usage by session* and before *Fallback reasons*:
   column's mean and tallied as `n/a` — never imputed as 0;
 - a **top-two fallback reasons per band** table: each band's two most common
   reasons as a count and a share of that band's sessions (ties break
-  alphabetically), plus an explicit `other` remainder so every row reads as
-  shares of 100 %.
+  alphabetically), plus an explicit `other` remainder that absorbs the
+  one-decimal rounding so every row sums to exactly 100 %.
 
 No LLM call, no network call and no new log field: everything is derived from
 lines the pipeline already parses. On a window with no local turns the section
