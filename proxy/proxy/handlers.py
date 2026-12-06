@@ -889,7 +889,7 @@ async def get_llama_local_status(request: Request):
     client IP resolves via X-Forwarded-For / X-Real-IP headers when present
     (reverse-proxy safe), falling back to the direct connection address.
     """
-    import os  # noqa: local import for config access
+    import os  # Local import for config access
 
     _start = time.monotonic()
 
