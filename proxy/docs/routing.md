@@ -2342,8 +2342,15 @@ Key semantics (see `proxy/proxy/provider.py` `_maybe_queue_for_local_slot` and
   turns is not parked behind one 7-minute prefill. Retention priority is still
   the primary tie-break (ordering only applies *within* a class), a missing
   projection orders last, and a waiter older than
-  `contention_queue_eta_promotion_seconds` (default 30) is promoted to the
-  front of its class so a long prefill cannot starve. Each reorder logs
+  `contention_queue_eta_promotion_seconds` (15) is promoted to the
+  front of its class so a long prefill cannot starve. The promotion bound must
+  stay **strictly below** `contention_queue_max_wait_seconds` (30): promotion
+  only fires for a waiter already older than the bound, so a bound equal to or
+  above the budget is inert — the waiter expires before promotion can fire
+  (LP-0MVWADQ06004GLV7, which lowered the bound 30 → 15 for exactly this
+  reason). `proxy/tests/test_contention_queue_eta_ordering.py` pins the
+  invariant so a future budget change cannot silently make promotion inert
+  again. Each reorder logs
   `contention_queue_eta_order ... reason=shortest_eta_first`;
   `contention_queue_eta_ordering: false` restores plain FIFO.
 - **Wake signals**: the queue wakes on BOTH `local_active_queries` decrement
