@@ -15,6 +15,16 @@ It also tallies the seed-outcome vocabulary, successful saves per path,
 persistence skips (e.g. ``slot_busy``) and the per-session attribution. Log
 files may be compressed (``.gz``); each file is read exactly once.
 
+Since LP-0MXB3EHKJ004D3YL it additionally classifies each attributed
+``missing_sidecar`` seed as **convertible** or **structurally unconvertible**
+and projects the seed-hit rate the convertible buckets would deliver. The test
+for convertible is explicit: the seed's attributed save had a trustworthy
+cached-token count (or stored prefix) at save time, i.e. that save did not log
+``slot_sidecar_write_skipped reason=no_trustworthy_count``. A seed whose save
+skipped for lack of a count, or which has no successful save in the window, is
+structurally unconvertible. The pre-existing output keys are unchanged so the
+attribution stays comparable with earlier reports.
+
 Sessions are logged truncated to 8 characters, so attribution is by that
 prefix; collisions would only merge two sessions' saves, never invent one.
 
@@ -51,6 +61,19 @@ ROUTER_RE = re.compile(r"slot_save success session=(\S+) slot=(\S+)")
 SKIP_RE = re.compile(
     r"slot persistence skipped session=(\S+) slot=\S+ reason=(\S+)"
 )
+# The writer-side pairing skip (LP-0MVVX6RAR002QAUT): emitted immediately after
+# a save that had no trustworthy cached-token count. The eviction form carries
+# an extra ``pairing=`` field between ``source=`` and ``session=``, so allow it.
+SIDECAR_SKIP_RE = re.compile(
+    r"slot_sidecar_write_skipped reason=(\S+) source=(\S+).*?session=(\S+)"
+)
+
+CONVERTIBLE = "convertible"
+UNCONVERTIBLE = "structurally_unconvertible"
+# A skip line is logged in the same save call as the save line, so a tight
+# pairing window attaches it to exactly that save and never to a later one.
+SAVE_SKIP_PAIR_SECONDS = 5.0
+STANDARD_BUCKETS = ("eviction", "router", "no-save-in-window")
 
 
 def parse_ts(line: str) -> dt.datetime | None:
@@ -105,6 +128,7 @@ def analyse(log_dir: Path, start: dt.datetime, end: dt.datetime) -> dict:
     """Return the attribution report for ``[start, end]``."""
     seeds: list[tuple[dt.datetime, str, str]] = []
     saves: list[tuple[dt.datetime, str, str]] = []
+    sidecar_skips: list[tuple[dt.datetime, str, str]] = []
     skips: Counter[str] = Counter()
 
     for line in iter_log_lines(log_dir):
@@ -122,6 +146,10 @@ def analyse(log_dir: Path, start: dt.datetime, end: dt.datetime) -> dict:
             continue
         if match := ROUTER_RE.search(line):
             saves.append((ts, match.group(1), "router"))
+            continue
+        if match := SIDECAR_SKIP_RE.search(line):
+            if match.group(1) == "no_trustworthy_count":
+                sidecar_skips.append((ts, match.group(3), match.group(2)))
             continue
         if match := SKIP_RE.search(line):
             skips[match.group(2)] += 1
@@ -142,9 +170,12 @@ def analyse(log_dir: Path, start: dt.datetime, end: dt.datetime) -> dict:
         attribution[kind] += 1
         per_session[session][kind] += 1
 
+    convertibility = _classify_convertibility(seeds, saves, sidecar_skips)
+    seed_outcomes = dict(sorted(Counter(o for _, o, _ in seeds).items()))
+
     return {
         "window": {"start": start.isoformat(), "end": end.isoformat()},
-        "seed_outcomes": dict(sorted(Counter(o for _, o, _ in seeds).items())),
+        "seed_outcomes": seed_outcomes,
         "successful_saves": dict(sorted(Counter(k for _, _, k in saves).items())),
         "persistence_skips": dict(sorted(skips.items())),
         "missing_sidecar_seeds": sum(attribution.values()),
@@ -155,6 +186,140 @@ def analyse(log_dir: Path, start: dt.datetime, end: dt.datetime) -> dict:
             for session, counts in sorted(
                 per_session.items(), key=lambda kv: -sum(kv[1].values())
             )
+        },
+        "missing_sidecar_convertibility": convertibility,
+        "seed_hit_rate": _seed_hit_rate(
+            seed_outcomes, convertibility["convertible"]
+        ),
+        "sidecar_write_skips": _sidecar_skip_evidence(sidecar_skips),
+    }
+
+
+def _pair_sidecar_skips(
+    saves: list[tuple[dt.datetime, str, str]],
+    sidecar_skips: list[tuple[dt.datetime, str, str]],
+) -> set[int]:
+    """Return the indices of saves that logged a no-count pairing skip.
+
+    A ``slot_sidecar_write_skipped reason=no_trustworthy_count`` line is emitted
+    in the same save call as the ``slot_save`` line, so each skip is attached to
+    the latest preceding successful save of the same session and writer path
+    within :data:`SAVE_SKIP_PAIR_SECONDS`. Anything looser risks borrowing a
+    neighbouring save's skip and misclassifying a convertible seed.
+    """
+    saves_by_session: dict[str, list[tuple[dt.datetime, str, int]]] = defaultdict(list)
+    for index, (ts, session, kind) in enumerate(saves):
+        saves_by_session[session].append((ts, kind, index))
+    for entries in saves_by_session.values():
+        entries.sort()
+
+    skipped: set[int] = set()
+    for skip_ts, session, source in sidecar_skips:
+        for save_ts, kind, index in reversed(saves_by_session.get(session, [])):
+            if kind != source or save_ts > skip_ts:
+                continue
+            if (skip_ts - save_ts).total_seconds() <= SAVE_SKIP_PAIR_SECONDS:
+                skipped.add(index)
+            break
+    return skipped
+
+
+def _classify_convertibility(
+    seeds: list[tuple[dt.datetime, str, str]],
+    saves: list[tuple[dt.datetime, str, str]],
+    sidecar_skips: list[tuple[dt.datetime, str, str]],
+) -> dict:
+    """Split the ``missing_sidecar`` seeds into convertible / unconvertible.
+
+    The test for *convertible* is explicit: the seed's attributed save had a
+    trustworthy cached-token count (or stored prefix) at save time, i.e. that
+    save did **not** log ``slot_sidecar_write_skipped reason=no_trustworthy_count``.
+    A seed is *structurally unconvertible* when its save skipped for lack of a
+    count (never invent one) or when no successful save exists in the window to
+    convert at all (``no-save-in-window``).
+    """
+    saves_by_session: dict[str, list[tuple[dt.datetime, str, int]]] = defaultdict(list)
+    for index, (ts, session, kind) in enumerate(saves):
+        saves_by_session[session].append((ts, kind, index))
+    for entries in saves_by_session.values():
+        entries.sort()
+    skipped = _pair_sidecar_skips(saves, sidecar_skips)
+
+    by_bucket: dict[str, dict[str, int]] = {
+        bucket: {CONVERTIBLE: 0, UNCONVERTIBLE: 0} for bucket in STANDARD_BUCKETS
+    }
+    by_mechanism: Counter[str] = Counter()
+    for ts, outcome, session in seeds:
+        if outcome != "missing_sidecar":
+            continue
+        attributed: tuple[str, int] | None = None
+        for save_ts, kind, index in saves_by_session.get(session, []):
+            if save_ts <= ts:
+                attributed = (kind, index)
+            else:
+                break
+        if attributed is None:
+            by_bucket["no-save-in-window"][UNCONVERTIBLE] += 1
+            by_mechanism["no_save_in_window"] += 1
+            continue
+        kind, index = attributed
+        if index in skipped:
+            by_bucket[kind][UNCONVERTIBLE] += 1
+            by_mechanism[
+                "router_zero_token_fallback" if kind == "router"
+                else f"{kind}_no_trustworthy_count"
+            ] += 1
+        else:
+            by_bucket[kind][CONVERTIBLE] += 1
+            by_mechanism[f"{kind}_pairing"] += 1
+
+    return {
+        CONVERTIBLE: sum(counts[CONVERTIBLE] for counts in by_bucket.values()),
+        UNCONVERTIBLE: sum(counts[UNCONVERTIBLE] for counts in by_bucket.values()),
+        "by_bucket": {
+            bucket: dict(sorted(counts.items()))
+            for bucket, counts in sorted(by_bucket.items())
+        },
+        "by_mechanism": dict(sorted(by_mechanism.items())),
+    }
+
+
+def _seed_hit_rate(seed_outcomes: dict[str, int], convertible: int) -> dict:
+    """Project the post-change seed-hit rate the convertible buckets deliver.
+
+    The denominator is every seed lookup in the window (the same definition as
+    the 48 h 72.5 % baseline and the postfix 77.85 %), so the projection is
+    directly comparable with the parent's ``>= 90 %`` bar.
+    """
+    lookups = sum(seed_outcomes.values())
+    found = seed_outcomes.get("found", 0)
+    target = 0.90
+    hit_rate = found / lookups if lookups else 0.0
+    projected = (found + convertible) / lookups if lookups else 0.0
+    return {
+        "window_seed_lookups": lookups,
+        "found": found,
+        "hit_rate": round(hit_rate, 6),
+        "convertible_gain": convertible,
+        "projected_hit_rate": round(projected, 6),
+        "target": target,
+        "shortfall_pp": round(max(0.0, (target - projected) * 100), 4),
+    }
+
+
+def _sidecar_skip_evidence(
+    sidecar_skips: list[tuple[dt.datetime, str, str]],
+) -> dict:
+    """Summarise the no-trustworthy-count skips as joinable log evidence."""
+    by_source: Counter[str] = Counter(source for _, _, source in sidecar_skips)
+    by_session: dict[str, Counter[str]] = defaultdict(Counter)
+    for _, session, source in sidecar_skips:
+        by_session[session][source] += 1
+    return {
+        "by_source": dict(sorted(by_source.items())),
+        "by_session": {
+            session: dict(sorted(counts.items()))
+            for session, counts in sorted(by_session.items())
         },
     }
 
@@ -171,6 +336,21 @@ def render_text(report: dict) -> str:
             f"{report['missing_sidecar_attribution']} "
             f"(total {report['missing_sidecar_seeds']} across "
             f"{report['distinct_missing_sidecar_sessions']} sessions)"
+        ),
+        (
+            "convertibility: "
+            f"convertible={report['missing_sidecar_convertibility'][CONVERTIBLE]} "
+            "structurally_unconvertible="
+            f"{report['missing_sidecar_convertibility'][UNCONVERTIBLE]} "
+            f"by_bucket={report['missing_sidecar_convertibility']['by_bucket']}"
+        ),
+        (
+            "seed hit rate: "
+            f"{report['seed_hit_rate']['found']}/"
+            f"{report['seed_hit_rate']['window_seed_lookups']} = "
+            f"{report['seed_hit_rate']['hit_rate']:.4f} -> projected "
+            f"{report['seed_hit_rate']['projected_hit_rate']:.4f} "
+            f"(target {report['seed_hit_rate']['target']:.2f})"
         ),
         "per-session attribution:",
     ]

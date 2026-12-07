@@ -1,0 +1,121 @@
+{
+  "window": {
+    "start": "2026-12-05T11:08:00+00:00",
+    "end": "2026-12-06T11:08:00+00:00"
+  },
+  "seed_outcomes": {
+    "found": 1754,
+    "missing_sidecar": 358,
+    "missing_snapshot": 26
+  },
+  "successful_saves": {
+    "eviction": 101,
+    "router": 637
+  },
+  "persistence_skips": {
+    "eviction_save_failed": 5,
+    "slot_busy": 961
+  },
+  "missing_sidecar_seeds": 358,
+  "missing_sidecar_attribution": {
+    "eviction": 194,
+    "no-save-in-window": 142,
+    "router": 22
+  },
+  "distinct_missing_sidecar_sessions": 14,
+  "sessions": {
+    "01a246a1": {
+      "eviction": 71
+    },
+    "01a247d3": {
+      "eviction": 66
+    },
+    "audit-PH": {
+      "eviction": 41,
+      "no-save-in-window": 14
+    },
+    "herdr-17": {
+      "eviction": 10,
+      "router": 22
+    },
+    "01a247f5": {
+      "no-save-in-window": 32
+    },
+    "01a248d5": {
+      "no-save-in-window": 26
+    },
+    "01a24803": {
+      "no-save-in-window": 17
+    },
+    "audit-LP": {
+      "no-save-in-window": 14
+    },
+    "01a246b9": {
+      "no-save-in-window": 13
+    },
+    "audit-VC": {
+      "no-save-in-window": 9
+    },
+    "audit-WL": {
+      "no-save-in-window": 8
+    },
+    "audit-FO": {
+      "no-save-in-window": 7
+    },
+    "audit-AH": {
+      "eviction": 6
+    },
+    "01a246de": {
+      "no-save-in-window": 2
+    }
+  },
+  "missing_sidecar_convertibility": {
+    "convertible": 137,
+    "structurally_unconvertible": 221,
+    "by_bucket": {
+      "eviction": {
+        "convertible": 115,
+        "structurally_unconvertible": 79
+      },
+      "no-save-in-window": {
+        "convertible": 0,
+        "structurally_unconvertible": 142
+      },
+      "router": {
+        "convertible": 22,
+        "structurally_unconvertible": 0
+      }
+    },
+    "by_mechanism": {
+      "eviction_no_trustworthy_count": 79,
+      "eviction_pairing": 115,
+      "no_save_in_window": 142,
+      "router_pairing": 22
+    }
+  },
+  "seed_hit_rate": {
+    "window_seed_lookups": 2138,
+    "found": 1754,
+    "hit_rate": 0.820393,
+    "convertible_gain": 137,
+    "projected_hit_rate": 0.884471,
+    "target": 0.9,
+    "shortfall_pp": 1.5529
+  },
+  "sidecar_write_skips": {
+    "by_source": {
+      "eviction": 8
+    },
+    "by_session": {
+      "01a247d3": {
+        "eviction": 1
+      },
+      "audit-PH": {
+        "eviction": 1
+      },
+      "herdr-17": {
+        "eviction": 6
+      }
+    }
+  }
+}

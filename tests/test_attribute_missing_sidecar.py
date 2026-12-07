@@ -160,3 +160,115 @@ def test_missing_log_dir_fails(tmp_path):
 
     assert result.returncode == 1
     assert "log directory not found" in result.stderr
+
+
+# --- Convertibility classification (LP-0MXB3EHKJ004D3YL) -------------------
+#
+# A ``missing_sidecar`` seed is *convertible* when its attributed save had a
+# trustworthy count at save time (no ``slot_sidecar_write_skipped
+# reason=no_trustworthy_count`` line accompanied that save), and *structurally
+# unconvertible* when the writer skipped for lack of a trustworthy count or
+# when there was no save to convert.
+
+CONVERTIBILITY_LINES = [
+    # Router save with a trustworthy count (no skip) -> convertible.
+    "2026-10-29 13:00:00,000 - INFO - slot_save success session=01a187be slot=1",
+    "2026-10-29 13:00:05,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=01a187be model=Qwen3 stored_messages=0 incoming_messages=42 age_s=0 cached_ratio=0.00",
+    # Eviction save that logged the no-trustworthy-count skip -> unconvertible.
+    "2026-10-29 14:00:00,000 - INFO - slot_save session=audit-AH slot=0 reason=tenancy_lease_expired saved=True source=eviction",
+    "2026-10-29 14:00:00,000 - INFO - slot_sidecar_write_skipped reason=no_trustworthy_count source=eviction pairing=no_sidecar_source session=audit-AH slot=0 model=Qwen3",
+    "2026-10-29 14:00:09,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=audit-AH model=Qwen3 stored_messages=0 incoming_messages=55 age_s=0 cached_ratio=0.00",
+    # Eviction save with a trustworthy count -> convertible.
+    "2026-10-29 14:30:00,000 - INFO - slot_save session=audit-PH slot=0 reason=tenancy_lease_expired saved=True source=eviction",
+    "2026-10-29 14:30:09,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=audit-PH model=Qwen3 stored_messages=0 incoming_messages=55 age_s=0 cached_ratio=0.00",
+    # Router save that logged the 0-token fallback skip -> unconvertible.
+    "2026-10-29 16:00:00,000 - INFO - slot_save success session=01a19aaa slot=1",
+    "2026-10-29 16:00:00,000 - INFO - slot_sidecar_write_skipped reason=no_trustworthy_count source=router session=01a19aaa slot=1 model=Qwen3",
+    "2026-10-29 16:00:09,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=01a19aaa model=Qwen3 stored_messages=0 incoming_messages=8 age_s=0 cached_ratio=0.00",
+    # No save in the window -> structurally unconvertible.
+    "2026-10-29 15:00:00,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=orphan22 model=Qwen3 stored_messages=0 incoming_messages=10 age_s=0 cached_ratio=0.00",
+    # A found seed sits in the hit-rate denominator but is not convertible.
+    "2026-10-29 17:00:00,000 - INFO - slot_ratio_seed outcome=found session=01a1beef model=Qwen3 stored_messages=12 incoming_messages=14 age_s=30 cached_ratio=0.50",
+]
+
+
+def test_convertibility_classifies_each_bucket(tmp_path):
+    _write(tmp_path, CONVERTIBILITY_LINES)
+
+    report = _json_report(tmp_path)
+
+    convertibility = report["missing_sidecar_convertibility"]
+    assert convertibility["convertible"] == 2
+    assert convertibility["structurally_unconvertible"] == 3
+    assert convertibility["by_bucket"] == {
+        "eviction": {"convertible": 1, "structurally_unconvertible": 1},
+        "no-save-in-window": {"convertible": 0, "structurally_unconvertible": 1},
+        "router": {"convertible": 1, "structurally_unconvertible": 1},
+    }
+    assert convertibility["by_mechanism"] == {
+        "eviction_no_trustworthy_count": 1,
+        "eviction_pairing": 1,
+        "no_save_in_window": 1,
+        "router_pairing": 1,
+        "router_zero_token_fallback": 1,
+    }
+    # Every attributed seed is classified exactly once.
+    assert (
+        convertibility["convertible"]
+        + convertibility["structurally_unconvertible"]
+        == report["missing_sidecar_seeds"]
+    )
+
+
+def test_seed_hit_rate_projection_uses_convertible_gain(tmp_path):
+    _write(tmp_path, CONVERTIBILITY_LINES)
+
+    report = _json_report(tmp_path)
+
+    assert report["seed_outcomes"] == {"found": 1, "missing_sidecar": 5}
+    rate = report["seed_hit_rate"]
+    assert rate["window_seed_lookups"] == 6
+    assert rate["found"] == 1
+    assert rate["hit_rate"] == round(1 / 6, 6)
+    assert rate["convertible_gain"] == 2
+    assert rate["projected_hit_rate"] == round(3 / 6, 6)
+    assert rate["target"] == 0.9
+    assert rate["shortfall_pp"] == 40.0
+
+
+def test_skip_evidence_is_reported_per_source(tmp_path):
+    _write(tmp_path, CONVERTIBILITY_LINES)
+
+    report = _json_report(tmp_path)
+
+    assert report["sidecar_write_skips"] == {
+        "by_session": {
+            "01a19aaa": {"router": 1},
+            "audit-AH": {"eviction": 1},
+        },
+        "by_source": {"eviction": 1, "router": 1},
+    }
+
+
+def test_convertibility_keeps_pre_existing_output_keys(tmp_path):
+    _write(tmp_path, LINES)
+
+    report = _json_report(tmp_path)
+
+    for key in (
+        "window",
+        "seed_outcomes",
+        "successful_saves",
+        "persistence_skips",
+        "missing_sidecar_seeds",
+        "missing_sidecar_attribution",
+        "distinct_missing_sidecar_sessions",
+        "sessions",
+    ):
+        assert key in report
+    # The comparable attribution keys are unchanged by the classification.
+    assert report["missing_sidecar_attribution"] == {
+        "eviction": 1,
+        "no-save-in-window": 1,
+        "router": 1,
+    }
