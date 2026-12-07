@@ -986,13 +986,17 @@ class TestEvictionSnapshotPairing:
             {"session_slot_save_path": str(slot_root)},
         )
 
-    def _evict(self, monkeypatch, tmp_path, *, snapshot_written: bool = True):
+    def _evict(
+        self, monkeypatch, tmp_path, *, snapshot_written: bool = True, server_overrides: dict | None = None
+    ):
         """Run one eviction save with the slot-save call stubbed out."""
         import asyncio
 
         from proxy import session as session_mod
 
         filename, server = self._slot_paths(tmp_path)
+        if server_overrides:
+            server.update(server_overrides)
 
         async def _fake_save(
             _port, _slot, target, _timeout, model=None, endpoint=None, source=None, session_id=None
@@ -1136,6 +1140,108 @@ class TestEvictionSnapshotPairing:
 
         assert report["saved"] is True
         assert report["reason"] == "eviction"
+
+    def test_eviction_sidecar_lands_beside_the_snapshot(self, tmp_path, monkeypatch):
+        """The paired sidecar is same-directory, so retire/seed find it.
+
+        ``write_slot_ratio_sidecar`` appends ``.ratio.json`` to the snapshot
+        filename (``slot_<session>.bin`` → ``slot_<session>.bin.ratio.json``),
+        never a different directory. A path-alignment defect would split the
+        pair and make every eviction save structurally unseedable again
+        (LP-0MVVI8TEU006KTOZ).
+        """
+        messages = _messages(4)
+        record_prompt_prefix(MODEL, SESSION, 90_000, messages)
+
+        report, filename, _server = self._evict(monkeypatch, tmp_path)
+
+        assert report["saved"] is True
+        paired = sidecar_path(filename)
+        assert paired.exists()
+        assert paired.parent == Path(filename).parent
+        assert paired.name == Path(filename).name + ".ratio.json"
+
+    def test_eviction_sidecar_pins_the_pre_change_writer_shape(
+        self, tmp_path, monkeypatch
+    ):
+        """Rollback key ``false`` must reproduce this payload byte-for-byte.
+
+        The current eviction writer is the pre-change reference: it stores the
+        session's recorded measured prefix verbatim in both token fields (never
+        a synthesised count) and fingerprints the same messages. The planned
+        ``local_residency_sidecar_full_coverage_enabled`` key, when set to
+        ``false``, must restore exactly this shape, so the test drives the save
+        with the key already ``false``. That keeps it green on today's code
+        (which ignores the unknown key) and pins the rollback contract the
+        implementation must honour.
+        """
+        messages = _messages(4)
+        record_prompt_prefix(MODEL, SESSION, 90_000, messages)
+
+        report, filename, _server = self._evict(
+            monkeypatch,
+            tmp_path,
+            server_overrides={
+                "local_residency_sidecar_full_coverage_enabled": False,
+            },
+        )
+
+        assert report["saved"] is True
+        payload = json.loads(sidecar_path(filename).read_text(encoding="utf-8"))
+        assert set(payload) == {
+            "version",
+            "session_id",
+            "model",
+            "cached_tokens",
+            "prompt_tokens",
+            "messages",
+            "saved_at",
+        }
+        assert payload["version"] == 1
+        assert payload["session_id"] == SESSION
+        assert payload["model"] == MODEL
+        # Never an invented count: the recorded measurement is stored verbatim.
+        assert payload["cached_tokens"] == payload["prompt_tokens"] == 90_000
+        assert payload["messages"] == message_fingerprints(messages)
+        # ``saved_at`` is a real ISO-8601 timestamp, not a placeholder.
+        parsed = datetime.fromisoformat(payload["saved_at"])
+        assert parsed.tzinfo is not None
+
+    def test_eviction_paired_sidecar_is_retired_with_the_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        """A writer-paired pair is retired as one unit.
+
+        The eviction writer puts ``.bin`` and ``.bin.ratio.json`` in the cache
+        root; the invalidation path must unlink both together (AC3 of
+        LP-0MVK0E80C009HUQC). This drives the real pairing path rather than
+        pre-seeding the sidecar, so a mismatch between the writer's directory
+        and the retire path's candidate list shows up here.
+        """
+        import asyncio
+
+        from proxy import session as session_mod
+
+        messages = _messages(4)
+        record_prompt_prefix(MODEL, SESSION, 90_000, messages)
+        report, filename, server = self._evict(monkeypatch, tmp_path)
+        assert report["saved"] is True
+        paired = sidecar_path(filename)
+        assert Path(filename).exists()
+        assert paired.exists()
+
+        srv = _eviction_srv()
+        srv.config = {"server": dict(server)}
+        monkeypatch.setattr(session_mod, "_srv", lambda: srv)
+
+        asyncio.run(
+            session_mod._invalidate_session_and_slot(
+                SESSION, "history_mismatch", filename
+            )
+        )
+
+        assert not Path(filename).exists()
+        assert not paired.exists()
 
 
 class TestUnmeasuredUsageRequestSave:

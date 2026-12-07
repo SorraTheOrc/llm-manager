@@ -236,6 +236,45 @@ def test_seed_hit_rate_projection_uses_convertible_gain(tmp_path):
     assert rate["shortfall_pp"] == 40.0
 
 
+# The hit-rate denominator is not a hand-written constant: it is the sum of
+# every ``slot_ratio_seed outcome=…`` line in the window. A fixture with one of
+# each decisive outcome pins that the four buckets the item names
+# (found / missing_sidecar / missing_snapshot / prefix_mismatch) all land in the
+# denominator and add up to the window total.
+SEED_ACCOUNTING_LINES = [
+    "2026-10-29 13:00:00,000 - INFO - slot_ratio_seed outcome=found session=aaaa1111 model=Qwen3 stored_messages=12 incoming_messages=14 age_s=30 cached_ratio=0.50",
+    "2026-10-29 13:00:05,000 - INFO - slot_ratio_seed outcome=missing_sidecar session=bbbb2222 model=Qwen3 stored_messages=0 incoming_messages=42 age_s=0 cached_ratio=0.00",
+    "2026-10-29 13:00:09,000 - INFO - slot_ratio_seed outcome=missing_snapshot session=cccc3333 model=Qwen3 stored_messages=40 incoming_messages=119 age_s=100 cached_ratio=0.00",
+    "2026-10-29 13:00:12,000 - INFO - slot_ratio_seed outcome=prefix_mismatch session=dddd4444 model=Qwen3 stored_messages=80 incoming_messages=40 age_s=120 cached_ratio=0.00",
+]
+
+
+def test_seed_hit_rate_denominator_is_the_window_total(tmp_path):
+    """Every outcome is a lookup; the denominator is their sum, not a guess.
+
+    The ``>= 90 %`` target is only meaningful if ``hit_rate`` divides the
+    ``found`` count by *every* seed decision in the window. This fixed fixture
+    holds one found, two lookup failures and one guard rejection, so the
+    denominator must be 4 and the hit rate 0.25 — computed by the script from
+    the log lines, never entered by hand.
+    """
+    _write(tmp_path, SEED_ACCOUNTING_LINES)
+
+    report = _json_report(tmp_path)
+
+    assert report["seed_outcomes"] == {
+        "found": 1,
+        "missing_sidecar": 1,
+        "missing_snapshot": 1,
+        "prefix_mismatch": 1,
+    }
+    rate = report["seed_hit_rate"]
+    assert rate["window_seed_lookups"] == 4
+    assert rate["window_seed_lookups"] == sum(report["seed_outcomes"].values())
+    assert rate["found"] == 1
+    assert rate["hit_rate"] == round(1 / 4, 6)
+
+
 def test_skip_evidence_is_reported_per_source(tmp_path):
     _write(tmp_path, CONVERTIBILITY_LINES)
 
