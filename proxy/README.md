@@ -1086,6 +1086,20 @@ saturation kinds are distinguishable in observability.
   the no-progress watchdog, orphan cleanup, session eviction and adaptive
   expiry. Numbers and rationale: `docs/dev/idle-window-measurements.md`;
   design note: `docs/dev/slot-management-design.md` §9.2.
+- **Verified-idle foreign-lease reuse at the routing gate** (LP-0MXB3EO7T0073POF,
+  parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7): the routing **concurrency** gate — not
+  the dispatch-lease gate above — no longer counts a foreign record that holds
+  no streaming dispatch token (`streaming_dispatch_tokens` empty: `active:
+  False`, or finished-but-not-released) as occupancy. The prompt is priced with
+  the shared `prefill_eta.evaluate_admission` guard before any reuse, a
+  generating slot is never a candidate (its in-flight KV is never invalidated),
+  the existing `local_concurrency_limit` fall-through is unchanged, and every
+  verdict adds one `routing_idle_lease_reuse outcome=admitted|refused
+  candidates=<n>` line. **Rollback — one value:**
+  `server.local_idle_lease_reuse_enabled: false` (also `0` / `off` / `no`) makes
+  a foreign idle lease count as occupancy again. Design note:
+  `docs/dev/slot-management-design.md` §13; exercise log:
+  `docs/dev/rollback-keys-exercise-2026-12-07.md`.
 - **Idle admission is priced against prefill feasibility** (LP-0MVRCLPVI0057116):
   the idle override is the *last rung* of the admission ladder, so it consults
   the shared `prefill_eta.evaluate_admission` guard — the flat

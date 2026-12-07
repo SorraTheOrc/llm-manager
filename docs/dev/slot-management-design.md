@@ -1192,3 +1192,61 @@ does not look for it in the admission code.
 Read this section together with §11: the fields an operator audits after the
 validation window are the ones in §11's table, and the window itself (and the
 title re-anchoring that dates it) is LP-0MW7V0S6A006DKZ4's.
+
+## 13. Verified-idle lease reuse and sidecar writer coverage (LP-0MXB3EO7T0073POF, LP-0MXB3EIRL00627QL)
+
+Parent LP-0MX4UR1ET006Q4XF measured the two cheap refusal classes this section
+closes, and the two one-value rollbacks an operator uses to deactivate them
+(AC6/AC8), exercised in
+`docs/dev/rollback-keys-exercise-2026-12-07.md`.
+
+### 13.1 Idle-lease semantics at the routing concurrency gate
+
+An **idle lease** is a per-endpoint local dispatch record that holds no
+in-flight work: `streaming_dispatch_tokens` is empty — either the turn finished
+and the record is `active: False` (the 30 s no-preemption retention), or it
+finished but has not been released (`active: True` with an empty streaming set).
+`_is_own_record_non_occupancy` already defines this liveness test for the
+requester's *own* record (LP-0MW0VH2LB008JSKQ); §9.2's recorded decision kept a
+**foreign** idle lease counted as occupancy at the dispatch-lease gate.
+
+`LP-0MXB3EO7T0073POF` generalises the predicate to a foreign idle lease at the
+**routing concurrency gate only** (`_get_local_concurrency_info(...,
+idle_reuse_admitted=True)`):
+
+- Counting is a pure read. Occupancy is recounted with the verified-idle
+  foreign records removed; the difference is `candidates=<n>`.
+- Reuse happens only after the shared `prefill_eta.evaluate_admission` guard
+  admits the prompt. A budget or deadline refusal keeps today's fall-through.
+- A **generating** slot (at least one streaming dispatch token) is
+  non-preemptible: it keeps counting, is never a candidate, and its record —
+  and so its in-flight KV — is never touched.
+- The existing `local_concurrency_limit` fall-through is never renamed or
+  suppressed; every verdict adds one
+  `routing_idle_lease_reuse outcome=admitted|refused candidates=<n>` line.
+- **ROLLBACK — one value:** with `local_idle_lease_reuse_enabled: false` a
+  foreign idle lease counts as occupancy again, restoring the pre-change
+  fall-through with `local_concurrency_limit` and no reuse line.
+
+The dispatch-lease gate (`_try_acquire_local_dispatch`) and §9.2's idle-admission
+decision are unchanged: this is the concurrency gate, not a preemption right.
+
+### 13.2 Sidecar writer coverage
+
+An eviction or router save pairs its snapshot with a routing-ratio sidecar only
+from a **measurement**. `LP-0MXB3EIRL00627QL` keeps the uncapped measured prompt
+of a divergence-corrected turn (and llama-server's measured `prompt_progress`
+total when no usage block is extractable), so the sidecar describes what the
+saved KV actually holds instead of the corrected routing-credit prefix. The
+count is never invented: a session with no trustworthy measurement still saves
+its snapshot, writes no sidecar and logs
+`slot_sidecar_write_skipped reason=no_trustworthy_count`.
+
+- **ROLLBACK — one value:** `local_residency_sidecar_full_coverage_enabled:
+  false` disables the uncapped-measurement fallback and restores the pre-change
+  writer coverage byte-for-byte.
+
+Both keys ship `true` with a `ROLLBACK — one value` block in `proxy/config.yaml`
+(the `local_unmeasured_residency_cold_enabled` convention). The exercise log
+records each key toggled independently, in a fresh process per state, with the
+observed pre-change and post-change behaviour.

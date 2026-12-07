@@ -2967,8 +2967,10 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     # carries no extractable usage block. This
                                     # is the *sidecar* measurement, not the
                                     # routing-credit prefix, so no routing
-                                    # decision changes. Gated by the rollback
-                                    # key (LP-0MXB3EIRL00627QL).
+                                    # decision changes. Gated by the
+                                    # one-value rollback key
+                                    # ``local_residency_sidecar_full_coverage_enabled``
+                                    # (LP-0MXB3EIRL00627QL).
                                     try:
                                         from proxy.provider import (
                                             record_sidecar_prefix_measurement,
