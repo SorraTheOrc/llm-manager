@@ -4851,10 +4851,14 @@ def test_decision_line_grammar_is_pinned_for_admit_and_refuse(
     refused = _decision_keys(_decision_line(caplog))
 
     assert admitted == list(DECISION_LINE_KEYS)
-    assert refused == list(DECISION_LINE_KEYS)
-    # The priced count is the appended tail, after every pre-existing key.
-    assert admitted[-1] == "new_tokens" == refused[-1]
-    assert admitted[-2] == "slot_candidate" == refused[-2]
+    # A refusal appends exactly the attribution tail (LP-0MXB3EN05005IIVL).
+    assert refused == DECISION_LINE_KEYS_REFUSAL
+    # The priced count stays the deployed tail on both verdicts; the refusal
+    # only appends ``residency_cause=`` after it.
+    assert admitted[-1] == "new_tokens"
+    assert admitted[-2] == "slot_candidate" == refused[-3]
+    assert refused[-2] == "new_tokens"
+    assert refused[-1] == RESIDENCY_CAUSE_FIELD
 
 
 def test_decision_line_reports_no_price_when_no_rung_priced(caplog, monkeypatch):
@@ -4931,16 +4935,16 @@ def test_predicted_path_logs_the_predicted_price(caplog, monkeypatch):
 #   * every pre-existing key keeps its relative order and value (additive
 #     only), and `local_concurrency_limit` is not renamed or overloaded.
 #
-# The pending pins are `xfail(strict=True)` naming the owning implementation
-# item, exactly like the F1 scenario pins above: the tree stays green for the
-# dev-push gate while the behaviour is pinned before any production code
-# changes, and a strict XPASS forces the implementation child to delete the
-# marker when its code lands. When it appends the field it must also extend
-# `DECISION_LINE_KEYS` with `residency_cause` so the grammar pin keeps the new
-# tail fixed.
+# The pending pins were `xfail(strict=True)` naming the owning implementation
+# item, exactly like the F1 scenario pins above: the tree stayed green for the
+# dev-push gate while the behaviour was pinned before any production code
+# changed. LP-0MXB3EN05005IIVL shipped the field, so the markers are deleted
+# and the two pins moved into `IMPLEMENTED_ATTRIBUTION_PINS`; the audit keeps
+# the attribution grammar pinned (a refusal line is the deployed grammar plus
+# the one appended `residency_cause=` tail).
 # ---------------------------------------------------------------------------
 
-#: Owning implementation item for the pending attribution pins.
+#: Owning implementation item for the attribution pins.
 ATTRIBUTION_IMPL = "LP-0MXB3EN05005IIVL"
 
 #: The additive field name and its closed vocabulary (see section comment).
@@ -4954,12 +4958,24 @@ RESIDENCY_CAUSE_VOCABULARY = (
     RESIDENCY_CAUSE_MEASURED_ZERO,
 )
 
-#: Pending `test_resident_prefix_*` pins -> owning item(s).
-#: `test_residency_attribution_pins_are_owned_and_strict` audits this map, so a
-#: pin cannot be dropped, softened or left un-owned (mirrors `SCENARIO_OWNERS`).
-ATTRIBUTION_PINS: dict[str, tuple[str, ...]] = {
+#: A `resident_prefix_insufficient` line is the deployed decision grammar plus
+#: exactly this one appended key — pinned here so the tail stays fixed.
+DECISION_LINE_KEYS_REFUSAL = list(DECISION_LINE_KEYS) + [RESIDENCY_CAUSE_FIELD]
+
+#: Pending `test_resident_prefix_*` pins -> owning item(s). Empty since
+#: LP-0MXB3EN05005IIVL shipped: a future pending pin must be added here with
+#: its owner and `xfail(strict=True)`.
+#: `test_residency_attribution_pins_are_owned_and_strict` audits both maps, so
+#: a pin cannot be dropped, softened or left un-owned (mirrors
+#: `SCENARIO_OWNERS` / `IMPLEMENTED_SCENARIOS`).
+ATTRIBUTION_PINS: dict[str, tuple[str, ...]] = {}
+
+#: Shipped attribution pins -> the item(s) that made them green. These carry
+#: **no** xfail marker; the audit asserts that, so a shipped pin cannot rot.
+IMPLEMENTED_ATTRIBUTION_PINS: dict[str, tuple[str, ...]] = {
     "test_resident_prefix_foreign_lease_names_the_cause": (ATTRIBUTION_IMPL,),
     "test_resident_prefix_non_resident_names_the_cause": (ATTRIBUTION_IMPL,),
+    "test_resident_prefix_measured_zero_names_the_cause": (ATTRIBUTION_IMPL,),
 }
 
 #: The 48 h window shape the attribution exists to make recoverable: 5,916
@@ -4974,13 +4990,6 @@ def _residency_cause_field(line: str) -> str | None:
     return match.group(1) if match else None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {ATTRIBUTION_IMPL}: residency_cause=foreign_lease is not yet "
-        "emitted on a resident_prefix_insufficient line"
-    ),
-)
 def test_resident_prefix_foreign_lease_names_the_cause(caplog, monkeypatch):
     """AC1 — a foreign-leased candidate names the cause and the owner.
 
@@ -5010,13 +5019,6 @@ def test_resident_prefix_foreign_lease_names_the_cause(caplog, monkeypatch):
     assert _residency_cause_field(line) == RESIDENCY_CAUSE_FOREIGN_LEASE
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {ATTRIBUTION_IMPL}: residency_cause=not_resident is not yet "
-        "emitted on a genuinely non-resident resident_prefix_insufficient line"
-    ),
-)
 def test_resident_prefix_non_resident_names_the_cause(caplog, monkeypatch):
     """AC2 — a genuinely non-resident denial is separable from a foreign lease.
 
@@ -5041,6 +5043,59 @@ def test_resident_prefix_non_resident_names_the_cause(caplog, monkeypatch):
     assert "slot_owner_session=none" in line
     assert f"measurement={MEASUREMENT_NO_SLOT}" in line
     assert _residency_cause_field(line) == RESIDENCY_CAUSE_NOT_RESIDENT
+
+
+def test_resident_prefix_measured_zero_names_the_cause(caplog, monkeypatch):
+    """AC1 — a measured insufficiency is not a foreign lease or a cold pool.
+
+    ``sess-a`` owns slot 0 but only 738 of a 49,103-token prompt is measured
+    resident (``n_past=738``, the 2026-10-24 fixture), so the refusal is the
+    session's own measured shortfall. The line must name
+    ``residency_cause=measured_zero`` with its own ``slot_owner_session=sess-a``,
+    which is distinguishable from both the foreign-lease and the non-resident
+    refusal without a join.
+    """
+    import logging
+
+    view = _view(
+        slots=[_slot(0, N_PAST_COLD)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        skip, reason = _gate(
+            session_id="sess-a",
+            view=view,
+            predicted_ratio=0.99,
+            monkeypatch=monkeypatch,
+        )
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    line = _decision_line(caplog)
+    assert "slot_owner_session=sess-a" in line
+    assert f"measurement={MEASUREMENT_MEASURED}" in line
+    assert _residency_cause_field(line) == RESIDENCY_CAUSE_MEASURED_ZERO
+
+
+def test_residency_cause_vocabulary_is_closed():
+    """AC2 — the attribution vocabulary is enumerated and checked by test.
+
+    The provider's ``RESIDENCY_CAUSE_VOCABULARY`` is exactly the three
+    documented causes, and an unrecognised value is normalised (never logged as
+    free text), mirroring the ``measurement=`` closed vocabulary.
+    """
+    assert provider.RESIDENCY_CAUSE_VOCABULARY == RESIDENCY_CAUSE_VOCABULARY
+    assert provider._closed_residency_cause("unavailable:bogus") == (
+        RESIDENCY_CAUSE_NOT_RESIDENT
+    )
+    assert provider._closed_residency_cause(None) is None
+    docs = (
+        Path(__file__).resolve().parents[1] / "docs/routing.md"
+    ).read_text(encoding="utf-8")
+    for value in RESIDENCY_CAUSE_VOCABULARY:
+        assert f"`{value}`" in docs, (
+            f"residency cause {value!r} is not documented in routing.md"
+        )
 
 
 def test_measurement_unavailable_causes_are_enumerated_and_documented():
@@ -5209,17 +5264,26 @@ def test_foreign_lease_share_recoverable_from_a_fixed_log_fixture():
 
 
 def test_residency_attribution_pins_are_owned_and_strict():
-    """Audit — every pending attribution pin names its owner via strict xfail.
+    """Audit — every attribution pin is owned, and only pending ones are xfail.
 
-    Mirrors ``test_f1_scenario_owners_are_pinned``: a pin cannot be softened,
-    un-owned or silently dropped, and a shipped pin (strict XPASS) forces the
-    implementation child to delete the marker rather than leave a skipped test.
+    Mirrors ``test_f1_scenario_owners_are_pinned``: pending pins live in
+    ``ATTRIBUTION_PINS`` with a strict-xfail marker naming their owner, and
+    shipped pins live in ``IMPLEMENTED_ATTRIBUTION_PINS`` with **no** marker.
+    A dropped, softened or mis-owned pin fails here, so no attribution pin can
+    silently disappear from the suite or keep claiming to be pending.
     """
     import sys
 
     module = sys.modules[__name__]
-    missing = [name for name in ATTRIBUTION_PINS if not hasattr(module, name)]
+    missing = [
+        name
+        for name in list(ATTRIBUTION_PINS) + list(IMPLEMENTED_ATTRIBUTION_PINS)
+        if not hasattr(module, name)
+    ]
     assert not missing, f"attribution pins missing from the module: {missing}"
+    assert not set(ATTRIBUTION_PINS) & set(IMPLEMENTED_ATTRIBUTION_PINS), (
+        "a pin cannot be both pending and implemented"
+    )
     for name, owners in ATTRIBUTION_PINS.items():
         fn = getattr(module, name)
         marks = list(getattr(fn, "pytestmark", []) or [])
@@ -5233,4 +5297,14 @@ def test_residency_attribution_pins_are_owned_and_strict():
         reason = kwargs.get("reason", "")
         assert any(owner in reason for owner in owners), (
             f"{name}: xfail reason {reason!r} must name one of {owners}"
+        )
+    for name, owners in IMPLEMENTED_ATTRIBUTION_PINS.items():
+        fn = getattr(module, name)
+        marks = list(getattr(fn, "pytestmark", []) or [])
+        assert not [
+            m for m in marks
+            if getattr(getattr(m, "mark", m), "name", None) == "xfail"
+        ], (
+            f"{name}: implemented by {owners} — delete its xfail marker "
+            "instead of leaving a skipped pin"
         )

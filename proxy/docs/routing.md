@@ -2039,7 +2039,7 @@ client restores warm instead of prefilling cold, and the shared
 ### Observability
 
 Every decision logs
-`routing_resident_prefix provider=… model=… decision=<admit|resident_prefix_insufficient|tenant_limit|large_context_bypass|unmeasured_residency_cold> n_past_actual=… estimated_tokens=… reuse_ratio=… slot_owner_session=… residency_source=<measured|measured_last_dispatch|session_slot|non_resident|unknown> measurement=<measured|unavailable:no_slot|unavailable:no_prior_measurement|unavailable:stale_view|unavailable:capture_disabled> min_ratio=… tenants=… occupants=… session=… threshold_applied=<cold|warm|none> threshold_value=<n|none> admission_overhead_ms=<ms|none> slot_candidate=<n|none> new_tokens=<n|none>`.
+`routing_resident_prefix provider=… model=… decision=<admit|resident_prefix_insufficient|tenant_limit|large_context_bypass|unmeasured_residency_cold> n_past_actual=… estimated_tokens=… reuse_ratio=… slot_owner_session=… residency_source=<measured|measured_last_dispatch|session_slot|non_resident|unknown> measurement=<measured|unavailable:no_slot|unavailable:no_prior_measurement|unavailable:stale_view|unavailable:capture_disabled> min_ratio=… tenants=… occupants=… session=… threshold_applied=<cold|warm|none> threshold_value=<n|none> admission_overhead_ms=<ms|none> slot_candidate=<n|none> new_tokens=<n|none> residency_cause=<foreign_lease|not_resident|measured_zero>`.
 
 `slot_candidate=` (LP-0MW959RRO008AAH9 AC10a) is the slot
 candidate-first admission assigned before this verdict, i.e. the slot the
@@ -2069,6 +2069,35 @@ A **refusal** line carries the price wherever the refusing rung had one: a
 refused *instead of*, so the refusal is attributable to the basis (the ratio)
 rather than looking like a missing price. Both verdicts are emitted by one
 logger with one grammar, so a refusal can never quietly drop a field.
+
+**Why a residency refusal happened (`residency_cause=`).** A
+`resident_prefix_insufficient` line carries one added token, **appended after**
+`new_tokens=` (the deployed tail), so every pre-existing key keeps its relative
+order and every other decision keeps its pre-change grammar byte-for-byte. It
+answers the question that previously needed a `slot_owner_session=`-vs-
+`session=` join, and it is derived from the same facts the verdict used — it is
+never a routing input, so the chosen provider cannot change
+(`provider.RESIDENCY_CAUSE_VOCABULARY`):
+
+| `residency_cause=` | Emitted when |
+|---|---|
+| `foreign_lease` | the session owns no slot and the pool's occupant is a **different** session, named by `slot_owner_session=` — the candidate slot is leased to another session, so the refusal is not a genuinely cold prompt |
+| `not_resident` | the session owns no slot and no foreign owner is known (a fresh view with an empty/unowned pool) — a genuine measured zero of this session's reusable prefix |
+| `measured_zero` | the session owns its own slot but the **measured** reusable ratio is below `min_ratio=` — the measured-insufficiency refusal, including a genuine measured zero |
+
+In the 48 h baseline this class held **5,916** decisions, **5,881** of them
+foreign-lease (**99.4 %**). After the change the split is one pass over the log:
+
+```bash
+grep -c 'decision=resident_prefix_insufficient' proxy.log              # denominator
+grep 'decision=resident_prefix_insufficient' proxy.log |
+  grep -c 'residency_cause=foreign_lease'                              # foreign-lease numerator
+```
+
+The `measurement=` cause set is likewise closed — the `unavailable:`
+reasons are exactly `unavailable:no_slot`, `unavailable:no_prior_measurement`,
+`unavailable:stale_view` and `unavailable:capture_disabled` (see the table
+below), so an unrecognised cause is a bug rather than free text.
 
 A wrong price is therefore traceable from one line, not by archaeology across
 the dispatch, eviction and `prompt_progress` lines: `slot_candidate=0

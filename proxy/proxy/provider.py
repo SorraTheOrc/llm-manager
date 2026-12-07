@@ -18,6 +18,14 @@ Provides:
 - Availability persistence: provider cooldowns and usage-limit account
   quarantine survive proxy restarts via `proxy/provider-state.json`
   (LP-0MUI6KB67005X44B)
+- Residency refusals: a `routing_resident_prefix` decision reports a closed
+  `measurement=` vocabulary — `measured` or one of the enumerated
+  `unavailable:` causes (`no_slot`, `no_prior_measurement`, `stale_view`,
+  `capture_disabled`; see :data:`MEASUREMENT_VOCABULARY`) — and a
+  `resident_prefix_insufficient` line additionally names its
+  `residency_cause=` (`foreign_lease` / `not_resident` / `measured_zero`; see
+  :data:`RESIDENCY_CAUSE_VOCABULARY`), so a refusal is self-explaining
+  (LP-0MXB3EN05005IIVL)
 """
 
 import asyncio
@@ -3465,6 +3473,82 @@ def _closed_measurement_value(measurement: str | None) -> str:
     return MEASUREMENT_UNAVAILABLE_STALE_VIEW
 
 
+#: ``residency_cause=`` vocabulary (LP-0MXB3EN05005IIVL AC1). A
+#: ``resident_prefix_insufficient`` line carries exactly one of these, so the
+#: two causes that were previously separable only by joining
+#: ``slot_owner_session`` against ``session=`` are readable from the line
+#: alone. The 48 h baseline had 5,916 such decisions, 5,881 of them
+#: foreign-lease (99.4 %):
+#:
+#: - ``foreign_lease`` — the session owns no slot and the pool's occupant is a
+#:   *different* session, named by ``slot_owner_session=``. The candidate slot
+#:   was leased to another session, so this is not a genuinely cold prompt.
+#: - ``not_resident`` — the session owns no slot and no foreign owner is known
+#:   (a fresh view with an empty/unowned pool): the refusal is a genuine
+#:   measured zero of this session's reusable prefix.
+#: - ``measured_zero`` — the session owns its own slot but the *measured*
+#:   reusable ratio is below ``min_ratio=`` (the measured-insufficiency
+#:   refusal), including a genuine measured zero.
+RESIDENCY_CAUSE_FOREIGN_LEASE: str = "foreign_lease"
+RESIDENCY_CAUSE_NOT_RESIDENT: str = "not_resident"
+RESIDENCY_CAUSE_MEASURED_ZERO: str = "measured_zero"
+
+#: The whole closed vocabulary: ``residency_cause=`` is exactly one of these
+#: when it appears on a ``resident_prefix_insufficient`` line.
+RESIDENCY_CAUSE_VOCABULARY: tuple[str, ...] = (
+    RESIDENCY_CAUSE_FOREIGN_LEASE,
+    RESIDENCY_CAUSE_NOT_RESIDENT,
+    RESIDENCY_CAUSE_MEASURED_ZERO,
+)
+
+
+def residency_cause(facts, session_id: str | None = None) -> str | None:
+    """The ``residency_cause=`` token that explains one residency refusal.
+
+    The attribution is *derived from the same facts the verdict used* — never a
+    re-measurement and never a routing input (behaviour-neutral: the refusal
+    and the chosen provider are unchanged; only the line gains a field):
+
+    - a session that owns its slot and still fails the gate is a **measured**
+      insufficiency (``measured_zero``) — the reusable ratio is zero or below
+      ``min_ratio=``;
+    - a session that owns no slot is a **foreign lease** (``foreign_lease``)
+      when a different session is named as the pool's occupant, and otherwise
+      **genuinely non-resident** (``not_resident``).
+
+    ``None`` (no residency facts at all) reports no cause: there is nothing to
+    attribute. Never raises: a metric derivation must not become an admission
+    failure mode.
+    """
+    if facts is None:
+        return None
+    try:
+        if getattr(facts, "resident", False):
+            return RESIDENCY_CAUSE_MEASURED_ZERO
+        owner = getattr(facts, "slot_owner_session", None)
+        if owner and owner != session_id:
+            return RESIDENCY_CAUSE_FOREIGN_LEASE
+        return RESIDENCY_CAUSE_NOT_RESIDENT
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def _closed_residency_cause(cause: str | None) -> str | None:
+    """Normalise *cause* into the closed vocabulary (``None`` stays ``None``).
+
+    A future producer that sets an unrecognised value must not widen the
+    vocabulary or masquerade as a documented cause: an out-of-vocabulary string
+    is reported as ``not_resident`` (the refusal happened without a known
+    foreign owner), never logged as free text. ``None`` (no residency facts)
+    remains absent.
+    """
+    if cause is None:
+        return None
+    if isinstance(cause, str) and cause in RESIDENCY_CAUSE_VOCABULARY:
+        return cause
+    return RESIDENCY_CAUSE_NOT_RESIDENT
+
+
 def _server_section(config: dict | None) -> dict | None:
     """Return the ``server:`` mapping of *config* (flat configs pass through).
 
@@ -4137,6 +4221,15 @@ def _log_residency_decision(
     because every admitting rung prices the prompt.
 
     Never raises: logging must not become an admission failure mode.
+
+    ``residency_cause=`` (LP-0MXB3EN05005IIVL AC1) is appended **after**
+    ``new_tokens=`` (the deployed tail) on a ``resident_prefix_insufficient``
+    line only, so every pre-existing key keeps its relative order. It names the
+    refusal cause from :data:`RESIDENCY_CAUSE_VOCABULARY` (``foreign_lease`` /
+    ``not_resident`` / ``measured_zero``), making the foreign-lease share of
+    this refusal class recoverable from the one line instead of a
+    ``slot_owner_session``-vs-``session=`` join. Every other decision keeps its
+    pre-change grammar byte-for-byte.
     """
     try:
         n_past = getattr(facts, "n_past_actual", None)
@@ -4185,13 +4278,23 @@ def _log_residency_decision(
             if isinstance(admission_overhead_ms, (int, float))
             else "none"
         )
+        # Additive tail (LP-0MXB3EN05005IIVL AC1): the cause only exists on a
+        # ``resident_prefix_insufficient`` refusal, so admissions and every
+        # other rung keep their deployed grammar untouched. ``None`` (no
+        # residency facts) adds nothing at all.
+        cause = (
+            _closed_residency_cause(residency_cause(facts, session_id))
+            if decision == SKIP_REASON_RESIDENT_PREFIX
+            else None
+        )
+        cause_suffix = f" residency_cause={cause}" if cause is not None else ""
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
             "slot_owner_session=%s residency_source=%s measurement=%s min_ratio=%s "
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
-            "slot_candidate=%s new_tokens=%s",
+            "slot_candidate=%s new_tokens=%s" + cause_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",

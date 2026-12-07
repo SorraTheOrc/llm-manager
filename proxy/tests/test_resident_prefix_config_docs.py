@@ -33,6 +33,7 @@ import pytest
 import yaml
 from proxy.provider import (
     MEASUREMENT_VOCABULARY,
+    RESIDENCY_CAUSE_VOCABULARY,
     RESIDENCY_SOURCE_MEASURED,
     RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
     RESIDENCY_SOURCE_NON_RESIDENT,
@@ -546,6 +547,8 @@ def test_routing_grammar_line_matches_the_shipped_vocabularies():
     )
     for value in MEASUREMENT_VOCABULARY:
         assert value in line, f"measurement={value} missing from the grammar"
+    for value in RESIDENCY_CAUSE_VOCABULARY:
+        assert value in line, f"residency_cause={value} missing from the grammar"
     for source in RESIDENCY_SOURCES:
         assert source in line, f"residency_source={source} missing from the grammar"
 
@@ -823,19 +826,25 @@ def test_priced_new_tokens_is_the_documented_tail_of_the_decision_line():
     """``new_tokens=`` (LP-0MW959SE30012HJJ, parent AC6c).
 
     The priced uncached-token count is the field a wrong price is reconstructed
-    from, so the operator-facing grammar must show it — **last**, after
-    ``slot_candidate=``, because appending is what keeps every positional
-    consumer of the pre-change line working. What each rung reports (live
-    price, predicted price, or ``none``) is stated too, so the field cannot be
-    read as a fabricated ``0`` for an unpriced refusal.
+    from, so the operator-facing grammar must show it after ``slot_candidate=``,
+    because appending is what keeps every positional consumer of the pre-change
+    line working. What each rung reports (live price, predicted price, or
+    ``none``) is stated too, so the field cannot be read as a fabricated ``0``
+    for an unpriced refusal. Since LP-0MXB3EN05005IIVL the refusal-only
+    ``residency_cause=`` is the final tail, appended after ``new_tokens=``, so
+    the deployed ``new_tokens`` token keeps its position.
     """
     line = _observability_grammar_line()
 
     assert " new_tokens=<n|none>" in line
-    # The tail of the line: appended after the group's other additive fields.
+    # The additive fields keep their append order; ``residency_cause=`` is the
+    # refusal-only tail added after the priced count.
     assert line.index("admission_overhead_ms=") < line.index("slot_candidate=")
     assert line.index("slot_candidate=") < line.index("new_tokens=")
-    assert line.rstrip("`.").endswith("new_tokens=<n|none>")
+    assert line.index("new_tokens=") < line.index("residency_cause=")
+    assert line.rstrip("`.").endswith(
+        "residency_cause=<foreign_lease|not_resident|measured_zero>"
+    )
 
     text = ROUTING_DOC.read_text(encoding="utf-8")
     assert "estimated_tokens - min(n_past_actual, estimated_tokens)" in text, (
