@@ -349,3 +349,39 @@ async def test_a_genuinely_full_pool_still_falls_through(monkeypatch, install_re
     assert result.status_code == 200
     assert calls == ["remote"], "a full pool must still route to the next provider"
     assert "reason=local_concurrency_limit" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_concurrency_limit_vocabulary_is_unchanged_by_residency_attribution(
+    monkeypatch, install_records, caplog
+):
+    """AC4: the residency attribution field never touches this vocabulary.
+
+    A genuinely full pool still refuses with the exact
+    ``local_concurrency_limit`` reason, and no line carrying that reason gains
+    the additive ``residency_cause=`` field: the attribution belongs to the
+    residency refusal, so the 13.8 % ``local_concurrency_limit`` denominator
+    stays comparable across the change.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    install_records(
+        {
+            (ENDPOINT, OTHER): _record(active=False),
+            (ENDPOINT, OTHER2): _record(active=False),
+        }
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(provider, "_get_local_provider_endpoint", lambda *a, **k: ENDPOINT)
+
+    await _route(monkeypatch, calls)
+
+    assert calls == ["remote"]
+    concurrency_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "local_concurrency_limit" in record.getMessage()
+    ]
+    assert concurrency_lines, "a full pool must log its local_concurrency_limit reason"
+    for line in concurrency_lines:
+        assert "reason=local_concurrency_limit" in line
+        assert "residency_cause" not in line
