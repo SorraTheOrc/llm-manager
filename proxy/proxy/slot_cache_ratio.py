@@ -146,6 +146,42 @@ def ttl_seconds(server_config: dict | None) -> float:
     )
 
 
+FULL_COVERAGE_KEY = "local_residency_sidecar_full_coverage_enabled"
+"""Rollback key for the sidecar writer coverage (LP-0MXB3EIRL00627QL).
+
+``false`` restores the pre-change writer coverage byte-for-byte: an eviction or
+router save whose routing-credit prefix was corrected to zero (or never
+recorded) writes no sidecar and logs ``slot_sidecar_write_skipped
+reason=no_trustworthy_count`` exactly as before. A missing or malformed value
+keeps the default (``true``) so a typo never silently disables the coverage.
+"""
+
+
+def full_coverage_enabled(server_config: dict | None) -> bool:
+    """Whether the full sidecar-writer coverage is enabled.
+
+    Reads :data:`FULL_COVERAGE_KEY`. Defaults to ``true`` when the key is
+    absent, blank or malformed; ``false`` / ``0`` / ``off`` / ``no`` (any
+    case, string or number) disables it. Mirrors the rollback convention used
+    by ``local_unmeasured_residency_cold_enabled``.
+    """
+    if not isinstance(server_config, dict):
+        return True
+    raw = server_config.get(FULL_COVERAGE_KEY, True)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in {"false", "0", "off", "no"}:
+            return False
+        if value in {"true", "1", "on", "yes"}:
+            return True
+        return True
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Prompt prefix fingerprints
 # ---------------------------------------------------------------------------

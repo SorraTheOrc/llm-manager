@@ -1578,6 +1578,44 @@ server:
   # Default: true — the intended post-rollout behaviour (unmeasured is cold).
   local_unmeasured_residency_cold_enabled: true
 
+  # Sidecar writer full coverage (LP-0MXB3EIRL00627QL, parent LP-0MX4UR1ET006Q4XF
+  # AC1/AC6). Closes the writer paths that save a slot snapshot without its
+  # routing-ratio sidecar so the restored-prefix credit can fire:
+  #
+  # - **Eviction save after a divergence-corrected turn.** A dispatch whose
+  #   measured ``prompt_progress`` proved the *previous* prefix was not reused
+  #   caps the session's routing-credit prefix at the measured reusable tokens
+  #   (often 0). The snapshot saved at eviction still holds the whole measured
+  #   prompt, so pairing it with the routing-credit value stranded it as
+  #   ``missing_sidecar``. With this key on, the eviction writer pairs the
+  #   snapshot with the *uncapped measured* prompt (the same measurement, with
+  #   the same message fingerprints) instead.
+  # - **Router save without an extractable usage block.** A completed local
+  #   turn with no usage block still carries llama-server's measured
+  #   ``prompt_progress`` total; with this key on it is recorded as the sidecar
+  #   measurement so the router save pairs from a measurement rather than only
+  #   the token estimate.
+  #
+  # Neither path invents a ``cached_tokens`` value: both use a measurement
+  # (the usage block's ``prompt_tokens`` or llama-server's measured
+  # ``n_tokens``) paired with the session's recorded message fingerprints. A
+  # session with no trustworthy measurement still saves its snapshot, writes no
+  # sidecar and logs ``slot_sidecar_write_skipped reason=no_trustworthy_count``
+  # exactly as before.
+  #
+  # ROLLBACK — one value, byte-for-byte: set
+  # `local_residency_sidecar_full_coverage_enabled: false`. The uncapped-
+  # measurement fallback is not consulted, so the eviction and router writers
+  # reproduce the pre-change coverage exactly (a divergence-corrected or
+  # unmeasured save writes no sidecar and logs the skip). `false` / `0` /
+  # `off` / `no` are all accepted; a missing or malformed value keeps the
+  # default (a typo never silently disables the coverage). No code revert and
+  # no extra restart-ordering constraint beyond the usual process restart.
+  #
+  # Default: true — the intended post-rollout behaviour (pair every snapshot
+  # that has a trustworthy measured prompt).
+  local_residency_sidecar_full_coverage_enabled: true
+
   # Session tenancy bound (LP-0MVN1IQTF0037WTG AC2). Per-request dispatch
   # leases bound *in-flight* requests but not *which* sessions occupy the
   # pool over time: 27 distinct sessions cycled through 2 slots in 5.4 h on

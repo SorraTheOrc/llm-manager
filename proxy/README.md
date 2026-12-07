@@ -3311,9 +3311,20 @@ slot_sidecar_write_skipped reason=no_trustworthy_count source=eviction pairing=n
 prefix or estimable message text to pair the snapshot with, so no sidecar is
 invented; `source` names the write path — `router` (a response save whose
 `sidecar_cached_tokens()` returned 0) or `eviction` (no request body, so only
-a recorded prefix could pair it; `pairing=no_sidecar_source` marks that case).
+a measured prefix could pair it; `pairing=no_sidecar_source` marks that case).
 The snapshot itself is still saved — only the pairing is skipped — and the
 session's next measured turn writes a paired snapshot that replaces it.
+
+**Sidecar writer full coverage (LP-0MXB3EIRL00627QL).** A divergence correction
+caps the *routing credit* at the tokens a measurement proved reusable (often 0
+after a full re-prefill). The saved snapshot still holds the whole measured
+prompt, so with `local_residency_sidecar_full_coverage_enabled: true` (the
+default) the eviction and router writers pair from the **uncapped** measurement
+(the same measured prompt size and fingerprints kept before the cap) and from
+llama-server's measured `prompt_progress` total when the usage block was not
+extractable. Setting the key to `false` restores the pre-change writer
+coverage exactly (those saves skip with `no_trustworthy_count`); the count is
+always a measurement, never an estimate on the eviction path.
 
 Config keys:
 - `server.session_slot_save_path` — directory for slot snapshot files
@@ -3322,6 +3333,8 @@ Config keys:
 - `server.session_slot_timeout_per_token_seconds` — adaptive add-on per estimated token
 - `server.session_slot_max_timeout_seconds` — cap on the scaled timeout
 - `server.session_slot_skip_when_busy` — load-aware gate (default-on in config)
+- `server.local_residency_sidecar_full_coverage_enabled` — sidecar writer full
+  coverage (default `true`; `false` is the one-value rollback)
 
 The proxy restores the slot before each request and saves it after the response.
 To avoid slot mismatches, keep `session_slot_pool_size` aligned with

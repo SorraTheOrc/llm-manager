@@ -968,6 +968,17 @@ def _residency_is_measured(model_name: str | None, session_id: str | None) -> bo
 #: today's behaviour is unchanged when no usage data is present.
 _last_prompt_prefix: dict[tuple[str, str], tuple[int, list[str]]] = {}
 
+#: Per-(model, session) *sidecar* measurement: (measured_prompt_tokens,
+#: fingerprints). Kept separately from ``_last_prompt_prefix`` because the
+#: divergence ceiling (``_apply_divergence_ceiling``) deliberately caps the
+#: *routing credit* at the tokens this dispatch proved reusable — which can be
+#: zero after a full re-prefill — while the snapshot being saved still holds the
+#: whole prompt. A snapshot sidecar describes what the KV now contains, so it
+#: must pair the measured prompt size with the recorded fingerprints; reusing
+#: the capped routing value would strand the snapshot as ``missing_sidecar``
+#: (LP-0MXB3EIRL00627QL). Never written from an estimate.
+_last_sidecar_prefix: dict[tuple[str, str], tuple[int, list[str]]] = {}
+
 #: Fraction of the recorded prompt credited at routing time (matches the
 #: sidecar's safety margin; llama.cpp may invalidate its own checkpoints).
 _DEFAULT_PREFIX_CREDIT_MARGIN = 0.9
@@ -1464,6 +1475,13 @@ def record_prompt_prefix(
         logger.debug("record_prompt_prefix failed", exc_info=True)
         return
     key = (model_name, session_id)
+    # Keep the *uncapped* measured prompt for sidecar pairing before the
+    # routing-credit ceiling is applied. The ceiling answers "how much may the
+    # next turn be credited?", not "how many tokens does the snapshot hold?"
+    # (LP-0MXB3EIRL00627QL).
+    record_sidecar_prefix_measurement(
+        model_name, session_id, tokens, fingerprints=fingerprints
+    )
     tokens = _apply_divergence_ceiling(model_name, session_id, tokens)
     if key not in _last_prompt_prefix and len(_last_prompt_prefix) >= _MAX_CACHED_RATIO_ENTRIES:
         try:
@@ -1472,6 +1490,87 @@ def record_prompt_prefix(
         except (StopIteration, KeyError):
             pass
     _last_prompt_prefix[key] = (tokens, fingerprints)
+
+
+def record_sidecar_prefix_measurement(
+    model_name: str | None,
+    session_id: str | None,
+    prompt_tokens: int,
+    messages: list | None = None,
+    *,
+    fingerprints: list[str] | None = None,
+) -> bool:
+    """Record the measured prompt that a snapshot sidecar may claim.
+
+    A sidecar's ``cached_tokens`` must describe what the saved KV cache
+    actually holds, so it may only be written from a measurement. Unlike
+    ``_last_prompt_prefix`` (whose value the divergence ceiling caps for
+    routing credit), this store keeps the **measured** prompt size so an
+    eviction or router save can pair a snapshot whose routing credit was
+    corrected to zero after a full re-prefill. It is also written when a
+    completed local turn carried no extractable usage block but llama-server's
+    ``prompt_progress`` reported the exact prompt size (``n_tokens``).
+
+    *fingerprints* lets a caller that already holds the message digests avoid
+    recomputing them (the usage path). Never raises; a metric path must not
+    break a stream. Returns ``True`` when a record was stored.
+    """
+    if not model_name or not session_id:
+        return False
+    try:
+        tokens = int(prompt_tokens or 0)
+    except (TypeError, ValueError):
+        return False
+    if tokens <= 0:
+        return False
+    try:
+        if fingerprints is None:
+            from proxy.slot_cache_ratio import message_fingerprints
+
+            fingerprints = message_fingerprints(messages)
+        stored = list(fingerprints or [])
+        if not stored:
+            return False
+    except Exception:
+        logger.debug("record_sidecar_prefix_measurement failed", exc_info=True)
+        return False
+    key = (model_name, session_id)
+    if (
+        key not in _last_sidecar_prefix
+        and len(_last_sidecar_prefix) >= _MAX_CACHED_RATIO_ENTRIES
+    ):
+        try:
+            oldest = next(iter(_last_sidecar_prefix))
+            _last_sidecar_prefix.pop(oldest, None)
+        except (StopIteration, KeyError):
+            pass
+    _last_sidecar_prefix[key] = (tokens, stored)
+    return True
+
+
+def get_sidecar_prefix_measurement(
+    model_name: str | None, session_id: str | None
+) -> tuple[int, list[str]] | None:
+    """Return ``(measured_prompt_tokens, fingerprints)`` for a sidecar, or ``None``.
+
+    This is the uncapped counterpart to :func:`get_recorded_prompt_prefix`: the
+    token count is the measured prompt size (usage block or llama-server's
+    ``prompt_progress`` total), never an estimate. An entry with no positive
+    count or no fingerprints is treated as absent (nothing to pair).
+    """
+    if not model_name or not session_id:
+        return None
+    record = _last_sidecar_prefix.get((model_name, session_id))
+    if record is None:
+        return None
+    try:
+        tokens, fingerprints = record
+        tokens = int(tokens or 0)
+    except (TypeError, ValueError):
+        return None
+    if tokens <= 0 or not fingerprints:
+        return None
+    return tokens, list(fingerprints)
 
 
 def expected_cached_ratio(
@@ -1595,6 +1694,8 @@ def clear_cached_ratio_for_session(session_id: str | None) -> None:
     # sidecar are being discarded, so no credit may survive (LP-0MVI2XOTY008Q4UV).
     for key in [k for k in _last_prompt_prefix if k[1] == session_id]:
         _last_prompt_prefix.pop(key, None)
+    for key in [k for k in _last_sidecar_prefix if k[1] == session_id]:
+        _last_sidecar_prefix.pop(key, None)
     # A divergence correction derived from that prefix's measurement is
     # invalid for the same reason (LP-0MW81DS4W008DKDV AC3).
     clear_divergence_feedback(None, session_id)
@@ -8446,18 +8547,23 @@ def sidecar_cached_tokens(
     messages: list | None,
     *,
     measured_prompt_tokens: int = 0,
+    server_config: dict | None = None,
 ) -> int:
     """Token count to record in a slot-snapshot sidecar (``0`` = write none).
 
     The sidecar is written *after* the slot save, so ``cached_tokens`` is how
-    much of the served prompt is now resident in the saved KV cache. Three
-    sources, in decreasing order of trustworthiness:
+    much of the served prompt is now resident in the saved KV cache. Sources,
+    in decreasing order of trustworthiness:
 
     1. the upstream usage block's ``prompt_tokens`` for *this* request
        (unchanged behaviour — a direct measurement);
     2. the recorded prompt prefix from a previous measured local turn, but
        only when its fingerprints prefix-match *messages* — that makes it a
        genuine lower bound for the saved KV rather than a stale guess;
+    2b. with ``local_residency_sidecar_full_coverage_enabled`` on, the
+       *uncapped* sidecar measurement (:func:`get_sidecar_prefix_measurement`)
+       when the routing-credit prefix was corrected to zero by a measured
+       divergence but the snapshot still holds the whole measured prompt;
     3. the router's own prompt estimate (``_estimate_prompt_tokens_for_routing``,
        the same tokenizer the routing decision uses, counting message text
        only — it ignores tool definitions and per-message overhead, so it
@@ -8488,6 +8594,22 @@ def sidecar_cached_tokens(
                 return recorded[0]
         except Exception:
             logger.debug("sidecar prefix check failed", exc_info=True)
+    # 2b: a divergence correction can zero the *routing* prefix while the
+    # saved KV still holds the whole measured prompt. The uncapped measurement
+    # is a direct measurement, so it beats the estimate fallback; the key
+    # restores the pre-change fallback (estimate only) byte-for-byte when off
+    # (LP-0MXB3EIRL00627QL).
+    try:
+        from proxy.slot_cache_ratio import full_coverage_enabled
+
+        if full_coverage_enabled(server_config):
+            measurement = get_sidecar_prefix_measurement(model_name, session_id)
+            if measurement is not None and prefix_matches(
+                measurement[1], incoming
+            ):
+                return measurement[0]
+    except Exception:
+        logger.debug("sidecar measurement check failed", exc_info=True)
     try:
         estimate = _estimate_prompt_tokens_for_routing({"messages": messages})
         return max(0, int(estimate or 0))

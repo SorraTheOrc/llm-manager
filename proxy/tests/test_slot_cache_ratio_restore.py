@@ -28,21 +28,29 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from proxy.measured_prefill import reset_measured_prefill
 from proxy.provider import (
     _cached_ratio_source,
     _get_cached_ratio,
     _get_cached_ratio_source,
     _last_cached_ratio,
     _last_prompt_prefix,
+    _last_sidecar_prefix,
     _should_skip_local,
     clear_cached_ratio_for_session,
+    get_recorded_prompt_prefix,
+    get_sidecar_prefix_measurement,
+    record_measured_divergence,
     record_prompt_prefix,
+    record_sidecar_prefix_measurement,
+    sidecar_cached_tokens,
 )
 from proxy.router_helpers import _classify_cache_state, _lookup_dispatch_cache_state
 from proxy.session import _endpoint_host_port, _slot_filename_for_session
 from proxy.slot_cache_ratio import (
     DEFAULT_SAFETY_MARGIN,
     delete_slot_ratio_sidecar,
+    full_coverage_enabled,
     message_fingerprints,
     prefix_matches,
     ratio_from_sidecar,
@@ -60,11 +68,19 @@ CLEANUP_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "cleanup-slot
 @pytest.fixture(autouse=True)
 def _clean_provider_cache_state():
     """Isolate the process-global ratio dicts between tests."""
-    for registry in (_last_cached_ratio, _cached_ratio_source, _last_prompt_prefix):
+    registries = (
+        _last_cached_ratio,
+        _cached_ratio_source,
+        _last_prompt_prefix,
+        _last_sidecar_prefix,
+    )
+    for registry in registries:
         registry.clear()
+    reset_measured_prefill()
     yield
-    for registry in (_last_cached_ratio, _cached_ratio_source, _last_prompt_prefix):
+    for registry in registries:
         registry.clear()
+    reset_measured_prefill()
 
 
 def _messages(count: int = 3, system: str = "You are a helpful agent.") -> list[dict]:
@@ -1242,6 +1258,275 @@ class TestEvictionSnapshotPairing:
 
         assert not Path(filename).exists()
         assert not paired.exists()
+
+
+class TestSidecarFullCoverage:
+    """LP-0MXB3EIRL00627QL — pair every save that has a measured prompt.
+
+    The divergence ceiling caps the *routing credit* at the reusable tokens a
+    measurement proved; after a full re-prefill that is often zero. The saved
+    snapshot still holds the whole measured prompt, so an eviction save must
+    pair it from the uncapped measurement rather than skip it as
+    ``missing_sidecar``. The rollback key restores the pre-change skip.
+    """
+
+    ENDPOINT = "http://localhost:8080"
+
+    def _slot_paths(self, tmp_path):
+        slot_root = tmp_path / "slot-cache"
+        slot_root.mkdir(parents=True, exist_ok=True)
+        return (
+            str(_slot_filename_for_session(SESSION, slot_root)),
+            {"session_slot_save_path": str(slot_root)},
+        )
+
+    def _evict(self, monkeypatch, tmp_path, *, server_overrides=None):
+        import asyncio
+
+        from proxy import session as session_mod
+
+        filename, server = self._slot_paths(tmp_path)
+        if server_overrides:
+            server.update(server_overrides)
+
+        async def _fake_save(
+            _port, _slot, target, _timeout, model=None, endpoint=None, source=None, session_id=None
+        ):
+            on_disk = Path(server["session_slot_save_path"]) / Path(target).name
+            on_disk.parent.mkdir(parents=True, exist_ok=True)
+            on_disk.write_bytes(b"KV-SNAPSHOT")
+            return True
+
+        monkeypatch.setattr(session_mod, "_save_slot_snapshot", _fake_save)
+        monkeypatch.setattr(session_mod, "_srv", _eviction_srv)
+        report = asyncio.run(
+            session_mod.save_evicted_session_snapshot(
+                SESSION,
+                server,
+                endpoint=self.ENDPOINT,
+                plan=(0, filename, 3.0),
+            )
+        )
+        return report, filename, server
+
+    def _zero_the_routing_prefix(self, messages):
+        """Make the divergence ceiling correct the routing prefix to zero."""
+        record_measured_divergence(MODEL, SESSION, 90_000, 0, {})
+        record_prompt_prefix(MODEL, SESSION, 90_000, messages)
+        assert get_recorded_prompt_prefix(MODEL, SESSION) is None
+
+    def _router_save(
+        self, tmp_path, monkeypatch, messages, *, server_config
+    ):
+        import asyncio
+
+        import proxy.router as router
+
+        config = _write_snapshot(tmp_path, messages=messages, with_sidecar=False)
+        filename = _slot_filename_for_session(
+            SESSION, config["server"]["session_slot_save_path"]
+        )
+
+        async def _fake_save(*_args, **_kwargs):
+            return True
+
+        monkeypatch.setattr(router, "_save_slot_snapshot", _fake_save, raising=False)
+        monkeypatch.setattr(
+            router, "_detect_restore_signal_from_llama_log", lambda *a, **k: False
+        )
+        response = MagicMock()
+        response.content = json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": "hi"}}]}
+        ).encode("utf-8")
+        response.headers = {}
+        srv = MagicMock(
+            current_model=MODEL,
+            logger=MagicMock(),
+            config={"server": dict(server_config)},
+            session_manager=MagicMock(
+                set_restore_confirmed=AsyncMock(),
+                get=AsyncMock(return_value=None),
+                update_messages=AsyncMock(),
+                append_messages=AsyncMock(),
+            ),
+        )
+        asyncio.run(
+            router._update_session_and_slot(
+                srv,
+                SESSION,
+                {"messages": messages},
+                False,
+                [],
+                len(messages),
+                response,
+                llama_port=8080,
+                slot_id=0,
+                slot_filename=filename,
+                slot_timeout=3.0,
+                slot_model_payload=MODEL,
+                slot_enabled=True,
+                upstream_status=200,
+            )
+        )
+        return filename, config
+
+    def test_divergence_corrected_eviction_pairs_the_measured_prompt(
+        self, tmp_path, monkeypatch
+    ):
+        """A zeroed routing credit must not strand a fully resident snapshot.
+
+        This fails on the pre-change writer: the routing prefix is absent, so
+        ``_eviction_sidecar_source`` returned ``None`` and the save logged
+        ``no_trustworthy_count`` even though llama-server had measured the
+        whole prompt into the slot.
+        """
+        messages = _messages(4)
+        self._zero_the_routing_prefix(messages)
+        assert get_sidecar_prefix_measurement(MODEL, SESSION) == (
+            90_000,
+            message_fingerprints(messages),
+        )
+
+        report, filename, server = self._evict(monkeypatch, tmp_path)
+
+        assert report["saved"] is True
+        meta = read_slot_ratio_sidecar(filename)
+        assert meta is not None
+        assert meta["cached_tokens"] == 90_000
+        assert meta["messages"] == message_fingerprints(messages)
+        # The saved pair is seedable: the round trip the item exists for.
+        assert (
+            seed_cached_ratio(
+                server, {"messages": messages}, MODEL, SESSION, 100_000
+            )
+            == "restored"
+        )
+
+    def test_rollback_key_false_restores_the_pre_change_skip(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.INFO, logger="llama-proxy.session")
+        messages = _messages(4)
+        self._zero_the_routing_prefix(messages)
+
+        report, filename, _server = self._evict(
+            monkeypatch,
+            tmp_path,
+            server_overrides={
+                "local_residency_sidecar_full_coverage_enabled": False,
+            },
+        )
+
+        assert report["saved"] is True
+        assert read_slot_ratio_sidecar(filename) is None
+        skips = [
+            m for m in caplog.messages if m.startswith("slot_sidecar_write_skipped ")
+        ]
+        assert len(skips) == 1
+        assert "reason=no_trustworthy_count" in skips[0]
+        assert "source=eviction" in skips[0]
+
+    def test_no_measurement_at_all_still_skips(self, tmp_path, monkeypatch):
+        """Never invent: with no measured prompt the snapshot stays unpaired."""
+        report, filename, _server = self._evict(monkeypatch, tmp_path)
+
+        assert report["saved"] is True
+        assert read_slot_ratio_sidecar(filename) is None
+
+    def test_record_prompt_prefix_keeps_the_uncapped_measurement(self):
+        messages = _messages(4)
+        record_measured_divergence(MODEL, SESSION, 90_000, 1_000, {})
+        record_prompt_prefix(MODEL, SESSION, 90_000, messages)
+
+        # Routing credit is capped at the proven-reusable tokens ...
+        assert _last_prompt_prefix[(MODEL, SESSION)][0] == 1_000
+        # ... while the sidecar measurement keeps the measured prompt size.
+        assert get_sidecar_prefix_measurement(MODEL, SESSION) == (
+            90_000,
+            message_fingerprints(messages),
+        )
+
+    def test_sidecar_cached_tokens_uses_the_measurement_not_the_estimate(self):
+        messages = _messages(4)
+        self._zero_the_routing_prefix(messages)
+
+        assert sidecar_cached_tokens(MODEL, SESSION, messages) == 90_000
+        # Rollback: the pre-change estimate fallback returns.
+        estimate = sidecar_cached_tokens(
+            MODEL,
+            SESSION,
+            messages,
+            server_config={
+                "local_residency_sidecar_full_coverage_enabled": False,
+            },
+        )
+        assert 0 < estimate < 90_000
+
+    def test_router_no_usage_pairs_from_the_measured_prompt(
+        self, tmp_path, monkeypatch
+    ):
+        """A router save with no usage block pairs from the measured prompt.
+
+        The capture path records llama-server's measured ``n_tokens`` (see
+        ``record_sidecar_prefix_measurement``); with the usage block absent
+        the router writer must use that measurement, not the lower estimate.
+        """
+        messages = _messages(4)
+        record_sidecar_prefix_measurement(MODEL, SESSION, 90_000, messages)
+
+        filename, _config = self._router_save(
+            tmp_path, monkeypatch, messages, server_config={}
+        )
+
+        meta = read_slot_ratio_sidecar(filename)
+        assert meta is not None
+        assert meta["cached_tokens"] == 90_000
+        assert meta["messages"] == message_fingerprints(messages)
+
+    def test_router_no_usage_rollback_uses_the_estimate_again(
+        self, tmp_path, monkeypatch
+    ):
+        messages = _messages(4)
+        record_sidecar_prefix_measurement(MODEL, SESSION, 90_000, messages)
+
+        filename, _config = self._router_save(
+            tmp_path,
+            monkeypatch,
+            messages,
+            server_config={
+                "local_residency_sidecar_full_coverage_enabled": False,
+            },
+        )
+
+        meta = read_slot_ratio_sidecar(filename)
+        assert meta is not None
+        # Pre-change behaviour: the token estimate, not the measurement.
+        assert 0 < meta["cached_tokens"] < 90_000
+
+    def test_full_coverage_enabled_defaults_on_and_reads_rollback_values(self):
+        assert full_coverage_enabled(None) is True
+        assert full_coverage_enabled({}) is True
+        assert (
+            full_coverage_enabled(
+                {"local_residency_sidecar_full_coverage_enabled": True}
+            )
+            is True
+        )
+        for value in (False, 0, "false", "0", "off", "no", "OFF"):
+            assert (
+                full_coverage_enabled(
+                    {"local_residency_sidecar_full_coverage_enabled": value}
+                )
+                is False
+            )
+        # A missing/malformed value keeps the default (a typo never disables).
+        for value in ("", "typo", None, "true", "1", "on"):
+            assert (
+                full_coverage_enabled(
+                    {"local_residency_sidecar_full_coverage_enabled": value}
+                )
+                is True
+            )
 
 
 class TestUnmeasuredUsageRequestSave:

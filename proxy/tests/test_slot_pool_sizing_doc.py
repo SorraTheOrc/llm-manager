@@ -202,7 +202,7 @@ class TestCitationsStillResolve:
     #: (relative path, 1-based line, needle that must be present on that line)
     CITATIONS: tuple[tuple[str, int, str], ...] = (
         # 1 — pool size exported as --parallel
-        ("proxy/config.yaml", 1925, "session_slot_pool_size: 2"),
+        ("proxy/config.yaml", 1998, "session_slot_pool_size: 2"),
         ("proxy/proxy/lifecycle.py", 1991, "LLAMA_PARALLEL"),
         ("start-llama.sh", 239, "LLAMA_PARALLEL:=1"),
         ("start-llama.sh", 252, "--parallel"),
@@ -210,24 +210,24 @@ class TestCitationsStillResolve:
         ("start-llama.sh", 511, "-np"),
         ("start-llama.sh", 514, "--parallel"),
         # 2/3 — per-slot context + routing clamp
-        ("proxy/proxy/provider.py", 2428, "_LOCAL_ROUTING_OUTPUT_HEADROOM = 4096"),
-        ("proxy/proxy/provider.py", 2437, "def effective_per_slot_threshold"),
-        ("proxy/proxy/provider.py", 2549, "def _effective_large_context_thresholds"),
+        ("proxy/proxy/provider.py", 2577, "_LOCAL_ROUTING_OUTPUT_HEADROOM = 4096"),
+        ("proxy/proxy/provider.py", 2586, "def effective_per_slot_threshold"),
+        ("proxy/proxy/provider.py", 2698, "def _effective_large_context_thresholds"),
         ("proxy/proxy/provider.py", 2592, "effective_per_slot_threshold"),
         ("proxy/proxy/provider.py", 2758, "effective_per_slot_threshold"),
         # 4 — persistence cap derived from the same clamp
-        ("proxy/proxy/provider.py", 2715, "def compute_hard_routing_cap"),
-        ("proxy/proxy/session.py", 1648, "effective_per_slot_threshold"),
+        ("proxy/proxy/provider.py", 2864, "def compute_hard_routing_cap"),
+        ("proxy/proxy/session.py", 1746, "effective_per_slot_threshold"),
         # 5 — dispatch-lease cap
         ("proxy/proxy/router.py", 240, "def _get_local_max_concurrent_queries"),
         ("proxy/proxy/router.py", 1738, "_try_acquire_local_dispatch"),
         ("proxy/proxy/router_helpers.py", 4973, "async def _try_acquire_local_dispatch"),
-        ("proxy/proxy/provider.py", 8311, "def _get_local_concurrency_info"),
+        ("proxy/proxy/provider.py", 8412, "def _get_local_concurrency_info"),
         # 6 — slot-ID space
-        ("proxy/proxy/session.py", 1210, "def _slot_id_for_session"),
+        ("proxy/proxy/session.py", 1308, "def _slot_id_for_session"),
         # 7 — persistence on/off gate + eviction planner
         ("proxy/proxy/session.py", 488, "def _slot_persistence_enabled"),
-        ("proxy/proxy/session.py", 1604, "session_slot_pool_size"),
+        ("proxy/proxy/session.py", 1702, "session_slot_pool_size"),
         ("proxy/proxy/session.py", 956, "def plan_eviction_snapshot"),
         # 8 — tenancy default
         ("proxy/proxy/router_helpers.py", 4537, "def _default_tenants"),
@@ -243,8 +243,8 @@ class TestCitationsStillResolve:
         # was removed by LP-0MW1VDZIX0011D8M — a stale list no longer fabricates
         # a pool size beside available_slots=0.
         # geometry-independent retention + per-session snapshot filenames
-        ("proxy/proxy/session.py", 1537, "def _slot_filename_for_session"),
-        ("proxy/proxy/session.py", 1539, "slot_{safe_id}.bin"),
+        ("proxy/proxy/session.py", 1635, "def _slot_filename_for_session"),
+        ("proxy/proxy/session.py", 1637, "slot_{safe_id}.bin"),
         ("scripts/cleanup-slot-cache.sh", 27, "MAX_AGE_DAYS=7"),
         ("scripts/cleanup-slot-cache.sh", 28, "MAX_SIZE_GB=20"),
         # persistence suppression gates named in the bake-off metrics

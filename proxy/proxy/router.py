@@ -836,11 +836,18 @@ async def _update_session_and_slot(
                             if isinstance(body_json, dict)
                             else None
                         )
+                        try:
+                            from proxy.router_helpers import _server_config_of
+
+                            _sidecar_server_cfg = _server_config_of(srv)
+                        except Exception:
+                            _sidecar_server_cfg = {}
                         _sidecar_tokens = sidecar_cached_tokens(
                             srv.current_model,
                             session_id,
                             _sidecar_messages,
                             measured_prompt_tokens=_measured_prompt_tokens,
+                            server_config=_sidecar_server_cfg,
                         )
                         if _sidecar_tokens > 0:
                             write_slot_ratio_sidecar(
@@ -2951,6 +2958,42 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         srv, session_id, model_name, _measured
                                     )
                                     await _stamp_measured_prefill(_measured)
+                                    # LP-0MXB3EIRL00627QL: this dispatch's
+                                    # measured prompt size (llama-server's
+                                    # ``n_tokens``) is what the slot now holds.
+                                    # Record it — paired with this request's
+                                    # fingerprints — so an eviction/router save
+                                    # can pair a sidecar even when the turn
+                                    # carries no extractable usage block. This
+                                    # is the *sidecar* measurement, not the
+                                    # routing-credit prefix, so no routing
+                                    # decision changes. Gated by the rollback
+                                    # key (LP-0MXB3EIRL00627QL).
+                                    try:
+                                        from proxy.provider import (
+                                            record_sidecar_prefix_measurement,
+                                        )
+                                        from proxy.slot_cache_ratio import (
+                                            full_coverage_enabled,
+                                        )
+
+                                        if full_coverage_enabled(server_config):
+                                            # Key the measurement the same way
+                                            # the eviction and router writers
+                                            # look it up (``srv.current_model``),
+                                            # so a request-model alias cannot
+                                            # hide it from them.
+                                            record_sidecar_prefix_measurement(
+                                                getattr(srv, "current_model", None)
+                                                or model_name,
+                                                session_id,
+                                                int(_progress.total or 0),
+                                                body_json.get("messages")
+                                                if isinstance(body_json, dict)
+                                                else None,
+                                            )
+                                    except Exception:
+                                        pass
                             except Exception:
                                 pass
                             return True

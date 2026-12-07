@@ -1050,28 +1050,59 @@ async def save_evicted_session_snapshot(
         except Exception:
             pass
         if saved:
-            _write_eviction_sidecar(session_id, model, filename, slot_id=slot_id)
+            _write_eviction_sidecar(
+                session_id,
+                model,
+                filename,
+                slot_id=slot_id,
+                server_config=server_config,
+            )
     except Exception:
         report["reason"] = f"{reason}:snapshot_error"
     return report
 
 
 def _eviction_sidecar_source(
-    session_id: str | None, model: str | None
+    session_id: str | None,
+    model: str | None,
+    server_config: dict | None = None,
 ) -> tuple[int, list[str]] | None:
-    """Return the recorded prefix available to pair an eviction save.
+    """Return the measured prompt available to pair an eviction save.
 
-    ``None`` when the session has no trustworthy recorded prefix: the eviction
-    path has no request body, so there is no honest token count and no message
-    fingerprint to store. Extracted so the write path resolves it in one place
-    (LP-0MVVI8TEU006KTOZ). Never raises.
+    Prefers the session's recorded prefix (:func:`get_recorded_prompt_prefix`),
+    which is the value the routing model may also credit. When that is absent
+    or was corrected to zero by a measured divergence
+    (``_apply_divergence_ceiling``), fall back — with
+    ``local_residency_sidecar_full_coverage_enabled`` on — to the **uncapped**
+    sidecar measurement: the same measured prompt size paired with the same
+    fingerprints. A divergence correction answers "how much may the next turn
+    be credited?", not "how many tokens does the snapshot hold?", so the saved
+    KV still contains the whole measured prompt; using the capped value would
+    strand the snapshot as ``missing_sidecar`` (LP-0MXB3EIRL00627QL).
+
+    Returns ``None`` when the session has no trustworthy measurement: the
+    eviction path has no request body, so there is no honest token count. Never
+    raises.
     """
     if not session_id or not model:
         return None
     try:
-        from proxy.provider import get_recorded_prompt_prefix
+        from proxy.provider import (
+            get_recorded_prompt_prefix,
+            get_sidecar_prefix_measurement,
+        )
 
-        return get_recorded_prompt_prefix(model, session_id)
+        recorded = get_recorded_prompt_prefix(model, session_id)
+        if recorded is not None:
+            return recorded
+        try:
+            from proxy.slot_cache_ratio import full_coverage_enabled
+
+            if full_coverage_enabled(server_config):
+                return get_sidecar_prefix_measurement(model, session_id)
+        except Exception:
+            pass
+        return None
     except Exception:
         return None
 
@@ -1081,6 +1112,7 @@ def _write_eviction_sidecar(
     model: str | None,
     slot_filename: str | None,
     slot_id: int | None = None,
+    server_config: dict | None = None,
 ) -> None:
     """Pair an eviction-saved snapshot with its routing-ratio sidecar.
 
@@ -1089,14 +1121,20 @@ def _write_eviction_sidecar(
     saves across 32 sessions, overlapping 17 of the 31 ``missing_sidecar``
     sessions).
 
-    The eviction path has no request body, so the session's recorded prompt
-    prefix (``provider.record_prompt_prefix`` → ``_last_prompt_prefix``) is the
-    only trustworthy token count: it is a measurement of exactly the prompt the
-    slot held. A session with no recorded prefix gets no sidecar rather than an
-    invented count. The skip itself is logged at INFO
+    The eviction path has no request body, so a measured prompt is the only
+    trustworthy token count: the session's recorded prompt prefix
+    (``provider.record_prompt_prefix`` → ``_last_prompt_prefix``) or, when a
+    divergence correction zeroed that prefix, the uncapped sidecar measurement
+    for the same dispatch (``provider.get_sidecar_prefix_measurement``). Both
+    are measurements of exactly the prompt the slot held; nothing is estimated
+    or invented. A session with no trustworthy measurement gets no sidecar
+    rather than a fabricated count. The skip itself is logged at INFO
     (``slot_sidecar_write_skipped reason=no_trustworthy_count source=eviction
     pairing=no_sidecar_source``, LP-0MVVX6RAR002QAUT AC4) so the unpaired save
-    stays attributable from logs. Never raises — pairing is best effort and
+    stays attributable from logs. Setting
+    ``local_residency_sidecar_full_coverage_enabled: false`` disables the
+    uncapped-measurement fallback and restores the pre-change writer coverage
+    exactly (LP-0MXB3EIRL00627QL). Never raises — pairing is best effort and
     must not fail a save that already succeeded.
     """
     if not session_id or not model or not slot_filename:
@@ -1104,7 +1142,7 @@ def _write_eviction_sidecar(
     try:
         from proxy.slot_cache_ratio import write_slot_ratio_sidecar
 
-        recorded = _eviction_sidecar_source(session_id, model)
+        recorded = _eviction_sidecar_source(session_id, model, server_config)
         if recorded is None:
             logger.info(
                 "slot_sidecar_write_skipped reason=no_trustworthy_count "

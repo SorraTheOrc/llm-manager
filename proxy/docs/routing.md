@@ -1115,6 +1115,10 @@ order of trustworthiness:
 2. else the prompt prefix recorded by `record_prompt_prefix()` on an earlier
    *measured* local turn, but only when its fingerprints prefix-match the
    saved messages (then it is a genuine lower bound for the saved KV);
+2b. else, with `local_residency_sidecar_full_coverage_enabled` on, the
+   **uncapped** sidecar measurement (`provider.get_sidecar_prefix_measurement()`)
+   — the same measured prompt size and fingerprints kept *before* the
+   divergence ceiling capped the routing credit (see below);
 3. else `_estimate_prompt_tokens_for_routing()` — the same tokenizer the
    routing decision uses, counting message text only (it ignores tool
    definitions and per-message overhead, so it under-counts rather than
@@ -1123,9 +1127,34 @@ order of trustworthiness:
    unpaired rather than carrying an invented number (which would be reported
    as `empty_ratio` or, worse, over-credit).
 
-The eviction path has no request body, so it only ever uses rule 2: a session
-that has never produced a measured local turn gets no sidecar from an eviction
-save.
+The eviction path has no request body, so it only ever uses rules 2 and 2b: a
+session that has never produced a measured local turn gets no sidecar from an
+eviction save.
+
+### Sidecar writer full coverage (LP-0MXB3EIRL00627QL)
+
+A **divergence correction** (`provider._apply_divergence_ceiling()`) caps the
+*next turn's routing credit* at the tokens a `prompt_progress` measurement
+proved reusable — often `0` after a full re-prefill (live example: a dispatch
+measured `total=18142 cache=0`, the routing prefix was corrected to `0`, and the
+idle-timeout eviction 38 s later logged
+`slot_sidecar_write_skipped reason=no_trustworthy_count source=eviction` even
+though llama-server had just prefilled the whole prompt into the slot). The
+correction answers "how much may the next turn be credited?", **not** "how many
+tokens does the saved snapshot hold?", so `record_prompt_prefix()` now also
+stores the uncapped measurement (same measured size, same fingerprints) in
+`provider._last_sidecar_prefix`. The eviction and router writers pair from that
+store when the routing prefix is absent, so the snapshot is no longer stranded.
+
+A completed local turn with **no extractable usage block** but a measured
+`prompt_progress` total is recorded the same way, so the router save pairs from
+llama-server's measured `n_tokens` instead of only the token estimate.
+
+`local_residency_sidecar_full_coverage_enabled: false` disables both new
+sources and reproduces the pre-change writer coverage exactly (the eviction and
+router writers skip as before, logging `no_trustworthy_count`). The count is
+always a measurement — a usage block's `prompt_tokens` or llama-server's
+measured `n_tokens` — never an estimate on the eviction path.
 
 **What still earns nothing** (unchanged, deliberately):
 
