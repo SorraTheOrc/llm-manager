@@ -1657,6 +1657,39 @@ server:
   #   instantly and silently disable the bound.
   local_session_tenancy_idle_seconds: 180
 
+  # Verified-idle foreign-lease reuse at the routing concurrency gate
+  # (LP-0MXB3EO7T0073POF, parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). The routing
+  # gate used to read a pool as "full" whenever foreign dispatch records were
+  # merely *leased* — measuring 5,693 (13.8 %) `local_concurrency_limit`
+  # refusals in the parent's 48 h window while nothing was generating. With this
+  # key on, a spillover-only "full" pool is priced with the shared cold-prefill
+  # ETA guard (`proxy.prefill_eta.evaluate_admission`, through the one existing
+  # implementation); on an admit a foreign lease with **no in-flight streaming
+  # dispatch** (`active: False`, or finished-but-not-released with an empty
+  # `streaming_dispatch_tokens` set) is non-occupancy and the newcomer is served
+  # locally. A live `lease_state=generating` slot holds at least one streaming
+  # token, so it is never a candidate and its KV is never invalidated; the
+  # request is counted/acquired through the existing registry seams only.
+  #
+  # The verdict remains attributable and additive: a refusal keeps the existing
+  # `local_concurrency_limit` fall-through (so its denominator stays comparable)
+  # and adds a `routing_idle_lease_reuse outcome=admitted|refused
+  # candidates=<n> [reason=<guard reason>]` line. The ETA guard's own
+  # `AdmissionDecision` is threaded to the dispatch record, so the prefill
+  # budget / deadline maths is never re-priced.
+  #
+  # ROLLBACK — one value, byte-for-byte: set
+  # `local_idle_lease_reuse_enabled: false`. A foreign idle lease counts as
+  # occupancy again and the request falls through with `local_concurrency_limit`
+  # exactly as before this change; no reuse line is emitted. `false` / `0` /
+  # `off` / `no` are all accepted; a missing or malformed value keeps the
+  # default (a typo never silently disables the reuse). No code revert and no
+  # extra restart-ordering constraint beyond the usual process restart.
+  #
+  # Default: true — the intended post-rollout behaviour (reuse verified-idle
+  # foreign leases when the ETA guard admits).
+  local_idle_lease_reuse_enabled: true
+
   # Latency-derived economic-ceiling ratio for the WARM threshold
   # (LP-0MU466L1X003RTHN). The ceiling scales linearly with the model context
   # size (not the slot count) so a profile change (smaller model, different

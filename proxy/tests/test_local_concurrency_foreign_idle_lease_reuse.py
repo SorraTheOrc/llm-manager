@@ -49,14 +49,12 @@ Contract pinned here (implementation child ``LP-0MXB3EO7T0073POF``):
    pre-change behaviour completely: a foreign idle lease counts as occupancy
    again and the request falls through with ``local_concurrency_limit``.
 
-Pending pins are ``xfail(strict=True)`` naming the owning implementation item,
-following the repository's red-first pattern (cf.
-``test_local_concurrency_finished_own_record.py`` and the residency attribution
-pins in ``test_local_resident_prefix_admission.py``): the tree stays green for
-the dev-push gate while the behaviour is pinned, and a strict XPASS forces the
-implementation child to delete the marker when its code lands. Every guard in
-this module holds on the pre-change tree *and* must hold after the change, so
-none of them is ``xfail``-marked.
+Pending pins were ``xfail(strict=True)`` naming the owning implementation
+item while the behaviour was unimplemented; ``LP-0MXB3EO7T0073POF`` landed and
+the markers are gone, so this module is now a plain regression guard (an
+unexpected red here is a real regression, not an unimplemented slice). Every
+guard in this module holds on the pre-change tree *and* after the change, so
+none of them was ever ``xfail``-marked.
 
 The harness is the own-record one (``proxy_with_fallback`` with only occupancy
 able to divert the request), generalised from own → foreign.
@@ -89,7 +87,8 @@ ME_TOKEN = 7101
 OTHER_TOKEN = 7111
 OTHER2_TOKEN = 7121
 
-#: The owning implementation item for the pending reuse pins.
+#: The implementation item that turned the reuse contract assertions green
+#: (kept here for provenance).
 IMPL_ITEM = "LP-0MXB3EO7T0073POF"
 
 #: The rollback key that restores the pre-change occupancy behaviour (AC6).
@@ -104,17 +103,6 @@ REUSE_REFUSED = "refused"
 #: own tokens (``prefill_eta``), never a re-spelling by the reuse path.
 REASON_BUDGET = "eta_exceeds_budget"
 REASON_DEADLINE = "prefill_eta_exceeds_deadline"
-
-#: Pending pins -> owning item(s). ``test_idle_lease_reuse_pins_are_owned_and_strict``
-#: audits this map, so a pin cannot be dropped, softened or left un-owned.
-REUSE_PINS: dict[str, tuple[str, ...]] = {
-    "test_pending_foreign_idle_lease_is_reuse_eligible": (IMPL_ITEM,),
-    "test_pending_foreign_finished_record_is_reuse_eligible": (IMPL_ITEM,),
-    "test_pending_idle_foreign_lease_admits_the_newcomer_locally": (IMPL_ITEM,),
-    "test_pending_mixed_pool_reuses_only_the_idle_lease": (IMPL_ITEM,),
-    "test_pending_eta_budget_refusal_keeps_the_request_remote": (IMPL_ITEM,),
-    "test_pending_eta_deadline_refusal_keeps_the_request_remote": (IMPL_ITEM,),
-}
 
 
 # ---------------------------------------------------------------------------
@@ -367,14 +355,7 @@ def _field(line: str, name: str) -> str | None:
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: a foreign idle lease is still counted as "
-        "occupancy even when the ETA guard admitted the reuse"
-    ),
-)
-def test_pending_foreign_idle_lease_is_reuse_eligible(install_records):
+def test_foreign_idle_lease_is_reuse_eligible(install_records):
     """AC1 — two idle leases on a 2-slot pool are not occupancy for a newcomer.
 
     ``ME``'s own idle lease is already non-occupancy (the own-record
@@ -391,14 +372,7 @@ def test_pending_foreign_idle_lease_is_reuse_eligible(install_records):
     assert _count(_config(), idle_reuse_admitted=True) == (0, POOL)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: a foreign finished-but-not-released record is "
-        "still counted as occupancy even when the ETA guard admitted the reuse"
-    ),
-)
-def test_pending_foreign_finished_record_is_reuse_eligible(install_records):
+def test_foreign_finished_record_is_reuse_eligible(install_records):
     """AC2 — finished-but-not-released is eligible on the same terms.
 
     The terminal chunk has left ``streaming_dispatch_tokens`` empty while
@@ -431,7 +405,7 @@ def test_without_an_admission_the_count_is_unchanged(install_records):
         }
     )
 
-    assert _count_admitted(_config()) == (1, POOL)
+    assert _count(_config()) == (1, POOL)
     assert _count_admitted(_config(), admitted=False) == (1, POOL)
 
 
@@ -543,21 +517,85 @@ def test_counting_is_a_pure_read(install_records):
     assert _snapshot() == before
 
 
+class _AsyncEstimate:
+    """Minimal ``_RoutingEstimateCache`` stand-in for the reuse-verdict probe."""
+
+    def __init__(self, tokens: int = 3_000) -> None:
+        self._tokens = tokens
+
+    async def get(self) -> int:
+        return self._tokens
+
+
+@pytest.mark.asyncio
+async def test_reuse_threads_the_guards_own_admission_decision(
+    monkeypatch, install_records
+):
+    """AC — the reuse path prices through the one budget verdict and threads it.
+
+    ``_maybe_admit_idle_lease_reuse`` must not carry a second implementation of
+    the prefill-budget / deadline maths: it calls
+    ``_idle_admission_budget_verdict`` (the shared seam over
+    ``prefill_eta.evaluate_admission``) and returns the **same** decision object
+    so the caller can stamp it on the dispatch record instead of re-pricing.
+    """
+    import types
+
+    install_records(
+        {
+            (ENDPOINT, ME): _idle_lease(ME, ME_TOKEN),
+            (ENDPOINT, OTHER): _idle_lease(OTHER, OTHER_TOKEN),
+        }
+    )
+    guard_decision = types.SimpleNamespace(admit=True, reason="within_budget")
+    calls: list[tuple] = []
+
+    def _fake_budget_verdict(*args, **kwargs):
+        calls.append((args, kwargs))
+        return guard_decision
+
+    def _forbidden_evaluate_admission(*args, **kwargs):  # pragma: no cover
+        raise AssertionError(
+            "the reuse path must call the shared budget verdict, not "
+            "prefill_eta.evaluate_admission directly"
+        )
+
+    monkeypatch.setattr(
+        provider, "_idle_admission_budget_verdict", _fake_budget_verdict
+    )
+    monkeypatch.setattr(
+        prefill_eta, "evaluate_admission", _forbidden_evaluate_admission
+    )
+
+    outcome = await provider._maybe_admit_idle_lease_reuse(
+        _config(),
+        {"name": "local-qwen3", "type": "local", "llama_model": "Qwen3"},
+        endpoint=ENDPOINT,
+        session_id=ME,
+        cur_local=2,
+        max_local=POOL,
+        routing_estimate=_AsyncEstimate(),
+        body_json={"messages": [{"role": "user", "content": "hi"}]},
+        server_config=_config()["server"],
+    )
+
+    assert calls, "the reuse path must price through the shared budget verdict"
+    assert outcome is not None, "the guard admitted, so the reuse must be admitted"
+    recounted, threaded = outcome
+    assert recounted == 0
+    assert threaded is guard_decision, (
+        "the guard's own AdmissionDecision must be threaded verbatim, never "
+        "re-derived"
+    )
+
+
 # ======================================================================
 # End-to-end through the routing gate
 # ======================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: a newcomer is refused with "
-        "local_concurrency_limit even though both slots hold verified-idle "
-        "foreign leases"
-    ),
-)
 @pytest.mark.asyncio
-async def test_pending_idle_foreign_lease_admits_the_newcomer_locally(
+async def test_idle_foreign_lease_admits_the_newcomer_locally(
     monkeypatch, install_records, caplog
 ):
     """AC1/AC7 — the production shape: both slots idle-leased, newcomer local.
@@ -593,15 +631,8 @@ async def test_pending_idle_foreign_lease_admits_the_newcomer_locally(
     assert _snapshot() == before
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: a pool holding one generating and one idle "
-        "foreign lease is not reusable at the concurrency gate"
-    ),
-)
 @pytest.mark.asyncio
-async def test_pending_mixed_pool_reuses_only_the_idle_lease(
+async def test_mixed_pool_reuses_only_the_idle_lease(
     monkeypatch, install_records, caplog
 ):
     """AC1/AC3 — only the idle lease is reusable; the generating one is not.
@@ -634,15 +665,8 @@ async def test_pending_mixed_pool_reuses_only_the_idle_lease(
     assert records[(ENDPOINT, OTHER)]["dispatch_credits"] == [OTHER_TOKEN]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: the budget-bound ETA refusal is not attributed "
-        "as an idle-lease reuse refusal"
-    ),
-)
 @pytest.mark.asyncio
-async def test_pending_eta_budget_refusal_keeps_the_request_remote(
+async def test_eta_budget_refusal_keeps_the_request_remote(
     monkeypatch, install_records, caplog
 ):
     """AC4 — the ETA budget bound refuses the reuse and says so.
@@ -683,15 +707,8 @@ async def test_pending_eta_budget_refusal_keeps_the_request_remote(
     assert any(_field(line, "reason") == REASON_BUDGET for line in refused), refused
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        f"pending {IMPL_ITEM}: the deadline-bound ETA refusal is not attributed "
-        "as an idle-lease reuse refusal"
-    ),
-)
 @pytest.mark.asyncio
-async def test_pending_eta_deadline_refusal_keeps_the_request_remote(
+async def test_eta_deadline_refusal_keeps_the_request_remote(
     monkeypatch, install_records, caplog
 ):
     """AC4 — the ``local_prefill_deadline_seconds`` bound refuses the reuse.
@@ -823,36 +840,4 @@ async def test_rollback_key_reproduces_pre_change_behaviour(
     assert not _reuse_lines(caplog)
 
 
-# ======================================================================
-# Pin audit
-# ======================================================================
 
-
-def test_idle_lease_reuse_pins_are_owned_and_strict():
-    """Audit — every pending reuse pin names its owner via a strict xfail.
-
-    Mirrors ``test_residency_attribution_pins_are_owned_and_strict``: a pin
-    cannot be softened, un-owned or silently dropped, and a shipped pin (strict
-    XPASS) forces the implementation child to delete the marker rather than
-    leave a skipped test.
-    """
-    import sys
-
-    module = sys.modules[__name__]
-    missing = [name for name in REUSE_PINS if not hasattr(module, name)]
-    assert not missing, f"reuse pins missing from the module: {missing}"
-    for name, owners in REUSE_PINS.items():
-        fn = getattr(module, name)
-        marks = list(getattr(fn, "pytestmark", []) or [])
-        xfails = [
-            m
-            for m in marks
-            if getattr(getattr(m, "mark", m), "name", None) == "xfail"
-        ]
-        assert xfails, f"{name}: reuse pins must be strict xfail while pending"
-        kwargs = getattr(getattr(xfails[0], "mark", xfails[0]), "kwargs", {})
-        assert kwargs.get("strict") is True, f"{name}: xfail must be strict"
-        reason = kwargs.get("reason", "")
-        assert any(owner in reason for owner in owners), (
-            f"{name}: xfail reason {reason!r} must name one of {owners}"
-        )

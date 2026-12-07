@@ -5065,6 +5065,127 @@ def _idle_admission_budget_verdict(
         return None
 
 
+async def _maybe_admit_idle_lease_reuse(
+    config: dict,
+    provider_cfg: dict,
+    *,
+    endpoint: str | None,
+    session_id: str | None,
+    cur_local: int,
+    max_local: int,
+    routing_estimate,
+    body_json,
+    server_config: dict | None,
+    request=None,
+) -> tuple[int, object] | None:
+    """Price and admit a newcomer onto a verified-idle foreign lease.
+
+    LP-0MXB3EO7T0073POF (parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). The routing
+    concurrency gate reads a pool as "full" when foreign dispatches are merely
+    **leased** rather than generating (the 13.8 % ``local_concurrency_limit``
+    class). This helper is the one reuse verdict the gate consults:
+
+    - the one-value ``local_idle_lease_reuse_enabled`` rollback is resolved
+      first, so ``false`` restores the pre-change occupancy semantics exactly;
+    - occupancy is recounted with ``idle_reuse_admitted=True``; the difference
+      between the two counts is the number of **verified-idle foreign leases**
+      (``candidates``). Only when excluding them would free the pool is the
+      request priced at all;
+    - the shared :func:`_idle_admission_budget_verdict` — the single
+      implementation of the cold-prefill budget and :mod:`proxy.prefill_eta`
+      deadline maths — prices the prompt. A refusal (budget or deadline) keeps
+      the request remote; there is no second copy of the budget maths here;
+    - the counting is a pure read: no record, credit, counter or slot is
+      mutated, so ``_try_acquire_local_dispatch`` stays the only capacity
+      authority and ``release_slot_candidate`` / ``release_session_candidate``
+      the only release seam.
+
+    Returns ``(recounted_local, decision)`` when the guard admitted the reuse,
+    else ``None`` (today's fall-through, attributed by the caller when a
+    candidate pool was refused). The ``decision`` is threaded to the dispatch
+    record by the caller so the ETA the guard actually costed is not re-priced.
+    """
+    if not _local_idle_lease_reuse_enabled(config):
+        return None
+    try:
+        reuse_cur, _ = _local_concurrency_info(
+            config,
+            endpoint=endpoint,
+            session_id=session_id,
+            idle_reuse_admitted=True,
+        )
+    except Exception:
+        return None
+    try:
+        candidates = max(0, int(cur_local or 0) - int(reuse_cur or 0))
+        reuse_cur_int = int(reuse_cur or 0)
+    except (TypeError, ValueError):
+        return None
+    if candidates <= 0 or reuse_cur_int >= max_local:
+        return None
+    try:
+        estimated_tokens = int(await routing_estimate.get())
+    except Exception:
+        estimated_tokens = 0
+    model_name = (
+        provider_cfg.get("llama_model", "")
+        if isinstance(provider_cfg, dict) else ""
+    )
+    try:
+        cached_ratio = expected_cached_ratio(
+            model_name,
+            session_id,
+            estimated_tokens,
+            body_json.get("messages") if isinstance(body_json, dict) else None,
+            server_config=server_config,
+        )
+    except Exception:
+        cached_ratio = 0.0
+    decision = _idle_admission_budget_verdict(
+        config, provider_cfg, estimated_tokens, cached_ratio, session_id
+    )
+    # ``None`` means the guard is inert because it could not price the prompt
+    # at all (policy off, no budget knob, empty estimate): the conservative
+    # outcome is to keep today's fall-through rather than reuse unpriced
+    # capacity. A non-None decision is admitted unless it explicitly refuses.
+    admitted = decision is not None and bool(getattr(decision, "admit", False))
+    provider_name = (
+        provider_cfg.get("name") if isinstance(provider_cfg, dict) else None
+    ) or "unknown"
+    if admitted:
+        try:
+            logger.info(
+                "routing_idle_lease_reuse provider=%s model=%s session=%s "
+                "candidates=%d outcome=admitted occupancy=%d max=%d%s",
+                provider_name,
+                model_name or "unknown",
+                session_id or "unknown",
+                candidates,
+                reuse_cur_int,
+                max_local,
+                turn_field(request),
+            )
+        except Exception:
+            pass
+        return (reuse_cur_int, decision)
+    try:
+        logger.info(
+            "routing_idle_lease_reuse provider=%s model=%s session=%s "
+            "candidates=%d outcome=refused reason=%s occupancy=%d max=%d%s",
+            provider_name,
+            model_name or "unknown",
+            session_id or "unknown",
+            candidates,
+            getattr(decision, "reason", None) or "unknown",
+            reuse_cur_int,
+            max_local,
+            turn_field(request),
+        )
+    except Exception:
+        pass
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Last-resort local admission (LP-0MVWAMY8M001KE4W)
 #
@@ -8390,7 +8511,11 @@ def _get_proxy_to_local():
 
 
 def _local_concurrency_info(
-    config: dict, endpoint: str | None = None, session_id: str | None = None
+    config: dict,
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    idle_reuse_admitted: bool = False,
 ) -> tuple:
     """Per-endpoint-aware wrapper around ``_get_local_concurrency_info``.
 
@@ -8405,6 +8530,10 @@ def _local_concurrency_info(
     forwarded only when the target accepts it, so ``(config)``-only and
     ``(config, endpoint=…)`` stubs used by existing tests keep working
     unchanged.
+
+    *idle_reuse_admitted* (LP-0MXB3EO7T0073POF) is forwarded on the same terms:
+    only when the target accepts it, so a stubbed counter never sees the reuse
+    kwarg it does not understand.
     """
     fn = _get_local_concurrency_info
     try:
@@ -8416,14 +8545,20 @@ def _local_concurrency_info(
         accepts_session = "session_id" in params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
+        accepts_idle_reuse = "idle_reuse_admitted" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
     except Exception:
         accepts_endpoint = False
         accepts_session = False
+        accepts_idle_reuse = False
     kwargs: dict = {}
     if accepts_endpoint and endpoint is not None:
         kwargs["endpoint"] = endpoint
     if accepts_session and session_id is not None:
         kwargs["session_id"] = session_id
+    if accepts_idle_reuse and idle_reuse_admitted:
+        kwargs["idle_reuse_admitted"] = True
     return fn(config, **kwargs)
 
 
@@ -8512,8 +8647,73 @@ def _is_own_record_non_occupancy(
 _is_own_idle_lease = _is_own_record_non_occupancy
 
 
+#: Rollback key for verified-idle foreign-lease reuse (LP-0MXB3EO7T0073POF,
+#: parent LP-0MX4UR1ET006Q4XF AC3). ``False`` restores the pre-change occupancy
+#: semantics exactly: a foreign idle lease counts as occupancy again.
+IDLE_LEASE_REUSE_CONFIG_KEY = "local_idle_lease_reuse_enabled"
+
+#: Attribution event for the reuse verdict (additive to ``local_concurrency_limit``).
+IDLE_LEASE_REUSE_EVENT = "routing_idle_lease_reuse"
+
+
+def _local_idle_lease_reuse_enabled(config) -> bool:
+    """Resolve the one-value rollback for verified-idle foreign-lease reuse.
+
+    Shipped default is ``True`` (reuse enabled); an explicit ``false`` / ``0`` /
+    ``off`` / ``no`` disables it and restores the pre-change occupancy semantics
+    byte-for-byte. A missing or malformed value keeps the default, so a typo can
+    never silently disable the reuse.
+    """
+    server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+    if not isinstance(server_cfg, dict):
+        return True
+    value = server_cfg.get(IDLE_LEASE_REUSE_CONFIG_KEY, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "off", "no")
+    return bool(value)
+
+
+def _is_foreign_verified_idle_non_occupancy(
+    key, record: dict, session_id: str | None
+) -> bool:
+    """True when *key* is a **foreign**, verified-idle dispatch lease.
+
+    Generalises :func:`_is_own_record_non_occupancy` from the requester's own
+    record to another session's lease (LP-0MXB3EO7T0073POF, parent
+    LP-0MX4UR1ET006Q4XF AC3). A foreign lease is reusable **only** when its
+    stream carries no in-flight dispatch token — ``active: False`` inside the
+    no-preemption retention, or finished-but-not-yet-released (``active: True``
+    with an empty ``streaming_dispatch_tokens`` set). A lease holding at least
+    one streaming token is genuine in-flight work and is never a candidate.
+
+    The requester's own record is deliberately excluded here: it is already
+    handled by :func:`_is_own_record_non_occupancy`, which applies regardless of
+    the reuse key (the LP-0MW0VH2LB008JSKQ behaviour). A legacy record without
+    the ``streaming_dispatch_tokens`` marker cannot be verified idle, so it
+    returns ``False`` and keeps the pre-change ``active``-only counting.
+
+    Pure read: it never mutates the record, the registry or a counter.
+    """
+    if not session_id or not isinstance(record, dict):
+        return False
+    key_session = key[1] if isinstance(key, tuple) and len(key) == 2 else key
+    if key_session == session_id:
+        return False
+    # Local import for the same cycle-avoidance reason as the own predicate.
+    from proxy.router_helpers import _dispatch_streaming_tokens
+
+    streaming = _dispatch_streaming_tokens(record)
+    if streaming is None:
+        return False
+    return not streaming
+
+
 def _get_local_concurrency_info(
-    config: dict, endpoint: str | None = None, session_id: str | None = None
+    config: dict,
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    idle_reuse_admitted: bool = False,
 ) -> tuple:
     """Lazily import and return (current_generating_active, max_local) from config.
 
@@ -8536,6 +8736,15 @@ def _get_local_concurrency_info(
     pool-description readers used by the status surface) excludes nothing and
     keeps today's count exactly (LP-0MW0VH2LB008JSKQ AC3).
 
+    *idle_reuse_admitted* (LP-0MXB3EO7T0073POF) is set by the routing gate only
+    after the shared prefill-ETA guard admitted the request onto a
+    verified-idle **foreign** lease. With it ``True`` a foreign record whose
+    ``streaming_dispatch_tokens`` list is empty is non-occupancy, exactly like
+    the requester's own record; a record holding a token, a legacy record
+    without the marker and an expired record keep the pre-change counting. The
+    default ``False`` keeps every existing caller byte-for-byte, and the
+    ``local_idle_lease_reuse_enabled`` key gates the whole behaviour.
+
     Returns the current generating-only count and the configured
     local concurrency limit.  Reads ``session_slot_pool_size`` (same value
     that controls ``--parallel`` in llama-server); the legacy
@@ -8546,6 +8755,7 @@ def _get_local_concurrency_info(
     """
     cur_active = 0
     max_local = 1
+    reuse_enabled = idle_reuse_admitted and _local_idle_lease_reuse_enabled(config)
     try:
         import proxy.server as _srv
         if endpoint:
@@ -8580,12 +8790,20 @@ def _get_local_concurrency_info(
                         if isinstance(key, tuple) and len(key) == 2 and key[0] == endpoint:
                             if _is_own_record_non_occupancy(key, record, session_id):
                                 continue
+                            if reuse_enabled and _is_foreign_verified_idle_non_occupancy(
+                                key, record, session_id
+                            ):
+                                continue
                             if record.get("active") or record.get("expires_at", 0) > now:
                                 cur_active += 1
                         elif not isinstance(key, tuple) and endpoint == default_ep:
                             # Legacy plain-key record occupies the default
                             # server's pool alongside tuple-keyed records.
                             if _is_own_record_non_occupancy(key, record, session_id):
+                                continue
+                            if reuse_enabled and _is_foreign_verified_idle_non_occupancy(
+                                key, record, session_id
+                            ):
                                 continue
                             if record.get("active") or record.get("expires_at", 0) > now:
                                 cur_active += 1
@@ -17238,6 +17456,30 @@ async def _proxy_with_fallback_cycle(
                 cur_local, max_local = _local_concurrency_info(
                     config, endpoint=local_endpoint, session_id=_session_id
                 )
+                # Verified-idle foreign-lease reuse (LP-0MXB3EO7T0073POF, parent
+                # LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). When the pool reads "full"
+                # only because foreign leases are merely leased, price the
+                # prompt with the shared ETA guard; on an admit the idle leases
+                # are non-occupancy and the request continues local. A refusal
+                # keeps today's fall-through and is attributed by the helper's
+                # additive ``routing_idle_lease_reuse`` line, so the
+                # ``local_concurrency_limit`` denominator stays comparable.
+                _idle_lease_reuse_decision = None
+                if cur_local >= max_local:
+                    _reuse_outcome = await _maybe_admit_idle_lease_reuse(
+                        config,
+                        provider_cfg,
+                        endpoint=local_endpoint,
+                        session_id=_session_id,
+                        cur_local=cur_local,
+                        max_local=max_local,
+                        routing_estimate=_routing_estimate,
+                        body_json=body_json,
+                        server_config=server_cfg,
+                        request=request,
+                    )
+                    if _reuse_outcome is not None:
+                        cur_local, _idle_lease_reuse_decision = _reuse_outcome
                 if cur_local >= max_local:
                     # Per-mode contention queue (LP-0MSORQVK50012Q4D): in cheap
                     # mode with policy=queue, a request that finds local slots
@@ -18318,11 +18560,15 @@ async def _proxy_with_fallback_cycle(
                 # same verbatim values. The ETA comes from the most
                 # authoritative decision in scope: the direct free-slot guard,
                 # else the idle-admit budget verdict (which now carries its
-                # decision on the admit path). Best-effort; never throws.
+                # decision on the admit path), else the verified-idle reuse
+                # verdict (LP-0MXB3EO7T0073POF: the ETA the guard actually
+                # costed is threaded, never re-priced). Best-effort; never
+                # throws.
                 _admission_snapshot_decision = None
                 for _snapshot_candidate in (
                     _direct_admission,
                     (_idle_admit or {}).get("guard_decision"),
+                    _idle_lease_reuse_decision,
                 ):
                     if (
                         _snapshot_candidate is not None

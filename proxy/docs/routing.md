@@ -1423,6 +1423,47 @@ window **after the fixed proxy code is running** (a restart is required — the
 measurement is of the live process, not the repository); the pre-fix baseline
 is reproduced by pointing the same command at a window before that restart.
 
+## Verified-idle foreign-lease reuse at the routing gate (LP-0MXB3EO7T0073POF)
+
+The routing concurrency gate above excludes only the **requester's own**
+non-streaming record. A foreign dispatch that is merely *leased* — nothing
+streaming on it — still counted as occupancy, so a newcomer was exiled with
+`local_concurrency_limit` while the GPU sat idle (parent LP-0MX4UR1ET006Q4XF
+measured 5,693 such refusals, 13.8 % of routing decisions, in 48 h). Under
+`local_idle_lease_reuse_enabled: true` (the shipped default) the gate now
+re-uses a **verified-idle foreign lease**:
+
+1. Occupancy is recounted with `_get_local_concurrency_info(...
+   idle_reuse_admitted=True)`. A foreign record whose
+   `streaming_dispatch_tokens` list is **empty** (`active: false`, or
+   finished-but-not-released with `active: true`) is non-occupancy, exactly
+   like the requester's own record. The difference between the two counts is
+   the number of reuse `candidates`.
+2. Only when excluding those candidates would free the pool is the prompt
+   priced — through the shared `prefill_eta.evaluate_admission` guard (via
+   `_idle_admission_budget_verdict`), so the cold-prefill budget and the
+   `local_prefill_deadline_seconds` bound are the admission authority. The
+   guard's own `AdmissionDecision` is threaded to the dispatch record, so the
+   maths is never re-priced.
+3. On an admit the request continues local; on a budget or deadline refusal it
+   keeps today's fall-through. The existing `local_concurrency_limit` status is
+   **never renamed or suppressed**, and every verdict adds one attributable
+   `routing_idle_lease_reuse provider=… session=… candidates=<n>
+   outcome=admitted|refused [reason=<guard reason>]` line, so before/after
+   counts stay comparable.
+
+**Generating slots are non-preemptible.** A record holding at least one
+streaming dispatch token is genuine in-flight work: it is never a candidate,
+still counts, and its record (credit list, streaming set, `active` flag) is
+never mutated by the reuse verdict — in-flight KV is never invalidated. The
+counting is a pure read: acquisition stays with `_try_acquire_local_dispatch`
+and release with `release_slot_candidate` / `release_session_candidate`.
+
+**Rollback.** `local_idle_lease_reuse_enabled: false` (also `0` / `off` / `no`)
+restores the pre-change semantics exactly: a foreign idle lease counts as
+occupancy again and the request falls through with `local_concurrency_limit`;
+no `routing_idle_lease_reuse` line is emitted.
+
 ## Dispatch-lease occupancy and the denial line (LP-0MW0KZTWC004HXQ5)
 
 `_try_acquire_local_dispatch` (`proxy/router_helpers.py`) is the single
