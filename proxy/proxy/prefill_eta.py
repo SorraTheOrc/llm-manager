@@ -2848,6 +2848,8 @@ def record_guard_decision(
     priority: str | None = None,
     reason_label: str | None = None,
     free_slot: bool = False,
+    occupant_service_seconds: float | None = None,
+    occupant_lease_seconds: float | None = None,
 ) -> None:
     """Emit the ``local_admission_guard`` log line for *decision*.
 
@@ -2866,6 +2868,14 @@ def record_guard_decision(
     prefills, then the verdict — so a refusal (or a surprising admit) is
     diagnosable from the log alone. ``eta_prefill_s`` keeps its historical
     meaning (the own-prefill term) so existing parsers keep working.
+
+    LP-0MWL0LX3B004U3OR AC4: ``occupant_service_s`` (the measured remaining
+    prefill service) and ``occupant_lease_s`` (the raw adaptive lease hold) are
+    logged alongside ``occupant_hold_s`` (the priced term), so an over-priced
+    occupancy refusal is provable from one log line — a service of seconds
+    against a lease of minutes with a small priced term shows the cap worked.
+    Callers that do not supply the split log ``0.0`` for both, exactly as
+    before.
 
     *reason_label* overrides the logged reason so the direct (free-slot)
     dispatch guard (LP-0MVIQ0F8T002FS42) is distinguishable from the
@@ -2939,6 +2949,7 @@ def record_guard_decision(
     logger.info(
         "local_admission_guard decision=%s reason=%s%s enforced=%s "
         "eta_prefill_s=%.1f eta_occupancy_s=%.1f occupant_hold_s=%.1f "
+        "occupant_service_s=%.1f occupant_lease_s=%.1f "
         "projected_wait_s=%.1f "
         "budget_s=%.1f bound_s=%.1f deadline_s=%.1f deadline_budget_s=%.1f "
         "new_tokens=%d budget_tokens=%d "
@@ -2959,6 +2970,10 @@ def record_guard_decision(
         # Measured blocker evidence (LP-0MVV29YDQ00437N6): 0.0 on the fail-open
         # path, so "the occupant owed nothing" is never implied by a zero.
         float(decision.occupant_hold_seconds or 0.0),
+        # Priced components (LP-0MWL0LX3B004U3OR AC4): measured service vs raw
+        # lease hold, so an over-priced occupancy verdict is attributable.
+        float(occupant_service_seconds or 0.0),
+        float(occupant_lease_seconds or 0.0),
         float(projected),
         float(decision.budget_seconds or 0.0),
         float(

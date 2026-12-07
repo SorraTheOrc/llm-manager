@@ -9237,6 +9237,28 @@ def _local_occupant_prefill_seconds(
         return 0.0
 
 
+def _local_occupant_occupancy(
+    endpoint: str | None = None, session_id: str | None = None
+):
+    """Component-split measured occupancy of other sessions' live prefills.
+
+    LP-0MWL0LX3B004U3OR AC4: wraps :func:`_live_prefill_occupancy` so the guard
+    log can report the measured service and the raw lease hold separately,
+    making an over-priced occupancy verdict attributable from one line. Returns
+    ``None`` on any observability gap — the caller then logs ``0.0`` for every
+    component, exactly as before this split.
+    """
+    try:
+        import proxy.server as _srv
+        from proxy.router_helpers import _live_prefill_occupancy
+
+        return _live_prefill_occupancy(
+            _srv, exclude_session=session_id, endpoint=endpoint
+        )
+    except Exception:
+        return None
+
+
 #: Attribute holding the real expiry (seconds from now) behind the recorded
 #: local-route exit, and the routing token evidence a refusal advertises.
 LOCAL_FALLBACK_RETRY_AFTER_ATTR = "_local_fallback_retry_after_s"
@@ -11022,9 +11044,20 @@ async def _prefill_admission_guard(
         # Occupant-evidence pricing (LP-0MVOFVCA2008DQVE): price the remaining
         # service the in-flight prefills still owe, not the newcomer's own
         # ETA, so the deadline bound reflects the real time to first byte.
-        occupant_prefill_seconds = _local_occupant_prefill_seconds(
+        # LP-0MWL0LX3B004U3OR AC4: carry the component split to the log so the
+        # priced term (``occupant_hold_s``) is attributable to its measured
+        # service vs its raw lease hold.
+        occupant_occupancy = _local_occupant_occupancy(
             endpoint=endpoint, session_id=session_id
         )
+        if occupant_occupancy is not None:
+            occupant_prefill_seconds = occupant_occupancy.total_seconds
+            occupant_service_seconds = occupant_occupancy.measured_service_seconds
+            occupant_lease_seconds = occupant_occupancy.lease_hold_seconds
+        else:
+            occupant_prefill_seconds = 0.0
+            occupant_service_seconds = 0.0
+            occupant_lease_seconds = 0.0
         decision = prefill_eta.evaluate_admission(
             config,
             model_name,
@@ -11065,6 +11098,8 @@ async def _prefill_admission_guard(
                 priority=priority,
                 reason_label=reason_label,
                 free_slot=free_slot,
+                occupant_service_seconds=occupant_service_seconds,
+                occupant_lease_seconds=occupant_lease_seconds,
             )
             return None
         # For the deadline refusal keep the decision's own reason so the
@@ -11091,6 +11126,8 @@ async def _prefill_admission_guard(
             priority=priority,
             reason_label=log_label,
             free_slot=free_slot,
+            occupant_service_seconds=occupant_service_seconds,
+            occupant_lease_seconds=occupant_lease_seconds,
         )
         return decision
     except Exception:

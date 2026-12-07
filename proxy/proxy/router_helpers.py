@@ -4176,6 +4176,40 @@ def _reclaim_orphaned_prefill_markers(srv) -> list[str]:
     return reclaimed
 
 
+#: Multiple of an occupant's *measured* remaining prefill service by which its
+#: dispatch-lease hold may exceed it before the measured evidence takes over
+#: (LP-0MWL0LX3B004U3OR). The measured service is itself an optimistic,
+#: uncontended estimate (measured 2-4x optimistic), so the adaptive lease
+#: ceiling — a *retention* bound, not a wait — is allowed to dominate only up
+#: to this multiple; beyond it the measured remaining work is the honest wait.
+#: Non-configurable, like the lease-hold cure it bounds
+#: (``LP-0MVV29YDQ00437N6``).
+OCCUPANT_LEASE_HOLD_SERVICE_MULTIPLIER = 3.0
+
+#: Floor (seconds) under which the lease-hold cap never falls for an occupant
+#: whose measured service is observable but small (LP-0MWL0LX3B004U3OR). It
+#: absorbs estimator noise for a nearly-done occupant without ever pricing it
+#: at its minutes-long adaptive lease ceiling. Non-configurable.
+OCCUPANT_LEASE_HOLD_FLOOR_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class OccupantOccupancy:
+    """Measured occupancy owed by the live in-flight prefills, by component.
+
+    ``measured_service_seconds`` is the summed remaining *prefill service* of
+    the live occupants (the progress-based estimate);
+    ``lease_hold_seconds`` is the summed remaining dispatch-lease hold (the
+    adaptive retention ceiling); ``total_seconds`` is the summed per-record
+    priced term. The split is carried so the guard log can attribute a refusal
+    to the component that priced it (LP-0MWL0LX3B004U3OR AC4).
+    """
+
+    measured_service_seconds: float = 0.0
+    lease_hold_seconds: float = 0.0
+    total_seconds: float = 0.0
+
+
 def _live_prefill_remaining_seconds(
     srv,
     *,
@@ -4185,11 +4219,30 @@ def _live_prefill_remaining_seconds(
 ) -> float:
     """Total remaining *hold* owed by the live in-flight prefills.
 
-    The term is per record ``max(remaining prefill service, remaining
-    dispatch-lease hold)``, summed over the live prefilling records — the
-    quantity the admission guard's occupancy term takes as a measured lower
-    bound on how long the occupied gate stays busy (see the two helpers below
-    for each component's fail-open rules).
+    Thin compatibility wrapper over :func:`_live_prefill_occupancy`, which
+    carries the priced components. See that function for the pricing contract.
+    """
+    return _live_prefill_occupancy(
+        srv,
+        exclude_session=exclude_session,
+        endpoint=endpoint,
+        now=now,
+    ).total_seconds
+
+
+def _live_prefill_occupancy(
+    srv,
+    *,
+    exclude_session: str | None = None,
+    endpoint: str | None = None,
+    now: float | None = None,
+) -> OccupantOccupancy:
+    """Measured occupancy owed by the live in-flight prefills, by component.
+
+    The per-record priced term is the quantity the admission guard's occupancy
+    term takes as a measured lower bound on how long the occupied gate stays
+    busy (see the helpers below for each component's fail-open rules); the
+    measured-service and lease-hold sums travel alongside it for the log.
 
     LP-0MVOFVCA2008DQVE: the admission guard's occupancy term must not price an
     occupant at the *newcomer's* own prefill. Each dispatch record carries the
@@ -4231,12 +4284,27 @@ def _live_prefill_remaining_seconds(
     had an admission decision — the holder kept the slot for the whole queue
     budget while the guard priced it as if it owed nothing. The dominant
     blocker class was ``prefill_in_flight`` (65.3 %), so each live prefilling
-    occupant now also prices its remaining **dispatch-lease hold**
-    (``expires_at``, the record's own monotonic bound on how long the slot stays
-    leased to it) and the per-record term is ``max(prefill service, lease
-    hold)``. That is measured evidence only: it can raise the symmetric floor
-    and never lower it, it is not configurable, and a record without either
-    signal contributes ``0.0`` exactly as before.
+    occupant also prices its remaining **dispatch-lease hold** (``expires_at``,
+    the record's own monotonic bound on how long the slot stays leased to it).
+    That is measured evidence only: it can raise the symmetric floor and never
+    lower it, it is not configurable, and a record without either signal
+    contributes ``0.0`` exactly as before.
+
+    LP-0MWL0LX3B004U3OR (lease *ceiling* must not price measured evidence):
+    the lease hold is an adaptive *retention* bound (base 180 s + estimated
+    prompt tokens x 0.015 s, capped at 1500 s) — ~4x the measured prefill rate
+    — so taking ``max(service, lease)`` priced a nearly-done occupant at its
+    minutes-long ceiling. Measured 2026-11-17: a 49-new-token follow-up was
+    refused at ``occupant_hold_s=316.9`` against an occupant that served its
+    first byte 3.7 s after dispatch. The per-record term is now bounded by the
+    measured service (see :func:`_occupant_hold_breakdown`)::
+
+        priced = max(service, min(lease, max(service * K, FLOOR)))
+
+    so a record with measured remaining prefill ``R`` adds at most
+    ``max(R * K, FLOOR)`` while the measured service is always honoured as a
+    lower bound. A record with *no* measured progress signal keeps the raw
+    lease ceiling — the under-pricing cure above must never be relaxed.
 
     Fail-open by construction (LP-0MVS9YK9P006M1NQ AC3): a missing/invalid
     ``new_tokens``, ``eta_prefill_s``, ``started_at`` or ``expires_at``,
@@ -4249,9 +4317,11 @@ def _live_prefill_remaining_seconds(
     try:
         records = getattr(srv, "local_dispatch_records", None) or {}
         if not isinstance(records, dict) or not records:
-            return 0.0
+            return OccupantOccupancy()
         _now = time.monotonic() if now is None else float(now)
         config = getattr(srv, "config", None)
+        service_total = 0.0
+        lease_total = 0.0
         total = 0.0
         for key, record in list(records.items()):
             if not isinstance(record, dict):
@@ -4270,44 +4340,55 @@ def _live_prefill_remaining_seconds(
                 and record_endpoint != endpoint
             ):
                 continue
-            total += max(
-                _occupant_prefill_remaining_seconds(record, config, _now),
-                _occupant_lease_hold_seconds(record, _now),
-            )
-        return max(0.0, total)
+            service, lease, priced = _occupant_hold_breakdown(record, config, _now)
+            service_total += service
+            lease_total += lease
+            total += priced
+        return OccupantOccupancy(
+            measured_service_seconds=max(0.0, service_total),
+            lease_hold_seconds=max(0.0, lease_total),
+            total_seconds=max(0.0, total),
+        )
     except Exception:
-        return 0.0
+        return OccupantOccupancy()
 
 
 def _occupant_prefill_remaining_seconds(
     record: dict, config: dict | None, now: float
-) -> float:
+) -> float | None:
     """Remaining *prefill service* owed by one live occupant record, in s.
 
     LP-0MVS9YK9P006M1NQ's contract, unchanged: the remaining work is priced
     from the occupant's remaining uncached new tokens at the contended
-    co-residency rate. Returns ``0.0`` for every unobservable input (a missing
-    or invalid ``new_tokens`` / ``eta_prefill_s`` / ``started_at``, an
-    uncalibrated contended window) -- never a guessed multiplier.
+    co-residency rate. Returns ``None`` for every **unobservable** input (a
+    missing or invalid ``new_tokens`` / ``eta_prefill_s`` / ``started_at``, an
+    uncalibrated contended window) -- never a guessed multiplier -- so the
+    caller can tell "measured nearly done" from "cannot measure". A genuinely
+    observable zero (``new_tokens == 0`` or progress complete) returns ``0.0``.
+
+    LP-0MWL0LX3B004U3OR: the ``None`` sentinel is what lets
+    :func:`_occupant_hold_breakdown` keep the raw lease ceiling for a no-signal
+    occupant (the ``LP-0MVV29YDQ00437N6`` under-pricing cure) while bounding it
+    by the measured service when a signal exists.
     """
     try:
         eta = float(record.get("eta_prefill_s"))
     except (TypeError, ValueError):
-        return 0.0
+        return None
     if not math.isfinite(eta) or eta <= 0.0:
-        return 0.0
+        return None
     try:
         started_at = float(record.get("started_at"))
     except (TypeError, ValueError):
-        return 0.0
+        return None
     if not math.isfinite(started_at):
-        return 0.0
+        return None
     try:
         new_tokens = int(record.get("new_tokens"))
     except (TypeError, ValueError):
-        return 0.0
-    if new_tokens <= 0:
-        return 0.0
+        return None
+    if new_tokens < 0:
+        return None
     # Lazy import: keeps router_helpers free of proxy.* module-level
     # dependencies (mirrors provider.py's lazy ``prefill_eta`` use).
     from proxy.prefill_eta import estimate_prefill_seconds
@@ -4324,9 +4405,9 @@ def _occupant_prefill_remaining_seconds(
         # Never price from a guess: an uncalibrated contended window (with no
         # calibrated solitary fallback either) leaves the symmetric floor in
         # charge, byte-for-byte the old fail-open.
-        return 0.0
+        return None
     if full_contended_s <= 0.0:
-        return 0.0
+        return None
     # Progress is measured against the contended full service of the occupant's
     # whole token load -- never the optimistic recorded ETA, which would cap
     # progress at 1.0 the moment the occupant passed it and re-introduce the
@@ -4345,6 +4426,36 @@ def _occupant_prefill_remaining_seconds(
     return max(0.0, remaining_s)
 
 
+def _occupant_hold_breakdown(
+    record: dict, config: dict | None, now: float
+) -> tuple[float, float, float]:
+    """Return ``(measured_service_s, lease_hold_s, priced_s)`` for one record.
+
+    LP-0MWL0LX3B004U3OR: the priced term is the measured remaining prefill
+    service as a floor, with the dispatch-lease hold capped by a bounded
+    multiple of it and a small floor::
+
+        priced = max(service, min(lease, max(service * K, FLOOR)))
+
+    so for a record whose measured remaining prefill is ``R`` seconds the term
+    is ``<= max(R * K, FLOOR)`` -- never the raw ``expires_at`` -- while the
+    measured service is always honoured as a lower bound. A record with **no**
+    measured progress signal (``service is None``) keeps the raw lease ceiling:
+    the ``LP-0MVV29YDQ00437N6`` under-pricing cure says an occupant we cannot
+    measure must never be priced as if it owed nothing.
+    """
+    lease = _occupant_lease_hold_seconds(record, now)
+    service = _occupant_prefill_remaining_seconds(record, config, now)
+    if service is None:
+        # No measured progress: the lease ceiling is the only honest bound.
+        return 0.0, lease, lease
+    cap = max(
+        service * OCCUPANT_LEASE_HOLD_SERVICE_MULTIPLIER,
+        OCCUPANT_LEASE_HOLD_FLOOR_SECONDS,
+    )
+    return service, lease, max(service, min(lease, cap))
+
+
 def _occupant_lease_hold_seconds(record: dict, now: float) -> float:
     """Remaining dispatch-lease hold of one live occupant record, in seconds.
 
@@ -4360,6 +4471,11 @@ def _occupant_lease_hold_seconds(record: dict, now: float) -> float:
     or malformed record) or the lease has already expired -- never a guessed
     hold, and never a value that could *lower* the symmetric floor (the caller
     takes a maximum).
+
+    LP-0MWL0LX3B004U3OR: this is the adaptive *retention ceiling*, not the
+    occupant's expected wait. :func:`_occupant_hold_breakdown` is what prices
+    it, capping it by a bounded multiple of the measured remaining prefill
+    service for a record that has a progress signal.
     """
     try:
         expires_at = float(record.get("expires_at"))
