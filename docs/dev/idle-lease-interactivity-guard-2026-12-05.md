@@ -14,17 +14,17 @@ this restart).
 
 ## Verdict
 
-**PENDING — post-change window not yet available; the pre-change baseline is
-established and matches the parent's reference `36.2 → 23.4 tok/s` occupancy
-cost within measurement noise.** The idle-lease reuse change is merged to `dev`
-(`48774f332`, `LP-0MXB3EO7T0073POF`) but **no running proxy restart has loaded
-it** — the live anchor (`ef750db1d`, 2026-12-05) predates every cheap-refusal
-child commit. The current restart-free window is therefore a *pre-change*
-baseline, not an "after" window. The AC4 bar ("no interactive-tier regression
-beyond the stated measured cost") **cannot be asserted until a post-change
-window exists** (deploy + restart + ≥ 12 h restart-free). This is recorded as a
-blocker on the work item; the post-change half is one command once the deploy
-lands (below).
+**Pre-change baseline established; it matches the parent's reference
+`36.2 → 23.4 tok/s` occupancy cost within measurement noise.** The post-change
+half has since been delivered: the proxy was restarted onto build `1059511f2`
+(which contains the idle-lease reuse change `48774f332`) as pid **3076712** at
+`2026-12-07T21:23:59Z`, and a 14 h restart-free post-change window is measured
+in [`idle-lease-interactivity-guard-2026-12-07.md`](idle-lease-interactivity-guard-2026-12-07.md).
+That report's verdict is **no interactive-tier latency regression beyond the
+stated measured cost** (interactive first byte improved, per-turn decode within
+~4 % of a traffic-matched pre-change control). This document remains the
+pre-change baseline and the source of the 48 h figures the post-change report
+compares against.
 
 ## Window selection (restart-free, anchored on the loaded build)
 
@@ -126,47 +126,37 @@ is the important reading: `both` turns are 1 172 / 5 801 = **20.2 %** of local
 turns in this window, so a shift in that mix must be judged against the
 per-turn rates above, not against the blended total.
 
-## Post-change window — PENDING DEPLOY
+## Post-change window — DELIVERED
 
-AC4's "after" half is **not measurable yet**: the change is on `dev` but not
-loaded by any restart.
+The "after" half is delivered in
+[`idle-lease-interactivity-guard-2026-12-07.md`](idle-lease-interactivity-guard-2026-12-07.md):
 
-- **change commits (not loaded):** `48774f332` (`LP-0MXB3EO7T0073POF`,
-  verified-idle foreign-lease reuse), with the residency children
-  (`e502b24f5` … `94c3d619d`) as ancestors.
-- **why no window exists:** the live restart-free anchor is `2026-12-05`
-  (`ef750db1d`), which predates every child commit; a deploy restart is the
-  missing prerequisite. The established measurement-window rule is *deploy
-  before the window opens*, so the post-change window must be anchored on the
-  restart that loads `48774f332`.
+- **anchor restart:** pid 3076712, `2026-12-07T21:23:59Z`, loaded build
+  `1059511f2` (contains `48774f332`, `LP-0MXB3EO7T0073POF`, with the residency
+  children `e502b24f5` … `94c3d619d` as ancestors);
+- **post-change window:** `2026-12-07T21:25:00Z → 2026-12-08T11:25:00Z` (14 h,
+  restart-free);
+- **comparator:** because the post-change window carries a much lower
+  concurrent (`both`) share than this 48 h baseline, the post-change report
+  adds a 12 h **traffic-matched pre-change control** (`2026-12-07 09:23 →
+  21:23`, same `ef750db1d` build) as the primary before/after comparison;
+- **verdict:** no interactive-tier latency regression beyond the stated
+  `36.2 → 23.4 tok/s` occupancy cost.
 
-Once a restart loads the change (pid + commit recorded per § 1 of
-`measurement-windows.md`), run exactly:
-
-```bash
-python3 scripts/interactive_tier_latency_guard.py \
-  --label "post-change" \
-  --since "<anchor restart + 1 minute>" \
-  --until "<since + 24h>" \
-  --json > docs/dev/idle-lease-interactivity-guard-<anchor-date>.json
-```
-
-Then compare against the baseline table above:
+The expectation guidance used to frame that measurement:
 
 - **interactive-tier first byte:** post-change p50/p95 must not exceed the
-  baseline beyond noise (the change admits extra work onto *idle* leases only,
-  so the interactive tier is the population most exposed to a regression);
+  baseline beyond noise (the change admits extra work onto *idle* leases only);
 - **decode solo:** expected to hold ~35–36 tok/s (an idle lease carries no
   in-flight decode to steal GPU share from);
 - **decode both:** expected to hold ~22–23 tok/s for the *new* population — the
-  measured cost of the admitted work — while the **`both` share** may rise
-  (more concurrent work admitted). A per-turn `both` rate materially below the
-  baseline is the regression signal; a higher `both` *share* at the same
-  per-turn rate is the intended conversion, not a regression.
+  measured cost of the admitted work — while the **`both` share** may rise. A
+  per-turn `both` rate materially below the baseline is the regression signal;
+  a higher `both` *share* at the same per-turn rate is the intended
+  conversion, not a regression.
 
-The AC4 verdict line is therefore deferred: **no regression is asserted until
-the post-change window above exists.** The baseline established here is the
-comparison bar, and it matches the parent's `36.2 → 23.4 tok/s` reference.
+The baseline established here is the comparison bar, and it matches the
+parent's `36.2 → 23.4 tok/s` reference.
 
 ## Reproduce
 
@@ -175,10 +165,10 @@ comparison bar, and it matches the parent's `36.2 → 23.4 tok/s` reference.
 python3 scripts/interactive_tier_latency_guard.py --label "pre-change baseline" \
   --since "2026-12-05 11:08:00" --until "2026-12-07 11:08:00" --json
 
-# restart-free proof (only the anchor, before the window, should appear)
+# restart-free proof (only the two anchors should appear)
 for f in /var/log/llama-proxy/proxy.log*; do
   zcat -f "$f" 2>/dev/null | grep -a "Starting LLama Proxy Server"
-done | grep -E "2026-12-0[45]"
+done | grep -E "2026-12-0[5-8]"
 ```
 
 Every figure above is produced by the single command; no number is hand-edited.
@@ -186,9 +176,9 @@ The raw JSON artifact is committed next to this file.
 
 ## Blocking relationship
 
-The post-change half depends on an operational step that has not happened: a
-deploy that restarts the proxy onto a build containing `48774f332`. It is
-recorded as a blocker on LP-0MXB3EOUG0059BAD; when the deploy lands, re-running
-the command above completes AC4. The sibling post-deploy window measurement
-(`LP-0MXB3EPG5006BEKC`, AC5) depends on this item and shares the same
-post-deploy anchor.
+The post-change half depended on a deploy that restarts the proxy onto a build
+containing `48774f332`. That deploy is pid 3076712 at `2026-12-07T21:23:59Z`
+(build `1059511f2`), so the blocker is resolved and the post-change window is
+measured in [`idle-lease-interactivity-guard-2026-12-07.md`](idle-lease-interactivity-guard-2026-12-07.md).
+The sibling post-deploy window measurement (`LP-0MXB3EPG5006BEKC`, AC5)
+depends on this item and shares the same post-change anchor.

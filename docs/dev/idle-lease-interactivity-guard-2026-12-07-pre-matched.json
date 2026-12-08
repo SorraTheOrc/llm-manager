@@ -1,0 +1,81 @@
+{
+  "label": "pre-change traffic-matched control (12h)",
+  "window": {
+    "since": "2026-12-07 09:23:00",
+    "until": "2026-12-07 21:23:00",
+    "hours": 12.0,
+    "first_seen": "2026-12-07 09:23:02",
+    "last_seen": "2026-12-07 21:22:59",
+    "lines_in_window": 208001
+  },
+  "definitions": {
+    "interactive_priority": "high",
+    "first_byte_ms": "dispatch_first_byte_ms (local dispatch, queue wait included)",
+    "service_ms": "dispatch_to_first_byte_ms (first byte minus queue wait)",
+    "decode_rate": "completion tokens / (finish - first-byte) seconds",
+    "solo": "no other local decode interval overlaps this turn",
+    "both": "at least one other local decode interval overlaps this turn"
+  },
+  "coverage": {
+    "covered": true,
+    "files_with_lines": 3,
+    "multi_file": true
+  },
+  "local_dispatches": 802,
+  "local_dispatches_joined": 763,
+  "join_ratio": 0.9514,
+  "by_priority": {
+    "low": 22,
+    "medium": 631,
+    "high": 149
+  },
+  "first_byte_ms": {
+    "all_local": {
+      "n": 802,
+      "p50": 3848.4,
+      "p95": 55871.85,
+      "p99": 111774.617,
+      "max": 176458.4
+    },
+    "interactive": {
+      "n": 149,
+      "p50": 2620.5,
+      "p95": 73532.78,
+      "p99": 123868.616,
+      "max": 160024.3
+    },
+    "interactive_service": {
+      "n": 149,
+      "p50": 2620.1,
+      "p95": 68290.64,
+      "p99": 123867.764,
+      "max": 160022.8
+    }
+  },
+  "decode": {
+    "solo": {
+      "n": 673,
+      "p50_rate": 35.6,
+      "p90_rate": 46.63,
+      "aggregate_rate": 32.39,
+      "completion_tokens": 123710,
+      "decode_seconds": 3819.0
+    },
+    "both": {
+      "n": 90,
+      "p50_rate": 20.71,
+      "p90_rate": 28.02,
+      "aggregate_rate": 13.19,
+      "completion_tokens": 16878,
+      "decode_seconds": 1280.0
+    },
+    "total": {
+      "n": 763,
+      "p50_rate": 34.3,
+      "p90_rate": 45.92,
+      "aggregate_rate": 27.57,
+      "completion_tokens": 140588,
+      "decode_seconds": 5099.0
+    }
+  }
+}
