@@ -3,7 +3,15 @@
 **Work item:** LP-0MVWC0FAT0018PMW — *Coordinate restart-free 24 h measurement
 windows across concurrent verification items*
 **Kind:** process / record (no code change, no scheduling knob)
-**Last refreshed:** **2026-12-08T21:45Z — NO WINDOW IS ARMED.** Two **unattributed**
+**Last refreshed:** **2026-12-08T22:15Z — producer decision: the local-`qwen3` disablement is
+INTENDED and TEMPORARY; measurement deferred 9 days.** The 2026-12-07 arm was
+swept away by two unattributed restarts 59 minutes before it closed, on a tree
+with an uncommitted config change, so **no window is armed**. Rather than re-arm
+into a regime under change, V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5)
+and `LP-0MXF3MD9I004QM3G` (AC1) carry `startOn 2026-12-17T22:00:00Z` and their
+producer hold is cleared (§ 3.1h) — the measurement runs then, on whatever regime
+is live, and must state it.
+Before that: **2026-12-08T21:45Z — NO WINDOW IS ARMED.** Two **unattributed**
 restarts (`2026-12-08T20:26:39Z` and `2026-12-08T20:27:29Z`, live pid
 `3878400`) landed **59 minutes before** the `2026-12-07T21:25:00Z → 2026-12-08T21:25:00Z`
 window closed, truncating it and **V3's** `2026-12-07T21:25:00Z → 2026-12-14T21:25:00Z`
@@ -156,11 +164,11 @@ Two consequences drive everything else in this file:
 | Behaviour changes in the delta | **Uncommitted behaviour change present in the working tree at restart: `proxy/config.yaml` (12+/12−) comments out the `local-qwen3` provider for the `plan` and `author` models.** The proxy log has shown **remote dispatches only** since (≈ 250 requests, 0 `[local]`). No window may be armed on this tree until the config is committed (or reverted) and the restart is attributed |
 | llama-server | restarted with the proxy — the model child serves the proxy; the warm KV / prompt cache did **not** survive |
 | Checkout tip at refresh | `b0ecf599d` |
-| Window start | **none — no window is armed** (§ 3.1h) |
-| Earliest a fresh 24 h window can close | only after the next **attributed** restart on a **committed** config |
-| Earliest the 7-day window (V3) can close | none armed; V3 is held for a producer decision (§ 3.1h) |
+| Window start | **none — no window is armed** (§ 3.1h). Measurements deferred to **2026-12-17T22:00:00Z** by producer decision |
+| Earliest a fresh 24 h window can close | whenever the next **attributed** restart on a **committed** config lands; the AC5/AC1 runs are scheduled for **2026-12-17** regardless |
+| Earliest the 7-day window (V3) can close | none armed; V3 measurement deferred to **2026-12-17T22:00:00Z** (§ 3.1h) |
 | Restart-free so far | 2026-12-08T20:27:29Z → now. The previous anchor (pid `3076712`) ran 2026-12-07T21:23:59Z → 2026-12-08T20:26:39Z (**23 h 02 m**), so its armed 7-day V3 arm and the AC5/AC1 24 h windows were **truncated 59 minutes before closing** and never yield a PASS (§ 1) |
-| Windows opened / settled by this anchor | **None.** V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and `LP-0MXF3MD9I004QM3G` (AC1) are all **held for a producer decision** — local dispatch is disabled for the served models, so their metrics measure a regime that no longer exists |
+| Windows opened / settled by this anchor | **None.** V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and `LP-0MXF3MD9I004QM3G` (AC1) are all **deferred to 2026-12-17T22:00:00Z** by producer decision (2026-12-08) — the local-`qwen3` disablement for `plan`/`author` is intended and temporary, so none of these metrics may be measured while it is in force |
 | Supplementary archive (not the LP-0MVZ9U8E7007AXPL measured arm) | `~/proxy-usage-reports/residency-24h-2026-11-30_to-2026-12-01/raw` — the closed 24 h window `2026-11-30 14:47:00 → 2026-12-01 14:47:00` (8 segments: 6 `proxy.log*` incl. `proxy.log.2026-11-30_{14,20}` and `proxy.log.2026-12-01_{02,08,14}` + `proxy.log-2026-12-01_00.gz`, and `llama-server.log-2026-11-30/12-01.gz`), `SHA256SUMS` written, coverage **24.0 h (100 %)**. This is **not** the arm LP-0MVZ9U8E7007AXPL measured (that was its original `23:42` arm, § 3.4); kept as supplementary raw evidence only |
 | Evidence archive for the closed 2026-11-27 windows | `~/proxy-usage-reports/residency-retention-2026-11-29/raw` — 16 segments (`proxy.log*` including the pre-restart rotation `proxy.log.2026-11-29_234135`, plus `llama-server.log-2026-11-27/28/29`) with `SHA256SUMS` verified by `gzip -t` + byte compare. Coverage check for `2026-11-27 21:25:00 → 2026-11-29 23:41:35`: **50.26 h measured of 50.28 h (99.9 %)**, two sub-minute seams (4 s at 21:25:25→21:25:29 and 17 s at 2026-11-28 03:25:17→03:25:34) |
 
@@ -177,8 +185,9 @@ Two consequences drive everything else in this file:
 > **uncommitted, behaviour-changing `proxy/config.yaml`** (local `qwen3` disabled
 > for `plan`/`author`) — the proxy has served **remote dispatches only** since.
 > V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and
-> `LP-0MXF3MD9I004QM3G` (AC1) are therefore **held for a producer decision**
-> rather than re-armed onto a regime their metrics cannot describe (§ 3.1h).
+> `LP-0MXF3MD9I004QM3G` (AC1) are therefore **deferred to 2026-12-17T22:00:00Z**
+> (`startOn`, producer hold cleared) rather than re-armed onto a regime their
+> metrics cannot describe (§ 3.1h).
 > Do not arm a window on this anchor, and never restart without
 > `--reason "<item id>: <what>"` (§ 4.5).
 >
@@ -460,7 +469,26 @@ that comments out the `local-qwen3` provider for the `plan` and `author` models.
 The proxy log shows **remote dispatches only** since (≈ 250 requests, zero
 `[local]`).
 
-**Why no re-arm (§ 3.1h is the deliberate departure from § 4.6).** § 4.6 exists
+**Producer decision (2026-12-08T22:15Z) — the disablement is intended and
+temporary; measure in 9 days.** The operator confirmed that disabling
+`local-qwen3` for `plan`/`author` is deliberate and temporary. Consequence for
+this file: nothing is armed now, and the three affected items carry
+`startOn 2026-12-17T22:00:00Z` with their producer hold **cleared** — so `wl` /
+`implement.py drive` will pick them up on that date, not before. Whoever runs
+them then:
+
+- measures **whatever regime is live at that moment** and states it explicitly
+  (loaded build, anchor pid, and whether local dispatch is enabled for
+  `plan`/`author`);
+- if local dispatch is **still** disabled, the local-share / refusal /
+  cold-local-share figures are not comparable to the 2026-12-04 band and must be
+  reported as a remote-first reading, with the band re-derivation raised on the
+  item rather than silently applied;
+- does not re-arm or re-open V3's 7-day span unless a restart-free span of at
+  least the asserted length actually exists at run time.
+
+**Why no re-arm was taken at 21:45Z (§ 3.1h is the deliberate departure from
+§ 4.6).** § 4.6 exists
 to preserve a *measurable* claim after an unavoidable restart. Re-arming here
 would preserve nothing: the items affected assert **local-share, refusal-count
 and cold-local-share** figures, and those quantities no longer describe the
