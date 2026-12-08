@@ -174,6 +174,7 @@ from proxy.lifecycle import (  # noqa: E402
     _is_self_healing_active,
     _resolve_slot_model_name,
     _self_healing_response,
+    is_sanctioned_local_model,
 )
 from proxy.local_route_starvation import (  # noqa: E402
     LOCAL_ROUTE_REASON_PREFILL_THRASH,
@@ -1429,6 +1430,36 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
     slot_model_name = _resolve_slot_model_name(
         model_name, srv.current_model, server_config
     )
+
+    # Guard: never forward an unsanctioned local model name to the router.
+    # The router runs ``--models-autoload``, so a literal name that is not a
+    # configured local model would autoload an arbitrary ``models.ini`` preset
+    # (a stray loopback request naming ``Qwen3-Coder-Next`` autoloaded a second
+    # 35B model, exhausted RAM and OOM-killed the backend - LP-0MXF2VNIM008ACMI).
+    # Refuse loudly and name the caller so a bad test/client identifies itself.
+    if server_config.get("llama_router_mode", False) and slot_model_name:
+        if not is_sanctioned_local_model(
+            srv.config, slot_model_name, srv.current_model
+        ):
+            srv.logger.error(
+                "Refusing local dispatch for unsanctioned local model: "
+                "requested=%r resolved=%r session=%s endpoint=%s "
+                "(not a configured local llama_model; the router would "
+                "autoload it)",
+                model_name,
+                slot_model_name,
+                session_id,
+                endpoint,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown local model {slot_model_name!r}: it is not a "
+                    "configured local model. Use the default model or a "
+                    "configured tier (e.g. code, plan), or add the model to "
+                    "models.ini and its llama_model to config.yaml first."
+                ),
+            )
 
     if server_config.get("llama_router_mode", False) and isinstance(
         body_json, dict

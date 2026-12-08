@@ -1112,6 +1112,72 @@ def _resolve_slot_model_name(
     return candidate
 
 
+def sanctioned_local_model_ids(config: dict | None) -> set[str]:
+    """Return the sanctioned local model ids declared in *config*.
+
+    A sanctioned id is a ``llama_model`` on a ``models:`` section (top-level or
+    a ``type: local`` provider) plus the summarizer model. The set is empty when
+    the config carries no ``models:`` section (minimal/test configs); callers
+    treat an empty set as "allow-list unknown" and fail open.
+
+    This allow-list is what the router is permitted to serve locally. It matters
+    because the router runs ``--models-autoload``: forwarding an arbitrary
+    literal model name would autoload any ``models.ini`` preset (a stray request
+    naming ``Qwen3-Coder-Next`` autoloaded a second 35B model and exhausted RAM
+    - LP-0MXF2VNIM008ACMI).
+    """
+    cfg = config if isinstance(config, dict) else {}
+    ids: set[str] = set()
+    models = cfg.get("models")
+    if isinstance(models, dict):
+        for section in models.values():
+            if not isinstance(section, dict):
+                continue
+            name = section.get("llama_model")
+            if isinstance(name, str) and name:
+                ids.add(name)
+            for provider in section.get("providers") or []:
+                if not isinstance(provider, dict):
+                    continue
+                if provider.get("type") != "local":
+                    continue
+                name = provider.get("llama_model")
+                if isinstance(name, str) and name:
+                    ids.add(name)
+    server = cfg.get("server")
+    if isinstance(server, dict):
+        summarizer = server.get("summarizer_model")
+        if isinstance(summarizer, dict):
+            name = summarizer.get("llama_model")
+            if isinstance(name, str) and name:
+                ids.add(name)
+    return ids
+
+
+def is_sanctioned_local_model(
+    config: dict | None,
+    model_name: str | None,
+    current_model: str | None = None,
+) -> bool:
+    """True when *model_name* is a configured local model (or the loaded one).
+
+    Fail-open: when the config declares no local ``models:`` at all the
+    allow-list is unknown, so nothing is refused (this keeps minimal/test
+    configs and pre-``models:`` layouts byte-compatible). The currently loaded
+    ``current_model`` is always allowed because it is, by definition, already
+    resident.
+    """
+    if not model_name:
+        return True
+    allowed = sanctioned_local_model_ids(config)
+    if not allowed:
+        return True
+    if model_name in allowed:
+        return True
+    if current_model and model_name == current_model:
+        return True
+    return False
+
 
 async def wait_for_llama_server(timeout: int = 300) -> bool:
     """Wait for llama-server to be ready."""

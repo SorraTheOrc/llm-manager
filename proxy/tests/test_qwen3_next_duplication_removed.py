@@ -1,12 +1,17 @@
 """
-Tests verifying that the Qwen3-Next model duplication has been removed.
+Tests verifying that the Qwen3-Next model duplication has been removed and that
+no unused second local model can be autoloaded.
 
 The Qwen3-Next section in models.ini was an alias that loaded the exact
 same GGUF as Qwen3 (unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M), causing VRAM
-waste when the router loaded both. This test suite verifies:
+waste when the router loaded both. The Qwen3-Coder-Next preset was likewise
+unused and, because the router runs --models-autoload, a single stray request
+naming it autoloaded a second 35B model that exhausted RAM and triggered OOM
+kills (LP-0MXF2VNIM008ACMI). This test suite verifies:
 
-1. models.ini has no [Qwen3-Next] section
-2. proxy/config.yaml qwen3-next and code entries point to llama_model: Qwen3
+1. models.ini has no [Qwen3-Next] section and no [Qwen3-Coder-Next] section
+2. proxy/config.yaml qwen3-next and code entries point to llama_model: Qwen3,
+   and the sanctioned local llama_model ids remain present
 3. start-llama.sh has no qwen3-next case and Qwen3 has --jinja
 """
 
@@ -46,13 +51,15 @@ def test_models_ini_qwen3_section_exists():
     )
 
 
-def test_models_ini_qwen3_coder_next_section_exists():
-    """The [Qwen3-Coder-Next] section should remain (real Qwen3-Coder-Next model)."""
+def test_models_ini_has_no_qwen3_coder_next_section():
+    """The [Qwen3-Coder-Next] section MUST NOT exist (unused; autoload risk)."""
     config = configparser.ConfigParser()
     parsed = config.read(MODELS_INI_PATH)
     assert parsed, f"Could not read {MODELS_INI_PATH}"
-    assert "Qwen3-Coder-Next" in config.sections(), (
-        "[Qwen3-Coder-Next] section should remain (points to actual Qwen3-Coder-Next model)"
+    assert "Qwen3-Coder-Next" not in config.sections(), (
+        "[Qwen3-Coder-Next] should be removed: it is unused, and because the "
+        "router runs --models-autoload a stray request naming it autoloads a "
+        "second 35B model and exhausts RAM (LP-0MXF2VNIM008ACMI)"
     )
 
 
@@ -93,6 +100,26 @@ def test_config_code_keeps_local_fallback_chain():
         assert p.get("type") == "remote", (
             f"code fallback provider should be remote, got {p.get('type')!r}"
         )
+
+
+def test_config_has_no_coder_next_local_model():
+    """Qwen3-Coder-Next must not be a configured local model."""
+    from proxy.lifecycle import sanctioned_local_model_ids
+
+    ids = sanctioned_local_model_ids(_load_config_yaml())
+    assert "Qwen3-Coder-Next" not in ids, (
+        "Qwen3-Coder-Next is unused and must not be a local llama_model "
+        "(LP-0MXF2VNIM008ACMI)"
+    )
+
+
+def test_config_sanctioned_local_models_present():
+    """The sanctioned local models the proxy relies on remain present."""
+    from proxy.lifecycle import sanctioned_local_model_ids
+
+    ids = sanctioned_local_model_ids(_load_config_yaml())
+    assert "Qwen3" in ids, "Qwen3 must remain a sanctioned local model"
+    assert "mxbai-embed" in ids, "mxbai-embed must remain a sanctioned local model"
 
 
 # ---------------------------------------------------------------------------

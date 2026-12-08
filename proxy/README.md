@@ -3607,6 +3607,22 @@ is configurable via environment variables:
 - `LLAMA_UNLOAD_LRU_WINDOW_MINUTES` — rolling window duration (default: `5`)
 - `LLAMA_UNLOAD_LRU_THRESHOLD` — events that trigger a warning (default: `3`)
 
+#### Unknown local model names are refused (autoload guard)
+
+In router mode the proxy may forward a request's model name to llama-server,
+which runs with `--models-autoload`. A name that is not a configured local
+model would therefore autoload an arbitrary `models.ini` preset — a single
+stray request naming `Qwen3-Coder-Next` once loaded a second 35B model that
+exhausted RAM and OOM-killed the backend (LP-0MXF2VNIM008ACMI).
+
+The proxy now refuses such a request with `HTTP 400` and logs
+`Refusing local dispatch for unsanctioned local model: requested=… resolved=…
+session=… endpoint=…` (so a bad client/test identifies itself on its next run).
+The allow-list is the set of `llama_model` ids declared under `models:` (local
+providers) plus the summarizer model; it fails open when the config declares no
+`models:` at all. Unused presets should not be kept in `models.ini`, because
+they are what an unsanctioned name would autoload.
+
 If you see eviction warnings, increase `llama_models_max` or reduce the number
 of concurrently used models.
 
