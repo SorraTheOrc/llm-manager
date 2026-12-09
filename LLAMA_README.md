@@ -220,7 +220,9 @@ gfx1151 HIP backend and completes a generation without load or allocation
 errors. The verified serve flags are
 `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (the Engram table
 is the model's last file and is read from SSD on demand), and the surviving
-presets — the chat preset and `mxbai-embed` — still load and answer. Evidence,
+presets — the chat preset and `mxbai-embed` — still load and answer.
+`models.ini` `[Qwen3]` and `start-llama.sh` now carry exactly those load flags
+for the live preset (LP-0MXFC28I70071WZQ). Evidence,
 serving flags and the download-integrity caveat:
 `docs/dev/qwen4-engine-load-gate-LP-0MXFC27G0001OXK1.md`.
 

@@ -233,6 +233,60 @@ test_exit_code_success() {
 }
 
 # ---------------------------------------------------------------
+# Test: a repo listed in models.retain survives while unlisted ones go
+# (LP-0MXFC28I70071WZQ rollback retention)
+# ---------------------------------------------------------------
+test_retain_file_keeps_unreferenced_repo() {
+    echo "Test: models.retain keeps a rollback repo that no preset names"
+    TESTS_TMPDIR="$(mktemp -d)"
+    local ini="$TESTS_TMPDIR/models.ini"
+    local retain="$TESTS_TMPDIR/models.retain"
+    local hub="$TESTS_TMPDIR/hub"
+    local llama="$TESTS_TMPDIR/llama.cpp"
+    mkdir -p "$hub/models--kept--model" \
+             "$hub/models--unsloth--Qwen4-35B-A3B-GGUF" \
+             "$hub/models--unsloth--Qwen3.6-35B-A3B-GGUF" \
+             "$hub/models--stale--model"
+    printf '[Qwen3]\nhf-repo = unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL\n' > "$ini"
+    printf '# rollback pin\nunsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M\n' > "$retain"
+    mkdir -p "$llama"
+
+    HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" \
+        bash "$SCRIPT" 2>/dev/null || true
+
+    [ -d "$hub/models--unsloth--Qwen4-35B-A3B-GGUF" ] \
+        && pass "the serving repo is kept" || fail "the serving repo was deleted"
+    [ -d "$hub/models--unsloth--Qwen3.6-35B-A3B-GGUF" ] \
+        && pass "the retained rollback repo is kept" || fail "the retained rollback repo was deleted"
+    [ ! -d "$hub/models--stale--model" ] \
+        && pass "an unlisted, unretained repo is still removed" || fail "an unlisted repo survived"
+
+    cleanup_tmp
+}
+
+# ---------------------------------------------------------------
+# Test: no retain file is a no-op (default path absent)
+# ---------------------------------------------------------------
+test_retain_file_absent_is_noop() {
+    echo "Test: missing models.retain is a no-op"
+    TESTS_TMPDIR="$(mktemp -d)"
+    local ini="$TESTS_TMPDIR/models.ini"
+    local hub="$TESTS_TMPDIR/hub"
+    local llama="$TESTS_TMPDIR/llama.cpp"
+    mkdir -p "$hub/models--kept--model" "$hub/models--stale--model" "$llama"
+    printf '[kept]\nhf-repo = kept/model:Q5_K_M\n' > "$ini"
+
+    local output rc=0
+    output=$(HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" \
+             bash "$SCRIPT" --dry-run 2>&1) || rc=$?
+
+    [ $rc -eq 0 ] && pass "exits 0 without a retain file" || fail "non-zero exit ($rc)"
+    echo "$output" | grep -q "stale--model" && pass "stale model still identified for removal" || fail "stale model not identified"
+
+    cleanup_tmp
+}
+
+# ---------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------
 echo "========================================="
@@ -247,6 +301,8 @@ test_identifies_stale_models
 test_identifies_dup_gguf
 test_missing_models_ini
 test_no_hf_repo_entries
+test_retain_file_keeps_unreferenced_repo
+test_retain_file_absent_is_noop
 test_exit_code_success
 
 echo "========================================="

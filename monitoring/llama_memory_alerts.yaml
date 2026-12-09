@@ -9,33 +9,49 @@
 # deployments, and from the host llama-server process tree (router + model
 # children) otherwise — refreshed directly on each /metrics scrape.
 #
-# THRESHOLDS: 75 % / 90 % of the 90 GiB working pool documented by the original
-# rule. This series is the *process* RSS (CPU RAM actually resident for the
-# llama-server and its model children, ~45 GB with Qwen3.6-35B loaded), which
-# is distinct from GPU GTT coverage in gpu_memory_alerts.yaml — the proxy's CPU
-# memory footprint is a separate, alertable resource.
+# THRESHOLDS RE-DERIVED FOR Qwen4 (LP-0MXFC28I70071WZQ, measured 2026-12-09)
+# -------------------------------------------------------------------------
+# The preset now serves Qwen4-35B-A3B UD-Q8_K_XL (58.0 GiB across two files,
+# 20,752 MiB of which is the Engram table) with `load-mode = mmap`,
+# `lazy-mode = on` and `override-tensor = per_layer_token_embd=CPU`. With that
+# load shape the memory split is different from the old `--no-mmap` deployment:
 #
-# Backstop: memory.guaranteed / swap pressure is not measured here; the cgroup
-# memory.current view used for containers includes page cache, which --no-mmap
-# keeps small.
+#   * device-resident weights + KV are **GTT**, not RSS — 44,806 MiB measured at
+#     load (ROCm0 model buffer 36,488 MiB + KV 2,720 MiB q8_0 K/V + 680 MiB
+#     indexer + 126 MiB recurrent + compute buffers). GTT pressure is alerted by
+#     gpu_memory_alerts.yaml (pool fraction) and host_memory_alerts.yaml
+#     (GTT/RAM fraction), so it is deliberately NOT duplicated here.
+#   * RSS is the **mapped weight pages** plus process overhead: 4.3 GiB steady
+#     with the model loaded, 38 GiB high-water while the 2.5 GiB/s load faults
+#     pages in (they are then released — file-backed, reclaimable).
+#
+# The alertable budget is therefore the resident weight set that can be mapped:
+# 58.0 GiB of files minus the 20,752 MiB lazy Engram table = ~37.25 GiB, plus
+# ~4 GiB of process overhead ≈ 42 GiB. Exceeding 75 % of that means the
+# mmap/lazy path is no longer releasing weight pages (RSS is no longer
+# reclaimable page cache but genuinely held host memory), which is the condition
+# that competes with the prompt cache and the other host tenants for RAM.
+#
+# Backstop: memory.guaranteed / swap pressure is measured by
+# host_memory_alerts.yaml (MemAvailable vs MemTotal), not here.
 
 groups:
   - name: llama-memory.rules
     rules:
       - alert: LlamaMemoryHighWarning
-        expr: llama_process_rss_bytes > 0.75 * 90 * 1024 * 1024 * 1024
+        expr: llama_process_rss_bytes > 0.75 * 42 * 1024 * 1024 * 1024
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "llama-server process memory usage > 75 % of 90 GiB"
-          description: "llama-server RSS ({{ $value | humanize1024 }}B) is above 75 % of the 90 GiB working pool on {{ $labels.instance }}. Check loaded models and consider unloading an idle model."
+          summary: "llama-server process memory usage > 75 % of the 42 GiB resident-weight budget"
+          description: "llama-server RSS ({{ $value | humanize1024 }}B) is above 75 % of the 42 GiB resident-weight budget on {{ $labels.instance }} (58 GiB of mapped weights minus the 20.7 GiB lazy Engram table, plus overhead). Weight pages are being held rather than released: check that the preset still runs with lazy-mode on and the per_layer_token_embd CPU override."
 
       - alert: LlamaMemoryHighCritical
-        expr: llama_process_rss_bytes > 0.90 * 90 * 1024 * 1024 * 1024
+        expr: llama_process_rss_bytes > 0.90 * 42 * 1024 * 1024 * 1024
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "llama-server process memory usage > 90 % of 90 GiB (critical)"
-          description: "llama-server RSS ({{ $value | humanize1024 }}B) is above 90 % of the 90 GiB working pool on {{ $labels.instance }}. A further model load or a large-context session is likely to fail. Unload an idle model immediately."
+          summary: "llama-server process memory usage > 90 % of the 42 GiB resident-weight budget (critical)"
+          description: "llama-server RSS ({{ $value | humanize1024 }}B) is above 90 % of the 42 GiB resident-weight budget on {{ $labels.instance }}. A further model load or a large-context session is likely to fail. Check the mmap/lazy load flags, then unload an idle model."

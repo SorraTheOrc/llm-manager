@@ -1,0 +1,14 @@
+# Model repos retained in the Hugging Face cache for rollback.
+#
+# Read by scripts/cleanup-model-cache.sh (daily 03:00 cron). A repo listed
+# here is kept even though no `models.ini` preset names it, so restoring a
+# previous preset does not require re-downloading tens of GiB first.
+#
+# Keep this list minimal and explain each entry: every retained repo costs
+# disk and can be picked up by the router's cached-model list.
+#
+# LP-0MXFC28I70071WZQ: the Qwen3.6 chat GGUF is the documented rollback for
+# the Qwen4 swap (restore `hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M` and
+# restart through the start-proxy skill). Remove this line only when the swap
+# is accepted and the rollback window has closed.
+unsloth/Qwen3.6-35B-A3B-GGUF

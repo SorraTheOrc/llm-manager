@@ -62,6 +62,16 @@ checkpoint term alone is:
 32 x 62.813 MiB = 2,010 MiB per prompt
 ```
 
+> **Qwen4 successor (LP-0MXFC28I70071WZQ, measured 2026-12-09).** The live
+> preset now serves `Qwen4-35B-A3B` at `UD-Q8_K_XL`. The geometry is the same
+> family (hybrid, 32 checkpoints), with a measured checkpoint size of
+> **63.094 MiB** and prompt states of ~13 KiB/token + 2 checkpoints, i.e.
+> ~1,873 MiB for a full 131,072-token prompt. `cache-ram = 40960` was
+> re-derived from those figures and still holds ≈21 full-context prompts.
+> The full measurement (weights, KV, re-derivation, tokeniser parity) is in
+> [qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md](qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md).
+> The derivation below is the historical Qwen3.6 record and is kept intact.
+
 which is why a single prompt consumes ~1.5 GiB and only a handful fit in
 8 GiB. Upstream guidance (ggml-org/llama.cpp#21831) is to size the cache as
 roughly `ctx-checkpoints x ~100 MB` — for 32 checkpoints that is ~3.2 GiB per

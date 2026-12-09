@@ -230,9 +230,10 @@ INI
     local output rc=0
     output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
 
-    # qwen3 hardcodes QUANTIZATION=Q8_0 and CONTEXT=131072
-    echo "$output" | grep -q "QUANTIZATION=Q8_0" && pass "hardcoded QUANTIZATION=Q8_0 used as fallback" || fail "hardcoded quantization not used (output: $(echo "$output" | grep 'QUANTIZATION='))"
-    echo "$output" | grep -q "CONTEXT=131072" && pass "hardcoded CONTEXT=131072 used as fallback" || fail "hardcoded context not used (output: $(echo "$output" | grep 'CONTEXT='))"
+    # qwen3 hardcodes QUANTIZATION=UD-Q8_K_XL and CONTEXT=262144 (Qwen4 swap,
+    # LP-0MXFC28I70071WZQ)
+    echo "$output" | grep -q "QUANTIZATION=UD-Q8_K_XL" && pass "hardcoded QUANTIZATION=UD-Q8_K_XL used as fallback" || fail "hardcoded quantization not used (output: $(echo "$output" | grep 'QUANTIZATION='))"
+    echo "$output" | grep -q "CONTEXT=262144" && pass "hardcoded CONTEXT=262144 used as fallback" || fail "hardcoded context not used (output: $(echo "$output" | grep 'CONTEXT='))"
     # Should mention fallback
     echo "$output" | grep -qi "fallback\|No ctx-size found\|using CONTEXT" && pass "fallback message present" || fail "no fallback message found"
 
@@ -597,6 +598,29 @@ test_no_active_swa_full() {
 }
 
 # ---------------------------------------------------------------
+# Test: Production models.ini [Qwen3] carries the Qwen4 swap
+# ---------------------------------------------------------------
+
+test_production_qwen4_preset() {
+    echo "Test: Production models.ini [Qwen3] serves Qwen4 with the measured load shape"
+
+    local repo load_mode lazy_mode ot
+    repo=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
+                tolower(s) == "qwen3" && /^hf-repo/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+    load_mode=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
+                     tolower(s) == "qwen3" && /^load-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+    lazy_mode=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
+                     tolower(s) == "qwen3" && /^lazy-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+    ot=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
+              tolower(s) == "qwen3" && /^override-tensor/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+
+    [ "$repo" = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" ] && pass "[Qwen3] hf-repo is Qwen4 UD-Q8_K_XL" || fail "[Qwen3] hf-repo is '$repo', expected unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"
+    [ "$load_mode" = "mmap" ] && pass "[Qwen3] load-mode=mmap (lazy Engram needs mapped weights)" || fail "[Qwen3] load-mode is '$load_mode', expected mmap"
+    [ "$lazy_mode" = "on" ] && pass "[Qwen3] lazy-mode=on" || fail "[Qwen3] lazy-mode is '$lazy_mode', expected on"
+    [ "$ot" = "per_layer_token_embd=CPU" ] && pass "[Qwen3] override-tensor pins the Engram table to CPU" || fail "[Qwen3] override-tensor is '$ot', expected per_layer_token_embd=CPU"
+}
+
+# ---------------------------------------------------------------
 # Test: Script exists and is executable
 # ---------------------------------------------------------------
 test_script_exists() {
@@ -613,6 +637,7 @@ echo "start-llama.sh models.ini configuration tests"
 echo "=========================================="
 
 test_script_exists
+test_production_qwen4_preset
 test_per_model_ctx_size_present
 test_per_model_reasoning_format_present
 test_per_model_cache_type_present

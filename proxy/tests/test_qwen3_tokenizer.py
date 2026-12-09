@@ -310,19 +310,24 @@ class TestRoutingPersistenceConsistency:
 
 
 class TestConfigTokenizerPlumbing:
-    """The live config wires tokenizer: qwen3 onto the local Qwen3 models
-    and drops the now-redundant server-level token_estimate_multiplier."""
+    """The live config wires a native tokenizer onto the local Qwen models and
+    drops the now-redundant server-level token_estimate_multiplier.
+
+    LP-0MXFC28I70071WZQ swapped the local preset to Qwen4, so the binding moved
+    from the `qwen3` entry to the Qwen4-compatible `qwen4` entry (the Qwen3.6
+    file normalises Unicode differently and over-counts it).
+    """
 
     @pytest.mark.parametrize("config_file", ["config.yaml"])
-    def test_local_qwen3_models_have_tokenizer(self, config_file):
-        """plan/author/code (all local Qwen3) carry tokenizer: qwen3."""
+    def test_local_qwen_models_have_tokenizer(self, config_file):
+        """private/plan/author/code (all local Qwen4) carry the qwen4 entry."""
         from config_test_utils import load_profile
 
         cfg = load_profile(config_file)
-        for model in ("plan", "author", "code"):
+        for model in ("private", "plan", "author", "code"):
             entry = cfg["models"][model]
-            assert entry.get("tokenizer") == "qwen3", (
-                f"{model} must reference tokenizer: qwen3 in {config_file}"
+            assert entry.get("tokenizer") == "qwen4", (
+                f"{model} must reference tokenizer: qwen4 in {config_file}"
             )
 
     @pytest.mark.parametrize("config_file", ["config.yaml"])

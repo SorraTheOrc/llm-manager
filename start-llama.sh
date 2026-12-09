@@ -139,21 +139,22 @@ get_hf_repo() {
 }
 
 ##
-# Helper: the mmap-disable flag for the resolved llama-server binary.
+# Helper: the memory-map flag for the resolved llama-server binary.
 #
-# llama.cpp master (2026-12) replaced the boolean `--mmap/--no-mmap` pair with
-# `-lm/--load-mode {auto,none,mmap,mlock,mmap+mlock,dio}`; passing `--no-mmap`
-# to a new build aborts startup with "invalid argument: --no-mmap". Probe the
-# binary's help so a rollback to a pre-rename engine (LLAMA_README "Rollback to
-# a previous engine") keeps launching with its own flag spelling.
-# Usage: no_mmap_switch <llama-server-binary>
+# Qwen4 must be memory-mapped: at UD-Q8_K_XL the weights are 58 GiB and only
+# the mapped, lazy Engram path keeps the resident set inside the host budget
+# (LP-0MXFC28I70071WZQ). llama.cpp master (2026-12) replaced the boolean
+# `--mmap/--no-mmap` pair with `-lm/--load-mode {auto,none,mmap,mlock,mmap+mlock,
+# dio}`; a pre-rename engine (the b8781 rollback target) keeps `--mmap`. Both
+# spellings below ENABLE mmap, so a rollback launch is still valid.
+# Usage: mmap_switch <llama-server-binary>
 ##
-no_mmap_switch() {
+mmap_switch() {
   local bin="$1"
   if "$bin" --help 2>&1 | grep -q -- '--load-mode'; then
-    printf '%s' '--load-mode none'
+    printf '%s' '--load-mode mmap'
   else
-    printf '%s' '--no-mmap'
+    printf '%s' '--mmap'
   fi
 }
 
@@ -244,9 +245,9 @@ if [[ "$router_mode" -eq 1 ]]; then
 
   echo "Using llama-server binary: $LLAMA_BIN"
 
-  # mmap-disable spelling differs across engine versions (see no_mmap_switch).
-  NO_MMAP="$(no_mmap_switch "$LLAMA_BIN")"
-  echo "Mmap-disable flag: $NO_MMAP"
+  # Memory-map the weights (Qwen4 needs mmap + lazy Engram; see mmap_switch).
+  MMAP_MODE="$(mmap_switch "$LLAMA_BIN")"
+  echo "Mmap flag: $MMAP_MODE"
 
   # Read GPU offload level from models.ini [global] ngl.
   # Supports LLAMA_NGL env var override for CPU-only rollback (LLAMA_NGL=0).
@@ -274,7 +275,7 @@ if [[ "$router_mode" -eq 1 ]]; then
     --models-autoload
     --parallel "$LLAMA_PARALLEL"
     --host 0.0.0.0
-    $NO_MMAP
+    $MMAP_MODE
     -ngl "$GLOBAL_NGL"
     --threads "${LLAMA_THREADS:-8}"
     --port $PORT
@@ -300,10 +301,18 @@ fi
 ##
 case "$model" in
   qwen3)
+    # Qwen4-35B-A3B at UD-Q8_K_XL (LP-0MXFC28I70071WZQ). The `qwen3` case name is
+    # what the proxy's lifecycle and preset binding still use; the version-free
+    # `qwen` name arrives with LP-0MXFC2AGX003PAQV.
     REPOID=unsloth
-    MODEL=unsloth/Qwen3.6-35B-A3B-GGUF
-    QUANTIZATION=Q8_0
-    CONTEXT=131072 # 128k context window (canonical size; max supported is 262144)
+    # MODEL is the repo id *without* the org: the launcher builds
+    # `-hf "$REPOID/$MODEL:$QUANTIZATION"`, so repeating the org here produced
+    # `unsloth/unsloth/...` (an unresolvable repo id) in single-model mode.
+    MODEL=Qwen4-35B-A3B-GGUF
+    QUANTIZATION=UD-Q8_K_XL
+    # Geometry deliberately unchanged by the swap (Qwen4's native window is
+    # 1048576): keep 262144 so the quantisation measurement stays attributable.
+    CONTEXT=262144
     BATCH_SIZE=8192
     # Prompt-processing micro-batch: 2048 was tried and REVERTED by
     # LP-0MVIQ0FSX006HQOS (>=1.3x p90 gate failed on 20k+ batches). Keep in
@@ -320,7 +329,14 @@ case "$model" in
 
     # --swa-full removed (LP-0MUPPAC7R0053J8L AC8): no-op on this hybrid
     # (attention+recurrent) arch; n_swa = 0, memory path is llama_memory_hybrid.
-    EXTRA_CMD_SWITCHES="--presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja"
+    #
+    # Qwen4 load shape (single-model mode; the router applies the same three
+    # keys per preset from models.ini): the Engram (per-layer-embedding) table
+    # is the model's second file and stays in host memory, read from SSD on
+    # demand rather than faulted in or offloaded to VRAM. Without these flags
+    # the ~20 GiB table joins the resident set and the 58 GiB of weights no
+    # longer fit beside the prompt cache (LP-0MXFC28I70071WZQ).
+    EXTRA_CMD_SWITCHES="--presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja --lazy-mode on -ot per_layer_token_embd=CPU"
     # recommended switched not included: -sm rows --no-context-shift -fa on -sm rows
     ;;
   mxbai-embed)
@@ -448,9 +464,9 @@ fi
 
 echo "Using llama-server binary: $LLAMA_BIN"
 
-# mmap-disable spelling differs across engine versions (see no_mmap_switch).
-NO_MMAP="$(no_mmap_switch "$LLAMA_BIN")"
-echo "Mmap-disable flag: $NO_MMAP"
+# Memory-map the weights (Qwen4 needs mmap + lazy Engram; see mmap_switch).
+MMAP_MODE="$(mmap_switch "$LLAMA_BIN")"
+echo "Mmap flag: $MMAP_MODE"
 
   # Default parallelism. Can be overridden via LLAMA_PARALLEL env var (set
   # by the proxy lifecycle from server.session_slot_pool_size in config.yaml).
@@ -468,7 +484,7 @@ echo "Mmap-disable flag: $NO_MMAP"
     --ubatch-size ${UBATCH_SIZE:-$BATCH_SIZE}
     -np "$LLAMA_PARALLEL"
     -ngl "${GLOBAL_NGL:-0}"
-    $NO_MMAP
+    $MMAP_MODE
     --parallel "$LLAMA_PARALLEL"
     $EXTRA_CMD_SWITCHES
     --embeddings
