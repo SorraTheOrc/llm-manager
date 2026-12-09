@@ -22,7 +22,7 @@ The LLM proxy runs as a Python process (`python3 -m uvicorn proxy.server:app`) a
 slot update_slots: id N | task M | forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see llama.cpp#13194)
 ```
 
-**Never report this as a cache failure, a defect, or an error condition, and do not file a work item for it.** The local chat model (Qwen4-35B-A3B, served under the version-free `Qwen` name) is a hybrid attention + recurrent/SWA architecture: llama.cpp cannot rewind to the context checkpoints it created earlier in the slot, so it invalidates them (`erased invalidated context checkpoint ... n_swa = 0`) and re-prefills. The prompt cache is unaffected and still recovers prefixes normally.
+**Never report this as a cache failure, a defect, or an error condition, and do not file a work item for it.** The local chat model (Qwen4-35B-A3B, served as `Qwen`) is a hybrid attention + recurrent/SWA architecture: llama.cpp cannot rewind to the context checkpoints it created earlier in the slot, so it invalidates them (`erased invalidated context checkpoint ... n_swa = 0`) and re-prefills. The prompt cache is unaffected and still recovers prefixes normally.
 
 Measured 2026-10-18 over 792 dispatches — caching is healthy:
 
