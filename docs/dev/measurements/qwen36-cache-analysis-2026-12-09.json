@@ -1,0 +1,96 @@
+{
+  "meta": {
+    "generated_at": "2026-12-09T17:17:38",
+    "log_dir": "docs/dev/measurements",
+    "glob": "llama-server.qwen36-cache-probe-2026-12-09.log",
+    "globs": [
+      "llama-server.qwen36-cache-probe-2026-12-09.log"
+    ],
+    "cache_ram_filter_mib": null,
+    "proxy_log_dir": "docs/dev/measurements",
+    "proxy_glob": null,
+    "proxy_globs": [],
+    "proxy_files": [],
+    "large_tokens_threshold": 10000,
+    "files": [
+      "llama-server.qwen36-cache-probe-2026-12-09.log"
+    ]
+  },
+  "summary": {
+    "requests": 22,
+    "prompt_tokens_requested": 337003,
+    "tokens_reused": 113533,
+    "reuse_pct": 33.69,
+    "tokens_prefilled": 223470,
+    "full_prefill_requests": 0,
+    "forced_full_prefills": 0,
+    "small_full_prefill_requests": 0,
+    "small_full_prefill_tokens": 0,
+    "large_full_prefill_requests": 0,
+    "large_full_prefill_tokens": 0,
+    "large_full_prefill_share_of_prefill_pct": 0.0,
+    "large_tokens_threshold": 10000,
+    "prefill_wall_seconds": 304.5,
+    "prefill_eval_lines": 22,
+    "evictions": 0,
+    "eviction_mean_mib": 0.0,
+    "eviction_max_mib": 0.0,
+    "cache_states": 29,
+    "cache_limit_mib": 40960.0,
+    "cache_peak_mib": 4121.4,
+    "cache_saturated_samples": 0,
+    "cache_saturated_pct": 0.0,
+    "cache_prompts_max": 19,
+    "checkpoint_size_mib": 62.813,
+    "checkpoints_per_slot_max": 32,
+    "checkpoint_overhead_per_prompt_mib": 2010.0,
+    "checkpoints_observed": 27,
+    "prompt_eval_tok_s": {
+      "samples": 22,
+      "median": 221.0,
+      "p10": 195.9,
+      "p90": 782.4
+    },
+    "decode_tok_s": {
+      "samples": 22,
+      "median": 52.4,
+      "p10": 36.9,
+      "p90": 52.6
+    },
+    "first_byte_ms": {
+      "samples": 0,
+      "median": 0.0,
+      "p10": 0.0,
+      "p90": 0.0
+    },
+    "files": 1
+  },
+  "recommendation": {
+    "per_prompt_state_mib": 2010.0,
+    "per_prompt_source": "checkpoint_overhead",
+    "target_prompts": 16,
+    "margin": 1.25,
+    "observed_max_prompts": 19,
+    "holdable_prompts": 20,
+    "raw_cache_mib": 40200.0,
+    "recommended_cache_ram_mib": 40960,
+    "recommended_cache_ram_gib": 40.0,
+    "checkpoints_per_slot": 32,
+    "checkpoint_size_mib": 62.813,
+    "checkpoint_overhead_per_prompt_mib": 2010.0,
+    "supported_prompts": 20,
+    "upstream_rule_per_prompt_mib": 3200.0,
+    "weights_mib": 59422.0,
+    "total_footprint_mib": 100382.0,
+    "host_total_mib": 127436.0,
+    "host_available_mib": 78450.0,
+    "reserve_mib": 12743.6,
+    "mem_available_floor_fraction": 0.12,
+    "mem_available_floor_mib": 15292.3,
+    "max_cache_ram_under_floor_mib": 63157.7,
+    "projected_free_after_cache_mib": 37490.0,
+    "headroom_safe": true,
+    "oom_fallback": "server_prompt_cache::alloc() sets limit_size = 0.4 * size() when the allocation fails; entering that path silently caps the cache below the configured value \u2014 size so it is never reached.",
+    "note": "Per-prompt size is dominated by context checkpoints (32 x 62.813 MiB = 2010.0 MiB). Reducing --ctx-checkpoints saves memory but coarsens rollback granularity; on a hybrid/recurrent model fewer checkpoints can itself increase full prefills, so the primary lever is --cache-ram and the checkpoint count is kept unless the host cannot afford the derived cache. The shared weights term (59422 MiB) is resident regardless of prompt count, and the MemAvailable floor (12% of MemTotal = 15292 MiB) caps how far cache-ram may be raised; the fallback (reduce slot count or cap concurrent prompts) triggers at that floor."
+  }
+}

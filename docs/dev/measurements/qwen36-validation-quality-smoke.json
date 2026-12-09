@@ -1,0 +1,73 @@
+{
+  "config": {
+    "base_url": "http://127.0.0.1:18080",
+    "model": "Qwen3.6",
+    "timeout": 180.0,
+    "temperature": 0,
+    "thinking": "disabled"
+  },
+  "results": [
+    {
+      "name": "deterministic_arithmetic",
+      "passed": true,
+      "reason": "expected 391, got 391",
+      "content": "391",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.316
+    },
+    {
+      "name": "list_length_arithmetic",
+      "passed": true,
+      "reason": "expected 9, got 9",
+      "content": "9",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.166
+    },
+    {
+      "name": "json_output",
+      "passed": true,
+      "reason": "parsed object with keys ['language', 'release_year']",
+      "content": "{\"language\": \"Python\", \"release_year\": 2023}",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.435
+    },
+    {
+      "name": "python_function",
+      "passed": true,
+      "reason": "expected 5, got 5",
+      "content": "```python\ndef add(a, b):\n    return a + b\n```",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.453
+    },
+    {
+      "name": "instruction_following",
+      "passed": true,
+      "reason": "expected 'PONG', got 'PONG'",
+      "content": "PONG",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.156
+    },
+    {
+      "name": "thinking_suppressed",
+      "passed": true,
+      "reason": "no reasoning trace",
+      "content": "OK",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.137
+    },
+    {
+      "name": "unified_diff",
+      "passed": true,
+      "reason": "unified diff present with additions and removals",
+      "content": "```diff\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-goodbye\n+hello\n```",
+      "reasoning_content": null,
+      "elapsed_seconds": 0.638
+    }
+  ],
+  "summary": {
+    "total": 7,
+    "passed": 7,
+    "failed": 0,
+    "pass_rate": 1.0
+  }
+}

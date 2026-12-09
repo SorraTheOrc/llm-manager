@@ -24,6 +24,7 @@ python -m proxy.benchmarks.compare_results baseline_<timestamp>.json candidate_<
 | File | Purpose |
 |------|---------|
 | `run_benchmark.py` | Main benchmark runner — executes requests against the proxy and records metrics |
+| `quality_smoke.py` | Objective quality smoke set (exact answers, JSON, executable Python, diff) |
 | `compare_results.py` | Delta computation and gating policy checker |
 | `prometheus_snapshot.sh` | Helper that polls `/admin/metrics` and GPU/system memory endpoints during runs |
 | `README.md` | This file — gating policy and usage documentation |
@@ -78,6 +79,7 @@ python -m proxy.benchmarks.run_benchmark --candidate \
 | `--concurrency` | `1` | Concurrent request count |
 | `--max-tokens` | `128` | Max tokens per response |
 | `--timeout` | `60.0` | Request timeout (seconds) |
+| `--stream-ttft` | OFF | Measure first-byte latency from a streaming response (real first content delta). Without it TTFT is estimated from the total duration; every JSON records `ttft_mode` / `summary.ttft_source` so a run says how it was measured. |
 | `--prompts` | — | JSON file with prompts array |
 | `--snapshot-script` | — | Path to `prometheus_snapshot.sh` |
 
@@ -104,6 +106,24 @@ python -m proxy.benchmarks.compare_results baseline.json candidate.json \
 | 0 | All gates passed |
 | 1 | One or more gates failed |
 | 2 | Inconclusive (missing data) |
+
+### quality_smoke.py
+
+Objective before/after quality check for a model or quantisation change. Seven
+deterministic (temperature 0, thinking off) cases cover arithmetic, JSON
+validity, an executable Python function, instruction following, reasoning
+suppression and a unified diff; each answer is checked mechanically, never judged
+by another model. Replay the same set against the baseline and the candidate and
+compare the artefacts.
+
+```bash
+python -m proxy.benchmarks.quality_smoke --base-url http://localhost:8000 \
+    --model Qwen --output qwen4-smoke.json
+```
+
+Exit code 0 = every check passed, 1 = one or more failed (each failure carries
+its objective reason), 2 = endpoint unusable. Results are written as JSON
+(`config`, per-case `passed`/`reason`/`content`, `summary.pass_rate`).
 
 ### prometheus_snapshot.sh
 

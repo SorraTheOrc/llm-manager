@@ -1,0 +1,47 @@
+{
+  "source": "2 s sampler over /proc/<pid>/status (VmRSS), /proc/meminfo (MemAvailable) and /sys/class/drm/card0/device/mem_info_gtt_used, 2026-12-09",
+  "host": {
+    "mem_total_mib": 127436.0,
+    "mem_available_after_qwen4_load_mib": 78450.0,
+    "mem_available_idle_with_qwen4_mib": 71131.8,
+    "gtt_total_mib": 127428.0
+  },
+  "qwen4_live_server": {
+    "vmhwm_kib": 39872000,
+    "vmhwm_gib": 38.0,
+    "vmrss_kib": 5027568,
+    "vmrss_gib": 4.79,
+    "gtt_resident_mib": 45570.8,
+    "benchmark_sweep": {
+      "samples": 139,
+      "rss_mib_peak": 7697.6,
+      "rss_mib_floor": 5339.7,
+      "mem_available_mib_min": 71131.8,
+      "gtt_mib_peak": 45570.8
+    }
+  },
+  "qwen4_probe": {
+    "vmhwm_kib": 39848180,
+    "benchmark_sweep": {
+      "samples": 134,
+      "rss_mib_peak": 2949.1,
+      "rss_mib_floor": 2427.6,
+      "mem_available_mib_min": 28973.2,
+      "gtt_mib_peak": 87324.4
+    },
+    "note": "same preset with -lv 4; sampled while the live server was also loaded"
+  },
+  "qwen36_probe": {
+    "vmhwm_kib": 5728932,
+    "vmhwm_gib": 5.46,
+    "gtt_contribution_mib": 29794.0,
+    "benchmark_sweep": {
+      "samples": 107,
+      "rss_mib_peak": 2.0,
+      "rss_mib_floor": 2.0,
+      "mem_available_mib_min": 37649.0,
+      "gtt_mib_peak": 74294.4
+    },
+    "note": "sampler PID was the wrapper shell for the RSS column; VmHWM was read from the server PID directly"
+  }
+}

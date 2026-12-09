@@ -283,3 +283,43 @@ def test_cache_ram_filter_selects_matching_files(tmp_path):
     assert data["summary"]["cache_limit_mib"] == 23552.0
     assert data["meta"]["files"] == ["llama-server.2.log"]
     assert data["meta"]["cache_ram_filter_mib"] == 23552.0
+
+
+# ---------------------------------------------------------------------------
+# Current-build log shape (b13115): router-mode child, no ``[pid]`` prefix,
+# ``slot operator():`` / ``slot create_check:`` logger tags, no per-batch
+# progress lines.
+# ---------------------------------------------------------------------------
+
+B13115_SYNTH = """\
+8.14.121.918 I slot   operator(): id  0 | task 0 | new prompt, n_ctx_slot = 131072, n_keep = 0, task.n_tokens = 33000
+8.14.447.457 I slot create_check: id  0 | task 0 | created context checkpoint 1 of 32 (pos_min = 12, pos_max = 12, n_tokens = 13, size = 63.094 MiB)
+8.14.600.000 I slot   operator(): id  0 | task 0 | created context checkpoint 2 of 32 (pos_min = 28, pos_max = 28, n_tokens = 29, size = 63.094 MiB)
+15.21.265.380 I srv        update:  - cache state: 12 prompts, 4378.124 MiB (limits: 40960.000 MiB, 262144 tokens, 1332883 est)
+15.21.042.636 I slot print_timing: id  0 | task 0 | prompt eval time =   42814.09 ms / 25000 tokens (    1.68 ms per token,   595.15 tokens per second)
+15.21.042.640 I slot print_timing: id  0 | task 0 |        eval time =     552.70 ms /     8 tokens (   78.96 ms per token,    12.67 tokens per second)
+9.17.267.679 I srv        update:  - cache state: 9 prompts, 1722.180 MiB (limits: 40960.000 MiB, 262144 tokens, 262144 est)
+"""
+
+
+def test_b13115_log_shape_is_parsed(tmp_path):
+    """The deployed build's logger tags and missing [pid] prefix must parse."""
+    s = _summary(_write_logs(tmp_path, B13115_SYNTH))["summary"]
+    # One prompt was opened; the requested total comes from ``new prompt``.
+    assert s["requests"] == 1
+    assert s["prompt_tokens_requested"] == 33000
+    # No progress lines exist in this build, so the prefilled total falls back
+    # to the engine's prompt-eval token count (25,000 of 33,000 = 8,000 reused).
+    assert s["tokens_prefilled"] == 25000
+    assert s["tokens_reused"] == 8000
+    # ``slot create_check:`` checkpoints are measured, not skipped.
+    assert s["checkpoint_size_mib"] == 63.094
+    assert s["checkpoints_per_slot_max"] == 32
+    assert s["checkpoint_overhead_per_prompt_mib"] == 2019.0
+    # Cache state lines at the deployed cap are measured.
+    assert s["cache_limit_mib"] == 40960.0
+    assert s["cache_prompts_max"] == 12
+    assert s["cache_peak_mib"] == 4378.1
+    # Throughput and first-byte metrics still parse.
+    assert s["prompt_eval_tok_s"]["samples"] == 1
+    assert s["decode_tok_s"]["samples"] == 1

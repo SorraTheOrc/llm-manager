@@ -626,3 +626,234 @@ class TestSendSingleRequestCompletedPath:
         d = result.to_dict()
         assert "time_to_first_token_seconds" in d
         assert "error" not in d or d["error"] is None
+
+
+# ---------------------------------------------------------------------------
+# Real first-byte latency via streaming (--stream-ttft)
+# ---------------------------------------------------------------------------
+
+
+class _FakeStreamResponse:
+    """Minimal async streaming response carrying SSE ``data:`` lines."""
+
+    def __init__(self, status_code=200, lines=None, body=b""):
+        self.status_code = status_code
+        self._lines = lines or []
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def aread(self):
+        return self._body
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+
+class _FakeStreamClient:
+    """Client that only implements the streaming API (no ``post``)."""
+
+    def __init__(self, response):
+        self._response = response
+        self.payloads = []
+
+    def stream(self, method, url, json=None, timeout=None, **kwargs):
+        self.payloads.append(json)
+        return self._response
+
+
+def _sse(obj) -> str:
+    return f"data: {json.dumps(obj)}"
+
+
+def _config(rb, **overrides):
+    kwargs = dict(
+        run_type="baseline",
+        model="Qwen",
+        prompts=["p"],
+        num_requests=1,
+        concurrency=1,
+        timeout=5.0,
+    )
+    kwargs.update(overrides)
+    return rb.BenchmarkConfig(**kwargs)
+
+
+class TestStreamingTTFT:
+    """--stream-ttft measures the real first content byte, not an estimate."""
+
+    def _rb(self):
+        rb = _import_run_benchmark()
+        if rb is None:
+            pytest.skip("run_benchmark module not importable from current sys.path")
+        return rb
+
+    def test_stream_request_measures_first_content_delta(self):
+        rb = self._rb()
+        import asyncio
+
+        lines = [
+            _sse({"choices": [{"delta": {"role": "assistant"}}]}),  # role only
+            _sse({"choices": [{"delta": {"content": "Hello"}}]}),    # first content
+            _sse({"choices": [{"delta": {"content": " world"}}]}),
+            _sse({"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}}),
+            "data: [DONE]",
+        ]
+        client = _FakeStreamClient(_FakeStreamResponse(lines=lines))
+
+        result = asyncio.run(
+            rb.send_single_request(client, _config(rb, stream_ttft=True), "prompt", 0)
+        )
+
+        # The payload must ask for a stream and for the usage chunk.
+        assert client.payloads[0]["stream"] is True
+        assert client.payloads[0]["stream_options"] == {"include_usage": True}
+        assert result.status == "completed"
+        assert result.ttft_mode == "stream"
+        assert result.time_to_first_token_seconds is not None
+        assert result.time_to_first_token_seconds > 0
+        # Exact counts come from the usage chunk (delta counting as fallback).
+        assert result.prompt_tokens == 7
+        assert result.completion_tokens == 2
+        assert result.tokens_per_second > 0
+        d = result.to_dict()
+        assert d["ttft_mode"] == "stream"
+        assert d["time_to_first_token_seconds"] is not None
+
+    def test_stream_ttft_waiting_for_content_not_first_chunk(self):
+        """TTFT is not the role chunk: a slow-to-content stream records later."""
+        rb = self._rb()
+        import asyncio
+        import time
+
+        lines = [
+            _sse({"choices": [{"delta": {"role": "assistant"}}]}),
+            # A deliberate delay before the first content delta.
+            "data: {",  # malformed line must be ignored, not crash
+            _sse({"choices": [{"delta": {"content": "x"}}]}),
+            _sse({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}),
+            "data: [DONE]",
+        ]
+
+        class SlowResponse(_FakeStreamResponse):
+            async def aiter_lines(self):
+                for i, line in enumerate(self._lines):
+                    if i == 2:
+                        time.sleep(0.05)
+                    yield line
+
+        client = _FakeStreamClient(SlowResponse(lines=lines))
+        result = asyncio.run(
+            rb.send_single_request(client, _config(rb, stream_ttft=True), "prompt", 0)
+        )
+        assert result.status == "completed"
+        assert result.time_to_first_token_seconds >= 0.05
+
+    def test_stream_error_status_is_recorded(self):
+        rb = self._rb()
+        import asyncio
+
+        client = _FakeStreamClient(
+            _FakeStreamResponse(status_code=503, body=b"model not loaded")
+        )
+        result = asyncio.run(
+            rb.send_single_request(client, _config(rb, stream_ttft=True), "prompt", 0)
+        )
+        assert result.status == "error"
+        assert "HTTP 503" in result.error
+        assert "model not loaded" in result.error
+
+    def test_non_streaming_run_reports_estimated_ttft_source(self, monkeypatch):
+        """Without --stream-ttft the summary records ttft_source=estimated."""
+        rb = self._rb()
+        import asyncio
+        import types
+
+        class FakeAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        async def fake_send(client, config, prompt, idx):
+            return rb.RequestResult(
+                request_index=idx,
+                prompt=prompt,
+                status="completed",
+                total_duration_seconds=1.0,
+                prompt_tokens=10,
+                completion_tokens=20,
+                tokens_per_second=20.0,
+                time_to_first_token_seconds=0.07,
+            )
+
+        monkeypatch.setattr(
+            rb, "httpx", types.SimpleNamespace(AsyncClient=lambda **kw: FakeAsyncClient())
+        )
+        monkeypatch.setattr(rb, "send_single_request", fake_send)
+        monkeypatch.setattr(rb, "_get_memory_snapshot", lambda: {})
+
+        result = asyncio.run(rb.run_benchmark_async(_config(rb)))
+        assert result["summary"]["ttft_source"] == "estimated"
+        assert result["config"]["stream_ttft"] is False
+
+    def test_stream_run_reports_stream_ttft_source(self, monkeypatch):
+        rb = self._rb()
+        import asyncio
+        import types
+
+        class FakeAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        async def fake_send(client, config, prompt, idx):
+            return rb.RequestResult(
+                request_index=idx,
+                prompt=prompt,
+                status="completed",
+                total_duration_seconds=1.0,
+                prompt_tokens=10,
+                completion_tokens=20,
+                tokens_per_second=20.0,
+                time_to_first_token_seconds=0.07,
+                ttft_mode="stream",
+            )
+
+        monkeypatch.setattr(
+            rb, "httpx", types.SimpleNamespace(AsyncClient=lambda **kw: FakeAsyncClient())
+        )
+        monkeypatch.setattr(rb, "send_single_request", fake_send)
+        monkeypatch.setattr(rb, "_get_memory_snapshot", lambda: {})
+
+        result = asyncio.run(
+            rb.run_benchmark_async(_config(rb, stream_ttft=True))
+        )
+        assert result["summary"]["ttft_source"] == "stream"
+        assert result["config"]["stream_ttft"] is True
+
+    def test_cli_stream_ttft_flag_parsed_and_recorded(self, tmp_path):
+        rb = self._rb()
+        args = rb.parse_args(["--baseline", "--stream-ttft"])
+        assert args.stream_ttft is True
+
+        # Default stays off so historical baselines keep their semantics.
+        assert rb.parse_args(["--baseline"]).stream_ttft is False
+
+        out = tmp_path / "dry.json"
+        prompts = tmp_path / "p.json"
+        prompts.write_text(json.dumps(["short prompt"]))
+        rb.main([
+            "--baseline", "--dry-run", "--stream-ttft",
+            "--prompts", str(prompts), "--output", str(out),
+        ])
+        data = json.loads(out.read_text())
+        assert data["config"]["stream_ttft"] is True

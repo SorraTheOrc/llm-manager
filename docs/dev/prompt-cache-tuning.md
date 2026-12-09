@@ -70,6 +70,11 @@ checkpoint term alone is:
 > re-derived from those figures and still holds ≈21 full-context prompts.
 > The full measurement (weights, KV, re-derivation, tokeniser parity) is in
 > [qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md](qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md).
+> The before/after validation — a same-build Qwen3.6 vs Qwen4 throughput A/B,
+> measured occupancy/eviction on the new footprint, the re-run of
+> `scripts/prompt_cache_analysis.py --recommend` (which reproduces the shipped
+> 40,960 MiB) and the alert-window correction for the 38 GiB load transient —
+> is [qwen4-validation-LP-0MXFC2BIF002GNC1.md](qwen4-validation-LP-0MXFC2BIF002GNC1.md).
 > The derivation below is the historical Qwen3.6 record and is kept intact.
 
 which is why a single prompt consumes ~1.5 GiB and only a handful fit in

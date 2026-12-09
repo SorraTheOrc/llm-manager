@@ -34,13 +34,25 @@
 #
 # Backstop: memory.guaranteed / swap pressure is measured by
 # host_memory_alerts.yaml (MemAvailable vs MemTotal), not here.
+#
+# EVALUATION WINDOW (LP-0MXFC2BIF002GNC1, measured 2026-12-09)
+# -------------------------------------------------------------
+# With mmap + lazy-mode the load itself faults ~38 GiB of weight pages into
+# RSS (VmHWM 38.0 GiB measured on both the live server and a probe instance;
+# see docs/dev/qwen4-validation-LP-0MXFC2BIF002GNC1.md). That high-water
+# briefly exceeds both the 75 % warning (31.5 GiB) and the 90 % critical
+# (37.8 GiB) budgets while the model is loading, then drops to a 4.8-8.5 GiB
+# steady state once the pages are released. A 1-2 minute window would
+# therefore page the operator on every model load, so both rules evaluate
+# over 10 minutes: genuine weight retention is persistent and still fires,
+# while a load transient has cleared long before the window elapses.
 
 groups:
   - name: llama-memory.rules
     rules:
       - alert: LlamaMemoryHighWarning
         expr: llama_process_rss_bytes > 0.75 * 42 * 1024 * 1024 * 1024
-        for: 2m
+        for: 10m
         labels:
           severity: warning
         annotations:
@@ -49,7 +61,7 @@ groups:
 
       - alert: LlamaMemoryHighCritical
         expr: llama_process_rss_bytes > 0.90 * 42 * 1024 * 1024 * 1024
-        for: 1m
+        for: 10m
         labels:
           severity: critical
         annotations:

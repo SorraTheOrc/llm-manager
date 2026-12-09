@@ -77,6 +77,9 @@ class RequestResult:
     completion_tokens: int = 0
     tokens_per_second: float = 0.0
     time_to_first_token_seconds: float | None = None
+    # "stream" = measured from the server's first content delta; "estimated" =
+    # the non-streaming approximation (elapsed / (completion_tokens + 1) * 1.5).
+    ttft_mode: str = "estimated"
     error: str | None = None
 
     def to_dict(self):
@@ -93,6 +96,7 @@ class RequestResult:
                 if self.time_to_first_token_seconds is not None
                 else None
             ),
+            "ttft_mode": self.ttft_mode,
             "error": self.error,
         }
 
@@ -114,6 +118,10 @@ class BenchmarkConfig:
     snapshot_script: str | None = None
     proxy_restart_time: str | None = None
     llama_ready_time: str | None = None
+    # Measure first-byte latency from a streaming response rather than the
+    # non-streaming approximation. Off by default so existing baseline JSON
+    # keeps its recorded semantics.
+    stream_ttft: bool = False
 
     def to_dict(self):
         return {
@@ -130,6 +138,7 @@ class BenchmarkConfig:
             "snapshot_script": self.snapshot_script,
             "proxy_restart_time": self.proxy_restart_time,
             "llama_ready_time": self.llama_ready_time,
+            "stream_ttft": self.stream_ttft,
         }
 
 
@@ -264,6 +273,121 @@ def _run_prometheus_snapshot(script_path: str, output_dir: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
+async def _send_streaming_request(
+    client: httpx.AsyncClient,
+    config: BenchmarkConfig,
+    prompt: str,
+    index: int,
+) -> RequestResult:
+    """Send a streaming request and measure the real first-content-byte latency.
+
+    The non-streaming path can only *estimate* TTFT from the total duration
+    (see ``send_single_request``). Streaming lets us timestamp the first chunk
+    that carries a content/reasoning delta, which is the first byte the client
+    can actually use; that is the metric the validation record compares.
+    """
+    payload = {
+        "model": config.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": config.max_tokens,
+        "stream": True,
+        # llama-server returns usage only when asked for it in stream mode;
+        # without it the completion token count falls back to delta counting.
+        "stream_options": {"include_usage": True},
+    }
+
+    start = time.monotonic()
+    time_to_first_token = None
+    completion_tokens = 0
+    prompt_tokens = 0
+    usage_completion_tokens = None
+
+    try:
+        async with client.stream(
+            "POST",
+            f"{config.base_url}/v1/chat/completions",
+            json=payload,
+            timeout=config.timeout,
+        ) as resp:
+            if resp.status_code != 200:
+                body = (await resp.aread()).decode("utf-8", errors="replace")[:200]
+                elapsed = time.monotonic() - start
+                return RequestResult(
+                    request_index=index,
+                    prompt=prompt,
+                    status="error",
+                    total_duration_seconds=elapsed,
+                    error=f"HTTP {resp.status_code}: {body}",
+                )
+
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:"):].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                usage = chunk.get("usage") or {}
+                if usage:
+                    prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
+                    if usage.get("completion_tokens") is not None:
+                        usage_completion_tokens = usage["completion_tokens"]
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    text = delta.get("content") or delta.get("reasoning_content") or ""
+                    if not text:
+                        continue
+                    if time_to_first_token is None:
+                        time_to_first_token = time.monotonic() - start
+                    completion_tokens += 1
+
+        elapsed = time.monotonic() - start
+        if usage_completion_tokens is not None:
+            completion_tokens = usage_completion_tokens
+        tps = completion_tokens / elapsed if elapsed > 0 and completion_tokens > 0 else 0.0
+        return RequestResult(
+            request_index=index,
+            prompt=prompt,
+            status="completed",
+            total_duration_seconds=elapsed,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            tokens_per_second=round(tps, 2),
+            time_to_first_token_seconds=time_to_first_token,
+            ttft_mode="stream",
+        )
+    except httpx.TimeoutException as e:
+        elapsed = time.monotonic() - start
+        return RequestResult(
+            request_index=index,
+            prompt=prompt,
+            status="error",
+            total_duration_seconds=elapsed,
+            error=f"Timeout: {e}",
+        )
+    except httpx.ConnectError as e:
+        elapsed = time.monotonic() - start
+        return RequestResult(
+            request_index=index,
+            prompt=prompt,
+            status="error",
+            total_duration_seconds=elapsed,
+            error=f"Connection error: {e}",
+        )
+    except Exception as e:
+        elapsed = time.monotonic() - start
+        return RequestResult(
+            request_index=index,
+            prompt=prompt,
+            status="error",
+            total_duration_seconds=elapsed,
+            error=f"Unexpected error: {e}",
+        )
+
+
 async def send_single_request(
     client: httpx.AsyncClient,
     config: BenchmarkConfig,
@@ -271,6 +395,9 @@ async def send_single_request(
     index: int,
 ) -> RequestResult:
     """Send a single chat completion request and record timings."""
+    if config.stream_ttft:
+        return await _send_streaming_request(client, config, prompt, index)
+
     payload = {
         "model": config.model,
         "messages": [{"role": "user", "content": prompt}],
@@ -401,6 +528,9 @@ async def run_benchmark_async(
     errors = [r for r in results if r.status == "error"]
 
     summary = {
+        # How TTFT was obtained for this run: real first content delta when
+        # --stream-ttft was used, otherwise the non-streaming estimate.
+        "ttft_source": "stream" if config.stream_ttft else "estimated",
         "total_requests": len(results),
         "completed": len(completed),
         "errors": len(errors),
@@ -540,6 +670,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to prometheus_snapshot.sh script (optional)",
     )
     parser.add_argument(
+        "--stream-ttft",
+        action="store_true",
+        help=(
+            "Measure first-byte latency from a streaming response (real first "
+            "content delta) instead of the non-streaming estimate"
+        ),
+    )
+    parser.add_argument(
         "--proxy-restart-time",
         type=str,
         default=None,
@@ -607,6 +745,7 @@ def main(argv: list[str] | None = None) -> None:
         snapshot_script=args.snapshot_script,
         proxy_restart_time=args.proxy_restart_time,
         llama_ready_time=args.llama_ready_time,
+        stream_ttft=args.stream_ttft,
     )
 
     print(f"Running benchmark ({run_type})...")
