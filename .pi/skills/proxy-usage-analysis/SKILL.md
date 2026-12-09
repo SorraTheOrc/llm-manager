@@ -342,7 +342,7 @@ prefill/decode slot-seconds from **Prefill vs decode** are compared against
 llama-server's own per-task eval timings — summed `prompt eval time` seconds
 vs proxy prefill slot-seconds, and summed `eval time` seconds vs proxy decode
 slot-seconds — each with the absolute delta and the delta as a percentage of
-the engine figure. Engine seconds come from the same Qwen3-port attributed,
+the engine figure. Engine seconds come from the same Qwen-port attributed,
 in-window eval lines that feed **Decode speed** / **Prompt eval speed**, so the
 port-attribution rules (spawn-line port, `mxbai-embed` excluded, ambiguous
 multi-port files skipped) are reused, never reimplemented.
@@ -375,7 +375,7 @@ accounting problem. Fractional values are supported (the loader coerces the
 scalar as a float).
 
 **Honest degradation.** When the llama logs are absent, unreadable, or carry no
-Qwen3-attributed eval lines for the window, the section renders an explicit
+Qwen-attributed eval lines for the window, the section renders an explicit
 `Unavailable — <phase>: <reason>` note (reusing the parser's named
 `verbosity/build` / `rotation` / `attribution failure` diagnostics) with `-`
 deltas — never a misleading `0` or `100 %`. `--json` exposes the same
@@ -786,10 +786,10 @@ all three buckets and one banded admit → local first byte):
 
 ```bash
 mkdir -p /tmp/rate-bucket-check && cat > /tmp/rate-bucket-check/proxy.log <<'EOF'
-2026-10-28 10:00:00,123 - INFO - local_admission_guard decision=reject reason=eta_exceeds_budget enforced=true eta_prefill_s=41.2 eta_occupancy_s=16.0 projected_wait_s=57.2 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=6659 budget_tokens=40000 rate_bucket=contended contended_samples=6 busy_slots=1 in_flight_prefills=1 free_slot=false priority=medium policy=reject model=Qwen3 samples=12 provider=local-qwen3 session=herdr-abc
-2026-10-28 10:00:30,123 - INFO - local_admission_guard decision=admit reason=within_budget enforced=true eta_prefill_s=91.8 eta_occupancy_s=0.0 projected_wait_s=91.8 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=25000 budget_tokens=40000 rate_bucket=solitary contended_samples=0 busy_slots=0 in_flight_prefills=0 free_slot=true priority=medium policy=reject model=Qwen3 samples=12 provider=local-qwen3 session=herdr-abc
-2026-10-28 10:01:00,123 - INFO - local_admission_guard decision=admit reason=within_budget enforced=true eta_prefill_s=3.1 eta_occupancy_s=2.0 projected_wait_s=5.1 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=12000 budget_tokens=40000 rate_bucket=solitary_fallback contended_samples=0 busy_slots=1 in_flight_prefills=0 free_slot=false priority=medium policy=reject model=Qwen3 samples=12 provider=local-qwen3 session=herdr-def
-2026-10-28 10:01:30,123 - INFO - dispatch_first_byte_ms=8123.4 dispatch_to_first_byte_ms=8120.1 cache_state=cold cached_ratio=0.000 queue_wait_ms=3.3 session=herdr-abc model=Qwen3 priority=high estimated_tokens=25000
+2026-10-28 10:00:00,123 - INFO - local_admission_guard decision=reject reason=eta_exceeds_budget enforced=true eta_prefill_s=41.2 eta_occupancy_s=16.0 projected_wait_s=57.2 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=6659 budget_tokens=40000 rate_bucket=contended contended_samples=6 busy_slots=1 in_flight_prefills=1 free_slot=false priority=medium policy=reject model=Qwen samples=12 provider=local-qwen session=herdr-abc
+2026-10-28 10:00:30,123 - INFO - local_admission_guard decision=admit reason=within_budget enforced=true eta_prefill_s=91.8 eta_occupancy_s=0.0 projected_wait_s=91.8 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=25000 budget_tokens=40000 rate_bucket=solitary contended_samples=0 busy_slots=0 in_flight_prefills=0 free_slot=true priority=medium policy=reject model=Qwen samples=12 provider=local-qwen session=herdr-abc
+2026-10-28 10:01:00,123 - INFO - local_admission_guard decision=admit reason=within_budget enforced=true eta_prefill_s=3.1 eta_occupancy_s=2.0 projected_wait_s=5.1 budget_s=60.0 deadline_s=120.0 deadline_budget_s=114.0 new_tokens=12000 budget_tokens=40000 rate_bucket=solitary_fallback contended_samples=0 busy_slots=1 in_flight_prefills=0 free_slot=false priority=medium policy=reject model=Qwen samples=12 provider=local-qwen session=herdr-def
+2026-10-28 10:01:30,123 - INFO - dispatch_first_byte_ms=8123.4 dispatch_to_first_byte_ms=8120.1 cache_state=cold cached_ratio=0.000 queue_wait_ms=3.3 session=herdr-abc model=Qwen priority=high estimated_tokens=25000
 EOF
 python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py \
     --log-dir /tmp/rate-bucket-check \
@@ -821,7 +821,7 @@ The suite covers log-line parsing, session aggregation, fallback attribution,
 fast/cheap bucketing (mode timeline → `server.priority_window` → slot
 schedule, including window parsing, midnight wrapping and disabling),
 recommendation rules, llama-server eval-timing parsing
-(decode + prompt eval, Qwen3 port filtering, fast/cheap speed stats), and an
+(decode + prompt eval, Qwen port filtering, fast/cheap speed stats), and an
 end-to-end run, using fixtures copied from real `/var/log/llama-proxy`
 lines (`proxy.log` and `llama-server.log`).
 

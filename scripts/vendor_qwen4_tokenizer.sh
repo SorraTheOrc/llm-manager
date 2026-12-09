@@ -2,7 +2,7 @@
 # vendor_qwen4_tokenizer.sh — Download and vendor Qwen4's tokenizer.json.
 #
 # Downloads `tokenizer-compat/tokenizer.json` from the official Qwen4 HF repo
-# and writes it to proxy/proxy/tokenizer_data/qwen4/tokenizer.json with sha256
+# and writes it to proxy/proxy/tokenizer_data/qwen/tokenizer.json with sha256
 # checksum verification. The vendored file is committed to the repo so the
 # proxy needs NO runtime network access to count native tokens.
 #
@@ -39,7 +39,7 @@ if [ -z "${PROJECT_ROOT:-}" ]; then
     fi
 fi
 
-TARGET_DIR="$PROJECT_ROOT/proxy/proxy/tokenizer_data/qwen4"
+TARGET_DIR="$PROJECT_ROOT/proxy/proxy/tokenizer_data/qwen"
 TARGET_FILE="$TARGET_DIR/tokenizer.json"
 HF_TOKENIZER_URL="${HF_TOKENIZER_URL:-https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/main/tokenizer-compat/tokenizer.json}"
 EXPECTED_SHA256="${EXPECTED_SHA256:-acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e}"

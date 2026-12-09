@@ -1532,7 +1532,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
     # so the gate fires whenever the provider would skip local.  The body-
     # only tiktoken estimate (``_estimate_tokens_sent``, which returns a DICT
     # and would crash the cap comparison) undercounts session-heavy /
-    # native-tokenized requests (~1.69x vs Qwen3).  With a lower gate
+    # native-tokenized requests (~1.69x vs Qwen).  With a lower gate
     # estimate an over-cap cheap request passes the gate, then the provider
     # block fires ``context_too_large`` → routes to the next REMOTE provider
     # = silent remote fallback in cheap mode (AC2 violation).

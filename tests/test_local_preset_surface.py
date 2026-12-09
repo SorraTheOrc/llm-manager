@@ -28,7 +28,7 @@ START_LLAMA = os.path.join(REPO_ROOT, "start-llama.sh")
 PROXY_CONFIG = os.path.join(REPO_ROOT, "proxy", "config.yaml")
 
 #: The only surviving presets: the chat model and the embedder.
-CHAT_PRESET = "Qwen3"
+CHAT_PRESET = "Qwen"
 EMBED_PRESET = "mxbai-embed"
 GLOBAL_SECTION = "global"
 
@@ -119,7 +119,7 @@ def test_start_llama_rejects_a_removed_case(removed):
     assert "Unrecognized model" in output
     usage = next(line for line in output.splitlines() if "Supported models:" in line)
     offered = [item.strip() for item in usage.split("Supported models:")[1].split(",")]
-    assert offered == ["Qwen3", "MXBAI-Embed", "Router"]
+    assert offered == ["Qwen", "MXBAI-Embed", "Router"]
 
 
 def test_summarizer_is_bound_to_the_surviving_chat_preset():

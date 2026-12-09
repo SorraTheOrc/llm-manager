@@ -5,7 +5,7 @@
 set -uo pipefail
 
 BASE_URL="http://127.0.0.1:8080"
-MODEL="qwen3"
+MODEL="qwen"
 DRY_RUN=0
 JSON=0
 OUTFILE=""

@@ -1796,7 +1796,7 @@ def _estimate_prompt_tokens_for_routing(body_json: dict, tokenizer=None) -> int:
         body_json: Parsed request body.
         tokenizer: Optional native tokenizer (e.g. from
             ``_get_tokenizer_for_model``). When provided, counts with it
-            directly (exact Qwen3-native counts); falls back to tiktoken
+            directly (exact Qwen-native counts); falls back to tiktoken
             on any encode error.
     """
     if not isinstance(body_json, dict):
@@ -1847,7 +1847,7 @@ def _estimate_prompt_tokens_for_routing(body_json: dict, tokenizer=None) -> int:
     if not parts:
         return 0
 
-    # Primary path: native tokenizer when provided (exact Qwen3 counts).
+    # Primary path: native tokenizer when provided (exact Qwen counts).
     if tokenizer is not None:
         try:
             text = " ".join(parts)
@@ -1923,8 +1923,8 @@ def _get_token_estimate_multiplier(config: dict, model_config: dict | None = Non
 
     Accounts for tokenizer mismatch between tiktoken (cl100k) and the local
     model's native tokenizer. The ctx-size evaluation (LP-0MSAOQTJS000FFVM)
-    found cl100k undercounts Qwen3 native tokens ~1.69x for dense prose, so
-    routing clamps and the persistence cap must compare Qwen3-native token
+    found cl100k undercounts Qwen native tokens ~1.69x for dense prose, so
+    routing clamps and the persistence cap must compare Qwen-native token
     counts (LP-0MSEGPO77005CYCQ F2).
 
     Resolution order:
@@ -2215,7 +2215,7 @@ _DEFAULT_SUMMARIZER_RETRY_DELAY_SECONDS = 0.5
 # ``null`` disables the override (use the upstream default).
 _DEFAULT_SUMMARIZER_REASONING_EFFORT = "minimal"
 
-# Disable Qwen3 "thinking" for the local summarizer via the llama-server
+# Disable Qwen "thinking" for the local summarizer via the llama-server
 # ``chat_template_kwargs.enable_thinking`` request flag (LP-0MU58PBRD004OV1I).
 # Configurable via ``server.summarizer_disable_thinking``.
 _DEFAULT_SUMMARIZER_DISABLE_THINKING = True
@@ -2237,7 +2237,7 @@ _DEFAULT_SUMMARIZER_DISABLE_THINKING = True
 #     message (see proxy/compaction_summarizer.py:build_local_summarizer).
 # Keeping Pi's wording verbatim closes the prompt-quality gap from the
 # compaction comparison (docs/session-compaction-pi-comparison.md §5.1) and
-# avoids format drift across the local Qwen3 and future remote `compact`
+# avoids format drift across the local Qwen and future remote `compact`
 # (Muse → DeepSeek, LP-0MTT0O74N009E7N2) paths. Operators may override this
 # system prompt per-installation by dropping a file at
 # .sorraAgents/prompts/compaction-summarizer.txt (see
@@ -2361,7 +2361,7 @@ def compaction_config(config: dict) -> dict:
         A dict with keys:
             - trigger_ratio (float): Compaction trigger ratio.
             - summarizer_model_type (str): "local" or "remote".
-            - summarizer_model_name (str): Model identifier (e.g. "Qwen3").
+            - summarizer_model_name (str): Model identifier (e.g. "Qwen").
             - summarizer_ctx_size (int): Context size for the summariser.
             - summarizer_max_tokens (int): Max output tokens for summary.
             - summarizer_system_prompt (str): Dedicated system prompt.
@@ -2393,7 +2393,7 @@ def compaction_config(config: dict) -> dict:
     if not isinstance(model_cfg, dict):
         model_cfg = {}
     summarizer_model_type = model_cfg.get("type", "local")
-    summarizer_model_name = model_cfg.get("llama_model", "Qwen3")
+    summarizer_model_name = model_cfg.get("llama_model", "Qwen")
 
     # Summariser context size
     ctx_size = server.get("summarizer_ctx_size")
@@ -2423,7 +2423,7 @@ def compaction_config(config: dict) -> dict:
     if isinstance(reasoning_effort, str):
         reasoning_effort = reasoning_effort.strip() or None
 
-    # Disable local Qwen3 thinking for the summarizer (chat-template flag)
+    # Disable local Qwen thinking for the summarizer (chat-template flag)
     disable_thinking = server.get("summarizer_disable_thinking")
     if disable_thinking is None:
         disable_thinking = config.get("summarizer_disable_thinking")
@@ -3130,7 +3130,7 @@ async def _estimate_effective_prompt_tokens_for_routing(
     - existing session history token estimate (if a session header resolves)
 
     ``tokenizer`` (optional native tokenizer, LP-0MSEQ71IF0003FRT) is passed
-    through to both estimates so routing clamps compare Qwen3-native counts
+    through to both estimates so routing clamps compare Qwen-native counts
     consistently with the persistence cap.
     """
     estimated_tokens = _estimate_prompt_tokens_for_routing(body_json, tokenizer=tokenizer)
@@ -17747,8 +17747,8 @@ async def _proxy_with_fallback_cycle(
                     )
                 # Resolve the native tokenizer + multiplier via the shared
                 # helper (LP-0MSEQ71IF0003FRT): a named tokenizer (e.g.
-                # ``tokenizer: qwen3`` on the model entry) replaces the
-                # tiktoken-vs-Qwen3 mismatch (~1.69x undercount,
+                # ``tokenizer: qwen`` on the model entry) replaces the
+                # tiktoken-vs-Qwen mismatch (~1.69x undercount,
                 # LP-0MSAOQTJS000FFVM F2/F3) with exact counts and forces
                 # the multiplier to 1.0; without a tokenizer, the server-
                 # level / per-model token_estimate_multiplier still applies

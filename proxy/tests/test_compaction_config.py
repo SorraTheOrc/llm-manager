@@ -49,7 +49,7 @@ class TestCompactionConfigDefaults:
         c = compaction_config(cfg)
         assert c["trigger_ratio"] == _DEFAULT_COMPACTION_TRIGGER_RATIO
         assert c["summarizer_model_type"] == "local"
-        assert c["summarizer_model_name"] == "Qwen3"
+        assert c["summarizer_model_name"] == "Qwen"
         assert c["summarizer_ctx_size"] == _DEFAULT_SUMMARIZER_CTX_SIZE
         assert c["summarizer_max_tokens"] == _DEFAULT_SUMMARIZER_MAX_TOKENS
         assert c["summarizer_system_prompt"] == _SUMMARIZER_SYSTEM_PROMPT
@@ -59,7 +59,7 @@ class TestCompactionConfigDefaults:
         cfg = {"server": {}}
         c = compaction_config(cfg)
         assert c["trigger_ratio"] == _DEFAULT_COMPACTION_TRIGGER_RATIO
-        assert c["summarizer_model_name"] == "Qwen3"
+        assert c["summarizer_model_name"] == "Qwen"
         assert c["summarizer_ctx_size"] == _DEFAULT_SUMMARIZER_CTX_SIZE
         assert c["summarizer_max_tokens"] == _DEFAULT_SUMMARIZER_MAX_TOKENS
 
@@ -377,7 +377,7 @@ class TestValidateCompactionConfig:
             },
         }
         c = compaction_config(cfg)
-        assert c["summarizer_model_name"] == "Qwen3"
+        assert c["summarizer_model_name"] == "Qwen"
 
     def test_missing_summarizer_type_warns(self):
         """summarizer_model without type defaults to local."""
@@ -504,14 +504,14 @@ class TestLiveConfigsValidate:
             assert compaction_trigger_tokens(mode, cfg) == 0
             assert should_compact_session(10_000_000, mode, cfg) is False
 
-    def test_summarizer_uses_qwen25_7b(self):
-        """Verify the summariser uses Qwen3 in config.yaml (LP-0MTXCQA8I0038J4X)."""
+    def test_summarizer_uses_the_chat_preset(self):
+        """Verify the summariser uses Qwen in config.yaml (LP-0MTXCQA8I0038J4X)."""
         import yaml
         config_path = pathlib.Path(__file__).parent.parent / "config.yaml"
         with open(config_path) as f:
             cfg = yaml.safe_load(f)
         c = compaction_config(cfg)
-        assert c["summarizer_model_name"] == "Qwen3"
+        assert c["summarizer_model_name"] == "Qwen"
 
     def test_summarizer_ctx_size_is_8192(self):
         """Verify the summariser ctx-size is 8192 in config.yaml."""

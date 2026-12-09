@@ -241,7 +241,7 @@ total_slots: 2
 [PASS] snapshot age below ceiling: no snapshot served (live read, nothing stale)
 [PASS] health surface ok: slots_surface_status='ok'
 [PASS] health/status reason agreement: health=None status=None
-[PASS] router requires ?model= and answers it: model-less=400 model-bearing=200 model='Qwen3'
+[PASS] router requires ?model= and answers it: model-less=400 model-bearing=200 model='Qwen'
 [PASS] /slots 200 in llama-server log: found a successful /slots read after the restart
 
 RESULT: PASS

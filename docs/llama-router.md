@@ -24,7 +24,7 @@ server:
   llama_router_mode: true
   llama_router_preload:
     - "embeddings"
-    - "qwen3"
+    - "qwen"
   llama_models_max: 2
   max_concurrent_queries: 4
   backend_retry_attempts: 3
@@ -83,7 +83,7 @@ KV-cache data type is a first-class llama-server preset option, so it is configu
 per-model in `models.ini` (in the model's own section, like `ctx-size`):
 
 ```ini
-[Qwen3]
+[Qwen]
 cache-type-k = q8_0
 cache-type-v = q8_0
 ```
@@ -155,10 +155,10 @@ server:
   # (fast: 0.70 × 258,048 = 180,634 → target ≤ 117K;
   #  cheap: 0.70 × 83,285 = 58,300 → target ≤ 38K).
   compaction_trigger_ratio: 0.70   # default 0.70; 0 disables
-  # Summariser model — reuses the existing local Qwen3 model, no new download.
+  # Summariser model — reuses the existing local Qwen model, no new download.
   summarizer_model:
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
   summarizer_ctx_size: 8192        # default 8192; summariser KV footprint
   summarizer_max_tokens: 512       # default 512; summary output budget
   # Reasoning suppression for the compaction summarizer (LP-0MU58PBRD004OV1I).
@@ -167,7 +167,7 @@ server:
   # null to use the upstream default. Mapped to reasoning.effort for
   # openai-responses providers.
   summarizer_reasoning_effort: minimal
-  # Disable Qwen3 thinking for the local summarizer (llama-server
+  # Disable Qwen thinking for the local summarizer (llama-server
   # chat_template_kwargs.enable_thinking).
   summarizer_disable_thinking: true
   # Warn-only dry-run mode (LP-0MTGBPICV003JMXI/LP-0MTGBQ01A000ZFT9):
@@ -401,8 +401,8 @@ release-ordering, fail-open and integration coverage.
 The smart-routing clamp (`_effective_large_context_thresholds` in
 `proxy/proxy/provider.py`) estimates prompt tokens with tiktoken (cl100k) via
 `count_text_tokens`. Benchmark measurements (2026-08-04) found tiktoken
-**undercounts Qwen3-native tokens by ~1.69x for dense prose**: a 90930-char
-fixture estimates 22732 tokens but Qwen3's tokenizer produces 38529.
+**undercounts Qwen-native tokens by ~1.69x for dense prose**: a 90930-char
+fixture estimates 22732 tokens but Qwen's tokenizer produces 38529.
 
 Consequences:
 - A prompt can pass the clamp check (est < per_slot − 4096) yet exceed the KV
@@ -414,15 +414,15 @@ Consequences:
 
 Mitigations (implemented in follow-up LP-0MSEGPO77005CYCQ F2/F3, replaced by
 LP-0MSEQ71IF0003FRT):
-- **Native tokenizer (current):** local Qwen3 models carry `tokenizer: qwen3`
-  in `proxy/config.yaml`, loading the vendored Qwen3 `tokenizer.json` via
+- **Native tokenizer (current):** local Qwen models carry `tokenizer: qwen`
+  in `proxy/config.yaml`, loading the vendored Qwen `tokenizer.json` via
   `proxy/proxy/tokenizers.py`. `_get_tokenizer_for_model` in
   `proxy/proxy/provider.py` resolves (tokenizer, multiplier) and is shared by
   the routing estimate (provider.py), the slot-persistence estimate
   (session.py) **and the prompt-assembly compaction trigger**
   (`router_helpers._handle_session`, LP-0MU5A84YU003YOTY), so the routing
   clamp, the persistence cap and the compaction trigger all compare the same
-  exact Qwen3-native token counts (multiplier forced to 1.0 when a native
+  exact Qwen-native token counts (multiplier forced to 1.0 when a native
   tokenizer is active). The server-level `token_estimate_multiplier`
   heuristic was removed — tiktoken+multiplier remains only as a fallback for
   models without a named tokenizer.
@@ -430,7 +430,7 @@ LP-0MSEQ71IF0003FRT):
   Before LP-0MU5A84YU003YOTY the compaction trigger's estimate closure called
   `_estimate_prompt_tokens_for_routing({"messages": msgs})` with **no**
   tokenizer, so it silently fell back to tiktoken while routing used the
-  native Qwen3 tokenizer. The ~1.7× estimator gap meant a session could log
+  native Qwen tokenizer. The ~1.7× estimator gap meant a session could log
   `context_pressure ... ratio=0.73 >= 0.70; consider compacting` (native
   estimate) and then decide `noop`/`below_trigger` because the compaction
   estimate (tiktoken) was under the trigger — the advisory fired but

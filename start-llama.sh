@@ -177,9 +177,9 @@ if [[ "$router_mode" -eq 1 ]]; then
   # merge — server-models.cpp) — ballooning the embed model's KV cache.
   # Instead, patch only the local model's ctx-size in a temp copy of the
   # preset and point --models-preset at it. The proxy lifecycle exports
-  # LLAMA_CTX_SIZE (+ LLAMA_CTX_MODEL, default Qwen3) at slot transitions.
+  # LLAMA_CTX_SIZE (+ LLAMA_CTX_MODEL, default Qwen) at slot transitions.
   if [[ -n "${LLAMA_CTX_SIZE:-}" ]]; then
-    CTX_MODEL="${LLAMA_CTX_MODEL:-Qwen3}"
+    CTX_MODEL="${LLAMA_CTX_MODEL:-Qwen}"
     # Remove stale preset variants from previous runs (single-instance
     # deployment; the running llama-server holds the file open while active).
     rm -f "${TMPDIR:-/tmp}"/llama-models-ctx.*.ini 2>/dev/null || true
@@ -266,7 +266,7 @@ if [[ "$router_mode" -eq 1 ]]; then
   # Prompt-processing micro-batch. LP-0MVIQ0FSX006HQOS tried 2048 and REVERTED
   # it: the >=1.3x p90 gate failed on the 20k+ batches that drive the local
   # tail (1.04x; the 1.62x win was confined to ~18k tokens). Keep this aligned
-  # with models.ini [Qwen3] ubatch-size; see docs/dev/ubatch-ab-2026-10-22.md.
+  # with models.ini [Qwen] ubatch-size; see docs/dev/ubatch-ab-2026-10-22.md.
   : "${LLAMA_UBATCH_SIZE:=1024}"
   LLAMA_CMD=(
     "$LLAMA_BIN"
@@ -300,10 +300,9 @@ fi
 # Configure the model defaults
 ##
 case "$model" in
-  qwen3)
-    # Qwen4-35B-A3B at UD-Q8_K_XL (LP-0MXFC28I70071WZQ). The `qwen3` case name is
-    # what the proxy's lifecycle and preset binding still use; the version-free
-    # `qwen` name arrives with LP-0MXFC2AGX003PAQV.
+  qwen)
+    # Qwen4-35B-A3B at UD-Q8_K_XL (LP-0MXFC28I70071WZQ), served under the
+    # version-free `qwen` case for the `[Qwen]` preset (LP-0MXFC2AGX003PAQV).
     REPOID=unsloth
     # MODEL is the repo id *without* the org: the launcher builds
     # `-hf "$REPOID/$MODEL:$QUANTIZATION"`, so repeating the org here produced
@@ -316,7 +315,7 @@ case "$model" in
     BATCH_SIZE=8192
     # Prompt-processing micro-batch: 2048 was tried and REVERTED by
     # LP-0MVIQ0FSX006HQOS (>=1.3x p90 gate failed on 20k+ batches). Keep in
-    # step with models.ini [Qwen3] ubatch-size. See
+    # step with models.ini [Qwen] ubatch-size. See
     # docs/dev/ubatch-ab-2026-10-22.md.
     UBATCH_SIZE=1024
     CHAT_TEMPLATE_KWARGS=""
@@ -357,7 +356,7 @@ case "$model" in
     EXTRA_CMD_SWITCHES=""
     ;;
   *)
-    echo "Unrecognized model ('$model'). \nSupported models: Qwen3, MXBAI-Embed, Router"
+    echo "Unrecognized model ('$model'). \nSupported models: Qwen, MXBAI-Embed, Router"
     exit 1
     ;;
 esac

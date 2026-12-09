@@ -21,7 +21,7 @@ The main entry point is `proxy_openai_api` at `/v1/{path:path}`. Here's how rout
 
 The `get_model_config()` function matches the model name against the `models` section in `config.yaml` using:
 
-1. **Direct name match** - exact match against model keys (e.g., `anthropic`, `openai`, `qwen3`)
+1. **Direct name match** - exact match against model keys (e.g., `anthropic`, `openai`, `qwen`)
 2. **Exact alias match** - case-insensitive match against the `aliases` list
 3. **Wildcard pattern match** - fnmatch patterns (e.g., `gpt-*` matches `gpt-4`, `gpt-4-turbo`)
 
@@ -401,10 +401,10 @@ The resulting `low` chain is the model's own provider order filtered by the
 label (LP-0MVGPZWY0001JD1D), so it reads directly off the `providers` list:
 
 ```text
-chain(low, plan)             = [local-qwen3, opencode-go-3, opencode-go-2,
+chain(low, plan)             = [local-qwen, opencode-go-3, opencode-go-2,
                                 opencode-go, munitoai-free, munitoai,
                                 deepseek-flash]
-chain(low, author | code)    = [local-qwen3, munitoai-free, opencode-go-3,
+chain(low, author | code)    = [local-qwen, munitoai-free, opencode-go-3,
                                 opencode-go-2, opencode-go, munitoai,
                                 deepseek-flash]
 ```
@@ -726,16 +726,16 @@ models:
     endpoint: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
     
-  qwen3:                              # Local model
-    aliases: [qwen3*]
+  qwen:                              # Local model
+    aliases: [qwen*]
     type: local
-    llama_model: Qwen3                # Actual model name for llama-server
+    llama_model: Qwen                # Actual model name for llama-server
 ```
 
 ## Routing Examples
 
 - `{"model": "gpt-4"}` → matches `openai` config via `gpt-*` wildcard alias → routes to OpenAI API
-- `{"model": "Qwen3"}` → matches `qwen3` config directly → routes to local llama-server
+- `{"model": "Qwen"}` → matches `qwen` config directly → routes to local llama-server
 - `{"model": "claude-3-opus"}` → matches `anthropic` config via exact alias → routes to Anthropic API
 - No model specified + `current_model` is set → uses the currently loaded local model
 
@@ -2735,7 +2735,7 @@ local backend, and no pre-dispatch check consulted the reachability evidence
    recorded as `status=backend_unreachable_skip`:
 
    ```
-   routing_skip_local provider=local-qwen3 model=… session=… preference=…
+   routing_skip_local provider=local-qwen model=… session=… preference=…
      skip_remaining=60s reason=backend_unreachable → skipping local,
      routing to next remote provider
    ```
@@ -3076,7 +3076,7 @@ share stays above 2.6 %, and mid-stream error counts do not increase.
 `available_slots` / `capacity_hint` / `llama_server_running` describe the
 former, while `local_route_available` / `local_route_reason` /
 `local_route_cooldown_remaining_s` describe the latter. Both are needed because
-they disagree exactly when it hurts. On 2026-10-31 the `local-qwen3` entry was
+they disagree exactly when it hurts. On 2026-10-31 the `local-qwen` entry was
 armed **217 times in 5.5 h** (median gap 67 s ≈ the 60 s cooldown TTL) while the
 payload kept reporting `available_slots: 2`, `capacity_hint: idle` and
 `llama_server_running: true`; local served 165 streams against 5 707 remote ones
@@ -3507,7 +3507,7 @@ the budget that was in force on 2026-10-25, recorded verbatim — the shipped
 budget has since been swept (see the straggler-net section above):
 
 ```text
-local_admission_guard decision=reject reason=eta_exceeds_budget_direct enforced=true eta_prefill_s=468.0 … new_tokens=100000 budget_tokens=0 … free_slot=true priority=low policy=reject model=Qwen3 … provider=local-llama session=herdr-1792897705-4039879-16152
+local_admission_guard decision=reject reason=eta_exceeds_budget_direct enforced=true eta_prefill_s=468.0 … new_tokens=100000 budget_tokens=0 … free_slot=true priority=low policy=reject model=Qwen … provider=local-llama session=herdr-1792897705-4039879-16152
 local_only_refused reason=eta_exceeds_budget_direct preference=local-preferred verdict=deferrable session=herdr-1792897705-4039879-16152 provider=local-llama priority=low new_tokens=100000 budget_tokens=0 eta_prefill_seconds=468.0 budget_seconds=60.0 route=refused
 ```
 
@@ -4082,7 +4082,7 @@ release is a verdict on the *prompt*, not on local's health: the 503 carries
 the `measured_cache_deficit` dispatch-reason marker (on the response header and
 on the in-process attribute, so a lost header cannot silently re-enable the
 quarantine), and the fallback handler **defers** it instead of arming
-`provider_cooldown_seconds` for the `local-qwen3` entry (LP-0MVWFKESK0005G61).
+`provider_cooldown_seconds` for the `local-qwen` entry (LP-0MVWFKESK0005G61).
 The attempt record reads `status=local_dispatch_deferral`, no
 `local_provider_cooldown` arm is produced, and every other session keeps its
 local route while the GPU is free. This mirrors the cold-start grace immunity
@@ -4090,7 +4090,7 @@ local route while the GPU is free. This mirrors the cold-start grace immunity
 same deferral shape, different reason. Only the aborting session is kept off
 local, by the per-session/per-prompt `local_prefill_thrash_cooldown_seconds`
 window armed before the 503 is returned; an unmarked local 503 outside the
-cold window keeps the entry quarantine unchanged, so `local-qwen3 in cooldown`
+cold window keeps the entry quarantine unchanged, so `local-qwen in cooldown`
 stays trustworthy evidence of a real fault. The slot marker the abort leaves
 behind is not freed by the abort: it is annotated `abandoned_busy` while
 llama-server drains the cancelled prefill and released on the first fresh
@@ -4525,19 +4525,19 @@ the paths that actually produce the releases, not on the deadline path alone:
   one `--ubatch-size 1024` at the window's measured **155.51 tok/s**. The
   recorded bound is **6.6 s**.
 
-The measured rate (`seconds_basis_tok_s`) is **Qwen3-only**. The analyser
+The measured rate (`seconds_basis_tok_s`) is **Qwen-only**. The analyser
 attributes every `prompt eval time = … tokens per second` line to a model port
-from the router spawn line (`name=Qwen3 on port <n>` /
+from the router spawn line (`name=Qwen on port <n>` /
 `name=mxbai-embed on port <m>`), falling back to a single otherwise-unannounced
 port when the spawn line was rotated away; if the port cannot be resolved the
 basis is `null` with a reason, never a median over mixed models. The rule
 mirrors `.pi/skills/proxy-usage-analysis/scripts/llama_log_parser.py`. It
 exists because a glob that carries both servers mixes the embeddings child's
-~100 tok/s lines with Qwen3's ~250 tok/s — a polluted `128.4 tok/s` was
+~100 tok/s lines with Qwen's ~250 tok/s — a polluted `128.4 tok/s` was
 recorded (`LP-0MW7V2D13004ZO65`) and mis-prices the cancel bound
 (`LP-0MW957SKX0079QKC`). The report's `seconds_basis` block publishes the rate,
-the Qwen3 and excluded ports, the contributing/excluded line counts and, when
-the rate is `null`, the reason; single-server (Qwen3-only) windows keep the
+the Qwen and excluded ports, the contributing/excluded line counts and, when
+the rate is `null`, the reason; single-server (Qwen-only) windows keep the
 previously published value.
 
 The 2026-10-28 sampler (**42 of 82** `Connection handling canceled` events,
@@ -4833,7 +4833,7 @@ failure counter is bumped, and the refusal's own `Retry-After` is returned as
 the hint. `local_route_starved` therefore sees no arm from these refusals.
 
 Measured why this matters (window 2026-10-31 23:56 → 2026-11-01 12:12, build
-`5d8318e3`): `1 193 of 1 369 (87.1 %)` `local-qwen3 in cooldown` skips belonged
+`5d8318e3`): `1 193 of 1 369 (87.1 %)` `local-qwen in cooldown` skips belonged
 to bursts whose nearest antecedent was this unmarked gate `503`, and 23 of 41
 cooldown bursts started 0.1–8 s after a `post_deadline_terminal` refusal — one
 neighbour's aborted prompt became a 60 s cross-session outage of the local

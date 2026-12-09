@@ -75,8 +75,8 @@ CONFIG_PATH = REPO_ROOT / "proxy" / "config.yaml"
 ROUTING_DOC = REPO_ROOT / "proxy" / "docs" / "routing.md"
 
 #: The model the incident pane was dispatched to (``routing_check
-#: provider=local-qwen3``), i.e. the calibration key the gate prices with.
-MODELLED_MODEL = "local-qwen3"
+#: provider=local-qwen``), i.e. the calibration key the gate prices with.
+MODELLED_MODEL = "local-qwen"
 
 #: The recorded incident measurement: 14 380 tokens of real cold prefill,
 #: admitted on a priced 48 new tokens.

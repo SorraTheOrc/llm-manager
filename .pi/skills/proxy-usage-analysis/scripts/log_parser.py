@@ -1320,7 +1320,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             reason=_normalize_reason(_first(RE_REASON_KV, msg)),
         )
     if msg.startswith(ROUTING_IDLE_ADMIT):
-        # "routing_idle_admit provider=local model=Qwen3
+        # "routing_idle_admit provider=local model=Qwen
         #  reason=economic_bypass_idle idle_seconds=412.3 threshold_seconds=60.0
         #  estimated_tokens=64000 new_tokens=61000 cached_ratio=0.05
         #  cache_state=cold session=<id>"
@@ -1425,7 +1425,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             active_query=_bool(RE_STATUS_ACTIVE_QUERY, msg),
         )
     if msg.startswith(ROUTING_RESIDENT_PREFIX):
-        # "routing_resident_prefix provider=local model=Qwen3 decision=admit
+        # "routing_resident_prefix provider=local model=Qwen decision=admit
         #  n_past_actual=49103 estimated_tokens=49103 reuse_ratio=1.0000
         #  slot_owner_session=<id> residency_source=measured min_ratio=0.50
         #  tenants=2 occupants=1 session=<id>"
@@ -1504,7 +1504,7 @@ def parse_log_line(line: str) -> LogEvent | None:
         )
     if msg.startswith(PROVIDER_EXHAUSTED):
         # "All providers exhausted for model=v1/chat/completions;
-        #  unavailable={'local-qwen3': 59}; usage_limit_reset=None"
+        #  unavailable={'local-qwen': 59}; usage_limit_reset=None"
         return LogEvent(
             "provider_exhausted",
             ts,

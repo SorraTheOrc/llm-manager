@@ -2,8 +2,8 @@
 
 llama-server (router mode) writes one log per backend instance. Child
 instances are identified by a ``[<port>]`` prefix; the router parent logs a
-``spawning server instance with name=Qwen3 on port <port>`` line at the top
-of each file, and the Qwen3 child port changes on every restart. When the
+``spawning server instance with name=Qwen on port <port>`` line at the top
+of each file, and the Qwen child port changes on every restart. When the
 rotation splits that spawn line away from the child's eval lines (real
 observation: ``llama-server.N.log`` copies often start mid-child-log), the
 port is inferred from the single, otherwise-unannounced port carried by the
@@ -19,7 +19,7 @@ approximated by the log file's last-write (mtime) time; fast/cheap bucketing
 and window filtering use that approximation (documented in the report).
 
 Parsing is tolerant: lines that do not match the eval-timing shape are
-skipped (never fatal), and files where the Qwen3 port cannot be discovered
+skipped (never fatal), and files where the Qwen port cannot be discovered
 are counted as skipped (their eval lines cannot be attributed to a model).
 
 Every scan records diagnostic context on :class:`SpeedStats` — the log
@@ -57,11 +57,14 @@ EVAL_LINE_RE = re.compile(
     r"(?P<tok_s>[\d.]+)\s*tokens per second\)\s*$"
 )
 
-# Router parent line announcing a Qwen3 child instance.
-QWEN3_SPAWN_RE = re.compile(r"name=Qwen3 on port (\d+)")
+# Router parent line announcing the chat-model child (live `Qwen`;
+# historical `Qwen3` spawn lines are accepted too).
+QWEN_SPAWN_RE = re.compile(r"name=(?:Qwen|Qwen3) on port (\d+)")
+# Historical alias: callers/tests written before the rename still resolve.
+QWEN3_SPAWN_RE = QWEN_SPAWN_RE
 
 # Router parent line announcing any child instance (used to exclude the
-# embedding child's port from Qwen3 port inference).
+# embedding child's port from Qwen chat-child port inference).
 SPAWN_MODEL_PORT_RE = re.compile(r"name=([A-Za-z0-9._-]+) on port (\d+)")
 
 # Log naming: live "llama-server.log", in-process rotated "llama-server.N.log"
@@ -70,7 +73,9 @@ LIVE_NAME = "llama-server.log"
 ROTATED_NAME_RE = re.compile(r"^llama-server\.(\d+)\.log$")
 DATED_ROTATION_RE = re.compile(r"^llama-server\.log-\d{4}-\d{2}-\d{2}(\.gz)?$")
 
-MODEL_QWEN3 = "Qwen3"
+MODEL_QWEN = "Qwen"
+MODEL_QWEN3 = "Qwen3"  # historical spawn lines are still attributed
+MODEL_NAMES = (MODEL_QWEN, MODEL_QWEN3)
 
 KIND_DECODE = "decode"
 KIND_PROMPT_EVAL = "prompt_eval"
@@ -144,8 +149,8 @@ def _open_text(path: Path):
         return None
 
 
-def qwen3_port(path: Path) -> int | None:
-    """Return the Qwen3 child port announced in ``path``, or ``None``.
+def qwen_port(path: Path) -> int | None:
+    """Return the Qwen child port announced in ``path``, or ``None``.
 
     Only the router parent emits the spawn line, at the top of each file
     after a restart, so scanning stops at the first match. Files where a
@@ -159,7 +164,7 @@ def qwen3_port(path: Path) -> int | None:
     with fh:
         try:
             for line in fh:
-                m = QWEN3_SPAWN_RE.search(line)
+                m = QWEN_SPAWN_RE.search(line)
                 if m is not None:
                     return int(m.group(1))
         except OSError:
@@ -181,10 +186,10 @@ class _ScanResult:
 def _scan_log(path: Path) -> _ScanResult:
     """Scan ``path`` once, collecting line/eval counts and port evidence.
 
-    The Qwen3 child port comes from the announced spawn line when present;
+    The Qwen child port comes from the announced spawn line when present;
     ports announced for *other* models (e.g. ``name=mxbai-embed on port N``)
     are recorded as exclusions so inference can never attribute their eval
-    lines to Qwen3. Unreadable files yield an empty result.
+    lines to the chat model. Unreadable files yield an empty result.
     """
     result = _ScanResult()
     fh = _open_text(path)
@@ -198,9 +203,9 @@ def _scan_log(path: Path) -> _ScanResult:
                 if m is not None:
                     name = m.group(1)
                     port = int(m.group(2))
-                    if name == MODEL_QWEN3 and result.spawn_port is None:
+                    if name in MODEL_NAMES and result.spawn_port is None:
                         result.spawn_port = port
-                    elif name != MODEL_QWEN3:
+                    elif name not in MODEL_NAMES:
                         result.excluded_ports.add(port)
                 ev = parse_eval_line(line)
                 if ev is not None:
@@ -214,10 +219,10 @@ def _scan_log(path: Path) -> _ScanResult:
 
 
 def _resolve_port(scan: _ScanResult) -> tuple[int | None, str]:
-    """Resolve the Qwen3 child port for one scanned file.
+    """Resolve the Qwen child port for one scanned file.
 
     Returns ``(port, source)`` where ``source`` is ``"spawn_line"`` (an
-    explicit Qwen3 spawn line), ``"inferred"`` (no spawn line, but every
+    explicit Qwen/Qwen3 spawn line), ``"inferred"`` (no spawn line, but every
     eval-timing line carries a single other-model-unannounced port — the
     rotation-split child-log case) or ``"none"`` (ambiguous/absent).
     """
@@ -232,12 +237,12 @@ def _resolve_port(scan: _ScanResult) -> tuple[int | None, str]:
 def _missing_port_reason(scan: _ScanResult) -> str:
     """Human-readable reason a file's eval lines cannot be attributed."""
     if not scan.eval_ports:
-        return "no Qwen3 spawn line and no eval-timing lines to infer the child port from"
+        return "no Qwen spawn line and no eval-timing lines to infer the child port from"
     ports = ", ".join(str(p) for p in sorted(scan.eval_ports))
     if all(p in scan.excluded_ports for p in scan.eval_ports):
-        return f"eval-timing lines are attributed to a non-Qwen3 child port ({ports})"
+        return f"eval-timing lines are attributed to a non-Qwen child port ({ports})"
     return (
-        "no Qwen3 spawn line and eval-timing lines carry multiple ports "
+        "no Qwen spawn line and eval-timing lines carry multiple ports "
         f"({ports}); ambiguous attribution"
     )
 
@@ -365,7 +370,7 @@ def iter_eval_timings(
                 if port is not None and ev.port != port:
                     continue
                 ev.ts = sample_ts
-                ev.model = MODEL_QWEN3
+                ev.model = MODEL_QWEN
                 yield ev
         except OSError:
             return
@@ -388,9 +393,9 @@ class FileDiagnostic:
     ``status`` is one of ``parsed`` / ``skipped_missing_port`` /
     ``skipped_outside_window`` / ``skipped_unreadable``. ``reason`` is the
     human-readable explanation rendered in the report. ``port_source`` is
-    ``spawn_line`` / ``inferred`` / ``none`` — the Qwen3 port discovery
+    ``spawn_line`` / ``inferred`` / ``none`` — the Qwen port discovery
     outcome for this file. ``eval_lines`` counts every parseable eval-timing
-    line (any port) and ``eval_lines_matched`` those attributed to Qwen3 and
+    line (any port) and ``eval_lines_matched`` those attributed to the chat model and
     inside the window (equal to ``samples_in_window``).
     """
 
@@ -413,7 +418,7 @@ class SpeedStats:
 
     ``decode`` and ``prompt_eval`` map a bucket key (``total``/``fast``/
     ``cheap``) to a :class:`SpeedBucket`. ``files_skipped`` counts discovered
-    files whose Qwen3 port could not be determined (their eval lines cannot
+    files whose Qwen port could not be determined (their eval lines cannot
     be attributed).
 
     The remaining fields carry the diagnostic context that lets an empty
@@ -422,7 +427,8 @@ class SpeedStats:
     the per-file outcome/reason, ``outside_window_files`` files present but
     outside the window (rotation), ``ignored_logs`` llama-server-prefixed
     names whose rotation scheme is unrecognised, and ``qwen3_ports`` the
-    distinct ports successfully attributed.
+    distinct ports successfully attributed (key name retained for historical
+    report compatibility).
     """
 
     decode: dict[str, SpeedBucket]
@@ -430,13 +436,13 @@ class SpeedStats:
     files_parsed: int
     files_skipped: int
     # Raw observed prefill durations in seconds (``prompt eval time`` ms / 1000
-    # for every Qwen3 prompt-eval sample in the window — LP-0MVGR2OXT0096OGK
+    # for every Qwen prompt-eval sample in the window — LP-0MVGR2OXT0096OGK
     # M3). The percentile summaries above are tok/s (speed, not duration), so
     # the wall-clock duration distribution is retained separately to compare
     # against the proxy's ``prefill_eta_seconds`` prediction.
     prompt_eval_seconds: list[float] = field(default_factory=list)
     # Raw observed decode durations in seconds (``eval time`` ms / 1000 for
-    # every Qwen3 decode sample in the window — LP-0MVNWULLI006ZYXX). Retained
+    # every Qwen decode sample in the window — LP-0MVNWULLI006ZYXX). Retained
     # so :attr:`engine_seconds` can report the engine's own per-task duration
     # total for the decode phase, the counterpart of ``prompt_eval_seconds``
     # for prefill.
@@ -453,7 +459,7 @@ class SpeedStats:
         """Summed per-task engine durations in seconds, keyed by eval kind.
 
         These are the engine's own accounting of the work performed: the sum of
-        every Qwen3-attributed, in-window ``prompt eval time`` / ``eval time``
+        every Qwen-attributed, in-window ``prompt eval time`` / ``eval time``
         duration. The lines carry no timestamps, so the total is a **sum of
         per-task durations (slot-seconds), never a wall-clock union** — it is
         comparable with the proxy's phase slot-seconds (``## Prefill vs
@@ -519,7 +525,7 @@ def build_speed_stats(
     ``llama-server*`` files that ``files`` does not contain (outside the
     window — the rotation cause) and unrecognised rotation names can be
     reported; otherwise only the passed ``files`` are analysed. Files whose
-    Qwen3 port cannot be determined
+    Qwen port cannot be determined
     are counted in ``files_skipped`` and their eval lines are ignored (never
     fatal); a file whose single unannounced eval-line port is unambiguous has
     that port inferred so its samples are still attributed.
@@ -678,7 +684,7 @@ def build_speed_stats(
                 continue
             matched += 1
             ev.ts = sample_ts
-            ev.model = MODEL_QWEN3
+            ev.model = MODEL_QWEN
             group = samples[ev.kind]
             group[TOTAL].append(ev.tok_s)
             group[bucket_key].append(ev.tok_s)
@@ -696,7 +702,7 @@ def build_speed_stats(
                 name=name,
                 status=STATUS_PARSED,
                 reason=(
-                    f"Qwen3 port {port} ({port_source}); {matched} eval-timing "
+                    f"Qwen port {port} ({port_source}); {matched} eval-timing "
                     "line(s) matched"
                 ),
                 port=port,
@@ -744,8 +750,8 @@ def empty_window_reasons(stats: SpeedStats) -> list[str]:
     - rotation — recognised log files fall outside the window;
     - verbosity/build — parsed files contain no ``eval time`` lines at all,
       so llama-server is not emitting eval timing;
-    - attribution — eval-timing lines exist but the Qwen3 child port cannot
-      be determined (non-Qwen3 port, or ambiguous multiple ports);
+    - attribution — eval-timing lines exist but the Qwen child port cannot
+      be determined (non-Qwen port, or ambiguous multiple ports);
     - rotation/naming — ``llama-server*`` files with an unrecognised name are
       not scanned at all.
 
@@ -774,7 +780,7 @@ def empty_window_reasons(stats: SpeedStats) -> list[str]:
         ports = sorted({p for d in missing for p in d.ports_seen})
         detail = f"; ports seen: {', '.join(str(p) for p in ports)}" if ports else ""
         reasons.append(
-            f"attribution failure: the Qwen3 child port could not be determined in "
+            f"attribution failure: the Qwen child port could not be determined in "
             f"{len(missing)} file(s) ({names}){detail} — their eval-timing lines "
             "cannot be matched to a model"
         )

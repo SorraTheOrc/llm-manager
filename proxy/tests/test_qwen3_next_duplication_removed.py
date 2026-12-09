@@ -10,9 +10,9 @@ naming it autoloaded a second 35B model that exhausted RAM and triggered OOM
 kills (LP-0MXF2VNIM008ACMI). This test suite verifies:
 
 1. models.ini has no [Qwen3-Next] section and no [Qwen3-Coder-Next] section
-2. proxy/config.yaml qwen3-next and code entries point to llama_model: Qwen3,
+2. proxy/config.yaml qwen3-next and code entries point to llama_model: Qwen,
    and the sanctioned local llama_model ids remain present
-3. start-llama.sh has no qwen3-next case and Qwen3 has --jinja
+3. start-llama.sh has no qwen3-next case and Qwen has --jinja
 """
 
 import configparser
@@ -39,15 +39,15 @@ def test_models_ini_has_no_qwen3_next_section():
     )
 
 
-def test_models_ini_qwen3_section_exists():
-    """The [Qwen3] section must still exist with the correct GGUF."""
+def test_models_ini_qwen_section_exists():
+    """The [Qwen] section must still exist with the correct GGUF."""
     config = configparser.ConfigParser()
     parsed = config.read(MODELS_INI_PATH)
     assert parsed, f"Could not read {MODELS_INI_PATH}"
-    assert "Qwen3" in config.sections(), "[Qwen3] section should exist"
-    assert "hf-repo" in config["Qwen3"], "[Qwen3] should have hf-repo"
-    assert "unsloth" in config["Qwen3"]["hf-repo"], (
-        "[Qwen3] should reference the unsloth Qwen3 GGUF"
+    assert "Qwen" in config.sections(), "[Qwen] section should exist"
+    assert "hf-repo" in config["Qwen"], "[Qwen] should have hf-repo"
+    assert "unsloth" in config["Qwen"]["hf-repo"], (
+        "[Qwen] should reference the unsloth Qwen GGUF"
     )
 
 
@@ -75,15 +75,15 @@ def _load_config_yaml():
         return yaml.safe_load(f)
 
 
-def test_config_code_llama_model_is_qwen3():
-    """code entry in config.yaml must point to llama_model: Qwen3 for the local provider."""
+def test_config_code_llama_model_is_qwen():
+    """code entry in config.yaml must point to llama_model: Qwen for the local provider."""
     cfg = _load_config_yaml()
     code = cfg.get("models", {}).get("code")
     assert code is not None, "code model entry should exist"
     providers = code.get("providers", [])
     assert len(providers) > 0, "code should have providers"
-    assert providers[0].get("llama_model") == "Qwen3", (
-        f"code first provider should use llama_model: Qwen3, got {providers[0].get('llama_model')!r}"
+    assert providers[0].get("llama_model") == "Qwen", (
+        f"code first provider should use llama_model: Qwen, got {providers[0].get('llama_model')!r}"
     )
 
 
@@ -118,7 +118,7 @@ def test_config_sanctioned_local_models_present():
     from proxy.lifecycle import sanctioned_local_model_ids
 
     ids = sanctioned_local_model_ids(_load_config_yaml())
-    assert "Qwen3" in ids, "Qwen3 must remain a sanctioned local model"
+    assert "Qwen" in ids, "Qwen must remain a sanctioned local model"
     assert "mxbai-embed" in ids, "mxbai-embed must remain a sanctioned local model"
 
 
@@ -127,17 +127,17 @@ def test_config_sanctioned_local_models_present():
 # ---------------------------------------------------------------------------
 
 
-def test_start_llama_qwen3_has_jinja():
-    """The Qwen3 case block in start-llama.sh should include --jinja."""
+def test_start_llama_qwen_has_jinja():
+    """The Qwen case block in start-llama.sh should include --jinja."""
     with open(START_LLAMA_PATH) as f:
         content = f.read()
 
-    # Find the qwen3 case block and check for --jinja
-    assert "qwen3)" in content, (
-        "start-llama.sh should have a 'qwen3)' case block"
+    # Find the qwen case block and check for --jinja
+    assert "qwen)" in content, (
+        "start-llama.sh should have a 'qwen)' case block"
     )
     assert "--jinja" in content, (
-        "start-llama.sh should include --jinja in the Qwen3 case block "
+        "start-llama.sh should include --jinja in the Qwen case block "
         "(moved from the removed Qwen3-Next)"
     )
 

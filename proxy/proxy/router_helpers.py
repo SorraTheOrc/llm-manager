@@ -7273,7 +7273,7 @@ async def _release_completed_dispatch(
     acceptance reason=no_progress_watchdog`` for a request that **succeeded**.
     That eviction feeds the local entry-cooldown machinery (the sibling
     measured-deficit path, parent AC1), so a completed request could poison
-    the whole ``local-qwen3`` route.
+    the whole ``local-qwen`` route.
 
     Called from the router's single end-of-request owner
     (``router._cleanup_after_request``, the same place that decrements the
@@ -10029,13 +10029,13 @@ async def _schedule_recv_token_increment(
 # Local child-port discovery
 # ===================================================================
 
-_QWEN3_SPAWN_RE = re.compile(r"name=(\S+) on port (\d+)")
+_QWEN_SPAWN_RE = re.compile(r"name=(\S+) on port (\d+)")
 # Alias kept for backward-compat; new code uses _SPAWN_RE.
-_SPAWN_RE = _QWEN3_SPAWN_RE
+_SPAWN_RE = _QWEN_SPAWN_RE
 
 #: Live, rotation-proof child-port signal (LP-0MVP7525P008RXMF AC1). The router
 #: writes one of these per proxied request, e.g. ``srv  proxy_reques: proxying
-#: request to model Qwen3 on port 41395``. Unlike the spawn line it keeps
+#: request to model Qwen on port 41395``. Unlike the spawn line it keeps
 #: appearing for the whole life of the process, so it survives logrotate — the
 #: 2026-10-26 window had 38,761 of these and zero spawn lines in the current
 #: ``llama-server.log``, which is exactly why discovery returned ``None`` for the
@@ -10058,9 +10058,9 @@ _child_port_cache: dict[Any, int] = {}
 The router llama-server (port 8080) spawns child instances on dynamic ports
 (``--port 0``). The child port is discoverable from the llama-server log:
 
-1. ``spawning server instance with name=Qwen3 on port 58113`` — written once at
+1. ``spawning server instance with name=Qwen on port 58113`` — written once at
    startup and lost at the next logrotate.
-2. ``proxying request to model Qwen3 on port 58113`` — written for every
+2. ``proxying request to model Qwen on port 58113`` — written for every
    proxied request, so it is present in any non-trivial current log
    (LP-0MVP7525P008RXMF AC1).
 
@@ -10070,7 +10070,7 @@ direct), so availability/status/progress checks must target the child port.
 
 LP-0MTP1FQXH004JYEF: the lookup filters by target model, because the *first*
 spawn line is ``mxbai-embed`` (embeddings child); querying it reported
-``3/3`` idle while the Qwen3 child was busy.
+``3/3`` idle while the Qwen child was busy.
 
 Cache policy (LP-0MVP7525P008RXMF): only positives are cached here (a negative
 result is cached separately with a short TTL, so a signal that appears later is
@@ -10393,10 +10393,10 @@ def _remember_child_port(cache_key: Any, port: int, now: float) -> int:
     return int(port)
 
 
-LAST_RESORT_MODEL_ID = "Qwen3"
+LAST_RESORT_MODEL_ID = "Qwen"
 """The documented **last-resort** model id (LP-0MVU7ZZIA0092AXW).
 
-Routers report model ids as presets (``Qwen3``, ``Qwen3-32B``,
+Routers report model ids as presets (``Qwen``, ``Qwen3-32B``,
 ``Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M``, …), so no single literal is universally
 resolvable. This value is used only when no ``srv.current_model``, no live
 child-port log signal and no cached anything is available; the fallback is
@@ -10625,9 +10625,9 @@ def _match_model_preset(candidate: str | None, ids: list[str]) -> str | None:
     """Case-insensitive match of *candidate* against router model ids.
 
     Presets are not one universal name: the router may report the alias
-    ``Qwen3`` while ``/models`` lists ``Qwen3-32B`` (or the reverse), so an
+    ``Qwen`` while ``/models`` lists ``Qwen3-32B`` (or the reverse), so an
     exact case-insensitive match wins, then an alias/preset prefix match
-    (``qwen3`` ↔ ``Qwen3-32B``). Returns the router's spelling of the id.
+    (``qwen`` ↔ ``Qwen3-32B``). Returns the router's spelling of the id.
     """
     want = str(candidate or "").strip().lower()
     if not want:
@@ -10733,7 +10733,7 @@ def _scan_child_port_with_alias(log_path: Path, target: str) -> int | None:
     """Scan for *target*'s child port, tolerating a preset/alias mismatch.
 
     The resolved id may be the ``/models`` preset (``Qwen3-32B``) while the log
-    only names the alias the router reported (``Qwen3``); when the direct scan
+    only names the alias the router reported (``Qwen``); when the direct scan
     finds nothing, retry with the newest signal model if it canonicalises to
     *target*.
     """
@@ -10770,7 +10770,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             :func:`resolve_local_model_id` (``srv.current_model`` → ``/models``
             preset → live child-port log signal → a *logged*
             :data:`LAST_RESORT_MODEL_ID`). Matching is case-insensitive, and a
-            preset/alias mismatch (``Qwen3-32B`` vs the log's ``Qwen3``) still
+            preset/alias mismatch (``Qwen3-32B`` vs the log's ``Qwen``) still
             resolves the port via :func:`_scan_child_port_with_alias`.
             Passing the wrong model previously returned the embed child port
             (first spawn line ``mxbai-embed``) — LP-0MTP1FQXH004JYEF.
@@ -10808,7 +10808,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             return None
         # Resolve the target model id: explicit arg → srv.current_model → the
         # router /models preset → the live log signal (canonicalised) → a
-        # *logged* last resort (LP-0MVU7ZZIA0092AXW — never a silent "Qwen3").
+        # *logged* last resort (LP-0MVU7ZZIA0092AXW — never a silent "Qwen").
         target, _model_source = resolve_local_model_id(srv, model)
         cache_key = (int(pid), target.lower())
         log_path = _llama_log_path(srv)
@@ -10817,10 +10817,10 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         cached = _child_port_cache.get(cache_key)
         if not isinstance(cached, int):
             # Compatibility: legacy cache used int pid -> port; honour it for
-            # the default Qwen3 target so old tests that populate {pid: port}
-            # still hit.
+            # the live default Qwen target (and its historical `Qwen3` spelling)
+            # so old tests that populate {pid: port} still hit.
             legacy = _child_port_cache.get(int(pid))  # type: ignore[arg-type]
-            if legacy is not None and target.lower() in ("qwen3",):
+            if legacy is not None and target.lower() in ("qwen", "qwen3"):
                 cached = legacy
         if isinstance(cached, int):
             at = _child_port_cache_at.get(cache_key, 0.0)
@@ -10856,7 +10856,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             return _remember_child_port(cache_key, port, now)
         # Primary had real content but no matching child-port signal for this
         # target (e.g. test file "[58113] main: model loaded" or a
-        # non-Qwen3-only log) — do NOT fall back to global
+        # non-Qwen-only log) — do NOT fall back to global
         # /var/log/llama-proxy rotated logs, otherwise tmp_path isolation
         # leaks into tests. Only fall back when the primary is
         # sparse/NUL-padded/empty (logrotate case) — LP-0MTP1FQXH004JYEF.

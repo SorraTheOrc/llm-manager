@@ -11,7 +11,7 @@ does not depend on this experiment.
 ## 1. Objective and hypothesis
 
 **Hypothesis (H1).** For sessions whose estimated context exceeds the
-per-mode compaction trigger, serving a *compacted* prompt locally on Qwen3
+per-mode compaction trigger, serving a *compacted* prompt locally on Qwen
 produces output quality within a pre-registered tolerance of the current
 baseline (uncompacted → remote deepseek-v4-flash), while eliminating the
 wasted-prefill behavior quantified in F2.
@@ -64,8 +64,8 @@ length/detail structure so the quality measurement transfers.
 | Arm | Prompt | Served by | Role |
 |---|---|---|---|
 | **A — baseline** | uncompacted (full history) | remote `deepseek-v4-flash` (current behaviour) | status quo; quality + cost anchor |
-| **B — compacted-local** | compacted per §4 | local Qwen3 | proposed behaviour |
-| **C — ceiling** | uncompacted (where the clamp allows) | local Qwen3 | documents local capability at full context; sanity bound for B |
+| **B — compacted-local** | compacted per §4 | local Qwen | proposed behaviour |
+| **C — ceiling** | uncompacted (where the clamp allows) | local Qwen | documents local capability at full context; sanity bound for B |
 
 Arm C runs only where the uncompacted context fits under the routing clamp
 (fast ≤ 83,285 / cheap ≤ 100,000 warm clamp at schedule; hard cap
@@ -206,7 +206,7 @@ blocked until the bar is met.
 ## 9. Risks and caveats
 
 - **Model confound**: arms differ in both compaction AND serving model
-  (remote deepseek-v4-flash vs local Qwen3). Arm C bounds the model
+  (remote deepseek-v4-flash vs local Qwen). Arm C bounds the model
   contribution at full context; B vs A remains the decision-relevant pair
   (the proposed end state is compacted-local).
 - **Summarizer nondeterminism** (cheap arm): arm B cheap uses the manual

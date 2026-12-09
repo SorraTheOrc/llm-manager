@@ -131,7 +131,7 @@ different `api_key_env` values. Current remote topology (verify against
 | `https://api.deepseek.com` | `deepseek-v4-flash` (+ variants) | `DEEPSEEK_API_KEY` |
 
 Fallback order within a model block (e.g. `plan:`) is top-down:
-`local-qwen3` → `opencode-go-3` → `opencode-go-2` → `opencode-go` →
+`local-qwen` → `opencode-go-3` → `opencode-go-2` → `opencode-go` →
 `deepseek-v4-flash`. Note `deepseek-v4-flash` has an `available_times`
 window — outside it the chain can exhaust with only opencode entries tried.
 

@@ -5,7 +5,7 @@ LP-0MVNWULLI006ZYXX. The report's local slot-time figures
 proxy-side** from proxy log events. llama-server independently reports the true
 per-task duration of every prompt-eval and decode call in its eval-timing lines,
 which :mod:`llama_log_parser` already parses (for tok/s) and attributes to the
-Qwen3 child port. This module sums those durations per phase and compares them
+Qwen child port. This module sums those durations per phase and compares them
 with the proxy's own figure, so a divergence between what the proxy thinks the
 local engine did and what the engine reports doing becomes visible in the daily
 report instead of staying invisible.
@@ -141,7 +141,7 @@ def _engine_totals(speed: object | None) -> tuple[dict[str, float], dict[str, in
     """Per-phase engine seconds and sample counts from the parser's totals.
 
     The totals are produced by ``llama_log_parser.build_speed_stats`` inside the
-    same Qwen3-port attribution loop that feeds the speed percentiles, so the
+    same Qwen-port attribution loop that feeds the speed percentiles, so the
     window filtering, rotation handling, port inference and diagnostic
     bookkeeping are inherited unchanged (LP-0MVNWULLI006ZYXX constraint).
     """
@@ -235,12 +235,12 @@ def compute(summary: object, config: dict | None = None) -> dict:
             if total_engine_samples == 0:
                 detail = "; ".join(engine_unavailable) if engine_unavailable else ""
                 entry["reason"] = (
-                    "no Qwen3-attributed engine eval-timing lines in the window"
+                    "no Qwen-attributed engine eval-timing lines in the window"
                     + (f" — {detail}" if detail else "")
                 )
             else:
                 entry["reason"] = (
-                    f"the Qwen3-attributed eval timings in the window carry no "
+                    f"the Qwen-attributed eval timings in the window carry no "
                     f"{_LINE_LABEL[phase]} lines "
                     f"({total_engine_samples - engine_samples[phase]} other line(s) "
                     "attributed)"

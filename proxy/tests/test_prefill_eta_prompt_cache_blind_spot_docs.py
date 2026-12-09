@@ -9,7 +9,7 @@ Why this is a safety pin and not a formatting check
 ``prefill_eta`` prices ``est_tokens * cached_ratio`` as "coded" (served from the
 prompt cache) where ``cached_ratio`` is a per-``(model, session)`` ratio, while
 llama-server's ``--cache-ram`` prompt cache is shared **across** sessions
-(``models.ini`` ``[Qwen3] cache-ram = 40960``; ``docs/dev/prompt-cache-tuning.md``).
+(``models.ini`` ``[Qwen] cache-ram = 40960``; ``docs/dev/prompt-cache-tuning.md``).
 Warmth is only knowable *after* the fact (``update_cached_ratio`` writes turn N's
 usage, ``record_measured_divergence`` corrects turn N+1), so a dispatch logged
 with ``cached_ratio=0.0`` can still be warm and first-byte fast.

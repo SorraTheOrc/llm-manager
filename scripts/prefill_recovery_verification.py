@@ -1083,7 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="stall test with stream=true (deadline path; "
                              "default non-stream exercises the watchdog path)")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--model", default="Qwen3")
+    parser.add_argument("--model", default="Qwen")
     parser.add_argument("--prompt-tokens", type=int, default=55000)
     parser.add_argument("--session-id", default=None)
     parser.add_argument("--json", action="store_true")

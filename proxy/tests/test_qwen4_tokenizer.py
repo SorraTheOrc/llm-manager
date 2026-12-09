@@ -1,7 +1,8 @@
 """Tests for the Qwen4-native tokenizer entry (LP-0MXFC28I70071WZQ).
 
 The preset swap to `Qwen4-35B-A3B` at `UD-Q8_K_XL` binds routing/persistence
-token counting to a new vendored tokenizer (`tokenizer: qwen4`). Qwen4 reuses
+token counting to a new vendored tokenizer (`tokenizer: qwen`, renamed from
+`qwen4` by LP-0MXFC2AGX003PAQV). Qwen4 reuses
 the Qwen3.5 BPE vocabulary — the same 248,044 entries and 247,587 merges as the
 Qwen3.6 file — but its `tokenizer-compat/tokenizer.json` drops the NFC
 normalizer and marks the tool/thinking tokens `special: true`.
@@ -23,7 +24,7 @@ from proxy.tokenizers import TOKENIZER_REGISTRY, get_tokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = REPO_ROOT / "proxy" / "config.yaml"
-VENDORED = REPO_ROOT / "proxy" / "proxy" / "tokenizer_data" / "qwen4" / "tokenizer.json"
+VENDORED = REPO_ROOT / "proxy" / "proxy" / "tokenizer_data" / "qwen" / "tokenizer.json"
 
 #: Server-measured counts (/tokenize, add_special=false) on the parity corpus.
 SERVER_COUNTS = {
@@ -37,15 +38,15 @@ SERVER_COUNTS = {
 }
 
 
-def _qwen4():
-    tok = get_tokenizer("qwen4")
-    assert tok is not None, "vendored qwen4 tokenizer must load"
+def _qwen_tokenizer():
+    tok = get_tokenizer("qwen")
+    assert tok is not None, "vendored qwen tokenizer must load"
     return tok
 
 
 class TestRegistry:
-    def test_qwen4_entry_registered(self):
-        assert "qwen4" in TOKENIZER_REGISTRY
+    def test_qwen_entry_registered(self):
+        assert "qwen" in TOKENIZER_REGISTRY
 
     def test_vendored_file_committed(self):
         assert VENDORED.is_file(), f"missing vendored tokenizer: {VENDORED}"
@@ -60,9 +61,9 @@ class TestServerParity:
     @pytest.mark.parametrize("case", sorted(SERVER_COUNTS))
     def test_count_matches_server_tokenizer(self, case):
         text, expected = SERVER_COUNTS[case]
-        actual = len(_qwen4().encode(text).ids)
+        actual = len(_qwen_tokenizer().encode(text).ids)
         assert actual == expected, (
-            f"{case}: qwen4 counted {actual}, server counted {expected}"
+            f"{case}: qwen counted {actual}, server counted {expected}"
         )
 
     def test_unicode_case_discriminates_from_qwen3_file(self):
@@ -72,15 +73,15 @@ class TestServerParity:
         qwen3 = get_tokenizer("qwen3")
         assert qwen3 is not None
         assert len(qwen3.encode(text).ids) == expected - 1
-        assert len(_qwen4().encode(text).ids) == expected
+        assert len(_qwen_tokenizer().encode(text).ids) == expected
 
-    def test_vocabulary_matches_qwen4_size(self):
+    def test_vocabulary_matches_qwen4_vocabulary_size(self):
         """248,044 base entries + 33 added special tokens."""
-        assert len(_qwen4().get_vocab()) == 248077
+        assert len(_qwen_tokenizer().get_vocab()) == 248077
 
 
 class TestConfigBinding:
-    def test_local_models_bind_qwen4_tokenizer(self):
+    def test_local_models_bind_qwen_tokenizer(self):
         cfg = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
         bound = {
             name: model.get("tokenizer")
@@ -88,5 +89,5 @@ class TestConfigBinding:
             if isinstance(model, dict) and model.get("tokenizer")
         }
         assert bound, "expected at least one model to bind a tokenizer"
-        assert set(bound.values()) == {"qwen4"}, bound
+        assert set(bound.values()) == {"qwen"}, bound
         assert set(bound) == {"private", "plan", "author", "code"}, bound

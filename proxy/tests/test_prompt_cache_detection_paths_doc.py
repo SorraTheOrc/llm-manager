@@ -86,11 +86,11 @@ def _subsection(section: str, marker: str) -> str:
 
 
 def _shipped_cache_ram() -> str | None:
-    """The ``cache-ram`` value the shipped ``models.ini`` sets for ``Qwen3``."""
+    """The ``cache-ram`` value the shipped ``models.ini`` sets for ``Qwen``."""
     parser = configparser.ConfigParser()
     assert parser.read(MODELS_INI), f"{MODELS_INI} is unreadable"
     for section in parser.sections():
-        if section.lower() == "qwen3" and parser.has_option(section, "cache-ram"):
+        if section.lower() == "qwen" and parser.has_option(section, "cache-ram"):
             return parser[section]["cache-ram"]
     return None
 
@@ -189,9 +189,9 @@ def test_the_recommended_path_and_its_prerequisites_are_linked():
 def test_the_assessment_rests_on_the_shipped_cross_session_cache():
     """The object under assessment is real: a non-zero ``cache-ram`` cap."""
     value = _shipped_cache_ram()
-    assert value is not None, "models.ini no longer configures [Qwen3] cache-ram"
+    assert value is not None, "models.ini no longer configures [Qwen] cache-ram"
     assert int(value) > 0, (
-        f"[Qwen3] cache-ram is {value}; with no cross-session prompt cache "
+        f"[Qwen] cache-ram is {value}; with no cross-session prompt cache "
         "there is no warmth to detect"
     )
     assert "cache-ram" in _section(ASSESSMENT_HEADING).lower()

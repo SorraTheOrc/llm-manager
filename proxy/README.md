@@ -311,7 +311,7 @@ server:
   llama_router_mode: true
   llama_router_preload:
     - "embeddings"
-    - "Qwen3"    # preload the configured default model (Qwen3)
+    - "Qwen"    # preload the configured default model (Qwen)
   llama_models_max: 1
   llama_server_port: 8080
   llama_startup_timeout: 300
@@ -329,7 +329,7 @@ server:
   session_require_restore_signal: false
 
 # Default model to load on startup; it must name a `models.ini` preset.
-default_model: "Qwen3"
+default_model: "Qwen"
 
 # Logging configuration
 logging:
@@ -353,7 +353,7 @@ models:
   session_require_restore_signal: false
 
 # Default model to load on startup; it must name a `models.ini` preset.
-default_model: "Qwen3"
+default_model: "Qwen"
 
 # Logging configuration
 logging:
@@ -364,14 +364,14 @@ logging:
 
 # Model routing
 models:
-  qwen3:
+  qwen:
     type: "local"
-    llama_model: "qwen3"
+    llama_model: "Qwen"
     force_full_prompt: true  # Disable delta routing for this model
     aliases:
-      - "qwen3"
+      - "qwen"
       - "qwen3-coder"
-      - "qwen3*"          # Wildcard: matches qwen3-32b, qwen3-coder-instruct, etc.
+      - "qwen*"          # Wildcard: matches qwen3-32b, qwen3-coder-instruct, etc.
 
   provider-a:
     type: "remote"
@@ -397,8 +397,8 @@ Aliases support wildcard patterns using fnmatch syntax:
 
 **Example:** With these aliases:
 ```yaml
-qwen3:
-  aliases: ["qwen3", "qwen3-coder"]   # Exact matches
+qwen:
+  aliases: ["qwen", "qwen3-coder"]   # Exact matches
 
 provider-a:
   aliases: ["my-model-*"]            # Wildcards route ALL my-model-* to provider-a
@@ -406,7 +406,7 @@ provider-a:
 
 - Request for `my-model` → Routes to provider-a
 - Request for `my-model-extra` → Routes to provider-a
-- Request for `qwen3-coder` → Routes to local qwen3
+- Request for `qwen3-coder` → Routes to local qwen
 
 ### Friendly Model Aliases
 
@@ -666,7 +666,7 @@ models:
     providers:
       - name: local-llama
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: remote-fallback
         type: remote
         endpoint: https://api.provider-a.com/v1
@@ -675,7 +675,7 @@ models:
       - hybrid*
 ```
 
-In this example, requests first try the local `Qwen3` model. If the local server is unavailable, has no available slots, or returns errors, the request falls back to the remote provider.
+In this example, requests first try the local `Qwen` model. If the local server is unavailable, has no available slots, or returns errors, the request falls back to the remote provider.
 
 #### Per-Entry Context Limits (`max_context_tokens`)
 
@@ -712,9 +712,9 @@ ungated final tier:
 models:
   some-model:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         max_context_tokens: 50000      # extra hard cap on top of the local thresholds
       - name: some-free-tier
         type: remote
@@ -751,9 +751,9 @@ Example — use DeepSeek only outside its peak-pricing windows:
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: deepseek-v4-flash
         type: remote
         endpoint: https://api.deepseek.com
@@ -1209,7 +1209,7 @@ system prompt into all requests targeting that model or any of its aliases.
 models:
   assistant-model:
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
     aliases:
       - "assistant"
       - "asst"
@@ -1368,23 +1368,23 @@ its entry appeared under:
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: munitoai
         type: remote
         # …
     priority_routes:
-      low: [local-qwen3]
+      low: [local-qwen]
 
 # After
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: munitoai
         priorities: [medium, high]
         type: remote
@@ -1913,7 +1913,7 @@ The proxy uses a separate idle timeout for **local model** (llama-server) stream
 
 | Config Key | Default | Description |
 |-----------|---------|-------------|
-| `server.stream_idle_timeout_seconds` | `120` | Per-chunk idle timeout for SSE streaming from the local provider. When llama-server stops sending tokens without emitting a `[DONE]` event or closing the connection, the proxy waits this long for the next chunk before synthesising a finish event and ending the stream. Increased from 30s to 120s to accommodate long reasoning pauses in Qwen3 reasoning models. |
+| `server.stream_idle_timeout_seconds` | `120` | Per-chunk idle timeout for SSE streaming from the local provider. When llama-server stops sending tokens without emitting a `[DONE]` event or closing the connection, the proxy waits this long for the next chunk before synthesising a finish event and ending the stream. Increased from 30s to 120s to accommodate long reasoning pauses in Qwen reasoning models. |
 | `server.stream_heartbeat_interval_seconds` | `10` | Interval at which the proxy emits `{"type":"heartbeat"}` keepalive events to the client during local streaming. The idle timeout budget is decremented each heartbeat cycle when no data arrives. |
 
 ### Remote HTTP Client Configuration
@@ -2235,7 +2235,7 @@ Response:
 {
   "status": "healthy",
   "ready": true,
-  "current_model": "qwen3",
+  "current_model": "qwen",
   "llama_server_running": true,
   "backend_signals": {
     "connect_failures": 0,
@@ -2262,7 +2262,7 @@ Response:
   "active_query": false,
   "local_active_query": false,
   "model_switch_in_progress": false,
-  "current_model": "qwen3",
+  "current_model": "qwen",
   "llama_server_running": true,
   "available_slots": 2,
   "total_slots": 4
@@ -2417,7 +2417,7 @@ seven, so a residual poll is re-checkable from the artifact alone
 ### Child-port discovery (why `/slots` bypasses the router)
 
 The llama-server **router** (port `server.llama_server_port`, usually 8080)
-proxies `GET /slots` to the owning model child (Qwen3 etc. on dynamic ports).
+proxies `GET /slots` to the owning model child (Qwen etc. on dynamic ports).
 When the child is mid-giant-prefill it cancels the proxied connection and the
 router answers **HTTP 500** — a proxy-polling artifact, not a model failure
 (F3 triage / `docs/dev/slots-500-triage.md`). Every proxy-initiated `/slots`
@@ -2526,17 +2526,17 @@ helpers append it unconditionally, so a model-less request is unreachable
    (`source=current_model`).
 3. **Sole non-embed `/models` preset** — when `GET /models` lists exactly one
    non-embedding id, that id is used. Router ids are *presets*, never assumed:
-   `Qwen3`, `Qwen3-32B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
+   `Qwen`, `Qwen3-32B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
    (`source=models_snapshot`).
 4. **Live child-port log signal, canonicalised** — the model named by the
    newest `proxying request to model <model> on port <port>` line is matched
    case-insensitively against the `/models` ids, so the emitted `?model=` is
    the router's own spelling even when the log only names an alias
-   (`Qwen3` → `Qwen3-32B`, ``source=log_signal+models_snapshot``).
+   (`Qwen` → `Qwen3-32B`, ``source=log_signal+models_snapshot``).
 5. **Live child-port log signal verbatim** — that signal is the id the router
    itself reported, so it is resolvable by definition
    (`source=log_signal`).
-6. **`"Qwen3"` as a logged last resort** (`LAST_RESORT_MODEL_ID`) — used only
+6. **`"Qwen"` as a logged last resort** (`LAST_RESORT_MODEL_ID`) — used only
    when nothing above exists; the fallback is never silent, logging
    `slots_model_resolution_last_resort: ...` (throttled) (`source=last_resort`).
 
@@ -2549,7 +2549,7 @@ The `/models` snapshot is fetched once per llama-server pid/model and cached
 with the same TTL as the child-port cache; the sync discovery path never
 blocks on HTTP (`ensure_router_model_ids()` warms the cache on the async
 dispatch path). The resolved **id** and the resolved **port** are independent:
-a preset alias mismatch (`Qwen3-32B` vs the log's `Qwen3`) still resolves the
+a preset alias mismatch (`Qwen3-32B` vs the log's `Qwen`) still resolves the
 child port, so every query targets the discovered child port and never
 traverses the router under load.
 
@@ -2584,7 +2584,7 @@ curl http://localhost:8000/v1/models
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen3",
+    "model": "qwen",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
@@ -2594,7 +2594,7 @@ curl http://localhost:8000/v1/chat/completions \
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen3",
+    "model": "qwen",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
   }'
@@ -3037,7 +3037,7 @@ import httpx
 response = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "Qwen3",
+        "model": "Qwen",
         "messages": [
             {"role": "user", "content": "Hello!"}
         ]
@@ -3052,7 +3052,7 @@ print(f"Session ID: {session_id}")
 response2 = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "Qwen3",
+        "model": "Qwen",
         "messages": [
             {"role": "user", "content": "Hello!"},
             {"role": "assistant", "content": "Hi! How can I help?"},
@@ -3073,7 +3073,7 @@ print(f"Delta request: {delta}")  # "true" when only new messages were sent
 # First request - proxy generates a session ID
 SESSION_ID=$(curl -s -D - http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "Qwen3", "messages": [{"role": "user", "content": "Hello"}]}' \
+  -d '{"model": "Qwen", "messages": [{"role": "user", "content": "Hello"}]}' \
   | grep -i "^x-session-id:" | tr -d '\r' | cut -d' ' -f2)
 
 echo "Session ID: $SESSION_ID"
@@ -3084,7 +3084,7 @@ curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Session-Id: $SESSION_ID" \
   -d '{
-    "model": "Qwen3",
+    "model": "Qwen",
     "messages": [
       {"role": "user", "content": "Hello"},
       {"role": "assistant", "content": "Hi there!"},
@@ -3099,7 +3099,7 @@ A complete Python client example is provided in `examples/session_client.py`:
 
 ```bash
 # Run 3-turn conversation with session reuse
-python examples/session_client.py --model Qwen3 --turns 3
+python examples/session_client.py --model Qwen --turns 3
 
 # Run comparison benchmark (with vs without session)
 python examples/session_client.py --compare
@@ -4072,7 +4072,7 @@ bash proxy/scripts/start-qwentts.sh --port 8081
 3. Verify config syntax: `python -c "import yaml; yaml.safe_load(open('config.yaml'))"`
 
 ### Model fails to load
-1. Test start script manually: `/home/rgardler/projects/llm/start-llama.sh qwen3`
+1. Test start script manually: `/home/rgardler/projects/llm/start-llama.sh qwen`
 2. Check llama-server port: `lsof -i :8080`
 3. Increase `llama_startup_timeout` in config
 

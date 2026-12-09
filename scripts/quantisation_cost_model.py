@@ -290,7 +290,7 @@ def _is_attn_v(category: str) -> bool:
 def preset_type(name: str, dims: list[int], preset: str) -> str:
     """Type ``llama-quantize --type <preset>`` would pick for one tensor.
 
-    Implemented subset: non-Falcon architectures (this host's `qwen35moe`
+    Implemented subset: non-Falcon architectures (this host's `qwen5moe`
     hybrid) with more than 8 experts. That is the branch set the shipped model
     and its Q4 candidates fall in; the 8-expert and 70B special cases are
     deliberately absent (they never apply here) and a wrong assumption shows up
@@ -678,14 +678,14 @@ def build_register(
             ),
         },
         "engine": {
-            "arch": "qwen35moe",
+            "arch": "qwen5moe",
             "block_count": 40,
             "expert_count": 256,
             "expert_used_count": 8,
             "ubatch_tokens": UBATCH_TOKENS,
             "ubatch_source": "models.ini:ubatch-size = 1024",
             "shipped_preset": "UD-Q5_K_M",
-            "source": "models.ini [Qwen3] hf-repo suffix and the GGUF tensor table",
+            "source": "models.ini [Qwen] hf-repo suffix and the GGUF tensor table",
         },
         "layouts": {
             "shipped_ud_q5_k_m": {

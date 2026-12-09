@@ -57,7 +57,7 @@ DEFAULT_SAFETY_MARGIN = 0.9
 """Fraction of the measured cached tokens credited by default.
 
 llama.cpp can invalidate its own checkpoints (``forcing full prompt
-re-processing`` is expected on this hybrid-architecture Qwen3 per
+re-processing`` is expected on this hybrid-architecture Qwen per
 ``AGENTS.md``), so a restored snapshot is not a guarantee of a zero-cost
 prefix.  Crediting 90 % of the measurement keeps the routing decision honest
 when a few checkpoints are dropped.

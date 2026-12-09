@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Slot-count benchmarking for local Qwen3.
+Slot-count benchmarking for local Qwen.
 
 Varies ``session_slot_pool_size`` (and thus llama-server ``--parallel``) and
 measures throughput, latency, and GPU memory for long-running queries with
@@ -427,7 +427,7 @@ def _observe_llama_parallel() -> int | None:
     try:
         import urllib.request
         resp = urllib.request.urlopen(
-            f"http://localhost:{LLAMA_SERVER_PORT}/slots?model=Qwen3", timeout=5
+            f"http://localhost:{LLAMA_SERVER_PORT}/slots?model=Qwen", timeout=5
         )
         data = json.loads(resp.read().decode())
         if isinstance(data, list):
@@ -732,7 +732,7 @@ class SlotRunResult:
     # --- Reproducibility / viability metadata (LP-0MVAZPQUM006EAC7) ---
     command: str = ""  # exact CLI invocation for this run
     config_diff: dict = field(default_factory=dict)  # session_slot_pool_size before/after
-    model: str = ""  # model name benchmarked (e.g. "plan" -> local Qwen3)
+    model: str = ""  # model name benchmarked (e.g. "plan" -> local Qwen)
     context_size: int | None = None  # local_model_ctx_size (total, across slots)
     per_slot_ctx: int | None = None  # physical per-slot ctx: ctx // slots - headroom
     observed_slots: int | None = None  # llama-server --parallel actually observed
@@ -820,7 +820,7 @@ class SlotRunResult:
 # ---------------------------------------------------------------------------
 
 #: Provider-name prefixes that denote the local model in ``X-Resolved-Model``
-#: header values (e.g. ``local/Qwen3``, ``local-qwen3/Qwen3``).
+#: header values (e.g. ``local/Qwen``, ``local-qwen/Qwen``).
 _LOCAL_PROVIDER_PREFIXES = ("local", "local-")
 
 
@@ -1707,7 +1707,7 @@ def generate_report(all_results: list[SlotRunResult], output_dir: Path) -> Path:
     summary_path = output_dir / "slot_benchmark_summary.txt"
 
     report = {
-        "benchmark": "Slot-count optimization for local Qwen3",
+        "benchmark": "Slot-count optimization for local Qwen",
         "description": (
             "Measures throughput, latency, GPU memory, and contention metrics "
             "(queue-timeout rate, local stream share, local quarantine "
@@ -2018,7 +2018,7 @@ async def run_test_mode(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Slot-count benchmark for local Qwen3",
+        description="Slot-count benchmark for local Qwen",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -2324,7 +2324,7 @@ def main(argv: list[str] | None = None) -> None:
             run_result.config_diff = {
                 "session_slot_pool_size": {"before": original_slot, "after": slot_count},
             }
-            run_result.model = "plan -> local-qwen3/Qwen3"
+            run_result.model = "plan -> local-qwen/Qwen"
             run_result.context_size = _read_ctx_size_from_config()
             # Physical per-slot ctx mirrors provider.py: ctx // slots - output headroom.
             if run_result.context_size:

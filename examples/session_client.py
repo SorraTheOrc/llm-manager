@@ -13,7 +13,7 @@ Examples:
     python session_client.py
 
     # 5 turns with specific model
-    python session_client.py --model qwen3 --turns 5
+    python session_client.py --model qwen --turns 5
 
     # Specify proxy URL
     python session_client.py --url http://localhost:8000
@@ -225,8 +225,8 @@ def main():
         help="Base URL of the proxy (default: http://localhost:8000)"
     )
     parser.add_argument(
-        "--model", default="Qwen3",
-        help="Model name to use (default: Qwen3)"
+        "--model", default="Qwen",
+        help="Model name to use (default: Qwen)"
     )
     parser.add_argument(
         "--turns", type=int, default=3,

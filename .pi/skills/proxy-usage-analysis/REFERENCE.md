@@ -1620,7 +1620,7 @@ entry is a local runtime edit, not a committed artifact.
    `local_busy.prefill_vs_decode`.
    **Engine cross-check** (LP-0MVNWULLI006ZYXX) validates that split against the
    engine's own accounting: `SpeedStats.engine_seconds` sums the
-   Qwen3-attributed, in-window `prompt eval time` / `eval time` durations
+   Qwen-attributed, in-window `prompt eval time` / `eval time` durations
    (produced inside the same attribution loop as the speed percentiles, so the
    port rules are inherited verbatim) and the `## Engine cross-check` section
    compares them with `PrefillStats.total_seconds` / `DecodeStats.total_seconds`
@@ -1753,12 +1753,12 @@ entry is a local runtime edit, not a committed artifact.
    includes a `compaction` object (see [Outputs](#outputs)).
 9. **Decode/prompt-eval speed** — llama-server eval-timing lines
    (`eval time = <ms> ms / <n> tokens (<x> tok/s)` and `prompt eval time =`)
-   are streamed from `llama-server.log*`, filtered to the Qwen3 child port
-   (discovered per file from the `name=Qwen3 on port <port>` spawn line;
+   are streamed from `llama-server.log*`, filtered to the Qwen child port
+   (discovered per file from the `name=Qwen on port <port>` spawn line;
    the port changes on every restart). Rotation is recognised in both
    schemes: numbered in-process rotations (`llama-server.N.log`) and the
    logrotate daily archives (`llama-server.log-YYYY-MM-DD`), decompressing
-   `.gz` transparently. When rotation splits the Qwen3 spawn line away from a
+   `.gz` transparently. When rotation splits the Qwen spawn line away from a
    child log, the port is **inferred** from the single, otherwise-unannounced
    port carried by that file's eval lines (ports announced for other models,
    e.g. `name=mxbai-embed on port N`, are excluded); a file whose port stays
@@ -1772,7 +1772,7 @@ entry is a local runtime edit, not a committed artifact.
    the log directory scanned, the files scanned, the eval lines matched and
    a named cause — `verbosity/build` (no `eval time` lines in the files at
    all), `rotation` (files outside the window), or `attribution failure`
-   (Qwen3 port undeterminable) — instead of an unattributed blank
+   (Qwen port undeterminable) — instead of an unattributed blank
    (LP-0MVJNIZRO008S031). The same context is in the `--json` summary under
    `decode_speed` / `prompt_eval_speed` (`log_dir`, `files_discovered`,
    `files_outside_window`, `files_unrecognised`, `qwen3_ports`,
@@ -2197,8 +2197,8 @@ figure is a defect signal, never a trend.
   `eval time` lines (llama-server log verbosity or build flags), `rotation`
   means every `llama-server*` file falls outside the window (retention/-
   rotation too aggressive for the window), and `attribution failure` means
-  the eval lines exist but no Qwen3 child port could be determined (an
-  ambiguous or non-Qwen3 port). The block always names the log directory,
+  the eval lines exist but no Qwen child port could be determined (an
+  ambiguous or non-Qwen port). The block always names the log directory,
   the files scanned and the eval lines matched.
 - **Local model utilization**: busy time is the share of the window with at
   least one local slot occupied **from dispatch to finish** (prefill +
@@ -2292,7 +2292,7 @@ figure is a defect signal, never a trend.
   the taxonomy table counts each error type; the **Provider/model breakdown**
   table splits each type by provider and model (e.g. a spike of
   `Stream finished: reason=error` on `opencode-go/deepseek-v4-flash` vs
-  `local/Qwen3` pinpoints which provider/model to fix). Provider/model
+  `local/Qwen` pinpoints which provider/model to fix). Provider/model
   attribution is best effort (see [How it works](#how-it-works)); values not
   derivable from the log line show as `-` in the report and `(unknown)` in
   `errors.json`.
@@ -2549,7 +2549,7 @@ figure is a defect signal, never a trend.
   sessions" row and count toward the action breakdown.
 - llama-server.log eval-timing lines carry no timestamps, so the speed
   section's window filtering and fast/cheap split are approximate: each
-  sample is bucketed by its log file's last-write time. Files whose Qwen3
+  sample is bucketed by its log file's last-write time. Files whose Qwen
   child port cannot be discovered are counted and skipped (never fatal).
 - **The hour availability state uses proxy-log evidence only**
   (LP-0MVKUKG3F0035I85). llama-server writes its prefill/decode evidence

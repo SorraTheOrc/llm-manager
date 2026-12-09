@@ -14,7 +14,7 @@ The LLM proxy runs as a Python process (`python3 -m uvicorn proxy.server:app`) a
 - To stop hung agent/audit subprocesses, kill the **specific PIDs only** — never a blanket process-name kill that could match the proxy.
 - **If the proxy needs a restart, use the start-proxy skill:** `/skill:start-proxy --restart`. This performs the controlled teardown and relaunch of the proxy and its backends; do not kill processes manually and restart ad hoc.
 
-### `forcing full prompt re-processing` is expected on Qwen3.x — NOT an error
+### `forcing full prompt re-processing` is expected on Qwen — NOT an error
 
 `llama-server.log` periodically emits:
 
@@ -22,7 +22,7 @@ The LLM proxy runs as a Python process (`python3 -m uvicorn proxy.server:app`) a
 slot update_slots: id N | task M | forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see llama.cpp#13194)
 ```
 
-**Never report this as a cache failure, a defect, or an error condition, and do not file a work item for it.** Qwen3.6-35B-A3B (and its Qwen4 successor) are hybrid attention + recurrent/SWA architectures: llama.cpp cannot rewind to the context checkpoints it created earlier in the slot, so it invalidates them (`erased invalidated context checkpoint ... n_swa = 0`) and re-prefills. The prompt cache is unaffected and still recovers prefixes normally.
+**Never report this as a cache failure, a defect, or an error condition, and do not file a work item for it.** The local chat model (Qwen4-35B-A3B, served under the version-free `Qwen` name) is a hybrid attention + recurrent/SWA architecture: llama.cpp cannot rewind to the context checkpoints it created earlier in the slot, so it invalidates them (`erased invalidated context checkpoint ... n_swa = 0`) and re-prefills. The prompt cache is unaffected and still recovers prefixes normally.
 
 Measured 2026-10-18 over 792 dispatches — caching is healthy:
 

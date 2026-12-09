@@ -106,7 +106,7 @@ def test_old_engine_keeps_boolean_mmap(tmp_path):
 def test_qwen_case_passes_lazy_engram_flags(tmp_path):
     """Single-model Qwen launches request the measured Qwen4 load shape."""
     stub = _stub_binary(tmp_path, "load-mode")
-    proc = _run(tmp_path, stub, model="qwen3")
+    proc = _run(tmp_path, stub, model="qwen")
     assert proc.returncode == 0, proc.stderr
 
     args = _args(tmp_path)

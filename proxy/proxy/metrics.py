@@ -992,7 +992,7 @@ def summarise_slot_occupancy(payload: list, *, sampled_at: float) -> dict:
     only per-slot liveness signal such a build exposes.
 
     The conjunction is not pedantry — it was measured on this host (2026-10-31):
-    the deployed llama.cpp build **does** publish ``id_task`` for the Qwen3 child,
+    the deployed llama.cpp build **does** publish ``id_task`` for the Qwen child,
     but an *idle* slot keeps the id of the last task it ran (observed slot 1 with
     ``is_processing: false, id_task: 20026`` next to a processing slot with
     ``id_task: 24207``). Counting ``id_task >= 0`` alone therefore reported two

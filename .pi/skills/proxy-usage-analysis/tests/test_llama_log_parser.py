@@ -1,6 +1,6 @@
 """Unit tests for the llama-server eval-timing parser (decode/generation speed).
 
-Covers: eval-timing line parsing (decode + prompt eval), Qwen3 child-port
+Covers: eval-timing line parsing (decode + prompt eval), Qwen child-port
 discovery, log-file discovery, streaming iteration, fast/cheap speed
 aggregation, and the end-to-end report/CSV additions.
 
@@ -96,7 +96,7 @@ class TestEvalLineParsing:
 
     def test_other_port_line_parses_but_is_filterable(self):
         # Embeddings child (mxbai-embed) on a different port: the line parses,
-        # but the Qwen3-port filter in iter_eval_timings drops it.
+        # but the Qwen-port filter in iter_eval_timings drops it.
         line = (
             "[51973]        eval time =      10.00 ms /     1 tokens "
             "(   10.00 ms per token,   100.00 tokens per second)"
@@ -108,25 +108,32 @@ class TestEvalLineParsing:
 
 
 # ---------------------------------------------------------------------------
-# Qwen3 child-port discovery
+# Qwen child-port discovery
 # ---------------------------------------------------------------------------
 
 
-class TestQwen3Port:
-    def test_port_found(self, tmp_path):
+class TestQwenPort:
+    def test_port_found_live_name(self, tmp_path):
+        """The live identity is ``name=Qwen`` (LP-0MXFC2AGX003PAQV)."""
+        log = tmp_path / "llama-server.log"
+        log.write_text(f"{fixtures.QWEN_SPAWN_LINE}\n[32999] slot print_timing: id 1 | task 2 |\n")
+        assert llama_log_parser.qwen_port(log) == 32999
+
+    def test_port_found_historical_name(self, tmp_path):
+        """``name=Qwen3`` lines written before the rename are still attributed."""
         log = tmp_path / "llama-server.log"
         log.write_text(f"{fixtures.QWEN3_SPAWN_LINE}\n[32999] slot print_timing: id 1 | task 2 |\n")
-        assert llama_log_parser.qwen3_port(log) == 32999
+        assert llama_log_parser.qwen_port(log) == 32999
 
     def test_port_missing_returns_none(self, tmp_path):
         log = tmp_path / "llama-server.log"
         log.write_text("srv load: spawning server instance with name=mxbai-embed on port 51973\n")
-        assert llama_log_parser.qwen3_port(log) is None
+        assert llama_log_parser.qwen_port(log) is None
 
     def test_empty_file_returns_none(self, tmp_path):
         log = tmp_path / "llama-server.log"
         log.write_text("")
-        assert llama_log_parser.qwen3_port(log) is None
+        assert llama_log_parser.qwen_port(log) is None
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +200,7 @@ class TestIterEvalTimings:
         _set_mtime(log, MOCK_MTIME)
         return log
 
-    def test_streams_qwen3_port_lines_only(self, tmp_path):
+    def test_streams_qwen_port_lines_only(self, tmp_path):
         log = self._write_log(tmp_path)
         timings = list(
             llama_log_parser.iter_eval_timings(log, 32999, WINDOW_START, WINDOW_END)
@@ -201,7 +208,7 @@ class TestIterEvalTimings:
         kinds = [t.kind for t in timings]
         assert kinds == ["prompt_eval", "decode", "prompt_eval", "decode"]
         assert all(t.port == 32999 for t in timings)
-        assert all(t.model == "Qwen3" for t in timings)
+        assert all(t.model == "Qwen" for t in timings)
         # ts is approximated from the file's last-write time.
         assert all(t.ts == MOCK_MTIME for t in timings)
 
@@ -310,10 +317,10 @@ class TestSpeedStats:
         assert stats.files_parsed == 1
         assert stats.files_skipped == 0
 
-    def test_files_without_qwen3_port_are_counted_and_skipped(self, tmp_path):
-        # Fixture: eval lines present, but no discoverable Qwen3 child port
-        # (only a non-Qwen3 spawn line). Parses without error and reports zero
-        # samples — the "undiscoverable Qwen3 port" empty-eval diagnostic path
+    def test_files_without_qwen_port_are_counted_and_skipped(self, tmp_path):
+        # Fixture: eval lines present, but no discoverable Qwen child port
+        # (only a non-Qwen spawn line). Parses without error and reports zero
+        # samples — the "undiscoverable Qwen port" empty-eval diagnostic path
         # (LP-0MVJN025B001I8AL AC6).
         log_dir = tmp_path / "logs2"
         log_dir.mkdir()
@@ -414,9 +421,9 @@ class TestSpeedStats:
 # ---------------------------------------------------------------------------
 # Engine second totals (LP-0MVNWULLI006ZYXX)
 # ---------------------------------------------------------------------------
-# ``SpeedStats.engine_seconds`` sums the same Qwen3-attributed, in-window
+# ``SpeedStats.engine_seconds`` sums the same Qwen-attributed, in-window
 # eval-timing durations that feed the speed percentiles, so it inherits the
-# parser's port-attribution rules unchanged: only the Qwen3 child port counts,
+# parser's port-attribution rules unchanged: only the Qwen child port counts,
 # an mxbai-embed port announced in a spawn line is excluded, an ambiguous
 # multi-port file is not attributed at all, and a file whose single
 # otherwise-unannounced port is unambiguous keeps its samples.
@@ -443,7 +450,7 @@ class TestEngineSecondTotals:
             files, window_start, window_end, _schedule(), log_dir=log_dir
         )
 
-    def test_totals_sum_in_window_qwen3_lines(self, tmp_path):
+    def test_totals_sum_in_window_qwen_lines(self, tmp_path):
         """AC1/AC2: per-kind totals are the sums of the attributed durations
         (ms -> s), matching the retained raw duration lists."""
         log_dir = self._log_dir(
@@ -468,12 +475,12 @@ class TestEngineSecondTotals:
         assert totals["decode"] == pytest.approx(sum(stats.decode_seconds))
 
     def test_mxbai_embed_port_excluded(self, tmp_path):
-        """AC2: eval lines of a non-Qwen3 child port (mxbai-embed, announced in
+        """AC2: eval lines of a non-Qwen child port (mxbai-embed, announced in
         its own spawn line) never enter the engine totals."""
         log_dir = self._log_dir(
             tmp_path,
             [
-                fixtures.QWEN3_SPAWN_LINE,      # name=Qwen3 on port 32999
+                fixtures.QWEN3_SPAWN_LINE,      # historical name=Qwen3 on port 32999
                 fixtures.SRV_LOAD_IGNORED,       # name=mxbai-embed on port 51973
                 fixtures.PROMPT_EVAL_REAL,
                 "[51973] prompt eval time =   9999.00 ms /  100 tokens "
@@ -608,7 +615,7 @@ class TestDatedRotation:
 # path, the files scanned and the lines matched — never an unattributed
 # blank. The distinguishable causes: nothing to scan (empty window / missing
 # dir), rotation (files outside the window), verbosity/build (no eval-timing
-# lines in the files at all), and attribution failure (Qwen3 child port
+# lines in the files at all), and attribution failure (Qwen child port
 # undiscoverable).
 
 
@@ -636,8 +643,8 @@ class TestEmptyEvalDiagnostics:
         assert str(log_dir) in reasons[0]
 
     def test_missing_port_diagnostic(self, tmp_path):
-        # Fixture: eval lines present but only a non-Qwen3 spawn line, so the
-        # Qwen3 port cannot be determined (the eval-line port belongs to the
+        # Fixture: eval lines present but only a non-Qwen spawn line, so the
+        # Qwen port cannot be determined (the eval-line port belongs to the
         # announced embed child). Skipped with a named reason, never fatal.
         log_dir = self._dir(
             tmp_path, {"llama-server.log": fixtures.LLAMA_LOG_UNDISCOVERABLE_QWEN3_PORT + "\n"}
@@ -694,7 +701,7 @@ class TestEmptyEvalDiagnostics:
         assert any("verbosity" in r and "no `eval time`" in r for r in reasons)
 
     def test_port_inference_restores_ingestion(self, tmp_path):
-        # No Qwen3 spawn line, but every eval-timing line carries the same,
+        # No Qwen spawn line, but every eval-timing line carries the same,
         # otherwise-unannounced port (real case: child-log rotation splits the
         # spawn line away, e.g. llama-server.2.log). The port is inferred and
         # the samples are attributed — ingestion restored.
@@ -724,7 +731,7 @@ class TestEmptyEvalDiagnostics:
 
     def test_ambiguous_ports_are_skipped_with_named_reason(self, tmp_path):
         # Two distinct, otherwise-unannounced ports in one file: cannot tell
-        # which is Qwen3, so the file is skipped with a named reason.
+        # which is the chat model, so the file is skipped with a named reason.
         content = "\n".join(
             [
                 "[50193]        eval time =    100.00 ms /    10 tokens (   10.00 ms per token,    40.00 tokens per second)",
@@ -812,12 +819,12 @@ class TestEndToEnd:
         # Decode speed section with the real decode samples (40.51, 41.21).
         decode_section = md.split("## Decode speed", 1)[1].split("## ", 1)[0]
         assert "| Model | Bucket | Samples | Median (tok/s) | p90 (tok/s) | p10 (tok/s) |" in decode_section
-        assert "| Qwen3 | Total | 2 | 40.9 | 41.1 | 40.6 |" in decode_section
-        assert "| Qwen3 | Fast | 2 |" in decode_section
+        assert "| Qwen | Total | 2 | 40.9 | 41.1 | 40.6 |" in decode_section
+        assert "| Qwen | Fast | 2 |" in decode_section
 
         # Prompt eval speed section with the real prompt-eval samples (99.53, 388.05).
         pe_section = md.split("## Prompt eval speed", 1)[1].split("## ", 1)[0]
-        assert "| Qwen3 | Total | 2 | 243.8 | 359.2 | 128.4 |" in pe_section
+        assert "| Qwen | Total | 2 | 243.8 | 359.2 | 128.4 |" in pe_section
 
         # CSV gains the decode tok/s column.
         with (out_dir / "standard_sessions.csv").open() as f:

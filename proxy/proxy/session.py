@@ -286,7 +286,7 @@ def extract_streamed_content_from_chunk(chunk_str: str) -> str | None:
     Returns the concatenated content (may include newlines as provided by the
     delta values) or None if no parseable content is found.
     Handles both 'content' and 'reasoning_content' fields used by models like
-    Qwen3 during their thinking/reasoning phase.
+    Qwen during their thinking/reasoning phase.
     """
     if not chunk_str:
         return None
@@ -536,7 +536,7 @@ def _estimate_slot_prompt_tokens(
     named tokenizer on the model entry gives exact native counts (multiplier
     forced to 1.0), otherwise tiktoken + the server-level
     ``token_estimate_multiplier`` applies. This guarantees the persistence
-    cap compares Qwen3-native token counts consistently with the routing
+    cap compares Qwen-native token counts consistently with the routing
     clamp (LP-0MSEGPO77005CYCQ F2, AC3).
 
     Args:

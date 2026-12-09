@@ -17,7 +17,7 @@ import pytest
 # ---------------------------------------------------------------------------
 
 SAMPLE_CHAT_REQUEST = {
-    "model": "Qwen3",
+    "model": "Qwen",
     "messages": [
         {"role": "user", "content": "Hello, what is 2+2?"}
     ],
@@ -27,7 +27,7 @@ SAMPLE_CHAT_REQUEST = {
 SAMPLE_BENCHMARK_RESULT = {
     "config": {
         "run_type": "baseline",
-        "model": "Qwen3",
+        "model": "Qwen",
         "prompts": ["Hello, what is 2+2?"],
         "num_requests": 1,
         "quantization": "Q5_K_M",
@@ -61,7 +61,7 @@ SAMPLE_BENCHMARK_RESULT = {
 SAMPLE_BENCHMARK_RESULT_CANDIDATE = {
     "config": {
         "run_type": "candidate",
-        "model": "Qwen3",
+        "model": "Qwen",
         "prompts": ["Hello, what is 2+2?"],
         "num_requests": 1,
         "quantization": "Q4_K_M",
@@ -220,7 +220,7 @@ class TestBenchmarkRequestBuilder:
         assert "model" in SAMPLE_CHAT_REQUEST
         assert "messages" in SAMPLE_CHAT_REQUEST
         assert "max_tokens" in SAMPLE_CHAT_REQUEST
-        assert SAMPLE_CHAT_REQUEST["model"] == "Qwen3"
+        assert SAMPLE_CHAT_REQUEST["model"] == "Qwen"
         assert len(SAMPLE_CHAT_REQUEST["messages"]) == 1
         assert SAMPLE_CHAT_REQUEST["messages"][0]["role"] == "user"
 
@@ -297,7 +297,7 @@ class TestP95:
 
         config = rb.BenchmarkConfig(
             run_type="baseline",
-            model="Qwen3",
+            model="Qwen",
             prompts=["p1"],
             num_requests=3,
             concurrency=1,
@@ -342,7 +342,7 @@ class TestDryRun:
             "--dry-run",
             "--prompts", str(prompts_file),
             "--output", str(out),
-            "--model", "Qwen3",
+            "--model", "Qwen",
         ])
 
         assert out.exists()
@@ -369,7 +369,7 @@ class TestDryRun:
             "--dry-run",
             "--prompts", str(prompts_file),
             "--output", str(out),
-            "--model", "Qwen3",
+            "--model", "Qwen",
             "--proxy-restart-time", "2026-08-04T02:44:48Z",
             "--llama-ready-time", "2026-08-04T02:45:27Z",
         ])
@@ -393,7 +393,7 @@ class TestDryRun:
             "--dry-run",
             "--prompts", str(prompts_file),
             "--output", str(out),
-            "--model", "Qwen3",
+            "--model", "Qwen",
         ])
 
         data = json.loads(out.read_text())
@@ -410,13 +410,13 @@ class TestDryRun:
             "[global]\n"
             "ngl = 80\n"
             "\n"
-            "[Qwen3]\n"
+            "[Qwen]\n"
             "hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M\n"
             "ctx-size = 262144\n"
         )
         models = rb._parse_models_ini(str(ini))
-        assert models["Qwen3"]["ctx_size"] == 262144
-        assert models["Qwen3"]["quantization"] == "Q5_K_M"
+        assert models["Qwen"]["ctx_size"] == 262144
+        assert models["Qwen"]["quantization"] == "Q5_K_M"
 
     def test_dry_run_warns_on_prompt_exceeding_ctx(self, tmp_path, capsys):
         """Dry-run warns when a prompt's estimated tokens exceed ctx_size."""
@@ -428,14 +428,14 @@ class TestDryRun:
         prompts_file = tmp_path / "big.json"
         prompts_file.write_text(json.dumps(["x" * 6000]))  # ~2000 tokens est
         ini = tmp_path / "models.ini"
-        ini.write_text("[Qwen3]\nhf-repo = a/b:Q5_K_M\nctx-size = 1024\n")
+        ini.write_text("[Qwen]\nhf-repo = a/b:Q5_K_M\nctx-size = 1024\n")
 
         rb.main([
             "--baseline",
             "--dry-run",
             "--prompts", str(prompts_file),
             "--output", str(out),
-            "--model", "Qwen3",
+            "--model", "Qwen",
             "--config", str(ini),
         ])
         captured = capsys.readouterr()
@@ -486,7 +486,7 @@ class TestInlineProgress:
 
         config = rb.BenchmarkConfig(
             run_type="baseline",
-            model="Qwen3",
+            model="Qwen",
             prompts=["p1"],
             num_requests=3,
             concurrency=1,
@@ -554,7 +554,7 @@ class TestInlineProgress:
 
         config = rb.BenchmarkConfig(
             run_type="baseline",
-            model="Qwen3",
+            model="Qwen",
             prompts=["p1"],
             num_requests=3,
             concurrency=1,

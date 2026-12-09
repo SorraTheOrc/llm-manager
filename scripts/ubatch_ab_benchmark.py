@@ -9,7 +9,7 @@ processing with the physical micro-batch (``--ubatch-size``) up to the GPU's
 compute/memory limit.
 
 Usage:
-    ubatch_ab_benchmark.py --base-url http://127.0.0.1:8080 --model Qwen3 \
+    ubatch_ab_benchmark.py --base-url http://127.0.0.1:8080 --model Qwen \
         --label baseline-1024 --out /tmp/ubatch-baseline.json
 
 ``--concurrency N`` (LP-0MWCEHDRV000B7HD) sends N unique prompts at once and
@@ -185,7 +185,7 @@ def run_round(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8080")
-    parser.add_argument("--model", default="Qwen3")
+    parser.add_argument("--model", default="Qwen")
     parser.add_argument("--label", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument(

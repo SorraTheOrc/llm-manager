@@ -61,7 +61,7 @@ STATES = (False, True)
 
 ENDPOINT = "http://localhost:8080"
 POOL = 2
-MODEL = "Qwen3"
+MODEL = "Qwen"
 SESSION = "rollback-exercise"
 MESSAGES = [
     {"role": "system", "content": "you are a helpful assistant"},

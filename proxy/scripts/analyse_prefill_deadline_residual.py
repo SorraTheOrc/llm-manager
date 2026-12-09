@@ -46,7 +46,7 @@ accepted local dispatch to a backend task lifecycle segment, and the window
 accounting cross-check in :func:`backend_prefill_accounting`, which compares the
 number of completed prefills in ``llama-server`` with the number of local
 streams the proxy actually consumed. The joiner's seconds basis
-(``seconds_basis_tok_s``) is derived **only from Qwen3-attributed prompt-eval
+(``seconds_basis_tok_s``) is derived **only from Qwen-attributed prompt-eval
 lines**: a two-server glob that also carries the embeddings child's ~100 tok/s
 lines would otherwise pollute the median that prices cancel→stop latency
 (LP-0MW957SKX0079QKC; see :func:`_attribute_prompt_eval_rates`). When a
@@ -353,17 +353,21 @@ LLAMA_EVAL_TIME = re.compile(
 #: ``slot print_timing:`` line has no port.
 LLAMA_EVAL_PORT = re.compile(r"^\s*\[(\d+)\]\s*")
 #: Router parent line announcing a child instance and its port:
-#: ``spawning server instance with name=Qwen3 on port 32999``. Mirrors
+#: ``spawning server instance with name=Qwen on port 32999``. Mirrors
 #: ``llama_log_parser.SPAWN_MODEL_PORT_RE`` so the two tools agree on how a
 #: model is bound to a port.
 LLAMA_SPAWN_MODEL_PORT = re.compile(r"name=([A-Za-z0-9._-]+) on port (\d+)")
 
 #: The local model the seconds basis must be derived from. The embeddings child
 #: (``name=mxbai-embed …``) also emits ``prompt eval time`` lines at roughly half
-#: Qwen3's rate; mixing them pollutes the median (LP-0MW957SKX0079QKC).
+#: the chat model's rate; mixing them pollutes the median (LP-0MW957SKX0079QKC).
+#: The live identity is ``Qwen`` (LP-0MXFC2AGX003PAQV); historical logs that say
+#: ``Qwen3`` are still attributed.
+LLAMA_QWEN_MODEL = "Qwen"
 LLAMA_QWEN3_MODEL = "Qwen3"
+LLAMA_MODEL_NAMES = (LLAMA_QWEN_MODEL, LLAMA_QWEN3_MODEL)
 
-#: How a file's Qwen3 port was discovered (matches
+#: How a file's Qwen port was discovered (matches
 #: ``llama_log_parser._resolve_port``).
 LLAMA_PORT_SOURCE_SPAWN = "spawn_line"
 LLAMA_PORT_SOURCE_INFERRED = "inferred"
@@ -613,10 +617,10 @@ class LlamaLifecycle:
     """Parsed ``llama-server.log``: ordered task segments and the observed rate.
 
     ``observed_rate_tok_s`` is the median ``… tokens per second`` value from the
-    file's **Qwen3-attributed** ``prompt eval time`` lines — the only seconds
+    file's **Qwen-attributed** ``prompt eval time`` lines — the only seconds
     basis the joiner and the measured window model may use (never
-    :data:`ABANDONED_PREFILL_RATE_TOK_S`). The Qwen3 port comes from the router's
-    ``name=Qwen3 on port <n>`` spawn line, falling back to the single
+    :data:`ABANDONED_PREFILL_RATE_TOK_S`). The Qwen port comes from the router's
+    ``name=Qwen on port <n>`` spawn line, falling back to the single
     otherwise-unannounced eval-line port; the embeddings child's lines are
     excluded (LP-0MW957SKX0079QKC). When no port can be resolved the basis is
     ``None`` rather than a median over mixed models, and
@@ -1514,20 +1518,20 @@ def _attribute_prompt_eval_rates(lines: list[str]) -> dict:
     Rules mirror ``.pi/skills/proxy-usage-analysis/scripts/llama_log_parser.py``:
 
     1. **Spawn line.** Every ``name=<model> on port <n>`` line binds a port to a
-       model. Eval lines whose port was announced for Qwen3 contribute; ports
+       model. Eval lines whose port was announced for Qwen contribute; ports
        announced for another model (the embeddings child) are excluded. A
-       restart may announce a new Qwen3 port, so *all* Qwen3-announced ports
+       restart may announce a new Qwen port, so *all* Qwen-announced ports
        contribute (the reference parser resolves one port per file; the merged
        log is resolved across files here).
-    2. **Single unannounced port.** With no Qwen3 spawn line — the rotation split
+    2. **Single unannounced port.** With no Qwen spawn line — the rotation split
        case — a single eval-line port not announced for another model is
-       inferred as Qwen3.
-    3. **Unusable.** Anything else (multiple unannounced ports, only non-Qwen3
+       inferred as Qwen.
+    3. **Unusable.** Anything else (multiple unannounced ports, only non-Qwen
        ports, portless lines) yields an empty rate list and a reason: the basis
        is ``None`` rather than a median polluted by another model.
 
     Returns the attributed ``rates`` plus the diagnostic counts AC2/AC3 require
-    (contributing/excluded eval lines, Qwen3 and excluded ports, the reason the
+    (contributing/excluded eval lines, Qwen and excluded ports, the reason the
     basis is unavailable).
     """
     announced: dict[int, str] = {}
@@ -1552,10 +1556,10 @@ def _attribute_prompt_eval_rates(lines: list[str]) -> dict:
 
     total = len(samples)
     qwen3_announced = sorted(
-        port for port, model in announced.items() if model == LLAMA_QWEN3_MODEL
+        port for port, model in announced.items() if model in LLAMA_MODEL_NAMES
     )
     other_announced = sorted(
-        port for port, model in announced.items() if model != LLAMA_QWEN3_MODEL
+        port for port, model in announced.items() if model not in LLAMA_MODEL_NAMES
     )
 
     attributed_ports: list[int] = []
@@ -1577,19 +1581,19 @@ def _attribute_prompt_eval_rates(lines: list[str]) -> dict:
             reason = "no 'prompt eval time' lines in the llama-server log"
         elif len(unannounced) > 1:
             reason = (
-                "no Qwen3 spawn line and eval-timing lines carry multiple "
-                f"unannounced ports ({_ports_text(unannounced)}); the Qwen3 "
+                "no Qwen spawn line and eval-timing lines carry multiple "
+                f"unannounced ports ({_ports_text(unannounced)}); the Qwen "
                 "port is ambiguous"
             )
         elif eval_port_counts.get(None):
             reason = (
-                "no Qwen3 spawn line and the eval-timing lines carry no "
+                "no Qwen spawn line and the eval-timing lines carry no "
                 "[port] prefix, so the model cannot be attributed"
             )
         else:
             reason = (
-                "no Qwen3 spawn line and every eval-timing line belongs to a "
-                f"non-Qwen3 child port ({_ports_text(other_announced)})"
+                "no Qwen spawn line and every eval-timing line belongs to a "
+                f"non-Qwen child port ({_ports_text(other_announced)})"
             )
 
     attributed = [rate for port, rate in samples if port in set(attributed_ports)]
@@ -1601,7 +1605,7 @@ def _attribute_prompt_eval_rates(lines: list[str]) -> dict:
             reason = "no 'prompt eval time' lines in the llama-server log"
         else:
             reason = (
-                "no 'prompt eval time' line on the announced Qwen3 port(s) "
+                "no 'prompt eval time' line on the announced Qwen port(s) "
                 f"({_ports_text(qwen3_announced)}); eval ports seen: "
                 f"{_ports_text(seen)}"
             )
@@ -1635,7 +1639,7 @@ def parse_llama_lifecycle(lines: list[str], source: str | None = None) -> LlamaL
     operator-cancel event; ``prompt processing progress`` / ``stop: cancel
     task`` / ``release: … stop processing`` / ``prompt eval time`` lines attach
     to the current segment. ``observed_rate_tok_s`` is the median ``… tokens
-    per second`` value of the **Qwen3-attributed** eval lines (see
+    per second`` value of the **Qwen-attributed** eval lines (see
     :func:`_attribute_prompt_eval_rates`) — the only seconds basis the joiner
     and the measured window model may use.
     """
@@ -1790,7 +1794,7 @@ def _pair_releases(
 def seconds_basis_payload(llama: LlamaLifecycle | None) -> dict:
     """The seconds-basis provenance block (AC2/AC3).
 
-    Reports the Qwen3-only median rate, the ports it came from, the excluded
+    Reports the Qwen-only median rate, the ports it came from, the excluded
     (embeddings) ports, the contributing/excluded eval-line counts and — when
     the rate is ``None`` — the reason it could not be attributed. This is the
     diagnostic surface that shows an operator *why* the basis moved instead of
@@ -1799,7 +1803,7 @@ def seconds_basis_payload(llama: LlamaLifecycle | None) -> dict:
     if llama is None:
         return {
             "tok_s": None,
-            "model": LLAMA_QWEN3_MODEL,
+            "model": LLAMA_QWEN_MODEL,
             "qwen3_ports": [],
             "port_source": LLAMA_PORT_SOURCE_NONE,
             "excluded_ports": [],
@@ -1810,7 +1814,7 @@ def seconds_basis_payload(llama: LlamaLifecycle | None) -> dict:
         }
     return {
         "tok_s": llama.observed_rate_tok_s,
-        "model": LLAMA_QWEN3_MODEL,
+        "model": LLAMA_QWEN_MODEL,
         "qwen3_ports": list(llama.qwen3_ports),
         "port_source": llama.port_source,
         "excluded_ports": list(llama.excluded_ports),
@@ -2617,7 +2621,7 @@ def build_report(
     paired = [join.segment for join in joins]
     window_rows = abandoned_prefill_windows(log, paired=paired, llama=llama)
     # A measured-stop window needs the observed rate to convert post-cancel
-    # tokens to seconds; without an attributable Qwen3 basis the window model
+    # tokens to seconds; without an attributable Qwen basis the window model
     # honestly degrades to the legacy basis (LP-0MW957SKX0079QKC AC3).
     measured_available = (
         any(join.segment is not None and join.segment.stop_seen for join in joins)
@@ -2679,7 +2683,7 @@ def build_report(
             "note": LLAMA_COVERAGE_NOTE,
             "rows": window_rows,
         },
-        # AC2/AC3: the Qwen3-only basis, with the excluded ports and
+        # AC2/AC3: the Qwen-only basis, with the excluded ports and
         # contributing line counts, so an operator can see why it moved (or
         # why it is None). Always present; ``reason`` names a missing log.
         "seconds_basis": seconds_basis_payload(llama),

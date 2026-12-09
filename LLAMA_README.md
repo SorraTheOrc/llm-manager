@@ -50,10 +50,10 @@ on Strix Halo (gfx1151) hardware.
 
 ```bash
 # Quick benchmark of a specific model with optimal defaults
-./scripts/llama-bench.sh --model Qwen3
+./scripts/llama-bench.sh --model Qwen
 
 # Full parameter sweep on a model (GPU layers, threads, batch, flash-attn, KV cache)
-./scripts/llama-bench.sh --sweep --model Qwen3
+./scripts/llama-bench.sh --sweep --model Qwen
 
 # Benchmark all discovered models (one run each)
 ./scripts/llama-bench.sh --all
@@ -78,10 +78,10 @@ to stderr so stdout remains clean for machine consumption.
 
 ```bash
 # Save results to a file
-./scripts/llama-bench.sh --model Qwen3 > benchmark-results.json
+./scripts/llama-bench.sh --model Qwen > benchmark-results.json
 
 # Pipe through jq for analysis
-./scripts/llama-bench.sh --model Qwen3 | jq '.results[].avg_ts'
+./scripts/llama-bench.sh --model Qwen | jq '.results[].avg_ts'
 ```
 
 ## Benchmark Parameters
@@ -221,7 +221,7 @@ errors. The verified serve flags are
 `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (the Engram table
 is the model's last file and is read from SSD on demand), and the surviving
 presets — the chat preset and `mxbai-embed` — still load and answer.
-`models.ini` `[Qwen3]` and `start-llama.sh` now carry exactly those load flags
+`models.ini` `[Qwen]` and `start-llama.sh` now carry exactly those load flags
 for the live preset (LP-0MXFC28I70071WZQ). Evidence,
 serving flags and the download-integrity caveat:
 `docs/dev/qwen4-engine-load-gate-LP-0MXFC27G0001OXK1.md`.

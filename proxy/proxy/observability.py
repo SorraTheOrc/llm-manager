@@ -2047,7 +2047,7 @@ def _resolve_slots_model_id(model: str | None) -> str:
         resolved, _source = resolve_local_model_id(_srv())
         return resolved or LAST_RESORT_MODEL_ID
     except Exception:
-        return "Qwen3"
+        return "Qwen"
 
 
 async def _query_slots(
@@ -3875,7 +3875,7 @@ def local_provider_entries(config: dict | None) -> list[dict]:
     """Every ``type: local`` provider entry declared by *config*, deduplicated.
 
     ``/llama/local/status`` is model-agnostic while local entries live inside
-    each model's ``providers`` list (``local-qwen3`` is referenced by several
+    each model's ``providers`` list (``local-qwen`` is referenced by several
     models), so the distinct entry names are collected across every model in
     declaration order. A missing/unreadable config yields ``[]`` — the caller's
     payload then stays well-formed and absent-safe (AC10b).
@@ -3905,7 +3905,7 @@ def _local_entry_serves_model(entry: dict, model: str) -> bool:
 
     ``llama_model`` is matched case-insensitively, tolerating the preset/alias
     mismatch the child-port resolver already tolerates (``Qwen3-32B`` vs the
-    log's ``Qwen3``): equal, or one a prefix of the other on a ``-`` boundary.
+    log's ``Qwen``): equal, or one a prefix of the other on a ``-`` boundary.
     Without this filter the embed entry (``mxbai-embed``) would decide the chat
     route's availability — and vice versa.
     """
@@ -4569,7 +4569,7 @@ async def _periodic_broadcast_loop():
                             )
                             # LP-0MTP1FQXH004JYEF: filter to the current model
                             # so the SSE broadcast does not query the embed
-                            # child (idle 256-ctx slots) when Qwen3 is busy.
+                            # child (idle 256-ctx slots) when Qwen is busy.
                             _, llama_port = _resolve_local_slots_target(
                                 srv, model=model_name, router_port=llama_port
                             )

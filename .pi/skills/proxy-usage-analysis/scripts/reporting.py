@@ -1935,14 +1935,14 @@ def build_report(
     )
     ap(
         "- Decode/prompt-eval speeds come from llama-server eval-timing lines, "
-        "filtered to the Qwen3 child port (discovered per log file from the "
-        "router's `name=Qwen3 on port` spawn line, or inferred when rotation "
+        "filtered to the Qwen child port (discovered per log file from the "
+        "router's `name=Qwen on port` spawn line, or inferred when rotation "
         "split the spawn line away and the file's eval lines carry a single "
         "unambiguous port). llama-server.log lines carry no timestamps, so the "
         "fast/cheap split and window filtering are approximate: each sample is "
         "bucketed by its log file's last-write time. Rotated files follow both "
         "the numbered (`llama-server.N.log`) and daily "
-        "(`llama-server.log-YYYY-MM-DD[.gz]`) naming schemes. Files whose Qwen3 "
+        "(`llama-server.log-YYYY-MM-DD[.gz]`) naming schemes. Files whose Qwen "
         "port cannot be determined are skipped, and a window with no samples "
         "prints a named reason (log path, files scanned, lines matched) instead "
         "of an unattributed blank (LP-0MVJNIZRO008S031)."
@@ -4261,7 +4261,7 @@ def _append_engine_cross_check_section(
     compared against llama-server's own summed per-task eval durations
     (``prompt eval time`` for prefill, ``eval time`` for decode), with the
     absolute delta and the percentage delta of the engine figure. The engine
-    totals come from the same Qwen3-attributed, in-window eval lines that feed
+    totals come from the same Qwen-attributed, in-window eval lines that feed
     the speed sections, so the port-attribution rules are reused unchanged.
 
     The section states explicitly that engine figures are **sums of per-task
@@ -4279,7 +4279,7 @@ def _append_engine_cross_check_section(
     ap(
         "Independent validation of the local phase slot-time above: the "
         "proxy-inferred prefill/decode slot-seconds compared against "
-        "llama-server's own per-task eval timings, from the same Qwen3-port "
+        "llama-server's own per-task eval timings, from the same Qwen-port "
         "attributed eval lines that feed `## Decode speed` / `## Prompt eval "
         "speed`."
     )
@@ -5148,7 +5148,7 @@ def _append_speed_diagnostic(ap, speed: llama_log_parser.SpeedStats) -> None:
         f"{len(speed.outside_window_files)} | unrecognised rotation names: "
         f"{len(speed.ignored_logs)}"
     )
-    ap(f"- Eval-timing lines found: {total_eval} | matched to Qwen3: {matched}")
+    ap(f"- Eval-timing lines found: {total_eval} | matched to Qwen: {matched}")
     ap("")
     for reason in llama_log_parser.empty_window_reasons(speed):
         ap(f"- {reason}")
@@ -5156,7 +5156,7 @@ def _append_speed_diagnostic(ap, speed: llama_log_parser.SpeedStats) -> None:
         rows = [d for d in speed.file_diagnostics if d.status != llama_log_parser.STATUS_OUTSIDE_WINDOW]
         if rows:
             ap("")
-            ap("| File | Status | Qwen3 port (source) | Lines | Eval lines (matched/total) | Samples |")
+            ap("| File | Status | Qwen port (source) | Lines | Eval lines (matched/total) | Samples |")
             ap("|---|---|---|---|---|---|")
             for d in rows:
                 port = f"{d.port} ({d.port_source})" if d.port is not None else "-"
@@ -5199,15 +5199,15 @@ def _append_speed_section(
         b = buckets[bucket_key]
         if b.count == 0:
             continue
-        # All samples are from the single local model (Qwen3); keep the model
+        # All samples are from the single local model (Qwen); keep the model
         # name generic so a future second local model renders per-model rows.
         label = {"total": "Total", "fast": "Fast", "cheap": "Cheap"}[bucket_key]
-        ap(f"| Qwen3 | {label} | {b.count} | {_speed_cell(b.median)} | "
+        ap(f"| Qwen | {label} | {b.count} | {_speed_cell(b.median)} | "
            f"{_speed_cell(b.p90)} | {_speed_cell(b.p10)} |")
     if speed.files_skipped:
         ap("")
         ap(f"_Note: {speed.files_skipped} llama-server log file(s) skipped "
-           "(Qwen3 child port not found)._", )
+           "(Qwen child port not found)._", )
 
 
 def _bucket_key(bucket: str | None) -> str:

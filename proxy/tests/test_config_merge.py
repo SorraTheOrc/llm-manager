@@ -236,7 +236,7 @@ class TestMergedConfigSha256:
         base.write_text("server:\n  x: 1\n", encoding="utf-8")
         models_ini = tmp_path / "models.ini"
         models_ini.write_text(
-            "[global]\nngl=99\n\n[Qwen3]\nhf-repo=unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M\n",
+            "[global]\nngl=99\n\n[Qwen]\nhf-repo=unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M\n",
             encoding="utf-8",
         )
 
@@ -272,7 +272,7 @@ class TestMergedConfigSha256:
         base = proxy_dir / "config.yaml"
         base.write_text("server:\n  x: 1\n", encoding="utf-8")
         presets = tmp_path / "elsewhere.ini"
-        presets.write_text("[qwen3]\nctx-size=65536\n", encoding="utf-8")
+        presets.write_text("[qwen]\nctx-size=65536\n", encoding="utf-8")
 
         assert merged_config_sha256(
             base, base, models_ini_path=presets

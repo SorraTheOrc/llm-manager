@@ -33,7 +33,7 @@ is outside the scope of this document.
  ```
 
   1. Pick the canonical model name that will be used in `proxy/config.yaml` `llama_model:` and in requests to the proxy. The `start-llama.sh` script lowercases the first CLI argument, so use a lowercase name in the case pattern.
-  2. In `start-llama.sh` add a `case "$model" in` entry (follow the existing examples `qwen3`, `mxbai-embed`). At minimum set these variables inside the block: `REPOID`, `MODEL`, `QUANTIZATION`, `CONTEXT`, `BATCH_SIZE`, and any of `CHAT_TEMPLATE_KWARGS`, `REASONING_FORMAT`, `TEMP`, `TOP_P`, `TOP_K`, `MIN_P`, `EXTRA_CMD_SWITCHES` as needed for the model.
+  2. In `start-llama.sh` add a `case "$model" in` entry (follow the existing examples `qwen`, `mxbai-embed`). At minimum set these variables inside the block: `REPOID`, `MODEL`, `QUANTIZATION`, `CONTEXT`, `BATCH_SIZE`, and any of `CHAT_TEMPLATE_KWARGS`, `REASONING_FORMAT`, `TEMP`, `TOP_P`, `TOP_K`, `MIN_P`, `EXTRA_CMD_SWITCHES` as needed for the model.
      - Example block (copy and adapt fields as necessary):
 
 ```bash
@@ -121,10 +121,10 @@ chain(P) = [p for p in providers if P in p["priorities"]]   # providers order
 
 ```yaml
 providers:
-  - name: local-qwen3
+  - name: local-qwen
     priorities: [low, medium, high]   # served for every priority
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
   - name: munitoai
     priorities: [medium, high]        # never in the ``low`` chain
     type: remote
@@ -193,9 +193,9 @@ ungated final tier, so an oversized prompt always has a destination:
 models:
   some-model:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         max_context_tokens: 50000      # extra hard cap on top of the local thresholds
       - name: some-free-tier
         type: remote
@@ -306,22 +306,22 @@ busy or unhealthy (sequential fallback, no load balancing).
 
 ```yaml
 models:
-  qwen3:
+  qwen:
     providers:
-      - name: local-qwen3-server-1
+      - name: local-qwen-server-1
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         endpoint: http://192.168.0.199:8080
-      - name: local-qwen3-server-2
+      - name: local-qwen-server-2
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         endpoint: http://192.168.0.200:8080
       - name: remote-fallback
         type: remote
         endpoint: https://api.provider-a.com/v1
         api_key_env: PROVIDER_A_KEY
     aliases:
-      - qwen3*
+      - qwen*
 ```
 
 ### Example: Local model with remote fallback
@@ -330,9 +330,9 @@ models:
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: qwen3
+        llama_model: qwen
       - name: primary_remote
         type: remote
         endpoint: https://api.provider-a.com/v1
@@ -359,7 +359,7 @@ without requiring clients to send the prompt.
 models:
   assistant-model:
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
     aliases:
       - "assistant"
       - "asst"
@@ -464,18 +464,18 @@ committed default.
 
 ## Native tokenizer (optional, LP-0MSEQ71IF0003FRT)
 
- - When a local model's tokenizer differs from tiktoken's cl100k encoding (e.g. Qwen3 undercounts ~1.69x for dense prose), add a `tokenizer: <name>` field to the model entry so routing/persistence estimates use exact native counts:
+ - When a local model's tokenizer differs from tiktoken's cl100k encoding (e.g. Qwen undercounts ~1.69x for dense prose), add a `tokenizer: <name>` field to the model entry so routing/persistence estimates use exact native counts:
 
    ```yaml
    plan:
-     tokenizer: qwen3   # named reference into the lazy registry
+     tokenizer: qwen   # named reference into the lazy registry
      providers:
-       - name: local-qwen3
+       - name: local-qwen
          type: local
-         llama_model: Qwen3
+         llama_model: Qwen
    ```
 
- - Add a matching registry entry in `proxy/proxy/tokenizers.py` (`TOKENIZER_REGISTRY`) pointing at a vendored `tokenizer.json`, and vendor the file via `scripts/vendor_qwen3_tokenizer.sh` (checksum-verified; committed to the repo, no runtime network needed).
+ - Add a matching registry entry in `proxy/proxy/tokenizers.py` (`TOKENIZER_REGISTRY`) pointing at a vendored `tokenizer.json`, and vendor the file via `scripts/vendor_qwen4_tokenizer.sh` (checksum-verified; committed to the repo, no runtime network needed).
  - With a native tokenizer active the `token_estimate_multiplier` is forced to 1.0 for that model; models without a `tokenizer` field keep the tiktoken + multiplier fallback. See `docs/llama-router.md`.
 
 ## Capability validation

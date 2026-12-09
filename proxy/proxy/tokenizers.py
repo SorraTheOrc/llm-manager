@@ -29,11 +29,12 @@ TOKENIZER_REGISTRY: dict[str, Path] = {
     # normalizer, non-special tool/thinking tokens) and over-counts decomposed
     # Unicode text by ~1 token.
     "qwen3": Path(__file__).resolve().parent / "tokenizer_data" / "qwen3" / "tokenizer.json",
-    # Qwen4-35B-A3B vocabulary (scripts/vendor_qwen4_tokenizer.sh,
-    # LP-0MXFC28I70071WZQ): matches the Qwen4 server's own /tokenize exactly on
-    # the parity corpus recorded in
+    # Live chat-model vocabulary (LP-0MXFC2AGX003PAQV): the version-free `qwen`
+    # entry holds Qwen4-35B-A3B's tokenizer-compat file (scripts/
+    # vendor_qwen4_tokenizer.sh, LP-0MXFC28I70071WZQ), which matches the Qwen4
+    # server's own /tokenize exactly on the parity corpus recorded in
     # docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md.
-    "qwen4": Path(__file__).resolve().parent / "tokenizer_data" / "qwen4" / "tokenizer.json",
+    "qwen": Path(__file__).resolve().parent / "tokenizer_data" / "qwen" / "tokenizer.json",
 }
 
 

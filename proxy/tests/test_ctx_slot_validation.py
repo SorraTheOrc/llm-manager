@@ -2,7 +2,7 @@
 Config-consistency validation for ctx-size / slot-count routing clamp.
 
 Regression for LP-0MSCABA5K0010LW2 (and the original failure LP-0MSAOQTJS000FFVM):
-setting [Qwen3] ctx-size = 65536 while the slot schedule remained at 6 slots
+setting [Qwen] ctx-size = 65536 while the slot schedule remained at 6 slots
 silently collapsed the large-context routing threshold to 6826 tokens (65536//6
 - 4096 headroom). Every agent session (17K-62K estimated tokens) exceeded the
 clamp, so ALL traffic was bypassed to remote providers.

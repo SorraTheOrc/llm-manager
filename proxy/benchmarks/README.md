@@ -73,7 +73,7 @@ python -m proxy.benchmarks.run_benchmark --candidate \
 | `--config` | — | Path to `models.ini` (for quantization info) |
 | `--output` | `<run_type>_<timestamp>.json` | Output file path |
 | `--base-url` | `http://localhost:8000` | Proxy base URL |
-| `--model` | `plan` | Model name to benchmark. Use a configured alias (`plan`, `author`, `code`) — `Qwen3` does NOT resolve to a model config, so requests bypass `proxy_with_fallback` smart routing (no routing clamp, no remote fallback) and are dispatched directly to local. |
+| `--model` | `plan` | Model name to benchmark. Use a configured alias (`plan`, `author`, `code`) — `Qwen` does NOT resolve to a model config, so requests bypass `proxy_with_fallback` smart routing (no routing clamp, no remote fallback) and are dispatched directly to local. |
 | `--num-requests` | `5` | Number of requests to send |
 | `--concurrency` | `1` | Concurrent request count |
 | `--max-tokens` | `128` | Max tokens per response |
@@ -291,7 +291,7 @@ production instrumentation:
 | Metric | Source | JSON key |
 |--------|--------|----------|
 | Queue-timeout count / rate | Proxy log parsing of the `contention_queue_fallback_after_queue` and `contention_queue_dispatch` markers in the run window (reusing `contention_queue_simulation`). The rate is `timeout / (dispatch + timeout)`. | `contention.queue_timeout_count`, `contention.queue_timeout_rate` |
-| Local stream share | Per-request `X-Resolved-Model` response header; the fraction of completed streams served by a local provider (`local/…`, `local-qwen3/…`). | `contention.local_stream_share`, `contention.local_stream_count`, `contention.observed_stream_count` |
+| Local stream share | Per-request `X-Resolved-Model` response header; the fraction of completed streams served by a local provider (`local/…`, `local-qwen/…`). | `contention.local_stream_share`, `contention.local_stream_count`, `contention.observed_stream_count` |
 | Peak local concurrency | Per-request start/end windows (recorded on every request); the max number of local streams that ran at the same time. LP-0MVLHNEDO008FTBH AC3 requires ≥ 2 for a valid warm-concurrency sample. | `contention.max_concurrent_local_streams` |
 | Local quarantine episodes | `/health` snapshots taken during the run (sampling is on by default; disable with `--no-health-samples`); a count of transitions from a known-available local backend into `self_healing_in_progress` / `gpu_wedge_detected` / `llama_server_running=false` / `backend_reachable=false`. | `contention.quarantine_episode_count`, `contention.health_samples` |
 
@@ -314,7 +314,7 @@ python -c "import json; d=json.load(open('benchmark-results/slot_benchmark_repor
 ### Measured findings (ctx-size eval F2/F3, 2026-08-04)
 
 1. **Routing-estimate tokenizer mismatch**: the large-prompt fixtures (seeded
-   prose, `large_prompts.json`) tokenize ~1.69x higher under Qwen3's native
+   prose, `large_prompts.json`) tokenize ~1.69x higher under Qwen's native
    tokenizer than tiktoken cl100k estimates (90930 chars → est 22732, actual
    38529). Prompts can pass the routing clamp yet exceed the KV slot → llama-server
    HTTP 400 → remote fallback. See `docs/llama-router.md`.
@@ -332,7 +332,7 @@ python -c "import json; d=json.load(open('benchmark-results/slot_benchmark_repor
 
 Reproducible via `python3 proxy/benchmarks/kv_memory_table.py` (or `--json`).
 Method: q8_0 KV per-token cost measured from llama-server logs
-(1362.7 MiB / 131072 total ctx cells); model Qwen3 35B Q5_K_M = 24.7 GiB;
+(1362.7 MiB / 131072 total ctx cells); model Qwen 35B Q5_K_M = 24.7 GiB;
 ~87 GiB available (124 GiB total, measured across F2/F3 run snapshots):
 
 ```
@@ -467,7 +467,7 @@ curl -s http://127.0.0.1:8000/health
 python -m proxy.benchmarks.run_benchmark --baseline --output baseline.json
 
 # Step 3: Modify config (e.g., change quantization in models.ini)
-# Change hf-repo from Q5_K_M to Q4_K_M for Qwen3
+# Change hf-repo from Q5_K_M to Q4_K_M for Qwen
 
 # Step 4: Restart proxy to pick up new config
 # Restart proxy (kill and re-run start-proxy.sh)
@@ -491,7 +491,7 @@ cat report.md
 {
   "config": {
     "run_type": "baseline",
-    "model": "Qwen3",
+    "model": "Qwen",
     "prompts": ["..."],
     "num_requests": 5,
     "quantization": "Q5_K_M",

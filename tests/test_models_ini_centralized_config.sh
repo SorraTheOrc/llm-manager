@@ -57,11 +57,11 @@ test_get_quantization() {
 
         tmp=$(mktemp)
         cat > "$tmp" <<"INIE"
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 INIE
-        repo=$(source_config "qwen3" "$tmp")
+        repo=$(source_config "qwen" "$tmp")
         quant_from_hf_repo "$repo"
         rm -f "$tmp"
     ') || true
@@ -104,14 +104,14 @@ test_ctx_override_from_models_ini() {
 
     # Create test models.ini with known values
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 99999
 INI
 
     # Run script - it will fail at llama-server but config is printed first
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "CONTEXT=99999" && pass "CONTEXT=99999 from models.ini overrides hardcoded 131072" || fail "CONTEXT not overridden (output: $(echo "$output" | grep 'CONTEXT='))"
 
@@ -127,13 +127,13 @@ test_quant_override_from_models_ini() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q4_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M
 ctx-size = 131072
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "QUANTIZATION=Q4_K_M" && pass "QUANTIZATION=Q4_K_M from models.ini (override hardcoded Q8_0)" || fail "QUANTIZATION not overridden from models.ini (output: $(echo "$output" | grep 'QUANTIZATION='))"
 
@@ -149,13 +149,13 @@ test_logging_shows_source() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 88888
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     # Check for source indicators for context
     echo "$output" | grep -qi "models.ini" && pass "log mentions models.ini as source" || fail "log does not mention models.ini"
@@ -175,13 +175,13 @@ test_logging_shows_quant_source() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "Read quantization=Q5_K_M from" && pass "log shows quantization read from models.ini" || fail "log does not show quantization source (output: $(echo "$output" | grep -i 'quantization'))"
 
@@ -196,7 +196,7 @@ test_logging_shows_quant_fallback() {
 
     TESTS_TMPDIR="$(mktemp -d)"
 
-    # Create models.ini WITHOUT qwen3
+    # Create models.ini WITHOUT qwen
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
 [other-model]
 hf-repo = org/other:Q2_K
@@ -204,7 +204,7 @@ ctx-size = 4096
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "No hf-repo found in" && pass "log shows hf-repo fallback message" || fail "log missing hf-repo fallback (output: $(echo "$output" | grep -i 'hf-repo\\|quantization'))"
 
@@ -228,9 +228,9 @@ ctx-size = 4096
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
-    # qwen3 hardcodes QUANTIZATION=UD-Q8_K_XL and CONTEXT=262144 (Qwen4 swap,
+    # qwen hardcodes QUANTIZATION=UD-Q8_K_XL and CONTEXT=262144 (Qwen4 swap,
     # LP-0MXFC28I70071WZQ)
     echo "$output" | grep -q "QUANTIZATION=UD-Q8_K_XL" && pass "hardcoded QUANTIZATION=UD-Q8_K_XL used as fallback" || fail "hardcoded quantization not used (output: $(echo "$output" | grep 'QUANTIZATION='))"
     echo "$output" | grep -q "CONTEXT=262144" && pass "hardcoded CONTEXT=262144 used as fallback" || fail "hardcoded context not used (output: $(echo "$output" | grep 'CONTEXT='))"
@@ -320,15 +320,15 @@ INI
 # live in each model's own section.
 # ---------------------------------------------------------------
 test_per_model_ctx_size_present() {
-    echo "Test: Production models.ini [Qwen3] has per-model ctx-size"
+    echo "Test: Production models.ini [Qwen] has per-model ctx-size"
 
     local ctx
     ctx=$(awk 'BEGIN { found=0; ctx="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^ctx-size/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); ctx=$0; exit }
     END { if (ctx != "") print ctx }' "$MODELS_INI")
 
-    [ -n "$ctx" ] && pass "[Qwen3] ctx-size=$ctx present in models.ini" || fail "[Qwen3] ctx-size missing from models.ini"
+    [ -n "$ctx" ] && pass "[Qwen] ctx-size=$ctx present in models.ini" || fail "[Qwen] ctx-size missing from models.ini"
 
     # ctx-size must not live only in [global] (which llama.cpp ignores)
     local global_ctx
@@ -341,26 +341,26 @@ test_per_model_ctx_size_present() {
 }
 
 # ---------------------------------------------------------------
-# Test: Production models.ini [Qwen3] has reasoning-format = deepseek
+# Test: Production models.ini [Qwen] has reasoning-format = deepseek
 # (LP-0MSYLL3LY004CANG: the post-MTP llama.cpp build ends turns with a
 #  bare finish_reason=stop after reasoning when reasoning-format is unset,
 #  so tool_calls are never emitted; the old build kept generating until the
 #  tool call or the length cap)
 # ---------------------------------------------------------------
 test_per_model_reasoning_format_present() {
-    echo "Test: Production models.ini [Qwen3] has reasoning-format = deepseek"
+    echo "Test: Production models.ini [Qwen] has reasoning-format = deepseek"
 
     local rf
     rf=$(awk 'BEGIN { found=0; val="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^reasoning-format/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); val=$0; exit }
     END { if (val != "") print val }' "$MODELS_INI")
 
-    [ "$rf" = "deepseek" ] && pass "[Qwen3] reasoning-format=deepseek (got: $rf)" || fail "[Qwen3] reasoning-format expected deepseek, got: '$rf'"
+    [ "$rf" = "deepseek" ] && pass "[Qwen] reasoning-format=deepseek (got: $rf)" || fail "[Qwen] reasoning-format expected deepseek, got: '$rf'"
 }
 
 # ---------------------------------------------------------------
-# Test: Production models.ini [Qwen3] has per-model cache-type-k/v
+# Test: Production models.ini [Qwen] has per-model cache-type-k/v
 # (LP-0MSDCLQ2W001LGWC: KV-cache quantization for decode speed)
 # ---------------------------------------------------------------
 # KV cache type is a first-class llama-server preset option
@@ -368,23 +368,23 @@ test_per_model_reasoning_format_present() {
 # models.ini, so it must live in the model's own section like ctx-size.
 # ---------------------------------------------------------------
 test_per_model_cache_type_present() {
-    echo "Test: Production models.ini [Qwen3] has per-model cache-type-k/v"
+    echo "Test: Production models.ini [Qwen] has per-model cache-type-k/v"
 
     local ctk ctv
     ctk=$(awk 'BEGIN { found=0; val="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^cache-type-k/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); val=$0; exit }
     END { if (val != "") print val }' "$MODELS_INI")
 
     ctv=$(awk 'BEGIN { found=0; val="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^cache-type-v/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); val=$0; exit }
     END { if (val != "") print val }' "$MODELS_INI")
 
-    [ -n "$ctk" ] && pass "[Qwen3] cache-type-k=$ctk present in models.ini" || fail "[Qwen3] cache-type-k missing from models.ini"
-    [ -n "$ctv" ] && pass "[Qwen3] cache-type-v=$ctv present in models.ini" || fail "[Qwen3] cache-type-v missing from models.ini"
-    [ "$ctk" = "q8_0" ] && pass "[Qwen3] cache-type-k is q8_0 (got: $ctk)" || fail "[Qwen3] cache-type-k expected q8_0, got: $ctk"
-    [ "$ctv" = "q8_0" ] && pass "[Qwen3] cache-type-v is q8_0 (got: $ctv)" || fail "[Qwen3] cache-type-v expected q8_0, got: $ctv"
+    [ -n "$ctk" ] && pass "[Qwen] cache-type-k=$ctk present in models.ini" || fail "[Qwen] cache-type-k missing from models.ini"
+    [ -n "$ctv" ] && pass "[Qwen] cache-type-v=$ctv present in models.ini" || fail "[Qwen] cache-type-v missing from models.ini"
+    [ "$ctk" = "q8_0" ] && pass "[Qwen] cache-type-k is q8_0 (got: $ctk)" || fail "[Qwen] cache-type-k expected q8_0, got: $ctk"
+    [ "$ctv" = "q8_0" ] && pass "[Qwen] cache-type-v is q8_0 (got: $ctv)" || fail "[Qwen] cache-type-v expected q8_0, got: $ctv"
 }
 
 # ---------------------------------------------------------------
@@ -396,15 +396,15 @@ test_cache_type_override_from_models_ini() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 cache-type-k = q4_0
 cache-type-v = q8_0
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "CACHE_TYPE_K=q4_0" && pass "CACHE_TYPE_K=q4_0 from models.ini" || fail "CACHE_TYPE_K not read from models.ini (output: $(echo "$output" | grep 'CACHE_TYPE_K='))"
     echo "$output" | grep -q "CACHE_TYPE_V=q8_0" && pass "CACHE_TYPE_V=q8_0 from models.ini" || fail "CACHE_TYPE_V not read from models.ini (output: $(echo "$output" | grep 'CACHE_TYPE_V='))"
@@ -421,8 +421,8 @@ test_cache_type_flags_passed() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 cache-type-k = q4_0
 cache-type-v = q8_0
@@ -437,7 +437,7 @@ FAKE
     chmod +x "$TESTS_TMPDIR/llama-server"
 
     local output rc=0
-    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "ARGS:.*--cache-type-k q4_0" && pass "--cache-type-k q4_0 passed to llama-server" || fail "--cache-type-k missing from llama-server args (output: $(echo "$output" | grep 'ARGS:') )"
     echo "$output" | grep -q "ARGS:.*--cache-type-v q8_0" && pass "--cache-type-v q8_0 passed to llama-server" || fail "--cache-type-v missing from llama-server args (output: $(echo "$output" | grep 'ARGS:') )"
@@ -454,13 +454,13 @@ test_cache_type_default_when_unset() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 INI
 
     local output rc=0
-    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "CACHE_TYPE_K=f16 (default)" && pass "CACHE_TYPE_K=f16 (default) when unset" || fail "CACHE_TYPE_K default missing (output: $(echo "$output" | grep 'CACHE_TYPE_K='))"
     echo "$output" | grep -q "CACHE_TYPE_V=f16 (default)" && pass "CACHE_TYPE_V=f16 (default) when unset" || fail "CACHE_TYPE_V default missing (output: $(echo "$output" | grep 'CACHE_TYPE_V='))"
@@ -477,8 +477,8 @@ test_llama_ctx_size_overrides_single_model() {
     TESTS_TMPDIR="$(mktemp -d)"
 
     cat > "$TESTS_TMPDIR/models.ini" << 'INI'
-[qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 INI
 
@@ -491,7 +491,7 @@ FAKE
     chmod +x "$TESTS_TMPDIR/llama-server"
 
     local output rc=0
-    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" LLAMA_CTX_SIZE=262144 bash "$SCRIPT" qwen3 2>&1 || rc=$?) || true
+    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" LLAMA_CTX_SIZE=262144 bash "$SCRIPT" qwen 2>&1 || rc=$?) || true
 
     echo "$output" | grep -q "LLAMA_CTX_SIZE=262144 (overriding CONTEXT=131072)" && pass "log shows LLAMA_CTX_SIZE override of models.ini ctx-size" || fail "override log missing (output: $(echo "$output" | grep -i 'LLAMA_CTX_SIZE\|CONTEXT' | head -5))"
     echo "$output" | grep -q "ARGS:.*--ctx-size 262144" && pass "--ctx-size 262144 passed to llama-server" || fail "--ctx-size not overridden (output: $(echo "$output" | grep 'ARGS:') )"
@@ -515,8 +515,8 @@ ngl = 80
 hf-repo = magicunicorn/mxbai-embed-large-v1-Q8_0-GGUF:Q8_0
 embeddings = true
 
-[Qwen3]
-hf-repo = unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M
+[Qwen]
+hf-repo = unsloth/Qwen4-35B-A3B-GGUF:Q5_K_M
 ctx-size = 131072
 INI
 
@@ -528,15 +528,15 @@ FAKE
     chmod +x "$TESTS_TMPDIR/llama-server"
 
     local output rc=0
-    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" LLAMA_CTX_SIZE=262144 LLAMA_CTX_MODEL=Qwen3 bash "$SCRIPT" router 2>&1 || rc=$?) || true
+    output=$(LLAMA_SERVER_BIN="$TESTS_TMPDIR/llama-server" LLAMA_MODELS_PRESET="$TESTS_TMPDIR/models.ini" LLAMA_CTX_SIZE=262144 LLAMA_CTX_MODEL=Qwen bash "$SCRIPT" router 2>&1 || rc=$?) || true
 
-    echo "$output" | grep -q "patched \[Qwen3\] ctx-size into" && pass "log shows patched [Qwen3] ctx-size into temp preset" || fail "patch log missing (output: $(echo "$output" | grep -i 'LLAMA_CTX_SIZE' | head -3))"
+    echo "$output" | grep -q "patched \[Qwen\] ctx-size into" && pass "log shows patched [Qwen] ctx-size into temp preset" || fail "patch log missing (output: $(echo "$output" | grep -i 'LLAMA_CTX_SIZE' | head -3))"
 
     # Extract the temp preset path from the log and verify its contents
     local tmp_ini
-    tmp_ini=$(echo "$output" | sed -n 's/.*patched \[Qwen3\] ctx-size into \([^)]*\))/\1/p' | head -1)
+    tmp_ini=$(echo "$output" | sed -n 's/.*patched \[Qwen\] ctx-size into \([^)]*\))/\1/p' | head -1)
     if [[ -n "$tmp_ini" && -f "$tmp_ini" ]]; then
-        grep -q "ctx-size = 262144" "$tmp_ini" && pass "temp preset has [Qwen3] ctx-size = 262144" || fail "temp preset missing patched ctx-size (file: $tmp_ini)"
+        grep -q "ctx-size = 262144" "$tmp_ini" && pass "temp preset has [Qwen] ctx-size = 262144" || fail "temp preset missing patched ctx-size (file: $tmp_ini)"
         # The embed section must NOT receive a ctx-size (global --ctx-size
         # would leak to all router models; LP-0MSLNK96T0018W4D)
         local embed_ctx
@@ -553,34 +553,34 @@ FAKE
 }
 
 # ---------------------------------------------------------------
-# Test: [Qwen3] carries the derived prompt-cache sizing and no dead
+# Test: [Qwen] carries the derived prompt-cache sizing and no dead
 # swa-full flag (LP-0MUPPAC7R0053J8L AC2/AC3/AC7/AC8; raised to 40960 under
 # LP-0MV5HSUHF002MDPG)
 # ---------------------------------------------------------------
-test_qwen3_cache_ram_present() {
-    echo "Test: Production models.ini [Qwen3] has derived cache-ram"
+test_qwen_cache_ram_present() {
+    echo "Test: Production models.ini [Qwen] has derived cache-ram"
 
     local val
     val=$(awk 'BEGIN { found=0; val="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^cache-ram/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); val=$0; exit }
     END { if (val != "") print val }' "$MODELS_INI")
 
-    [ "$val" = "40960" ] && pass "[Qwen3] cache-ram=40960 (got: $val)" \
-        || fail "[Qwen3] cache-ram expected 40960, got: '$val'"
+    [ "$val" = "40960" ] && pass "[Qwen] cache-ram=40960 (got: $val)" \
+        || fail "[Qwen] cache-ram expected 40960, got: '$val'"
 }
 
-test_qwen3_ctx_checkpoints_present() {
-    echo "Test: Production models.ini [Qwen3] pins ctx-checkpoints"
+test_qwen_ctx_checkpoints_present() {
+    echo "Test: Production models.ini [Qwen] pins ctx-checkpoints"
 
     local val
     val=$(awk 'BEGIN { found=0; val="" }
-    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen3") found=1 }
+    /^\[/ { gsub(/\[|\]/, ""); found=0; if (tolower($0) == "qwen") found=1 }
     found && /^ctx-checkpoints/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); val=$0; exit }
     END { if (val != "") print val }' "$MODELS_INI")
 
-    [ "$val" = "32" ] && pass "[Qwen3] ctx-checkpoints=32 (got: $val)" \
-        || fail "[Qwen3] ctx-checkpoints expected 32, got: '$val'"
+    [ "$val" = "32" ] && pass "[Qwen] ctx-checkpoints=32 (got: $val)" \
+        || fail "[Qwen] ctx-checkpoints expected 32, got: '$val'"
 }
 
 test_no_active_swa_full() {
@@ -598,26 +598,26 @@ test_no_active_swa_full() {
 }
 
 # ---------------------------------------------------------------
-# Test: Production models.ini [Qwen3] carries the Qwen4 swap
+# Test: Production models.ini [Qwen] carries the Qwen4 swap
 # ---------------------------------------------------------------
 
-test_production_qwen4_preset() {
-    echo "Test: Production models.ini [Qwen3] serves Qwen4 with the measured load shape"
+test_production_qwen_preset() {
+    echo "Test: Production models.ini [Qwen] serves Qwen4 with the measured load shape"
 
     local repo load_mode lazy_mode ot
     repo=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
-                tolower(s) == "qwen3" && /^hf-repo/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+                tolower(s) == "qwen" && /^hf-repo/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
     load_mode=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
-                     tolower(s) == "qwen3" && /^load-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+                     tolower(s) == "qwen" && /^load-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
     lazy_mode=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
-                     tolower(s) == "qwen3" && /^lazy-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+                     tolower(s) == "qwen" && /^lazy-mode/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
     ot=$(awk '/^\[/ { s=$0; gsub(/[\[\]]/, "", s) }
-              tolower(s) == "qwen3" && /^override-tensor/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
+              tolower(s) == "qwen" && /^override-tensor/ { gsub(/.*=/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); print; exit }' "$MODELS_INI")
 
-    [ "$repo" = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" ] && pass "[Qwen3] hf-repo is Qwen4 UD-Q8_K_XL" || fail "[Qwen3] hf-repo is '$repo', expected unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"
-    [ "$load_mode" = "mmap" ] && pass "[Qwen3] load-mode=mmap (lazy Engram needs mapped weights)" || fail "[Qwen3] load-mode is '$load_mode', expected mmap"
-    [ "$lazy_mode" = "on" ] && pass "[Qwen3] lazy-mode=on" || fail "[Qwen3] lazy-mode is '$lazy_mode', expected on"
-    [ "$ot" = "per_layer_token_embd=CPU" ] && pass "[Qwen3] override-tensor pins the Engram table to CPU" || fail "[Qwen3] override-tensor is '$ot', expected per_layer_token_embd=CPU"
+    [ "$repo" = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL" ] && pass "[Qwen] hf-repo is Qwen4 UD-Q8_K_XL" || fail "[Qwen] hf-repo is '$repo', expected unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"
+    [ "$load_mode" = "mmap" ] && pass "[Qwen] load-mode=mmap (lazy Engram needs mapped weights)" || fail "[Qwen] load-mode is '$load_mode', expected mmap"
+    [ "$lazy_mode" = "on" ] && pass "[Qwen] lazy-mode=on" || fail "[Qwen] lazy-mode is '$lazy_mode', expected on"
+    [ "$ot" = "per_layer_token_embd=CPU" ] && pass "[Qwen] override-tensor pins the Engram table to CPU" || fail "[Qwen] override-tensor is '$ot', expected per_layer_token_embd=CPU"
 }
 
 # ---------------------------------------------------------------
@@ -637,12 +637,12 @@ echo "start-llama.sh models.ini configuration tests"
 echo "=========================================="
 
 test_script_exists
-test_production_qwen4_preset
+test_production_qwen_preset
 test_per_model_ctx_size_present
 test_per_model_reasoning_format_present
 test_per_model_cache_type_present
-test_qwen3_cache_ram_present
-test_qwen3_ctx_checkpoints_present
+test_qwen_cache_ram_present
+test_qwen_ctx_checkpoints_present
 test_no_active_swa_full
 test_global_ngl_from_models_ini
 test_global_ngl_defaults_to_80

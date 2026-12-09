@@ -26,7 +26,7 @@ def mock_srv():
         "models": {
             "model-a": {
                 "providers": [
-                    {"name": "local-llama", "type": "local", "llama_model": "qwen3"},
+                    {"name": "local-llama", "type": "local", "llama_model": "qwen"},
                     {"name": "remote-api", "type": "remote", "endpoint": "https://api.example.com"},
                 ],
                 "aliases": ["a-*"],
@@ -39,7 +39,7 @@ def mock_srv():
             },
             "model-c": {
                 "providers": [
-                    {"name": "local-only", "type": "local", "llama_model": "Qwen3"},
+                    {"name": "local-only", "type": "local", "llama_model": "Qwen"},
                 ],
             },
         },
@@ -194,7 +194,7 @@ def test_index_handler_injects_model_endpoint_data():
     for model_name, cfg in {
         "model-a": {
             "providers": [
-                {"name": "local-llama", "type": "local", "llama_model": "qwen3"},
+                {"name": "local-llama", "type": "local", "llama_model": "qwen"},
                 {"name": "fallback-remote", "type": "remote", "endpoint": "https://fallback.example.com"},
             ],
         },
@@ -205,7 +205,7 @@ def test_index_handler_injects_model_endpoint_data():
         },
         "model-c": {
             "providers": [
-                {"name": "local-only", "type": "local", "llama_model": "Qwen3"},
+                {"name": "local-only", "type": "local", "llama_model": "Qwen"},
             ],
         },
     }.items():
@@ -236,7 +236,7 @@ def test_index_handler_injects_model_endpoint_data():
 
     assert test_data[2]["name"] == "model-c"
     assert test_data[2]["type"] == "local"
-    assert test_data[2]["providers"][0]["endpoint"] == "Qwen3"
+    assert test_data[2]["providers"][0]["endpoint"] == "Qwen"
 
 
 def test_build_home_model_rows_exposes_active_times_and_status_cells():
@@ -250,7 +250,7 @@ def test_build_home_model_rows_exposes_active_times_and_status_cells():
         "models": {
             "my-model": {
                 "providers": [
-                    {"name": "p", "type": "local", "llama_model": "qwen3"},
+                    {"name": "p", "type": "local", "llama_model": "qwen"},
                 ],
             },
         },
@@ -296,7 +296,7 @@ def test_build_home_model_rows_uses_shared_window_helpers():
         "models": {
             "my-model": {
                 "providers": [
-                    {"name": "p", "type": "local", "llama_model": "qwen3"},
+                    {"name": "p", "type": "local", "llama_model": "qwen"},
                 ],
             },
         },

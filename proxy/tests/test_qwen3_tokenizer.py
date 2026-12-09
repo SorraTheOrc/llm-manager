@@ -314,20 +314,20 @@ class TestConfigTokenizerPlumbing:
     drops the now-redundant server-level token_estimate_multiplier.
 
     LP-0MXFC28I70071WZQ swapped the local preset to Qwen4, so the binding moved
-    from the `qwen3` entry to the Qwen4-compatible `qwen4` entry (the Qwen3.6
+    from the `qwen3` entry to the Qwen4-compatible live `qwen` entry (the Qwen3.6
     file normalises Unicode differently and over-counts it).
     """
 
     @pytest.mark.parametrize("config_file", ["config.yaml"])
     def test_local_qwen_models_have_tokenizer(self, config_file):
-        """private/plan/author/code (all local Qwen4) carry the qwen4 entry."""
+        """private/plan/author/code (all local Qwen4) carry the live `qwen` entry."""
         from config_test_utils import load_profile
 
         cfg = load_profile(config_file)
         for model in ("private", "plan", "author", "code"):
             entry = cfg["models"][model]
-            assert entry.get("tokenizer") == "qwen4", (
-                f"{model} must reference tokenizer: qwen4 in {config_file}"
+            assert entry.get("tokenizer") == "qwen", (
+                f"{model} must reference tokenizer: qwen in {config_file}"
             )
 
     @pytest.mark.parametrize("config_file", ["config.yaml"])

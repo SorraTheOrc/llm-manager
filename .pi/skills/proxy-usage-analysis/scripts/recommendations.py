@@ -30,7 +30,7 @@ operator's domain knowledge:
   informational recommendation so the two can never be conflated.
 
 **Never advise raising the local context size (LP-0MW2BD6G8001E960).** The
-local context is bounded by the model (Qwen3, 262144 native) and by the Strix
+local context is bounded by the model (Qwen, 262144 native) and by the Strix
 Halo unified-memory budget, so "raise the ctx-size" is advice the operator
 cannot act on. Every large-context rule names the levers that do exist —
 client-side prompt compaction, slot-count versus per-slot-context rebalancing
@@ -105,7 +105,7 @@ IMBALANCE_RATIO = 1.5
 IMBALANCE_MIN_SESSIONS = 3
 
 #: Advice that must never reach a report: the local context size is fixed by
-#: the model (Qwen3, 262144 native) and the Strix Halo unified-memory budget, so
+#: the model (Qwen, 262144 native) and the Strix Halo unified-memory budget, so
 #: telling the operator to raise it is unactionable noise that used to be
 #: repeated nightly (LP-0MW2BD6G8001E960). Each entry is a phrase an operator
 #: could act on wrongly; ``models.ini`` is included because every "raise the

@@ -595,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
         help="pre-computed analyze_proxy_usage.py --json summary (offline)",
     )
     cap.add_argument("--llama-url", default="http://127.0.0.1:8080")
-    cap.add_argument("--model", default="Qwen3")
+    cap.add_argument("--model", default="Qwen")
     cap.add_argument("--no-live-probe", action="store_true")
     cap.add_argument("--json", action="store_true")
 

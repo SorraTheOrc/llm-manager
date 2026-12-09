@@ -187,7 +187,7 @@ any rollout; triggers and aggressiveness are quantified in F4.
 
 ### 7.1 Summarizer timeout and slot contention (LP-0MU1RXEY10075TUU)
 
-The summarizer is the same local Qwen3 that serves normal requests. On a
+The summarizer is the same local Qwen that serves normal requests. On a
 1-slot backend it must wait for the single slot to free up while a long
 generating request holds it. The original 30 s HTTP timeout was far too
 short: every compaction in the 2026-09-14 window failed
@@ -235,7 +235,7 @@ falls back to `remote_with_guidance` instead of blocking dispatch.
 - **Backward compatibility:** when `models.compact` is absent,
   `build_compact_summarizer` delegates to `build_local_summarizer`, so
   operators still using `server.summarizer_model: {type: local, llama_model:
-  Qwen3}` keep the previous behaviour. When `models.compact` is present,
+  Qwen}` keep the previous behaviour. When `models.compact` is present,
   `server.summarizer_model` is ignored for compaction (the compact model owns
   its own provider config).
 - The chain is declared in the authoritative base `config.yaml` and inherited

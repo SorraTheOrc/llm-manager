@@ -510,7 +510,7 @@ def build_local_summarizer(
     from proxy.provider import compaction_config
 
     cfg = compaction_config(config or {})
-    model_name = llama_model or cfg.get("summarizer_model_name") or "Qwen3"
+    model_name = llama_model or cfg.get("summarizer_model_name") or "Qwen"
     max_tokens = int(cfg.get("summarizer_max_tokens") or 512)
     disable_thinking = bool(cfg.get("summarizer_disable_thinking", True))
     _system_default, _format_template, _update_template = _load_prompt_constants()
@@ -785,7 +785,7 @@ def build_slot_pinned_summarizer(
 #
 # Backward compatibility (AC3): when ``models.compact`` is absent the builder
 # delegates to :func:`build_local_summarizer`, so an operator who still uses
-# ``server.summarizer_model: {type: local, llama_model: Qwen3}`` keeps the
+# ``server.summarizer_model: {type: local, llama_model: Qwen}`` keeps the
 # previous local behaviour unchanged.
 # ---------------------------------------------------------------------------
 _COMPACT_MODEL_KEY = "compact"
@@ -973,8 +973,8 @@ def build_compact_summarizer(
 
     Backward compatibility (AC3): when ``models.compact`` is absent the
     returned callable is :func:`build_local_summarizer` (the previous local
-    Qwen3 behaviour), so operators still on
-    ``server.summarizer_model: {type: local, llama_model: Qwen3}`` are
+    Qwen behaviour), so operators still on
+    ``server.summarizer_model: {type: local, llama_model: Qwen}`` are
     unaffected.
 
     Args:

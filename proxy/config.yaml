@@ -35,15 +35,15 @@
 #   management). Example:
 #
 #     models:
-#       qwen3:
+#       qwen:
 #         providers:
-#           - name: local-qwen3-server-1
+#           - name: local-qwen-server-1
 #             type: local
-#             llama_model: Qwen3
+#             llama_model: Qwen
 #             endpoint: http://192.168.0.199:8080
-#           - name: local-qwen3-server-2
+#           - name: local-qwen-server-2
 #             type: local
-#             llama_model: Qwen3
+#             llama_model: Qwen
 #             endpoint: http://192.168.0.200:8080
 #
 # FreeUsageLimitError cooldown (LP-0MSMCM5UG00378G8):
@@ -242,7 +242,7 @@
 #   assistant-model:
 #     type: local
 #     aliases: ["assistant", "asst"]
-#     llama_model: Qwen3
+#     llama_model: Qwen
 #     system_prompt:
 #       mode: "prepend"   # "override" or "prepend" (required)
 #       file: "proxy/prompts/assistant.txt"  # path relative to repo root
@@ -429,7 +429,7 @@ models:
     - embeddings
     - embed
   # Private model: the local route only — no remote tier, so nothing here can
-  # be promoted. Uses the Qwen3 llama_model. A request still DEFERS when the
+  # be promoted. Uses the Qwen llama_model. A request still DEFERS when the
   # local slot is busy: it queues, and a ``local-preferred`` request that
   # cannot fit the wait budget gets the retryable 429 with real retry timing
   # (unchanged behaviour, never a paid fallback). ``local-preferred`` promotion
@@ -437,17 +437,19 @@ models:
   # promote: its prompts are bounded by the local capacity limits instead.
   private:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
     aliases:
     - private
     force_full_prompt: true
-    # Qwen4-native tokenizer (LP-0MXFC28I70071WZQ): the preset serves
-    # Qwen4-35B-A3B, whose tokenizer-compat file matches the server's own
-    # /tokenize exactly; the Qwen3.6 file over-counts decomposed Unicode.
-    tokenizer: qwen4
-  # Cascading fallback: local Qwen3 first, then MunitoAI, then OpenCode Go,
+    # Live tokenizer (LP-0MXFC2AGX003PAQV): the version-free `qwen` entry
+    # (renamed from the Qwen4 entry of LP-0MXFC28I70071WZQ) holds
+    # Qwen4-35B-A3B's tokenizer-compat file, which matches the server's own
+    # /tokenize exactly; the retained Qwen3.6 file over-counts decomposed
+    # Unicode.
+    tokenizer: qwen
+  # Cascading fallback: local Qwen first, then MunitoAI, then OpenCode Go,
   # OpenCode Go #2, then DeepSeek direct.
   # Slot exhaustion on the local model falls through to remote tiers.
   # Requires OPENCODE_API_KEY and DEEPSEEK_API_KEY env vars (or pi auth.json fallback).
@@ -466,10 +468,10 @@ models:
   # entry share one rate_limit_rpm window — only the behaviour differs.
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: opencode-go-3
         priorities: [low, medium, high]
         display_name: OpenCode Go 3
@@ -658,16 +660,17 @@ models:
     force_full_prompt: true
     # Native tokenizer for exact routing/persistence token estimates
     # (LP-0MSEQ71IF0003FRT); replaces the server-level
-    # token_estimate_multiplier heuristic for this model. Bound to the Qwen4
-    # entry by the preset swap (LP-0MXFC28I70071WZQ).
-    tokenizer: qwen4
+    # token_estimate_multiplier heuristic for this model. Bound to the live
+    # version-free `qwen` entry (LP-0MXFC2AGX003PAQV; formerly the Qwen4
+    # entry, LP-0MXFC28I70071WZQ).
+    tokenizer: qwen
 
   author:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       # MunitoAI Free: free-tier remote fallback, sits immediately after
       # local. Uses a separate auth.json key (``munitoai-free`` →
       # ``MUNITOAI_FREE_API_KEY``). No available_times window — eligible
@@ -823,7 +826,7 @@ models:
     - author
     force_full_prompt: true
     # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen4-native counts.
-    tokenizer: qwen4
+    tokenizer: qwen
     # Wiki authoring guidelines (LP-0MUYJHQ2W002I0CE, LP-0MV5S5IMX0091DZ5):
     # auto-inject proxy/prompts/author.txt so authoring terminology,
     # openness classification, citation and first-mention naming rules apply
@@ -836,10 +839,10 @@ models:
 
   code:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       # MunitoAI Free: free-tier remote fallback, sits immediately after
       # local. Uses a separate auth.json key (``munitoai-free`` →
       # ``MUNITOAI_FREE_API_KEY``). No available_times window — eligible
@@ -995,7 +998,7 @@ models:
     - code
     force_full_prompt: true
     # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen4-native counts.
-    tokenizer: qwen4
+    tokenizer: qwen
 
   # Remote-only compaction summarizer chain (LP-0MTT0O74N009E7N2): the
   # proxy-side session compaction summarizer routes through here instead of
@@ -1441,7 +1444,7 @@ server:
   # ratio check becomes unreachable dead code (LP-0MSI2M5BT004BCDP).
   #
   # CAVEAT (ctx-size eval F2/F3, LP-0MSAOQTJS000FFVM): prompt token estimates
-  # use tiktoken (cl100k), which undercounts Qwen3-native tokens ~1.69x for
+  # use tiktoken (cl100k), which undercounts Qwen-native tokens ~1.69x for
   # dense prose. A prompt can pass this clamp yet exceed the KV slot at decode
   # time -> llama-server HTTP 400 -> remote fallback. See docs/llama-router.md
   # and follow-up LP-0MSEGPO77005CYCQ (token_estimate_multiplier / native
@@ -1493,7 +1496,7 @@ server:
   # proxy-inferred per-phase slot-seconds (prefill / decode, from the proxy
   # log's stream and first-byte events) against llama-server's own summed
   # per-task eval durations (`prompt eval time` / `eval time`, attributed to
-  # the Qwen3 child port). When a phase's ABSOLUTE percentage delta exceeds
+  # the Qwen child port). When a phase's ABSOLUTE percentage delta exceeds
   # this value the report raises a warning recommendation (severity medium;
   # high at >= 2x the threshold).
   #
@@ -1713,7 +1716,7 @@ server:
   # gate remains only as a defensive fallback.
 
   # Total context size of the local model (across ALL slots). Must match the
-  # per-model ctx-size in models.ini for the local model (e.g. [Qwen3]
+  # per-model ctx-size in models.ini for the local model (e.g. [Qwen]
   # ctx-size). Used to compute the
   # actual per-slot context (ctx_size / active_slots) which clamps the
   # large-context routing thresholds (LP-0MSAZXXDY005AWA1). 0 disables the
@@ -1753,7 +1756,7 @@ server:
   # disabled (compaction_trigger_ratio: 0), so nothing competes today.
   summarizer_model:
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
   # Summariser context size (tokens): sufficient for short summarisation prompt
   # + middle turns; avoids unnecessary KV cache footprint.
   summarizer_ctx_size: 8192
@@ -2975,7 +2978,7 @@ server:
   # DEFER it exactly as they defer a cold-start 503: no
   # ``provider_cooldown_seconds`` entry cooldown is applied, the failure
   # counter is not bumped, and every OTHER session keeps its local route. A
-  # ``Skipping provider=local-qwen3 ... in cooldown
+  # ``Skipping provider=local-qwen ... in cooldown
   # reason=local_provider_cooldown`` line therefore implies a real local fault
   # (an unmarked 5xx, a post-grace connection error or slot exhaustion), never
   # this detour. Only the aborting session is kept off local, by the
@@ -3451,7 +3454,7 @@ server:
   # When the upstream stops sending data without emitting a [DONE] event
   # or closing the connection, the proxy waits this long for the next
   # chunk before synthesising a final finish_reason:stop event and ending
-  # the stream.  Increased from 30 to 120 for local Qwen3 reasoning models
+  # the stream.  Increased from 30 to 120 for local Qwen reasoning models
   # which can have long pauses during complex reasoning (LP-0MS14PM7J003XPS8).
   # Default: 120 seconds.
   stream_idle_timeout_seconds: 120
@@ -3481,7 +3484,7 @@ server:
   # reasoning models (e.g. opencode-go/deepseek-v4.1-flash on large contexts)
   # which can pause >30s between chunks while still being alive
   # (LP-0MS9FR9LG002AJ4C). Matches the local stream_idle_timeout_seconds
-  # (120s) used for Qwen3 reasoning pauses (LP-0MS14PM7J003XPS8).
+  # (120s) used for Qwen reasoning pauses (LP-0MS14PM7J003XPS8).
   # Since retries now only occur while zero content has been delivered, a
   # genuinely dead upstream fails fast once content starts flowing.
   # Raised from 120 to 240s (LP-0MSF5I7XN009ENWQ / LP-0MSF1PUM90099ZSW F4):

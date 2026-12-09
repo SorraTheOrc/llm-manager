@@ -5,10 +5,10 @@
 # Usage:
 #   ./scripts/llama-bench.sh --help
 #   ./scripts/llama-bench.sh --all                      # benchmark every discovered model
-#   ./scripts/llama-bench.sh --model Qwen3              # benchmark a specific model
-#   ./scripts/llama-bench.sh --dry-run --model Qwen3    # preview commands without running
+#   ./scripts/llama-bench.sh --model Qwen              # benchmark a specific model
+#   ./scripts/llama-bench.sh --dry-run --model Qwen    # preview commands without running
 #   ./scripts/llama-bench.sh --list-models              # list discovered models
-#   ./scripts/llama-bench.sh --output json --model Qwen3 # explicit JSON output
+#   ./scripts/llama-bench.sh --output json --model Qwen # explicit JSON output
 #
 # Output: By default, results are printed as JSON to stdout.
 # In --dry-run mode, planned commands are printed to stderr.
@@ -451,10 +451,10 @@ OPTIONS:
 
 EXAMPLES:
   # Quick benchmark with defaults
-  llama-bench.sh --model Qwen3
+  llama-bench.sh --model Qwen
 
   # Full parameter sweep
-  llama-bench.sh --sweep --model Qwen3
+  llama-bench.sh --sweep --model Qwen
 
   # Benchmark all discovered models (single run each)
   llama-bench.sh --all

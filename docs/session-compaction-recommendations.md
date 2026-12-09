@@ -163,8 +163,8 @@ C = A + B backstop + explicit remote for the residual extreme.
 ### 4.1 Estimator consistency (LP-0MU5A84YU003YOTY)
 
 The trigger constants above were derived from routing-time
-`estimated_tokens` (`routing_check` lines), which use the **native Qwen3
-tokenizer** when the model entry carries `tokenizer: qwen3`. The compaction
+`estimated_tokens` (`routing_check` lines), which use the **native Qwen
+tokenizer** when the model entry carries `tokenizer: qwen`. The compaction
 trigger originally re-estimated the produced history with **tiktoken only**
 (its estimate closure passed no tokenizer), so the two numbers could differ
 by thousands of tokens on the same session and the trigger could resolve

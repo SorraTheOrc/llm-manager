@@ -44,7 +44,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 DEFAULT_BASE_URL = "http://localhost:8000"
-DEFAULT_MODEL = "Qwen3"
+DEFAULT_MODEL = "Qwen"
 DEFAULT_MAX_TOKENS = 128
 DEFAULT_NUM_REQUESTS = 5
 DEFAULT_CONCURRENCY = 1

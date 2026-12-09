@@ -12,25 +12,25 @@ from proxy import lifecycle, server
 
 
 def test_format_progress_basic():
-    s = server.format_progress(26988, 40494, 0.658083, model_name="Qwen3", slot_id=2, tokens_per_sec=45.2)
+    s = server.format_progress(26988, 40494, 0.658083, model_name="Qwen", slot_id=2, tokens_per_sec=45.2)
     assert "Processing 26988/40494 tokens (65%)" in s
-    assert "[slot:2 Qwen3]" in s, "model/slot prefix must be present"
+    assert "[slot:2 Qwen]" in s, "model/slot prefix must be present"
     assert "@ 45.2 tok/s" in s, "tokens-per-second must be present"
     assert not s.startswith("\r"), "progress string must NOT start with carriage return"
     assert "\x1b" not in s, "ANSI escape codes must NOT be present"
 
 
 def test_format_progress_zero_tokens():
-    s = server.format_progress(0, 1000, 0.0, model_name="Qwen3", slot_id=0, tokens_per_sec=None)
+    s = server.format_progress(0, 1000, 0.0, model_name="Qwen", slot_id=0, tokens_per_sec=None)
     assert "Processing 0/1000 tokens (0%)" in s
-    assert "[slot:0 Qwen3]" in s
+    assert "[slot:0 Qwen]" in s
     assert "@ --.- tok/s" in s, "None TPS should show placeholder"
 
 
 def test_format_progress_100_percent():
-    s = server.format_progress(50000, 50000, 1.0, model_name="Qwen3", slot_id=3, tokens_per_sec=123.4)
+    s = server.format_progress(50000, 50000, 1.0, model_name="Qwen", slot_id=3, tokens_per_sec=123.4)
     assert "(100%)" in s
-    assert "[slot:3 Qwen3]" in s
+    assert "[slot:3 Qwen]" in s
     assert "@ 123.4 tok/s" in s
 
 
@@ -73,15 +73,15 @@ def test_format_progress_tps_very_small():
 
 def test_format_progress_tps_none_when_elapsed_zero():
     """When tokens_per_sec is None (first progress update), show placeholder."""
-    s = server.format_progress(50, 500, 0.1, model_name="Qwen3", slot_id=1, tokens_per_sec=None)
+    s = server.format_progress(50, 500, 0.1, model_name="Qwen", slot_id=1, tokens_per_sec=None)
     assert "@ --.- tok/s" in s
 
 
 def test_format_progress_clean_output():
     """Output should be plain text without terminal control characters."""
-    s = server.format_progress(100, 200, 0.5, model_name="Qwen3", slot_id=1, tokens_per_sec=45.2)
+    s = server.format_progress(100, 200, 0.5, model_name="Qwen", slot_id=1, tokens_per_sec=45.2)
     # Should be a simple, clean line
-    assert s == "[slot:1 Qwen3] Processing 100/200 tokens (50%) @ 45.2 tok/s"
+    assert s == "[slot:1 Qwen] Processing 100/200 tokens (50%) @ 45.2 tok/s"
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +160,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -213,7 +213,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -271,7 +271,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -313,7 +313,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -353,7 +353,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -404,7 +404,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -468,7 +468,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -528,7 +528,7 @@ class TestProgressThresholdTracking:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -599,7 +599,7 @@ class TestStreamOutputLogging:
 
         lifecycle.time.monotonic = fake_monotonic
         try:
-            lifecycle._stream_output(src, dst, model_name="Qwen3", logger=logger)
+            lifecycle._stream_output(src, dst, model_name="Qwen", logger=logger)
         finally:
             lifecycle.time.monotonic = original_monotonic
 
@@ -611,6 +611,6 @@ class TestStreamOutputLogging:
 
         # Should have logged to the logger
         assert "Processing" in log_output, f"Expected 'Processing' in log output: {log_output}"
-        assert "[slot:1 Qwen3]" in log_output
-        assert "[slot:2 Qwen3]" in log_output
+        assert "[slot:1 Qwen]" in log_output
+        assert "[slot:2 Qwen]" in log_output
         assert "tok/s" in log_output

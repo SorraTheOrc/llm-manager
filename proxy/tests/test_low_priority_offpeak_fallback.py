@@ -12,11 +12,11 @@ This module pins the *mechanism* before the config change lands (the exact
 ``proxy/config.yaml`` chain assertion is owned by the config item
 LP-0MVF1FQJR000NH2I, which is the only item allowed to touch the file):
 
-- target chain shape: ``local-qwen3 → munitoai-free → opencode-go-3 →
+- target chain shape: ``local-qwen → munitoai-free → opencode-go-3 →
   opencode-go-2 → opencode-go → munitoai → deepseek-flash`` (AC2, with the
   paid tail since LP-0MVY8REC80097HI0), with ``medium``/``high`` untouched.
   Since LP-0MVWG4U7F0009LTH ``plan`` places its free tier *after* the three
-  opencode entries (``local-qwen3 → opencode-go-3 → opencode-go-2 →
+  opencode entries (``local-qwen → opencode-go-3 → opencode-go-2 →
   opencode-go → munitoai-free → munitoai → deepseek-flash``) so free tokens
   are spent in the opencode gap periods; ``author``/``code`` keep the order
   above.
@@ -69,7 +69,7 @@ from proxy.priority import (
 # mechanism assertions can never disagree. ``author``/``code`` lead with the
 # free tier; ``plan`` moved it behind the opencode entries so free tokens are
 # only spent in the opencode gap periods (LP-0MVWG4U7F0009LTH).
-LOCAL_TIER = "local-qwen3"
+LOCAL_TIER = "local-qwen"
 FREE_TIER = "munitoai-free"
 OPENCODE_NAMES = ["opencode-go-3", "opencode-go-2", "opencode-go"]
 FREE_TIER_AFTER_LOCAL = [LOCAL_TIER, FREE_TIER, *OPENCODE_NAMES, "munitoai", "deepseek-flash"]

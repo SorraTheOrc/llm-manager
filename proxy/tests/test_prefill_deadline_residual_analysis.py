@@ -35,7 +35,7 @@ import pytest
 FIXTURE = Path(__file__).parent / "fixtures" / "prefill_deadline_residual_synthetic.log"
 TWO_SERVER_LLAMA = Path(__file__).parent / "fixtures" / "two_server_llama.log"
 #: The two-server slice after a rotation split the spawn announcement away: one
-#: unannounced eval-line port, so Qwen3 is inferred (AC3).
+#: unannounced eval-line port, so Qwen is inferred (AC3).
 TWO_SERVER_ROTATED = Path(__file__).parent / "fixtures" / "two_server_llama_rotated.log"
 #: The same rotation split with both children still emitting: genuinely
 #: ambiguous, so no basis may be published (AC3).
@@ -46,7 +46,7 @@ SINGLE_SERVER_LLAMA = (
 WINDOW_START = datetime(2026, 1, 1, 0, 0, 0)
 WINDOW_END = datetime(2026, 1, 1, 1, 0, 0)
 
-#: The two-server fixture's Qwen3-only median and the naive all-lines median.
+#: The two-server fixture's Qwen-only median and the naive all-lines median.
 TWO_SERVER_QWEN3_TOK_S = 250.0
 TWO_SERVER_NAIVE_TOK_S = 172.0
 
@@ -276,7 +276,7 @@ def test_backend_accounting_flags_abandoned_prefills(script, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Honest seconds basis: Qwen3-only prompt-eval lines (LP-0MW957SKX0079QKC)
+# Honest seconds basis: Qwen-only prompt-eval lines (LP-0MW957SKX0079QKC)
 #
 # The attribution contract is implemented by LP-0MW957SKX0079QKC (test-after,
 # order swapped per the producer's 2026-11-13 Q1 precedent); these rows pin it
@@ -327,7 +327,7 @@ def test_seconds_basis_uses_only_qwen3_prompt_eval_lines(script):
     assert _median(naive_rates) == pytest.approx(TWO_SERVER_NAIVE_TOK_S, abs=0.5)
 
     basis = _basis_for(script, TWO_SERVER_LLAMA)
-    assert basis["model"] == "Qwen3"
+    assert basis["model"] == "Qwen"
     assert basis["tok_s"] == pytest.approx(TWO_SERVER_QWEN3_TOK_S, abs=0.5)
     assert basis["qwen3_ports"] == [32999]
     assert basis["port_source"] == "spawn_line"

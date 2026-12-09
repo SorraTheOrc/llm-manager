@@ -1031,7 +1031,7 @@ async def get_llama_local_status(request: Request):
                 # router serializes /slots?model=... behind the busy child —
                 # 5-7s vs 0.17s direct — and converts a cancelled proxied poll
                 # into an HTTP 500). LP-0MTP1FQXH004JYEF: pass current_model so
-                # the lookup filters to the Qwen3 child, not the first spawn
+                # the lookup filters to the Qwen child, not the first spawn
                 # line (mxbai-embed).
                 # LP-0MVWBXEAI008YZ7B AC3: when the resolver reports a skip
                 # ((None, None)) the model is definitively not loaded — /slots

@@ -25,8 +25,8 @@ Child-port resolution
 ---------------------
 The router ``llama-server`` (port 8080) spawns model children on dynamic ports
 (``--port 0``). The rotation-proof signal is the per-request router log line
-``proxying request to model Qwen3 on port 58113``; the startup line
-``spawning server instance with name=Qwen3 on port 58113`` is only a fallback
+``proxying request to model Qwen on port 58113``; the startup line
+``spawning server instance with name=Qwen on port 58113`` is only a fallback
 because it disappears at the next logrotate. This mirrors the proxy's own
 resolver (``proxy/proxy/router_helpers.py``, ``_PROXY_REQUEST_RE``) so the probe
 measures the same endpoint the status handler targets.
@@ -36,7 +36,7 @@ Usage
 ::
 
   # 12 timed child-port /slots calls while the GPU is busy (default)
-  python3 scripts/probe_child_slots.py --model Qwen3 --json \\
+  python3 scripts/probe_child_slots.py --model Qwen --json \\
       --write-artifact ~/proxy-usage-reports/post-f1-24h/ac2-child-port-probe
 
   # pin the port (skips log resolution) and shorten the probe
@@ -84,7 +84,7 @@ WORK_ITEM = "LP-0MVVXGI490089OX5"
 DEFAULT_LLAMA_LOG = Path("/var/log/llama-proxy/llama-server.log")
 DEFAULT_PROXY_LOG = Path("/var/log/llama-proxy/proxy.log")
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_MODEL = "Qwen3"
+DEFAULT_MODEL = "Qwen"
 
 #: llama.cpp's *router* writes one of these per proxied request, so the line
 #: survives logrotate; the child port is the last one seen for the model.
@@ -488,7 +488,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "is busy, so backend cost and proxy-side serialisation are separated."
         )
     )
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="model name to resolve (default Qwen3)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="model name to resolve (default Qwen)")
     parser.add_argument("--port", type=int, default=None, help="pin the child port (skips log resolution)")
     parser.add_argument("--host", default=DEFAULT_HOST, help="child host (default 127.0.0.1)")
     parser.add_argument("--llama-log", default=str(DEFAULT_LLAMA_LOG), help="llama-server log for port resolution")

@@ -753,11 +753,20 @@ STREAM_FINISHED_STOP = (
 # --- llama-server eval-timing lines (real lines from /var/log/llama-proxy) ---
 #
 # Router-mode parent/child log: child lines carry a ``[<port>]`` prefix and
-# the Qwen3 child port changes on every restart (discovered from the
-# ``name=Qwen3 on port <port>`` spawn line). Eval timing lines carry no
+# the Qwen child port changes on every restart (discovered from the
+# ``name=Qwen on port <port>`` spawn line). Eval timing lines carry no
 # timestamp.
+#
+# The live name is ``Qwen``; ``QWEN3_SPAWN_LINE`` is kept as the historical
+# fixture proving old ``name=Qwen3`` logs are still attributed after the rename
+# (LP-0MXFC2AGX003PAQV).
 
+QWEN_PORT = 32999
 QWEN3_PORT = 32999
+
+QWEN_SPAWN_LINE = (
+    "srv          load: spawning server instance with name=Qwen on port 32999"
+)
 
 QWEN3_SPAWN_LINE = (
     "srv          load: spawning server instance with name=Qwen3 on port 32999"
@@ -806,9 +815,9 @@ MALFORMED_EVAL_LINE = "[32999] eval time = not-a-number ms / many tokens"
 # --- Empty eval-timing diagnostic fixtures ---------------------------------
 #
 # The two ways an analysis window can contain no eval-timing samples: the log
-# carries no eval lines at all (llama-server verbosity/build), or the Qwen3
+# carries no eval lines at all (llama-server verbosity/build), or the chat-model
 # child port cannot be discovered so its eval lines cannot be attributed
-# (real observable case: only a non-Qwen3 child spawn line is present).
+# (real observable case: only a non-Qwen child spawn line is present).
 
 # Spawn line present, but the file holds no ``eval time`` lines whatsoever.
 LLAMA_LOG_NO_EVAL_LINES = "\n".join(
