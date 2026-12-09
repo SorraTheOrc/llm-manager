@@ -133,7 +133,13 @@ DEFAULT_LARGE_TOKENS = 10_000
 #: ``start-llama.sh`` load mode used for every rung (see LadderServer).
 SERVER_MODE = "single-model"
 
-DEFAULT_READY_ATTEMPTS = 180
+#: Readiness budget for ``/props`` after a rung's server launch. A cold
+#: single-model load of the 58 GiB Qwen4 preset takes ~7-8 min on this host
+#: (LP-0MXFC28I70071WZQ), so the original 180 x 2 s = 6 min budget expired
+#: mid-load on the first real run (LP-0MXGHV4620098YTL, 2026-12-09). 900 x 2 s
+#: = 30 min leaves room for a cold page cache as well as a warm one; a server
+#: that is genuinely dead still fails loudly, just later.
+DEFAULT_READY_ATTEMPTS = 900
 DEFAULT_READY_DELAY_S = 2.0
 DEFAULT_PROMPT_TIMEOUT_S = 1800.0
 DEFAULT_RESTORE_TIMEOUT_S = 600.0
@@ -1365,6 +1371,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-idle-seconds", type=float, default=DEFAULT_MIN_IDLE_SECONDS)
     parser.add_argument(
+        "--ready-attempts",
+        type=int,
+        default=DEFAULT_READY_ATTEMPTS,
+        help=(
+            "how many 2 s /props probes to allow a rung's server to come up "
+            f"(default: {DEFAULT_READY_ATTEMPTS}, ~30 min)"
+        ),
+    )
+    parser.add_argument(
         "--skip-quiet-check",
         action="store_true",
         help="measure even when /llama/local/status cannot prove a quiet host",
@@ -1516,6 +1531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cached_ratio_tolerance=args.cached_ratio_tolerance,
                 baseline_ctx=args.baseline,
                 baseline_record=baseline_record,
+                max_ready_attempts=args.ready_attempts,
             )
             # Temporary preset copies created by start-llama.sh belong to this
             # run; list them before the guard restores anything.

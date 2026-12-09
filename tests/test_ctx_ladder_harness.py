@@ -821,3 +821,47 @@ def test_cli_rejects_a_baseline_record_without_a_cache_block(
 
     assert exit_code == 2
     assert "not a ctx-ladder record" in capsys.readouterr().err
+
+
+def test_ready_budget_covers_a_cold_qwen4_load() -> None:
+    """The /props budget must outlast a cold load (~7-8 min here).
+
+    Regression: the original 180 x 2 s = 6 min budget expired mid-load on the
+    first real run (LP-0MXGHV4620098YTL), so the first rung never measured.
+    """
+    budget_s = h.DEFAULT_READY_ATTEMPTS * h.DEFAULT_READY_DELAY_S
+
+    assert budget_s >= 20 * 60
+
+
+def test_cli_ready_attempts_defaults_to_the_module_budget_and_is_overridable() -> None:
+    parser = h._build_parser()
+
+    assert parser.parse_args([]).ready_attempts == h.DEFAULT_READY_ATTEMPTS
+    assert parser.parse_args(["--ready-attempts", "5"]).ready_attempts == 5
+
+
+def test_wait_for_probe_returns_as_soon_as_geometry_is_usable() -> None:
+    """Probes stop at the first usable geometry; attempts are not burned."""
+    probes: list[dict | None] = [None, None, {"slots": 2, "per_slot_ctx": 262144}]
+    sleeps: list[float] = []
+
+    def probe() -> dict | None:
+        return probes.pop(0) if probes else None
+
+    ports = h.HarnessPorts(
+        start_server=lambda _ctx: None,
+        stop_server=lambda: None,
+        probe=probe,
+        send_prompt=lambda _n, _cb: None,
+        sample_host=lambda: {},
+        read_log=lambda: Path("unused"),
+        now=lambda: "2026-12-09T00:00:00Z",
+        revision=lambda: "deadbeef",
+        command_line=lambda: "python3",
+    )
+
+    result = h._wait_for_probe(ports, attempts=5, delay_s=2.0, sleep=sleeps.append)
+
+    assert result["per_slot_ctx"] == 262144
+    assert sleeps == [2.0, 2.0]

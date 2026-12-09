@@ -20,6 +20,10 @@ runs it over the ladder and commits the records.
 # cache-regression comparison is always against a fresh baseline.
 python3 scripts/ctx_ladder_harness.py --size 524288
 
+# On this host, point the launch at the build that has its shared libraries.
+export LLAMA_SERVER_BIN=/home/rgardler/llama.cpp/build/bin/llama-server
+python3 scripts/ctx_ladder_harness.py --size 524288
+
 # The whole ladder (baseline, two smaller increments, candidate, finer step
 # and the reject rungs) in one run.
 python3 scripts/ctx_ladder_harness.py --all
@@ -41,6 +45,17 @@ records to stdout.
 
 ## Preconditions
 
+- **A working `llama-server` on the launch path.** The rung launch inherits the
+  harness environment, so `LLAMA_SERVER_BIN` selects the binary when the one on
+  `PATH` is stale. On this host `/usr/local/bin/llama-server` is an older build
+  that aborts at load with `libmtmd.so.0: cannot open shared object file`; run
+  with
+  `LLAMA_SERVER_BIN=/home/rgardler/llama.cpp/build/bin/llama-server`
+  (measured 2026-12-09, LP-0MXGHV4620098YTL).
+- **Readiness budget vs a cold load.** `start-llama.sh <model>` loads the 58 GiB
+  preset at startup, which takes ~7–8 min here, so `/props` is awaited for
+  `900 x 2 s = 30 min` (`--ready-attempts`). The original 6 min budget expired
+  mid-load and the first rung never measured.
 - **A quiet host.** The harness runs the project's existing quiet-window gate
   (`scripts/slot_sweep_preflight.py`, `GET /llama/local/status`): every slot
   free, no owner session, nothing in flight, and the local backend idle for
