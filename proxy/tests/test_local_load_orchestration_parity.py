@@ -64,10 +64,10 @@ def mock_config():
                     {"name": "local-embed", "type": "local", "llama_model": "mxbai-embed"}
                 ],
             },
-            "gemma4": {
-                "aliases": ["gemma4"],
+            "Qwen3": {
+                "aliases": ["Qwen3"],
                 "providers": [
-                    {"name": "local-gemma4", "type": "local", "llama_model": "gemma4"}
+                    {"name": "local-qwen3", "type": "local", "llama_model": "Qwen3"}
                 ],
             },
         },

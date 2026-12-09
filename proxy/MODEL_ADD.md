@@ -19,8 +19,8 @@ is outside the scope of this document.
  Example `models.ini` snippet:
 
  ```ini
- [ggml-org/gemma-4-31B-it-GGUF:Q8_0]
- hf-repo = ggml-org/gemma-4-31B-it-GGUF:Q8_0
+ [org/your-model-GGUF:Q8_0]
+ hf-repo = org/your-model-GGUF:Q8_0
  ctx-size = 262144
  # Optional: embeddings = true, pooling = mean, etc.
  ```
@@ -29,11 +29,11 @@ is outside the scope of this document.
 
  ```bash
  curl -sS http://localhost:8080/models | jq .
- curl -sS -X POST http://localhost:8080/models/load -H "Content-Type: application/json" -d '{"model":"ggml-org/gemma-4-31B-it-GGUF:Q8_0"}' -v
+ curl -sS -X POST http://localhost:8080/models/load -H "Content-Type: application/json" -d '{"model":"org/your-model-GGUF:Q8_0"}' -v
  ```
 
   1. Pick the canonical model name that will be used in `proxy/config.yaml` `llama_model:` and in requests to the proxy. The `start-llama.sh` script lowercases the first CLI argument, so use a lowercase name in the case pattern.
-  2. In `start-llama.sh` add a `case "$model" in` entry (follow the existing examples `qwen3`, `qwen2.5`, `gpt120`). At minimum set these variables inside the block: `REPOID`, `MODEL`, `QUANTIZATION`, `CONTEXT`, `BATCH_SIZE`, and any of `CHAT_TEMPLATE_KWARGS`, `REASONING_FORMAT`, `TEMP`, `TOP_P`, `TOP_K`, `MIN_P`, `EXTRA_CMD_SWITCHES` as needed for the model.
+  2. In `start-llama.sh` add a `case "$model" in` entry (follow the existing examples `qwen3`, `mxbai-embed`). At minimum set these variables inside the block: `REPOID`, `MODEL`, `QUANTIZATION`, `CONTEXT`, `BATCH_SIZE`, and any of `CHAT_TEMPLATE_KWARGS`, `REASONING_FORMAT`, `TEMP`, `TOP_P`, `TOP_K`, `MIN_P`, `EXTRA_CMD_SWITCHES` as needed for the model.
      - Example block (copy and adapt fields as necessary):
 
 ```bash
@@ -80,7 +80,7 @@ What you must change to make `your_model` download from Hugging Face:
 - If you run the start script (non-router fallback):
   1. Add a `your_model)` case block in `start-llama.sh` matching the lowercase model name (the script lowercases the arg).
   2. Set `REPOID`, `MODEL`, `QUANTIZATION`, etc., inside that block so the script builds the correct `-hf` value for `llama-server`.
-  3. Example: create a block that sets `REPOID=owner`, `MODEL=your_model-gguf`, `QUANTIZATION=Q8_0`, then llama-server gets `-hf "owner/gemma4-gguf:Q8_0"`.
+  3. Example: create a block that sets `REPOID=owner`, `MODEL=your_model-gguf`, `QUANTIZATION=Q8_0`, then llama-server gets `-hf "owner/your_model-gguf:Q8_0"`.
 
 Notes:
 - The proxy passes the configured `llama_model` value through to the local start script. Keep the name consistent between `proxy/config.yaml` `llama_model:` and the `case` pattern in `start-llama.sh`.
@@ -359,7 +359,7 @@ without requiring clients to send the prompt.
 models:
   assistant-model:
     type: local
-    llama_model: gemma4
+    llama_model: Qwen3
     aliases:
       - "assistant"
       - "asst"

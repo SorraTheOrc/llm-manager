@@ -10396,7 +10396,7 @@ def _remember_child_port(cache_key: Any, port: int, now: float) -> int:
 LAST_RESORT_MODEL_ID = "Qwen3"
 """The documented **last-resort** model id (LP-0MVU7ZZIA0092AXW).
 
-Routers report model ids as presets (``Qwen3``, ``Qwen3-32B``, ``Qwen2.5-7B``,
+Routers report model ids as presets (``Qwen3``, ``Qwen3-32B``,
 ``Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M``, …), so no single literal is universally
 resolvable. This value is used only when no ``srv.current_model``, no live
 child-port log signal and no cached anything is available; the fallback is

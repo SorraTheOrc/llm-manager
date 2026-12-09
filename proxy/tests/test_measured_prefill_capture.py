@@ -334,7 +334,7 @@ class TestStoreSemantics:
         """
         set_measured_prefill("code", SESSION, self._measurement(40_000))
         set_measured_prefill("author", SESSION, self._measurement(35_000))
-        set_measured_prefill("gemma4", SESSION, self._measurement(20_000))
+        set_measured_prefill("Qwen3-Coder", SESSION, self._measurement(20_000))
         set_measured_prefill(MODEL, SESSION, self._measurement(30_000))
 
         clear_measured_prefill_for_other_models("code", MODEL)
@@ -342,7 +342,7 @@ class TestStoreSemantics:
         assert get_measured_prefill("code", SESSION) is not None
         assert get_measured_prefill(MODEL, SESSION) is not None
         assert get_measured_prefill("author", SESSION) is None
-        assert get_measured_prefill("gemma4", SESSION) is None
+        assert get_measured_prefill("Qwen3-Coder", SESSION) is None
 
     def test_switch_clear_without_a_target_name_is_a_no_op(self):
         """No usable target name ⇒ no evidence of what to keep: keep it all."""

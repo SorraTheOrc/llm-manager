@@ -1,9 +1,11 @@
 """
 Proxy-side local summarizer for session compaction (LP-0MTPMJG1P0038D32).
 
-Production ``Summarizer`` callable backed by the local llama-server
-(Qwen2.5-7B, LP-0MTXCQA8I0038J4X). Used by the compaction planner (proxy/compaction.py) to fold
-middle turns; fail-open so compaction never blocks dispatch.
+Production ``Summarizer`` callable backed by the local llama-server (the
+chat preset named by ``server.summarizer_model``; the dedicated small
+summariser backend it used to name was removed by LP-0MXFC29HM0015GO8).
+Used by the compaction planner (proxy/compaction.py) to fold middle turns;
+fail-open so compaction never blocks dispatch.
 
 Local→remote boundary summariser (LP-0MVTDU91C003Q9YZ, parent
 LP-0MVRBQBDF0037OZ5): :func:`build_slot_pinned_summarizer` is the second
@@ -430,10 +432,10 @@ def _session_local_model_name(config: dict | None) -> str | None:
 
     This is the model that owns the session's slot: slot ids are allocated per
     llama-server instance, so a request pinned to slot *N* of the main local
-    server must also name that server's model. ``server.summarizer_model``
-    (the dedicated Qwen2.5-7B summariser backend) is deliberately never
-    consulted here — it is a different llama-server with its own slot space
-    (LP-0MVTDU91C003Q9YZ AC5).
+    server must also name that server's model. ``server.summarizer_model`` is
+    deliberately never consulted here: it may name a different backend (a
+    remote summariser, or a dedicated local one) with its own, unrelated slot
+    space (LP-0MVTDU91C003Q9YZ AC5).
     """
     if not isinstance(config, dict):
         return None
@@ -508,7 +510,7 @@ def build_local_summarizer(
     from proxy.provider import compaction_config
 
     cfg = compaction_config(config or {})
-    model_name = llama_model or cfg.get("summarizer_model_name") or "Qwen2.5-7B"
+    model_name = llama_model or cfg.get("summarizer_model_name") or "Qwen3"
     max_tokens = int(cfg.get("summarizer_max_tokens") or 512)
     disable_thinking = bool(cfg.get("summarizer_disable_thinking", True))
     _system_default, _format_template, _update_template = _load_prompt_constants()
@@ -683,8 +685,9 @@ def build_local_summarizer(
 #
 #   * ``id_slot`` is per llama-server instance, so the request must name the
 #     **main local model** (the instance that owns the slot), never
-#     ``server.summarizer_model.llama_model`` — the dedicated Qwen2.5-7B
-#     summariser backend has its own, unrelated slot space.
+#     ``server.summarizer_model.llama_model`` — that key may name a different
+#     backend (a remote summariser, or a dedicated local one) with its own,
+#     unrelated slot space.
 #   * Prefilling the summariser prompt overwrites the pinned slot's KV cache.
 #     That is acceptable *only* because the session is leaving local; the
 #     dispatcher releases the lease immediately afterwards, so the destroyed

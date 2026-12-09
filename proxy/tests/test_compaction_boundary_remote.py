@@ -126,8 +126,9 @@ from fastapi import Response
 # Minimum-size guard default agreed in LP-0MVTDU6Y1004ZCGX (guarded by the
 # ``remote_boundary_compaction_min_tokens`` knob).
 _DEFAULT_GUARD_TOKENS = 20000
-# The dedicated summariser model, which the slot-pinned builder must NOT use.
-_DEDICATED_SUMMARISER_MODEL = "Qwen2.5-7B"
+# A summariser model deliberately different from the main local model; the
+# slot-pinned builder must name the main model, never this key.
+_DECOY_SUMMARISER_MODEL = "Qwen3-Coder"
 
 
 def _require(module_name: str, symbol: str):
@@ -160,7 +161,7 @@ def _boundary_config(
         "llama_server_port": 8080,
         "compaction_trigger_ratio": 0,
         "remote_boundary_compaction": enabled,
-        "summarizer_model": {"type": "local", "llama_model": _DEDICATED_SUMMARISER_MODEL},
+        "summarizer_model": {"type": "local", "llama_model": _DECOY_SUMMARISER_MODEL},
     }
     if min_tokens is not None:
         server["remote_boundary_compaction_min_tokens"] = min_tokens
@@ -787,7 +788,7 @@ class TestSlotPinnedSummariser:
             builder(cfg, slot_id=7, llama_port=8080)([{"role": "user", "content": "u"}], None)
 
             body = client.post.call_args.kwargs["json"]
-            assert body["model"] != _DEDICATED_SUMMARISER_MODEL
+            assert body["model"] != _DECOY_SUMMARISER_MODEL
             assert body["model"]
 
     def test_no_slot_builds_a_summariser_that_never_calls_http(self):
@@ -828,7 +829,7 @@ class TestSlotPinnedSummariser:
             "server": {
                 "summarizer_model": {
                     "type": "local",
-                    "llama_model": _DEDICATED_SUMMARISER_MODEL,
+                    "llama_model": _DECOY_SUMMARISER_MODEL,
                 }
             },
             "models": {"legacy-local": {"type": "local", "llama_model": "Qwen3-legacy"}},

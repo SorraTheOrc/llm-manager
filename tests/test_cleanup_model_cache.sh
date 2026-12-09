@@ -36,7 +36,7 @@ test_dry_run() {
     local llama="$TESTS_TMPDIR/llama.cpp"
     mkdir -p "$hub/models--kept--model" "$hub/models--stale--model" "$llama"
     printf '[kept]\nhf-repo = kept/model:Q5_K_M\n' > "$ini"
-    make_gguf "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf"
+    make_gguf "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf"
 
     local output
     output=$(HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" \
@@ -44,9 +44,9 @@ test_dry_run() {
 
     [ -d "$hub/models--kept--model" ] && pass "kept model still exists" || fail "kept model was deleted"
     [ -d "$hub/models--stale--model" ] && pass "stale model still exists" || fail "stale model was deleted by dry-run"
-    [ -f "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf" ] && pass "GGUF file still exists" || fail "GGUF file was deleted by dry-run"
+    [ -f "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf" ] && pass "GGUF file still exists" || fail "GGUF file was deleted by dry-run"
     echo "$output" | grep -q "stale--model" && pass "output mentions stale model" || fail "output missing stale model reference"
-    echo "$output" | grep -q "gemma" && pass "output mentions GGUF removal" || fail "output missing GGUF reference"
+    echo "$output" | grep -q "Qwen3.6" && pass "output mentions GGUF removal" || fail "output missing GGUF reference"
 
     cleanup_tmp
 }
@@ -62,7 +62,7 @@ test_dry_run_json() {
     local llama="$TESTS_TMPDIR/llama.cpp"
     mkdir -p "$hub/models--kept--model" "$hub/models--stale--model" "$llama"
     printf '[kept]\nhf-repo = kept/model:Q5_K_M\n' > "$ini"
-    make_gguf "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf"
+    make_gguf "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf"
 
     local output
     output=$(HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" \
@@ -84,7 +84,7 @@ test_idempotent() {
     local llama="$TESTS_TMPDIR/llama.cpp"
     mkdir -p "$hub/models--kept--model" "$hub/models--stale--model" "$llama"
     printf '[kept]\nhf-repo = kept/model:Q5_K_M\n' > "$ini"
-    make_gguf "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf"
+    make_gguf "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf"
 
     # First run (actual deletion)
     HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" bash "$SCRIPT" 2>/dev/null || true
@@ -92,7 +92,7 @@ test_idempotent() {
     local kept_after1 stale_after1 gguf_after1
     kept_after1=$([ -d "$hub/models--kept--model" ] && echo "yes" || echo "no")
     stale_after1=$([ -d "$hub/models--stale--model" ] && echo "yes" || echo "no")
-    gguf_after1=$([ -f "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf" ] && echo "yes" || echo "no")
+    gguf_after1=$([ -f "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf" ] && echo "yes" || echo "no")
 
     # Second run
     HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" bash "$SCRIPT" 2>/dev/null || true
@@ -100,7 +100,7 @@ test_idempotent() {
     local kept_after2 stale_after2 gguf_after2
     kept_after2=$([ -d "$hub/models--kept--model" ] && echo "yes" || echo "no")
     stale_after2=$([ -d "$hub/models--stale--model" ] && echo "yes" || echo "no")
-    gguf_after2=$([ -f "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf" ] && echo "yes" || echo "no")
+    gguf_after2=$([ -f "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf" ] && echo "yes" || echo "no")
 
     [ "$kept_after1" = "$kept_after2" ] && pass "kept model preserved on second run" || fail "kept model state changed"
     [ "$stale_after1" = "$stale_after2" ] && pass "stale model state unchanged" || fail "stale model state changed"
@@ -164,12 +164,12 @@ test_identifies_dup_gguf() {
     local llama="$TESTS_TMPDIR/llama.cpp"
     mkdir -p "$hub/models--kept--model" "$llama"
     printf '[kept]\nhf-repo = kept/model:Q5_K_M\n' > "$ini"
-    make_gguf "$llama/ggml-org_gemma-4-31B-it-GGUF_gemma-4-31B-it-Q8_0.gguf"
+    make_gguf "$llama/unsloth_Qwen3.6-35B-A3B-GGUF_Qwen3.6-35B-A3B-Q5_K_M.gguf"
 
     local output
     output=$(HF_HUB_CACHE="$hub" LLAMA_CPP_CACHE="$llama" MODELS_INI="$ini" bash "$SCRIPT" --dry-run 2>&1 || true)
 
-    echo "$output" | grep -q "gemma.*gguf\|GGUF\|llama.cpp" && pass "GGUF file identified for removal" || fail "GGUF file not identified"
+    echo "$output" | grep -q "Qwen3.6.*gguf\|GGUF\|llama.cpp" && pass "GGUF file identified for removal" || fail "GGUF file not identified"
 
     cleanup_tmp
 }

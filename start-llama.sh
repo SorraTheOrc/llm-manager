@@ -299,33 +299,6 @@ fi
 # Configure the model defaults
 ##
 case "$model" in
-  gpt120)
-    # See https://github.com/ggml-org/llama.cpp/discussions/15396
-    REPOID=Unsloth
-    MODEL=gpt-oss-120b-GGUF
-    QUANTIZATION=Q5_K_M
-    CONTEXT=131072
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    # TODO --cache-type-k try q4_0, q8_0 and f16 (default)
-    # TODO --cache-type-v try q4_0, q8_0 and f16 (default)
-
-    #CHAT_TEMPLATE_FILE="~/projects/llama/templates/gpt-oss-120b-opencode.mustache"
-    CHAT_TEMPLATE_KWARGS='{"reasoning_effort": "high"}'
-    #REASONING_FORMAT=none
-
-    TEMP=1.0
-    TOP_P=1.0
-    TOP_K=0
-    MIN_P=0
-
-    #EXTRA_CMD_SWITCHES="--jinja --no-context-shift --flash-attn off --reasoning-format=llama3"
-    # For large GPT-oss models we recommend disabling mmap if you have
-    # sufficient RAM. When tensor overrides place some tensors on CPU,
-    # using mmap can cause additional page-fault overhead; the no-mmap flag
-    # (added to LLAMA_CMD from no_mmap_switch) forces weights into memory.
-    EXTRA_CMD_SWITCHES="--gpt-oss-120b-default"
-    ;;
   qwen3)
     REPOID=unsloth
     MODEL=unsloth/Qwen3.6-35B-A3B-GGUF
@@ -350,31 +323,6 @@ case "$model" in
     EXTRA_CMD_SWITCHES="--presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja"
     # recommended switched not included: -sm rows --no-context-shift -fa on -sm rows
     ;;
-  qwen3-mtp)
-    # MTP (Multi-Token Prediction) evaluation variant of Qwen3.6-35B-A3B
-    # (LP-0MSNI1B68001VE6C). The MTP-converted GGUF carries the model's
-    # built-in prediction heads; --spec-type draft-mtp / --spec-draft-n-max 2
-    # enable speculative drafting via those heads (llama.cpp PR #22673).
-    # Requires an MTP-capable llama-server build (>= post-2026-05-16 master;
-    # build b8782/e97492369 does NOT support draft-mtp).
-    # MTP currently requires single-slot mode: leave LLAMA_PARALLEL=1 (-np 1).
-    REPOID=unsloth
-    MODEL=unsloth/Qwen3.6-35B-A3B-MTP-GGUF
-    QUANTIZATION=Q4_K_S
-    CONTEXT=262144 # matches [Qwen3] and models.ini [Qwen3-MTP] (fair A/B, LP-0MSY0SDAS0031Y7F / LP-0MSYLL3LY004CANG)
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    CHAT_TEMPLATE_KWARGS=""
-    REASONING_FORMAT=deepseek
-
-    TEMP=0.6
-    TOP_P=0.95
-    TOP_K=20
-    MIN_P=0
-
-    # --swa-full removed (LP-0MUPPAC7R0053J8L AC8): no-op on this hybrid arch.
-    EXTRA_CMD_SWITCHES="--spec-type draft-mtp --spec-draft-n-max 2 --presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja"
-    ;;
   mxbai-embed)
     REPOID=magicunicorn
     MODEL=mxbai-embed-large-v1-Q8_0-GGUF
@@ -392,25 +340,8 @@ case "$model" in
 
     EXTRA_CMD_SWITCHES=""
     ;;
-  gemma4)
-    REPOID=ggml-org
-    MODEL=gemma-4-31B-it-GGUF
-    QUANTIZATION=Q8_0
-    CONTEXT=262144
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    CHAT_TEMPLATE_KWARGS=""
-    REASONING_FORMAT=none
-
-    TEMP=1.0
-    TOP_P=0.95
-    TOP_K=64
-    MIN_P=0
-
-    EXTRA_CMD_SWITCHES="--jinja"
-    ;;
   *)
-    echo "Unrecognized model ('$model'). \nSupported models: GPT120, Qwen3, Qwen3-MTP, Qwen2.5, MXBAI-Embed, gemma4, Router"
+    echo "Unrecognized model ('$model'). \nSupported models: Qwen3, MXBAI-Embed, Router"
     exit 1
     ;;
 esac

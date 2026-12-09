@@ -311,7 +311,7 @@ server:
   llama_router_mode: true
   llama_router_preload:
     - "embeddings"
-    - "gemma4"    # preload the configured default model (gemma4)
+    - "Qwen3"    # preload the configured default model (Qwen3)
   llama_models_max: 1
   llama_server_port: 8080
   llama_startup_timeout: 300
@@ -328,9 +328,8 @@ server:
   session_guardrail_invalidate_on_repetition: false
   session_require_restore_signal: false
 
-# Default model to load on startup
-# Set the default to `gemma4` in examples and docs; other models (e.g., `gpt120`) remain available.
-default_model: "gemma4"
+# Default model to load on startup; it must name a `models.ini` preset.
+default_model: "Qwen3"
 
 # Logging configuration
 logging:
@@ -353,9 +352,8 @@ models:
   session_guardrail_invalidate_on_repetition: false
   session_require_restore_signal: false
 
-# Default model to load on startup
-# Set the default to `gemma4` in examples and docs; other models (e.g., `gpt120`) remain available.
-default_model: "gemma4"
+# Default model to load on startup; it must name a `models.ini` preset.
+default_model: "Qwen3"
 
 # Logging configuration
 logging:
@@ -1211,7 +1209,7 @@ system prompt into all requests targeting that model or any of its aliases.
 models:
   assistant-model:
     type: local
-    llama_model: gemma4
+    llama_model: Qwen3
     aliases:
       - "assistant"
       - "asst"
@@ -2528,7 +2526,7 @@ helpers append it unconditionally, so a model-less request is unreachable
    (`source=current_model`).
 3. **Sole non-embed `/models` preset** — when `GET /models` lists exactly one
    non-embedding id, that id is used. Router ids are *presets*, never assumed:
-   `Qwen3`, `Qwen3-32B`, `Qwen2.5-7B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
+   `Qwen3`, `Qwen3-32B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
    (`source=models_snapshot`).
 4. **Live child-port log signal, canonicalised** — the model named by the
    newest `proxying request to model <model> on port <port>` line is matched
@@ -3039,7 +3037,7 @@ import httpx
 response = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "gemma4",
+        "model": "Qwen3",
         "messages": [
             {"role": "user", "content": "Hello!"}
         ]
@@ -3054,7 +3052,7 @@ print(f"Session ID: {session_id}")
 response2 = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "gemma4",
+        "model": "Qwen3",
         "messages": [
             {"role": "user", "content": "Hello!"},
             {"role": "assistant", "content": "Hi! How can I help?"},
@@ -3075,7 +3073,7 @@ print(f"Delta request: {delta}")  # "true" when only new messages were sent
 # First request - proxy generates a session ID
 SESSION_ID=$(curl -s -D - http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "gemma4", "messages": [{"role": "user", "content": "Hello"}]}' \
+  -d '{"model": "Qwen3", "messages": [{"role": "user", "content": "Hello"}]}' \
   | grep -i "^x-session-id:" | tr -d '\r' | cut -d' ' -f2)
 
 echo "Session ID: $SESSION_ID"
@@ -3086,7 +3084,7 @@ curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Session-Id: $SESSION_ID" \
   -d '{
-    "model": "gemma4",
+    "model": "Qwen3",
     "messages": [
       {"role": "user", "content": "Hello"},
       {"role": "assistant", "content": "Hi there!"},
@@ -3101,7 +3099,7 @@ A complete Python client example is provided in `examples/session_client.py`:
 
 ```bash
 # Run 3-turn conversation with session reuse
-python examples/session_client.py --model gemma4 --turns 3
+python examples/session_client.py --model Qwen3 --turns 3
 
 # Run comparison benchmark (with vs without session)
 python examples/session_client.py --compare

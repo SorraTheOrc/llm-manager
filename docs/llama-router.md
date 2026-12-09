@@ -56,7 +56,9 @@ The router exposes:
 
 ## Notes
 
-- `models.ini` must include both the embeddings model and the primary model preset.
+- `models.ini` declares **exactly two** presets (LP-0MXFC29HM0015GO8): the
+  embeddings model and the chat model. Nothing else is served, so no preset
+  is advertised that this host does not budget memory for.
 - `llama_models_max` limits concurrent models and controls LRU eviction.
 - **Startup `current_model` (LP-0MVWBYAGL004BV8X).** After the router preload
   completes, `current_model` is set to the first **non-embed** preset in the

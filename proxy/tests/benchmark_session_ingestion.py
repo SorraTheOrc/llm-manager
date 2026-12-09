@@ -262,8 +262,8 @@ def main():
         help="Base URL of the proxy (default: http://localhost:8000)"
     )
     parser.add_argument(
-        "--model", default="gemma4",
-        help="Model name (default: gemma4)"
+        "--model", default="Qwen3",
+        help="Model name (default: Qwen3)"
     )
     parser.add_argument(
         "--turns", type=int, default=3,

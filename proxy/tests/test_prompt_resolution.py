@@ -163,11 +163,11 @@ def test_local_override_by_alias(monkeypatch, tmp_path):
     from proxy.prompt_resolver import resolve_system_prompt
 
     override_dir = tmp_path / ".sorraAgents" / "prompts"
-    _make_prompt_file(override_dir / "gemma4.txt", "gemma4 override")
+    _make_prompt_file(override_dir / "Qwen3.txt", "Qwen3 override")
 
     model_cfg = {
         "type": "local",
-        "aliases": ["gemma4", "Gemma4"],
+        "aliases": ["Qwen3", "qwen3"],
         "system_prompt": {
             "mode": "override",
             "file": "proxy/prompts/default.txt",
@@ -178,9 +178,9 @@ def test_local_override_by_alias(monkeypatch, tmp_path):
     monkeypatch.setattr("proxy.prompt_resolver.OVERRIDE_DIR", override_dir)
 
     # Resolve using the model name (not the alias) — should still match
-    result = resolve_system_prompt("gemma4", model_cfg)
+    result = resolve_system_prompt("Qwen3", model_cfg)
     assert result is not None
-    assert result["content"] == "gemma4 override"
+    assert result["content"] == "Qwen3 override"
 
 
 # ---------------------------------------------------------------------------

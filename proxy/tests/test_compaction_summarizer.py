@@ -1,6 +1,6 @@
 """
-Tests for proxy-side local summarizer using dedicated small model
-(Qwen2.5-7B, LP-0MTXCQA8I0038J4X).
+Tests for proxy-side local summarizer bound to the chat preset
+(LP-0MXFC29HM0015GO8 removed the dedicated small model).
 
 Verifies the production Summarizer callable backed by the local
 llama-server: system-prompt wrapping, config-driven sizing,
@@ -25,7 +25,7 @@ def _make_config(**overrides):
             "local_model_ctx_size": 262144,
             "session_slot_pool_size": 3,
             "compaction_trigger_ratio": 0.70,
-            "summarizer_model": {"type": "local", "llama_model": "Qwen2.5-7B"},
+            "summarizer_model": {"type": "local", "llama_model": "Qwen3"},
             "summarizer_ctx_size": 8192,
             "summarizer_max_tokens": 512,
         }
@@ -70,7 +70,7 @@ class TestBuildLocalSummarizer:
             assert "http://localhost:8080/v1/chat/completions" in args[0]
             body = kwargs.get("json") or args[1] if len(args) > 1 else kwargs.get("json")
             # Body checks
-            assert body["model"] == "Qwen2.5-7B"
+            assert body["model"] == "Qwen3"
             assert body["max_tokens"] == 512
             assert body["stream"] is False
             # System prompt present (Pi role + guard rails only)

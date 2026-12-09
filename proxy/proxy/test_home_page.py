@@ -39,7 +39,7 @@ def mock_srv():
             },
             "model-c": {
                 "providers": [
-                    {"name": "local-only", "type": "local", "llama_model": "gemma4"},
+                    {"name": "local-only", "type": "local", "llama_model": "Qwen3"},
                 ],
             },
         },
@@ -205,7 +205,7 @@ def test_index_handler_injects_model_endpoint_data():
         },
         "model-c": {
             "providers": [
-                {"name": "local-only", "type": "local", "llama_model": "gemma4"},
+                {"name": "local-only", "type": "local", "llama_model": "Qwen3"},
             ],
         },
     }.items():
@@ -236,7 +236,7 @@ def test_index_handler_injects_model_endpoint_data():
 
     assert test_data[2]["name"] == "model-c"
     assert test_data[2]["type"] == "local"
-    assert test_data[2]["providers"][0]["endpoint"] == "gemma4"
+    assert test_data[2]["providers"][0]["endpoint"] == "Qwen3"
 
 
 def test_build_home_model_rows_exposes_active_times_and_status_cells():

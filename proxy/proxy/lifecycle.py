@@ -1662,7 +1662,7 @@ def spawn_and_capture(
             passed straight to the child as its stdout/stderr; ``DEVNULL``/
             ``None`` falls back to the legacy pipe relay.
         logger: Logger instance.
-        model_name: Short model name for progress display (e.g. "Qwen3", "gemma4").
+        model_name: Short model name for progress display (e.g. "Qwen3", "mxbai-embed").
         on_spawn: Optional ``callable(proc)`` invoked immediately after
             ``Popen`` succeeds, **before** the quick-exit probe below. A start
             script forks the real backend within milliseconds and the kernel
@@ -1831,7 +1831,7 @@ def _stream_output(src, dst, model_name: str = "unknown", logger: logging.Logger
     Args:
         src: Source stream (e.g. subprocess stdout).
         dst: Destination stream (e.g. log file).
-        model_name: Short model name for progress display (e.g. "Qwen3", "gemma4").
+        model_name: Short model name for progress display (e.g. "Qwen3", "mxbai-embed").
             When ``"unknown"`` (router mode with no initial model), the function
             will dynamically look up ``srv.current_model`` from server state.
         logger: Logger instance for progress entries.  If ``None``, progress
@@ -2037,7 +2037,7 @@ def start_llama_server(model: str | None, display_name: str | None = None) -> su
 
     Args:
         model: Model name for the start script command (llama model name or None for router mode).
-        display_name: Short model name for progress display (e.g. "Qwen3", "gemma4").
+        display_name: Short model name for progress display (e.g. "Qwen3", "mxbai-embed").
             When not provided, falls back to ``model``, then ``srv.current_model``,
             then ``"unknown"``.
 
@@ -3150,7 +3150,7 @@ async def restart_services(
                 return result
             else:
                 # No model loaded yet — start fresh.
-                default_model = srv.config.get("default_model", "gemma4")
+                default_model = srv.config.get("default_model", "Qwen3")
                 result = await srv.ensure_model_loaded(default_model)
                 srv.backend_ready = result
                 if result and tts_was_running:

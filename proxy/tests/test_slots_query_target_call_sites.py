@@ -30,7 +30,7 @@ import pytest
 
 from proxy import router_helpers as rh
 
-#: Production-shaped /models payload: Qwen3-32B is loaded, gpt120 is
+#: Production-shaped /models payload: Qwen3-32B is loaded, Qwen3-Coder is
 #: definitively unloaded (the router's own answer).
 LOADED_PAYLOAD = {
     "object": "list",
@@ -42,7 +42,7 @@ LOADED_PAYLOAD = {
 UNLOADED_PAYLOAD = {
     "object": "list",
     "data": [
-        {"id": "gpt120", "status": {"value": "unloaded"}},
+        {"id": "Qwen3-Coder", "status": {"value": "unloaded"}},
     ],
 }
 
@@ -206,7 +206,7 @@ class TestResolveLocalSlotsTarget:
         skipped = []
         monkeypatch.setattr(metrics, "record_slots_child_port_skipped", skipped.append)
 
-        endpoint, port = rh._resolve_local_slots_target(srv, model="gpt120")
+        endpoint, port = rh._resolve_local_slots_target(srv, model="Qwen3-Coder")
         assert (endpoint, port) == (None, None), (
             "the (None, None) skip sentinel is returned for a definitively "
             "unloaded model; a None port can never be a real llama-server port"
@@ -225,12 +225,12 @@ class TestResolveLocalSlotsTarget:
         monkeypatch.setattr(rh, "_discover_local_child_port", lambda *a, **k: None)
         await _warm_models(srv, UNLOADED_PAYLOAD)
 
-        rh._resolve_local_slots_target(srv, model="gpt120")
-        rh._resolve_local_slots_target(srv, model="gpt120")
+        rh._resolve_local_slots_target(srv, model="Qwen3-Coder")
+        rh._resolve_local_slots_target(srv, model="Qwen3-Coder")
 
         lines = [m for m in dbg if "slots_child_port_skipped" in m]
         assert len(lines) == 1, "repetitive skips stay throttled"
-        assert "gpt120" in lines[0]
+        assert "Qwen3-Coder" in lines[0]
 
     @pytest.mark.asyncio
     async def test_loaded_model_never_skipped(self, monkeypatch):
@@ -261,7 +261,7 @@ class TestResolveLocalSlotsTarget:
         srv = _srv()
         monkeypatch.setattr(rh, "_discover_local_child_port", lambda *a, **k: 58113)
 
-        endpoint, port = rh._resolve_local_slots_target(srv, model="gpt120")
+        endpoint, port = rh._resolve_local_slots_target(srv, model="Qwen3-Coder")
         assert (endpoint, port) == (None, 58113)
 
     @pytest.mark.asyncio
@@ -274,7 +274,7 @@ class TestResolveLocalSlotsTarget:
         monkeypatch.setattr(rh, "_discover_local_child_port", lambda *a, **k: 58113)
 
         endpoint, port = rh._resolve_local_slots_target(
-            srv, model="gpt120", endpoint="http://192.168.1.50:8080"
+            srv, model="Qwen3-Coder", endpoint="http://192.168.1.50:8080"
         )
         assert endpoint == "http://192.168.1.50:8080"
         assert port == 8080
@@ -402,7 +402,7 @@ class TestCheckSlotAvailabilityCallSite:
             srv,
             {"llama_server_port": 8080,
              "session_slot_availability_timeout_seconds": 1.0},
-            8080, "gpt120", "gpt120",
+            8080, "Qwen3-Coder", "Qwen3-Coder",
             "v1/chat/completions",
         )
         assert result is None, "an unloaded model must never be refused (AC7)"
@@ -487,7 +487,7 @@ class TestStatusHandlerCallSite:
                 server, "query_llama_status",
                 AsyncMock(return_value={"llama_server_running": True}),
             )
-            server.current_model = "gpt120"
+            server.current_model = "Qwen3-Coder"
             server.llama_process = MagicMock(poll=lambda: None)
             server._http_client = None
             server.config = {
@@ -576,7 +576,7 @@ class TestSseInitialPayloadCallSite:
                 }
             ),
             token_counts={"total_sent": 0, "total_recv": 0},
-            current_model="gpt120",
+            current_model="Qwen3-Coder",
             config={"server": {"llama_server_port": 8080}},
             logger=SimpleNamespace(
                 warning=lambda *a, **k: None, debug=lambda *a, **k: None
@@ -705,7 +705,7 @@ class TestProgressProbeCallSites:
         await _warm_models(srv, UNLOADED_PAYLOAD)
 
         progress, alive = await rh._query_prefill_progress(
-            srv, llama_port=8080, model_name="gpt120", slot_id=0,
+            srv, llama_port=8080, model_name="Qwen3-Coder", slot_id=0,
         )
         assert progress is None and alive is False
         assert "port" not in seen, "no /slots probe for an unloaded model"
@@ -736,7 +736,7 @@ class TestProgressProbeCallSites:
         await _warm_models(srv, UNLOADED_PAYLOAD)
 
         processing = await rh._query_slot_processing(
-            srv, "sess-1", model_name="gpt120", endpoint="http://localhost:8080"
+            srv, "sess-1", model_name="Qwen3-Coder", endpoint="http://localhost:8080"
         )
         assert processing is False
         assert "port" not in seen, "no /slots probe for an unloaded model"
@@ -849,9 +849,9 @@ class TestSlotPollerCallSite:
         )
         await _warm_models(fake_srv, UNLOADED_PAYLOAD)
 
-        await handlers_mod.poll_slots_for_model("gpt120", llama_port=8080, max_polls=1)
+        await handlers_mod.poll_slots_for_model("Qwen3-Coder", llama_port=8080, max_polls=1)
         assert "url" not in captured, "no /slots request for an unloaded model"
-        assert "gpt120" not in fake_srv.slot_polling_state
+        assert "Qwen3-Coder" not in fake_srv.slot_polling_state
 
 
 class TestSseBroadcastLoopCallSite:
@@ -876,7 +876,7 @@ class TestSseBroadcastLoopCallSite:
 
         srv = SimpleNamespace(
             config={"server": {"llama_server_port": 8080}},
-            current_model="gpt120",
+            current_model="Qwen3-Coder",
             request_counts={},
             token_counts={"total_sent": 0, "total_recv": 0},
             counts_lock=_ALock(),

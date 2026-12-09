@@ -147,7 +147,7 @@ curl http://localhost:8000/health
 # {
 #   "status": "healthy",
 #   "ready": true,
-#   "current_model": "gemma4",
+#   "current_model": "Qwen3",
 #   "llama_server_running": true,
 #   "backend_signals": { ... }
 # }

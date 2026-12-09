@@ -740,4 +740,4 @@ class TestRealCachedTokensRatioWiring:
         # Different session under same model → cold (0.0)
         assert _get_cached_ratio("Qwen3", "other_session") == 0.0
         # Different model under same session → cold (0.0)
-        assert _get_cached_ratio("gemma4", "sess_key") == 0.0
+        assert _get_cached_ratio("Qwen3-Coder", "sess_key") == 0.0

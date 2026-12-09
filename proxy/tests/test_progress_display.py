@@ -21,9 +21,9 @@ def test_format_progress_basic():
 
 
 def test_format_progress_zero_tokens():
-    s = server.format_progress(0, 1000, 0.0, model_name="gemma4", slot_id=0, tokens_per_sec=None)
+    s = server.format_progress(0, 1000, 0.0, model_name="Qwen3", slot_id=0, tokens_per_sec=None)
     assert "Processing 0/1000 tokens (0%)" in s
-    assert "[slot:0 gemma4]" in s
+    assert "[slot:0 Qwen3]" in s
     assert "@ --.- tok/s" in s, "None TPS should show placeholder"
 
 

@@ -96,10 +96,10 @@ MOCK_SCRIPT
 setup_mock_hf_cache() {
     local cache_dir="$1"
 
-    # Single-file model (gemma-4)
-    local gemma_dir="$cache_dir/models--ggml-org--gemma-4-31B-it-GGUF/snapshots/abc123"
-    mkdir -p "$gemma_dir"
-    touch "$gemma_dir/gemma-4-31B-it-Q8_0.gguf"
+    # Single-file model (the Qwen3.6 chat preset)
+    local qwen_dir="$cache_dir/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/abc123"
+    mkdir -p "$qwen_dir"
+    touch "$qwen_dir/Qwen3.6-35B-A3B-Q5_K_M.gguf"
 
     # Multi-file model (mxbai-embed)
     local mxbai_dir="$cache_dir/models--magicunicorn--mxbai-embed-large-v1-Q8_0-GGUF/snapshots/def456"
@@ -184,7 +184,7 @@ test_dry_run_mode() {
     > "$INVOCATIONS_FILE"
 
     local output
-    output=$(run_script --dry-run --model gemma)
+    output=$(run_script --dry-run --model Qwen3.6)
 
     # Should NOT have actually run llama-bench
     if [ -s "$INVOCATIONS_FILE" ]; then
@@ -209,7 +209,7 @@ test_dry_run_json_output() {
         LLAMA_BENCH_PATH="$MOCK_DIR/llama-bench" \
         MOCK_HF_CACHE_DIR="$MOCK_DIR/hf-cache" \
         MOCK_LLAMACPP_CACHE_DIR="$MOCK_DIR/llamacpp-cache" \
-        bash "$SCRIPT" --dry-run --model gemma --output json >"$stdout_file" 2>/dev/null || true
+        bash "$SCRIPT" --dry-run --model Qwen3.6 --output json >"$stdout_file" 2>/dev/null || true
 
     local output
     output=$(cat "$stdout_file" 2>/dev/null)
@@ -239,7 +239,7 @@ test_json_output_default_format() {
     > "$INVOCATIONS_FILE"
 
     local output
-    output=$(run_script_stdout --model gemma --output json)
+    output=$(run_script_stdout --model Qwen3.6 --output json)
 
     # Should produce valid JSON
     echo "$output" | python3 -c "import json,sys; data=json.load(sys.stdin); print('Valid JSON')" 2>&1 | head -1 | grep -q "Valid JSON" && pass "--output json produces valid JSON" || fail "--output json produced invalid JSON: $(echo "$output" | head -3)"
@@ -252,7 +252,7 @@ test_default_output_json() {
     > "$INVOCATIONS_FILE"
 
     local output
-    output=$(run_script_stdout --model gemma)
+    output=$(run_script_stdout --model Qwen3.6)
 
     echo "$output" | python3 -c "import json,sys; json.load(sys.stdin); print('Valid')" 2>&1 | head -1 | grep -q "Valid" && pass "default output is valid JSON" || fail "default output not valid JSON"
 }
@@ -266,8 +266,8 @@ test_model_discovery() {
     local output
     output=$(run_script --list-models)
 
-    # Should find gemma model
-    echo "$output" | grep -qi "gemma" && pass "discovers gemma model" || fail "gemma model not found: $(echo "$output" | head -5)"
+    # Should find the Qwen3.6 model
+    echo "$output" | grep -qi "Qwen3.6" && pass "discovers the Qwen3.6 model" || fail "Qwen3.6 model not found: $(echo "$output" | head -5)"
     # Should find mxbai model (from HF cache)
     echo "$output" | grep -qi "mxbai" && pass "discovers mxbai model from HF cache" || fail "mxbai model not found: $(echo "$output" | head -5)"
 }
@@ -350,7 +350,7 @@ test_sweep_parameter_generation() {
     > "$INVOCATIONS_FILE"
 
     local output
-    output=$(run_script --dry-run --model gemma 2>&1)
+    output=$(run_script --dry-run --model Qwen3.6 2>&1)
 
     # Should show multiple parameter combinations in the commands
     local combo_count
@@ -365,9 +365,9 @@ test_specific_model_targeting() {
     > "$INVOCATIONS_FILE"
 
     local output
-    output=$(run_script --dry-run --model gemma 2>&1)
+    output=$(run_script --dry-run --model Qwen3.6 2>&1)
 
-    echo "$output" | grep -qi "gemma" && pass "targeted model (gemma) appears in dry-run output" || fail "targeted model gemma not found in output"
+    echo "$output" | grep -qi "Qwen3.6" && pass "targeted model (Qwen3.6) appears in dry-run output" || fail "targeted model Qwen3.6 not found in output"
     # Should NOT mention mxbai
     echo "$output" | grep -qi "mxbai" || pass "untargeted model (mxbai) not in output" || true  # non-blocking
 }
@@ -385,7 +385,7 @@ test_stderr_dry_run() {
         LLAMA_BENCH_PATH="$MOCK_DIR/llama-bench" \
         MOCK_HF_CACHE_DIR="$MOCK_DIR/hf-cache" \
         MOCK_LLAMACPP_CACHE_DIR="$MOCK_DIR/llamacpp-cache" \
-        bash "$SCRIPT" --dry-run --model gemma >"$stdout_file" 2>"$stderr_file" || true
+        bash "$SCRIPT" --dry-run --model Qwen3.6 >"$stdout_file" 2>"$stderr_file" || true
 
     local stdout_content
     stdout_content=$(cat "$stdout_file" 2>/dev/null)

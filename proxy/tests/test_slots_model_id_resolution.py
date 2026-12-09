@@ -146,7 +146,7 @@ class TestModelsDerivedResolution:
         srv = _srv(
             tmp_path,
             current_model=None,
-            models=("Qwen3-32B", "Qwen2.5-7B", "mxbai-embed"),
+            models=("Qwen3-32B", "Qwen3-Coder", "mxbai-embed"),
             log=PRODUCTION_SHAPE,
         )
         asyncio.run(rh.ensure_router_model_ids(srv))
@@ -168,7 +168,7 @@ class TestModelsDerivedResolution:
         srv = _srv(
             tmp_path,
             current_model=None,
-            models=("Qwen3-32B", "Qwen2.5-7B", "mxbai-embed"),
+            models=("Qwen3-32B", "Qwen3-Coder", "mxbai-embed"),
             log="srv  proxy_reques: proxying request to model qwen3 on port 41395\n",
         )
         asyncio.run(rh.ensure_router_model_ids(srv))
@@ -183,7 +183,7 @@ class TestModelsDerivedResolution:
         srv = _srv(
             tmp_path,
             current_model=None,
-            models=("Qwen3-32B", "Qwen2.5-7B"),
+            models=("Qwen3-32B", "Qwen3-8B"),
             log="srv  proxy_reques: proxying request to model Qwen3-Coder on port 41395\n",
         )
         asyncio.run(rh.ensure_router_model_ids(srv))
@@ -194,13 +194,13 @@ class TestModelsDerivedResolution:
         """An explicitly known current model is never replaced by a preset."""
         srv = _srv(
             tmp_path,
-            current_model="Qwen2.5-7B",
-            models=("Qwen3-32B", "Qwen2.5-7B", "mxbai-embed"),
+            current_model="Qwen3",
+            models=("Qwen3-32B", "Qwen3-Coder", "mxbai-embed"),
             log=PRODUCTION_SHAPE,
         )
         asyncio.run(rh.ensure_router_model_ids(srv))
 
-        assert rh.resolve_local_model_id(srv) == ("Qwen2.5-7B", "current_model")
+        assert rh.resolve_local_model_id(srv) == ("Qwen3", "current_model")
 
     def test_explicit_model_still_wins(self, tmp_path):
         """A caller-supplied model (e.g. the embed child) is honoured."""
@@ -308,7 +308,7 @@ class TestNoHardCodedDefaultAtCallSites:
         self, tmp_path, monkeypatch
     ):
         """A known ``current_model`` is used verbatim (no ``"Qwen3"`` guess)."""
-        srv = _srv(tmp_path, current_model="Qwen2.5-7B", models=())
+        srv = _srv(tmp_path, current_model="Qwen3", models=())
         await rh.ensure_router_model_ids(srv)
 
         captured: dict = {}
@@ -321,7 +321,7 @@ class TestNoHardCodedDefaultAtCallSites:
             srv, {}, ROUTER_PORT, None, None, "v1/chat/completions"
         )
 
-        assert captured["url"].endswith("/slots?model=Qwen2.5-7B")
+        assert captured["url"].endswith("/slots?model=Qwen3")
 
 
 # ---------------------------------------------------------------------------
@@ -353,12 +353,12 @@ class TestModelsSnapshotCaching:
         await rh.ensure_router_model_ids(srv)
         assert rh.resolve_local_model_id(srv)[0] == "Qwen3-32B"
 
-        srv.models = ["Qwen2.5-7B", "mxbai-embed"]
+        srv.models = ["Qwen3", "mxbai-embed"]
         monkeypatch.setenv("CHILD_PORT_CACHE_TTL", "0")
         await rh.ensure_router_model_ids(srv)
 
         assert srv.models_calls["models"] == 2
-        assert rh.resolve_local_model_id(srv)[0] == "Qwen2.5-7B"
+        assert rh.resolve_local_model_id(srv)[0] == "Qwen3"
 
     @pytest.mark.asyncio
     async def test_llama_server_restart_invalidates_the_snapshot(self, tmp_path):
@@ -366,13 +366,13 @@ class TestModelsSnapshotCaching:
         srv = _srv(tmp_path, current_model=None, log=PRODUCTION_SHAPE)
         await rh.ensure_router_model_ids(srv)
 
-        srv.models = ["Qwen2.5-7B", "mxbai-embed"]
+        srv.models = ["Qwen3", "mxbai-embed"]
         srv.llama_process = SimpleNamespace(pid=999)
         assert rh._cached_router_model_ids(srv) == []
 
         await rh.ensure_router_model_ids(srv)
         assert srv.models_calls["models"] == 2
-        assert rh.resolve_local_model_id(srv)[0] == "Qwen2.5-7B"
+        assert rh.resolve_local_model_id(srv)[0] == "Qwen3"
 
     @pytest.mark.asyncio
     async def test_model_switch_invalidates_the_snapshot(self, tmp_path):
@@ -380,13 +380,13 @@ class TestModelsSnapshotCaching:
         srv = _srv(tmp_path, current_model="Qwen3-32B", models=())
         await rh.ensure_router_model_ids(srv)
 
-        srv.current_model = "Qwen2.5-7B"
-        srv.models = ["Qwen2.5-7B", "mxbai-embed"]
+        srv.current_model = "Qwen3"
+        srv.models = ["Qwen3", "mxbai-embed"]
         assert rh._cached_router_model_ids(srv) == []
 
         await rh.ensure_router_model_ids(srv)
         assert srv.models_calls["models"] == 2
-        assert rh.resolve_local_model_id(srv) == ("Qwen2.5-7B", "current_model")
+        assert rh.resolve_local_model_id(srv) == ("Qwen3", "current_model")
 
 
 # ---------------------------------------------------------------------------
@@ -509,7 +509,7 @@ class TestObservabilityAlwaysSendsAModel:
     ):
         from proxy import observability as obs
 
-        srv = _srv(tmp_path, current_model="Qwen2.5-7B", models=())
+        srv = _srv(tmp_path, current_model="Qwen3", models=())
         monkeypatch.setattr(obs, "_srv", lambda: srv)
         captured: dict = {}
 
@@ -519,4 +519,4 @@ class TestObservabilityAlwaysSendsAModel:
             model=None,
         )
 
-        assert captured["url"] == "http://localhost:8080/slots?model=Qwen2.5-7B"
+        assert captured["url"] == "http://localhost:8080/slots?model=Qwen3"

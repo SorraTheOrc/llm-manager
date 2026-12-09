@@ -36,13 +36,13 @@ from proxy import router_helpers as rh
 ROUTER_PORT = 8080
 
 #: Production-shaped /models payload: Qwen3-32B and the embed child are
-#: loaded, gpt120 is positively unloaded.
+#: loaded, Qwen3-Coder is positively unloaded.
 DEFAULT_PAYLOAD = {
     "object": "list",
     "data": [
         {"id": "Qwen3-32B", "status": {"value": "loaded"}},
         {"id": "mxbai-embed", "status": {"value": "loaded"}},
-        {"id": "gpt120", "status": {"value": "unloaded"}},
+        {"id": "Qwen3-Coder", "status": {"value": "unloaded"}},
     ],
 }
 
@@ -126,7 +126,7 @@ class TestWarmSnapshotZeroHttp:
                 "Qwen3-32B",
                 "mxbai-embed",
             }
-            assert rh.is_model_known_unloaded(srv, "gpt120") is True
+            assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is True
 
         assert srv.models_calls["models"] == 1, (
             "a warm loaded-set read must never trigger a /models request"
@@ -145,7 +145,7 @@ class TestWarmSnapshotZeroHttp:
         assert rh._cached_router_model_ids(srv) == [
             "Qwen3-32B",
             "mxbai-embed",
-            "gpt120",
+            "Qwen3-Coder",
         ]
         assert srv.models_calls["models"] == 1
 
@@ -160,7 +160,7 @@ class TestIndeterminateStates:
         """No successful probe yet -> None, not an empty set."""
         srv = _srv(tmp_path)
         assert rh._loaded_models_snapshot(srv) is None
-        assert rh.is_model_known_unloaded(srv, "gpt120") is None
+        assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is None
 
     @pytest.mark.asyncio
     async def test_probe_error_returns_none(self, tmp_path):
@@ -176,7 +176,7 @@ class TestIndeterminateStates:
         srv = _srv(tmp_path, payload=None)
         await rh.ensure_router_model_ids(srv)
         assert rh._loaded_models_snapshot(srv) is None
-        assert rh.is_model_known_unloaded(srv, "gpt120") is None
+        assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is None
 
     @pytest.mark.asyncio
     async def test_unparseable_payload_returns_none(self, tmp_path):
@@ -202,12 +202,12 @@ class TestIndeterminateStates:
         *not* evidence of unloaded and the poll must proceed as today — a
         false skip would remove a real availability gate. The skip fires only
         when ``/models`` **lists** the model with an explicit non-loaded
-        status (AC1's ``gpt120`` in ``UNLOADED_PAYLOAD``).
+        status (AC1's ``Qwen3-Coder`` in ``UNLOADED_PAYLOAD``).
         """
         srv = _srv(tmp_path, payload={"object": "list", "data": []})
         loaded = await rh.ensure_loaded_models_snapshot(srv)
         assert loaded == set()
-        assert rh.is_model_known_unloaded(srv, "gpt120") is None, (
+        assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is None, (
             "absent from /models is indeterminate -> fail open, poll as today "
             "(LP-0MVVCY3HQ0009F0K fail-open rule)"
         )
@@ -229,13 +229,13 @@ class TestInvalidation:
         srv.llama_process = SimpleNamespace(pid=999)
         srv.payload = {
             "object": "list",
-            "data": [{"id": "Qwen2.5-7B", "status": {"value": "loaded"}}],
+            "data": [{"id": "Qwen3", "status": {"value": "loaded"}}],
         }
         assert rh._loaded_models_snapshot(srv) is None
 
         await rh.ensure_router_model_ids(srv)
         assert srv.models_calls["models"] == 2
-        assert rh._loaded_models_snapshot(srv) == {"Qwen2.5-7B"}
+        assert rh._loaded_models_snapshot(srv) == {"Qwen3"}
 
     @pytest.mark.asyncio
     async def test_ttl_expiry_is_indeterminate_then_refreshes(self, tmp_path):
@@ -251,10 +251,10 @@ class TestInvalidation:
 
         srv.payload = {
             "object": "list",
-            "data": [{"id": "Qwen2.5-7B", "status": {"value": "loaded"}}],
+            "data": [{"id": "Qwen3", "status": {"value": "loaded"}}],
         }
         loaded = await rh.ensure_loaded_models_snapshot(srv)
-        assert loaded == {"Qwen2.5-7B"}
+        assert loaded == {"Qwen3"}
         assert srv.models_calls["models"] == 2
 
     @pytest.mark.asyncio
@@ -274,15 +274,15 @@ class TestInvalidation:
         await rh.ensure_router_model_ids(srv)
         assert rh._loaded_models_snapshot(srv) == {"Qwen3-32B", "mxbai-embed"}
 
-        srv.current_model = "Qwen2.5-7B"
+        srv.current_model = "Qwen3-Coder"
         srv.payload = {
             "object": "list",
-            "data": [{"id": "Qwen2.5-7B", "status": {"value": "loaded"}}],
+            "data": [{"id": "Qwen3-Coder", "status": {"value": "loaded"}}],
         }
         assert rh._loaded_models_snapshot(srv) is None
 
         await rh.ensure_loaded_models_snapshot(srv)
-        assert rh._loaded_models_snapshot(srv) == {"Qwen2.5-7B"}
+        assert rh._loaded_models_snapshot(srv) == {"Qwen3-Coder"}
 
 
 # ---------------------------------------------------------------------------
@@ -293,13 +293,13 @@ class TestInvalidation:
 class TestIsModelKnownUnloaded:
     @pytest.mark.asyncio
     async def test_case_insensitive_membership(self, tmp_path):
-        """Loaded matching is case-insensitive; gpt120 is definitively not."""
+        """Loaded matching is case-insensitive; Qwen3-Coder is definitively not."""
         srv = _srv(tmp_path)
         await rh.ensure_router_model_ids(srv)
 
         for name in ("Qwen3-32B", "qwen3-32b", "QWEN3-32B"):
             assert rh.is_model_known_unloaded(srv, name) is False, name
-        for name in ("gpt120", "GPT120"):
+        for name in ("Qwen3-Coder", "QWEN3-CODER"):
             assert rh.is_model_known_unloaded(srv, name) is True, name
 
     @pytest.mark.asyncio

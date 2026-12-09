@@ -35,7 +35,7 @@ REAL_LOCAL = {
             ]
         },
     },
-    "server": {"summarizer_model": {"llama_model": "Qwen2.5-7B"}},
+    "server": {"summarizer_model": {"llama_model": "Qwen3"}},
 }
 
 
@@ -46,7 +46,7 @@ REAL_LOCAL = {
 
 def test_sanctioned_ids_collected_from_config():
     ids = sanctioned_local_model_ids(REAL_LOCAL)
-    assert ids == {"Qwen3", "mxbai-embed", "Qwen2.5-7B"}
+    assert ids == {"Qwen3", "mxbai-embed"}
 
 
 def test_sanctioned_ids_ignore_remote_providers():
@@ -69,7 +69,7 @@ def test_sanctioned_ids_empty_without_models():
     assert sanctioned_local_model_ids(None) == set()
 
 
-@pytest.mark.parametrize("name", ["Qwen3", "mxbai-embed", "Qwen2.5-7B"])
+@pytest.mark.parametrize("name", ["Qwen3", "mxbai-embed"])
 def test_sanctioned_local_model_allows_configured(name):
     assert is_sanctioned_local_model(REAL_LOCAL, name)
 

@@ -39,7 +39,11 @@ MODELS_INI="${MODELS_INI:-$(dirname "$0")/../models.ini}"
 BASE_URL="${BASE_URL:-http://localhost:8080}"
 REPLAY_REQUESTS="${REPLAY_REQUESTS:-3}"
 REPLAY_PROMPT_TOKENS="${REPLAY_PROMPT_TOKENS:-16000}"
-REPLAY_MODEL="${REPLAY_MODEL:-Qwen3-MTP}"
+# The Q4_K presets that first reproduced the segfault were removed by
+# LP-0MXFC29HM0015GO8; the replay now targets the surviving chat preset.
+# Reproducing on a Q4_K quant needs a preset re-added to models.ini and
+# start-llama.sh first (see docs/segfault-libggml-cpu-*.md).
+REPLAY_MODEL="${REPLAY_MODEL:-Qwen3}"
 REPLAY_TIMEOUT="${REPLAY_TIMEOUT:-600}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CENSUS_SCRIPT="${GGML_CENSUS_SCRIPT:-${SCRIPT_DIR}/lib/ggml_cpu_census.py}"

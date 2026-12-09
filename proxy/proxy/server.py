@@ -1003,7 +1003,7 @@ def _startup_launch_default_model_loader() -> asyncio.Task:
     """
     loop = asyncio.get_running_loop()
 
-    default_model = config.get("default_model", "gemma4")
+    default_model = config.get("default_model", "Qwen3")
     router_mode = config.get("server", {}).get("llama_router_mode", False)
     router_preload = config.get("server", {}).get("llama_router_preload", [])
     router_preload_list = list(router_preload) if isinstance(router_preload, list) else []

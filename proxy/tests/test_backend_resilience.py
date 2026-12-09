@@ -162,8 +162,8 @@ async def test_model_loading_response_is_machine_readable(monkeypatch):
     monkeypatch.setattr(server, "llama_process", None)
 
     resp = server._model_loading_response(
-        requested_model="gemma4",
-        target_model="gemma4",
+        requested_model="Qwen3",
+        target_model="Qwen3",
         scheduled=True,
         endpoint="/v1/chat/completions",
     )
@@ -176,8 +176,8 @@ async def test_model_loading_response_is_machine_readable(monkeypatch):
     assert data["error"]["type"] == "model_loading"
     assert data["error"]["code"] == "model_loading"
     assert data["status"] == 503
-    assert data["requested_model"] == "gemma4"
-    assert data["target_model"] == "gemma4"
+    assert data["requested_model"] == "Qwen3"
+    assert data["target_model"] == "Qwen3"
     assert data["scheduled"] is True
     assert data["endpoint"] == "/v1/chat/completions"
     assert data["retry_after"] == 17
