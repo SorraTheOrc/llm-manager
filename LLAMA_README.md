@@ -153,8 +153,14 @@ This repo expects llama.cpp commit:
 
 ```bash
 git -C ~/llama.cpp rev-parse HEAD
-# e97492369888f5311e4d1f3beb325a36bbed70e9
+# 98c7da3730c48714ded9bb79cc74da276cebf0a0
 ```
+
+That commit is the `origin/master` tip at the time of the Qwen4 promotion
+(build `b13085`, upstream tag `v1.1.1`). It satisfies both Qwen4 landmarks —
+the `qwen4` architecture (`ggml-org/llama.cpp#33626`, `74e7f4465`) and the
+embedded MTP drafter (`ggml-org/llama.cpp#34117`, build `b13077`, `9b2d8001a`)
+are ancestors — see [Qwen4 architecture support](#qwen4-architecture-support).
 
 To reproduce the build:
 
@@ -162,7 +168,7 @@ To reproduce the build:
 cd ~/llama.cpp
 
 git fetch --all --tags
-git checkout e97492369888f5311e4d1f3beb325a36bbed70e9
+git checkout 98c7da3730c48714ded9bb79cc74da276cebf0a0
 
 cmake -B build -S . \
   -DGGML_HIP=ON \
@@ -184,8 +190,79 @@ Alternatively, `scripts/rebuild-llama.sh` automates clone + HIP build + deploy:
 it stops any running `llama-server` first, copies the binary **and** its sibling
 shared libraries, patches the deployed artifacts' `RUNPATH` to `$ORIGIN`, then
 sanity-runs `--version`. Use `--deploy-only` to re-deploy an already-built
-artifact without rebuilding (it needs `patchelf` but not `cmake`). See
-`UPGRADE_ROCM.md` step 5 for the full flags and ordering contract.
+artifact without rebuilding (it needs `patchelf` but not `cmake`), and
+`--rev <commit>` to pin the clone to the commit above instead of the fetched
+HEAD (the pinned commit lands in the JSON summary and the provenance record).
+See `UPGRADE_ROCM.md` step 5 for the full flags and ordering contract.
+
+### Qwen4 architecture support
+
+The engine must understand the `qwen4` architecture before any Qwen4 preset can
+load. Two upstream landmarks matter:
+
+- `ggml-org/llama.cpp#33626` (`74e7f4465 model: qwen4`) — mainline Qwen4
+  architecture support. An older build cannot load a Qwen4 GGUF at all.
+- build `b13077` / `ggml-org/llama.cpp#34117` (`9b2d8001a`) — the embedded MTP
+  drafter is honoured. Older builds reject the Qwen4 MTP draft path.
+
+Both are ancestors of the pinned commit above. Known upstream caveats on the
+gfx1151 HIP backend:
+
+- ROCm allocation failure: `ggml-org/llama.cpp#34093` (open). A Qwen4 load
+  failure that surfaces this report must be recorded as a load-gate failure —
+  never worked around by silently falling back to the pre-Qwen4 build.
+- Vulkan/ROCm performance divergence: `ggml-org/llama.cpp#34069` (a performance
+  note, not a correctness gate).
+
+**Load gate (2026-12-09):** the rebuilt engine loads `Qwen4-35B-A3B`
+(`unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL`, both files hash-verified) on the
+gfx1151 HIP backend and completes a generation without load or allocation
+errors. The verified serve flags are
+`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` (the Engram table
+is the model's last file and is read from SSD on demand), and the surviving
+presets — the chat preset and `mxbai-embed` — still load and answer. Evidence,
+serving flags and the download-integrity caveat:
+`docs/dev/qwen4-engine-load-gate-LP-0MXFC27G0001OXK1.md`.
+
+> **CLI change:** this engine generation retired `--mmap`/`--no-mmap` in favour
+> of `-lm/--load-mode {auto,none,mmap,mlock,mmap+mlock,dio}`. `start-llama.sh`
+> probes the resolved binary, so the previous engine (whose only spelling is
+> `--no-mmap`) still launches after a rollback.
+
+### Rollback to a previous engine (no rebuild)
+
+Every engine promotion keeps a byte-for-byte snapshot of the previous
+deployment, so production can return to it in minutes:
+
+- Snapshots live under `~/llama-rollback/<build_tag>-<commit>/` and contain
+  `build-bin/` (mirror of `~/llama.cpp/build/bin`), the `cmake --install`
+  copies (`usr-local-bin/`, `usr-local-lib64/`), `snapshot.json` (engine, build
+  tag, full commit) and `MANIFEST.sha256` (sha256 of every artifact).
+- Restore with `scripts/rollback-llama.sh [--snapshot DIR]`. The script stops
+  `llama-server` by process name (the same ETXTBSY guard as the rebuild),
+  restores the artifacts, sanity-runs `--version`, then restarts the stack via
+  `proxy/scripts/start-proxy.sh --restart` (the start-proxy skill). Use
+  `--no-restart` to restore artifacts only, and `--dry-run --json` to inspect.
+
+Snapshot the current deployment before any promotion:
+
+```bash
+SNAP=~/llama-rollback/$(git -C ~/llama.cpp describe --tags --always)
+mkdir -p "$SNAP"/{build-bin,usr-local-bin,usr-local-lib64}
+cp -a ~/llama.cpp/build/bin/. "$SNAP/build-bin/"
+cp -a /usr/local/bin/llama* "$SNAP/usr-local-bin/"
+cp -a /usr/local/lib64/lib{ggml,llama,mtmd}*.so* "$SNAP/usr-local-lib64/"
+printf '{"engine": "llama.cpp", "build_tag": "%s", "commit": "%s"}\n' \
+  "$(git -C ~/llama.cpp describe --tags --always)" \
+  "$(git -C ~/llama.cpp rev-parse HEAD)" > "$SNAP/snapshot.json"
+(cd "$SNAP" && find . -type f \( -name 'llama*' -o -name 'lib*.so*' \) \
+  -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
+```
+
+The fallback beyond the snapshot is source-level: the old commit stays in
+`~/llama.cpp` history (the rebuild script builds in `/tmp/llama_rebuild` and
+never rewrites the local clone), so `scripts/rebuild-llama.sh --rev <old>`
+reproduces it.
 
 If OpenSSL is not available, install it first:
 ```bash

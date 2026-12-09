@@ -418,3 +418,68 @@ def test_build_only_and_deploy_only_are_mutually_exclusive():
     )
     assert proc.returncode == 2
     assert "mutually exclusive" in proc.stderr
+
+
+def test_build_pins_a_rev_before_configuring(tmp_path):
+    """--rev must checkout the pinned revision AFTER clone and BEFORE cmake
+    configure, and both the JSON and the provenance record must carry the
+    pinned commit (LP-0MXFC27G0001OXK1: reproducible Qwen4-capable build)."""
+    log = tmp_path / "calls.log"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+
+    # git stub: clone creates the repo dir; checkout logs; rev-parse reports the pin
+    git_stub = tools / "git"
+    git_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "git $*" >> "{log}"\n'
+        'case "$1" in\n'
+        '  clone) mkdir -p "$3" ;;\n'
+        '  checkout) exit 0 ;;\n'
+        '  rev-parse) echo "98c7da37" ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    git_stub.chmod(0o755)
+
+    # cmake stub: configure no-ops; build materialises the fake artifacts where
+    # the script expects them (${TARGET_DIR}/build/bin).
+    cmake_stub = tools / "cmake"
+    cmake_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "cmake $*" >> "{log}"\n'
+        'if [[ "$1" == "--build" ]]; then\n'
+        '  out="${FAKE_TARGET_DIR}/build/bin"\n'
+        '  mkdir -p "$out"\n'
+        '  printf "#! /usr/bin/env bash\\necho \\' + "'" + "'version: 13085 (98c7da37)'" + "'" + '\\n\\n" > "$out/llama-server"\n'
+        '  chmod +x "$out/llama-server"\n'
+        '  for lib in libggml-base.so.0.20.1 libggml-cpu.so.0.20.1 libggml-hip.so.0.20.1; do\n'
+        '    echo "FAKE-ELF" > "$out/$lib"\n'
+        '  done\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    cmake_stub.chmod(0o755)
+
+    record_file = tmp_path / "record.json"
+    proc = subprocess.run(
+        [SCRIPT, "--rev", "98c7da3730c48714ded9bb79cc74da276cebf0a0",
+         "--build-only", "--skip-census", "--json",
+         "--dir", str(tmp_path / "target"), "--record-file", str(record_file)],
+        capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+             "FAKE_TARGET_DIR": str(tmp_path / "target")},
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+    data = json.loads(proc.stdout)
+
+    calls = log.read_text(encoding="utf-8").splitlines()
+    checkout = next(i for i, c in enumerate(calls)
+                    if c.startswith("git checkout --detach 98c7da3730c48714ded9bb79cc74da276cebf0a0"))
+    configure = next(i for i, c in enumerate(calls) if c.startswith("cmake -S . -B build"))
+    assert checkout < configure, f"checkout must precede cmake configure: {calls}"
+    # The recorded commit is the pinned revision, not the fetched HEAD.
+    assert data["git_commit"] == "98c7da37"
+    record = json.loads(record_file.read_text(encoding="utf-8"))
+    assert record["llama_cpp_commit"] == "98c7da37"
+    assert record["cmake_flags"]  # provenance record carries the build flags

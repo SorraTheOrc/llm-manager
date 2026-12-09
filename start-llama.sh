@@ -139,6 +139,25 @@ get_hf_repo() {
 }
 
 ##
+# Helper: the mmap-disable flag for the resolved llama-server binary.
+#
+# llama.cpp master (2026-12) replaced the boolean `--mmap/--no-mmap` pair with
+# `-lm/--load-mode {auto,none,mmap,mlock,mmap+mlock,dio}`; passing `--no-mmap`
+# to a new build aborts startup with "invalid argument: --no-mmap". Probe the
+# binary's help so a rollback to a pre-rename engine (LLAMA_README "Rollback to
+# a previous engine") keeps launching with its own flag spelling.
+# Usage: no_mmap_switch <llama-server-binary>
+##
+no_mmap_switch() {
+  local bin="$1"
+  if "$bin" --help 2>&1 | grep -q -- '--load-mode'; then
+    printf '%s' '--load-mode none'
+  else
+    printf '%s' '--no-mmap'
+  fi
+}
+
+##
 # Configure the server
 ##
 : "${PORT:=8080}"
@@ -225,6 +244,10 @@ if [[ "$router_mode" -eq 1 ]]; then
 
   echo "Using llama-server binary: $LLAMA_BIN"
 
+  # mmap-disable spelling differs across engine versions (see no_mmap_switch).
+  NO_MMAP="$(no_mmap_switch "$LLAMA_BIN")"
+  echo "Mmap-disable flag: $NO_MMAP"
+
   # Read GPU offload level from models.ini [global] ngl.
   # Supports LLAMA_NGL env var override for CPU-only rollback (LLAMA_NGL=0).
   # Falls back to ngl=0 (CPU-only) when models.ini is absent or lacks [global] ngl.
@@ -251,7 +274,7 @@ if [[ "$router_mode" -eq 1 ]]; then
     --models-autoload
     --parallel "$LLAMA_PARALLEL"
     --host 0.0.0.0
-    --no-mmap
+    $NO_MMAP
     -ngl "$GLOBAL_NGL"
     --threads "${LLAMA_THREADS:-8}"
     --port $PORT
@@ -299,9 +322,9 @@ case "$model" in
     #EXTRA_CMD_SWITCHES="--jinja --no-context-shift --flash-attn off --reasoning-format=llama3"
     # For large GPT-oss models we recommend disabling mmap if you have
     # sufficient RAM. When tensor overrides place some tensors on CPU,
-    # using mmap can cause additional page-fault overhead. `--no-mmap`
-    # forces weights to be loaded into memory which often improves throughput.
-    EXTRA_CMD_SWITCHES="--gpt-oss-120b-default --no-mmap"
+    # using mmap can cause additional page-fault overhead; the no-mmap flag
+    # (added to LLAMA_CMD from no_mmap_switch) forces weights into memory.
+    EXTRA_CMD_SWITCHES="--gpt-oss-120b-default"
     ;;
   qwen3)
     REPOID=unsloth
@@ -494,6 +517,10 @@ fi
 
 echo "Using llama-server binary: $LLAMA_BIN"
 
+# mmap-disable spelling differs across engine versions (see no_mmap_switch).
+NO_MMAP="$(no_mmap_switch "$LLAMA_BIN")"
+echo "Mmap-disable flag: $NO_MMAP"
+
   # Default parallelism. Can be overridden via LLAMA_PARALLEL env var (set
   # by the proxy lifecycle from server.session_slot_pool_size in config.yaml).
   # Keeping these values aligned is critical: mismatch causes slot exhaustion
@@ -510,7 +537,7 @@ echo "Using llama-server binary: $LLAMA_BIN"
     --ubatch-size ${UBATCH_SIZE:-$BATCH_SIZE}
     -np "$LLAMA_PARALLEL"
     -ngl "${GLOBAL_NGL:-0}"
-    --no-mmap
+    $NO_MMAP
     --parallel "$LLAMA_PARALLEL"
     $EXTRA_CMD_SWITCHES
     --embeddings

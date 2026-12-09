@@ -39,6 +39,7 @@ JSON=0
 OUTFILE=""
 DEPLOY_ONLY=0
 BUILD_ONLY=0
+PINNED_REV=""
 JOBS="$(nproc)"
 REPO="https://github.com/ggml-org/llama.cpp.git"
 TARGET_DIR="/tmp/llama_rebuild"
@@ -61,11 +62,15 @@ CENSUS_DEPLOYED="null"
 usage() {
   cat <<EOF
 Usage: $0 [--repo REPO] [--dir TARGET_DIR] [--deploy-path PATH] [--deploy-only] [--dry-run] [--json] [--output FILE]
-          [--with-cpu-repack] [--expect-cpu-repack on|off|any] [--skip-census] [--record-file FILE]
+          [--rev REV] [--with-cpu-repack] [--expect-cpu-repack on|off|any] [--skip-census] [--record-file FILE]
 
   --repo REPO              Git repo to clone (default: ${REPO})
   --dir TARGET_DIR         Directory to clone/build into (default: ${TARGET_DIR})
   --deploy-path PATH       Path to deploy built binary (default: ${DEPLOY_PATH})
+  --rev REV                Pin the clone to git revision REV (commit hash, tag or
+                           branch) before configuring; records it in the JSON
+                           output and the provenance record. Empty (default)
+                           builds the fetched HEAD.
   --deploy-only            Skip clone/build; deploy the existing build at \${TARGET_DIR}/build/bin
   --build-only             Build and census the artifact, do NOT deploy (staging a
                            coordinated restart); implies no pkill and no copy
@@ -88,6 +93,7 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="$2"; shift 2 ;;
     --dir) TARGET_DIR="$2"; shift 2 ;;
     --deploy-path) DEPLOY_PATH="$2"; shift 2 ;;
+    --rev) PINNED_REV="$2"; shift 2 ;;
     --deploy-only) DEPLOY_ONLY=1; shift ;;
     --build-only) BUILD_ONLY=1; shift ;;
     --jobs) JOBS="$2"; shift 2 ;;
@@ -318,6 +324,9 @@ if [[ $DEPLOY_ONLY -eq 0 ]]; then
   git clone "$REPO" "$TARGET_DIR" || { echo "git clone failed" >&2; exit 2; }
 
   pushd "$TARGET_DIR" >/dev/null
+  if [[ -n "$PINNED_REV" ]]; then
+    git checkout --detach "$PINNED_REV" || { echo "rev checkout failed: $PINNED_REV" >&2; popd >/dev/null; exit 2; }
+  fi
   cmake -S . -B build "${CMAKE_FLAGS[@]}" || { echo "cmake configure failed" >&2; popd >/dev/null; exit 2; }
 
   cmake --build build --config Release -j"${JOBS}" || { echo "build failed" >&2; popd >/dev/null; exit 2; }

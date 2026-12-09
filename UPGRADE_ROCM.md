@@ -82,6 +82,10 @@ Run: scripts/build-llama-test.sh --dry-run --json
     build) and is used by `rebuild-and-restart-mtp.sh` to re-attempt the copy after
     the proxy stack restarts. It requires `patchelf` (and `pkill`/`pgrep`) but **not**
     `cmake`; `git` is optional (the reported commit falls back to `unknown`).
+  - `--rev REV` pins the clone to a git revision (commit, tag or branch) before
+    configuring, so a documented commit is reproducible instead of whatever the
+    fetched HEAD happens to be; the revision lands in the JSON summary and the
+    provenance record (LP-0MXFC27G0001OXK1).
   - `--json` emits a machine-readable summary (`ok`, `git_commit`, `version`,
     `deployed_libs`, `planned_steps`, `errors`). This behaviour is covered by
     `tests/test_rebuild_llama.py`.
@@ -102,6 +106,12 @@ Run: scripts/build-llama-test.sh --dry-run --json
 - If using systemd services, check status: `systemctl --user status llama-server.service llama-proxy.service` or `sudo systemctl status llama-server.service llama-proxy.service`
 - Rollback: scripts/rollback-rocm.sh --dry-run --json
   - If a backup of /etc/apt/sources.list.d/rocm.list exists (.bak) run scripts/rollback-rocm.sh (as root) to restore it
+- Engine rollback (the llama.cpp binary itself): scripts/rollback-llama.sh --snapshot <dir>
+  - Restores a byte-for-byte snapshot of a previous deployment (binary + sibling
+    libs, `~/llama.cpp/build/bin` and the `/usr/local` install copies), then
+    restarts the stack via `proxy/scripts/start-proxy.sh --restart`. Snapshots
+    and the snapshotting recipe are documented in `LLAMA_README.md` → "Rollback
+    to a previous engine". Behaviour is covered by `tests/test_rollback_llama.py`.
 - **Note**: The host-first deployment model (via `start-llama.sh`) is documented in `docs/systemd/` and `proxy/README.md` → "Host-first deployment" section. Ensure systemd units are updated after ROCm upgrades if llama-server binaries change location.
 
 8) Monitoring notes
