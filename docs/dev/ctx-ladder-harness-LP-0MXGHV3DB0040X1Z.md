@@ -80,11 +80,18 @@ records to stdout.
    scanning `/proc`), so its graceful shutdown stops the backend and TTS with
    it. No process-name-wide kill is ever issued.
 4. **Per rung:**
-   - launch `start-llama.sh qwen` (single-model mode) with `PORT`,
-     `LLAMA_CTX_SIZE=<rung>`, `LLAMA_PARALLEL=2` and the committed preset path.
-     Single-model mode loads the model at startup, so `/props` reports the real
-     geometry before the first request; router mode would defer the load to a
-     request and leave `/props` without a loaded model at probe time;
+   - launch `start-llama.sh` in **router mode** (no model argument) with
+     `PORT`, `LLAMA_CTX_SIZE=<rung>`, `LLAMA_PARALLEL=2` and the committed
+     preset path, then send one one-token completion naming `Qwen` to force the
+     load. Router mode is the production launch: llama-server applies every
+     per-model key in `models.ini` (`flash-attn`, `cache-ram`,
+     `ctx-checkpoints`, `cache-type-k/v`, load/lazy mode, `override-tensor`)
+     plus the `[global] ngl`. The single-model branch of `start-llama.sh` is the
+     *embeddings* launcher — it forces `--embeddings --pooling mean` and
+     defaults `ngl` to 0 — so it measures a CPU-only embeddings server, not the
+     live chat geometry (observed 2026-12-09, LP-0MXGHV4620098YTL). The load
+     trigger makes `/props` report real slot geometry before the measurement
+     prompts run;
    - wait for `/props` and **verify the geometry** — slot count and per-slot
      `n_ctx == ctx-size // 2`; a silently ignored override fails the run
      (`GeometryMismatch`) instead of producing a record for the wrong window;
@@ -127,7 +134,7 @@ this increment pass, and if not, why".
 {
   "ctx_size": 524288,
   "role": "candidate",
-  "server_mode": "single-model",
+  "server_mode": "router",
   "geometry": {"per_slot_ctx": 262144, "slots": 2, "verified": true},
   "measured_at": "2026-12-09T19:00:00Z",
   "harness_git_revision": "<commit>",
@@ -147,6 +154,32 @@ this increment pass, and if not, why".
 }
 ```
 
+### What this build's log does and does not carry
+
+The deployed engine (llama.cpp b13115) prints per-task timing
+(`slot print_timing: id N | task M | prompt eval time = ...`) but **not** the
+`new prompt, n_ctx_slot` / `prompt processing progress` vocabulary the shared
+parser keys on, so the harness derives:
+
+- `cached_ratio` from the eval lines: `1 - warm_evaluated / cold_evaluated` for
+  the same full-length prompt (the cold send prefills all of it, the warm send
+  only the uncached remainder). `cache.cached_ratio_source` names the path used
+  (`task-progress` when the shared parser could attribute the warm task, else
+  `eval-line-prefill`).
+- `throughput.prompt_eval_tok_s` from the full-length prefill, and
+  `throughput.decode_tok_s` from the generated tokens. Each measurement prompt
+  asks for `DECODE_SAMPLE_TOKENS = 64` output tokens so decode is measurable at
+  all (one token logs no `eval time` line).
+- `throughput.first_byte_ms` as the cold and warm prefill durations — for a
+  full-length prompt the first generated token arrives when prefill ends.
+
+Two fields are **not available** at the server's default verbosity and are
+reported as zero/empty rather than fabricated: the per-buffer loader lines
+(`memory.buffers`; GTT/VRAM total and used plus RSS carry the buffer evidence)
+and `cache state: N prompts` lines (`cache.cache_state_samples`,
+`cache_prompts_max`, `evictions`). A run that needs them must raise the server's
+log verbosity; the ladder's pass/fail rule does not depend on either.
+
 Cache accounting reuses the project's existing parser
 ([`scripts/prompt_cache_analysis.py`](../../scripts/prompt_cache_analysis.py)) for
 cache-state counts and throughput. ``cached_ratio`` is the ratio of the **last
@@ -164,7 +197,7 @@ idempotent:
 2. rewrite the committed preset bytes if they changed (they should not — the
    override only ever adds `--ctx-size` to the launch, never writes the preset);
 3. remove temporary `llama-models-ctx.*.ini` copies created by this run (the
-   router-mode script's patch path; single-model mode creates none);
+   `start-llama.sh` router-mode patch path);
 4. relaunch the pre-run stack at its **pre-run** window via
    `proxy/scripts/start-proxy.sh --restart` and wait for `/health`. The override
    is removed when the pre-run window equals the committed preset's window, and

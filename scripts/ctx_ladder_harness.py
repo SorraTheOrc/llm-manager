@@ -17,10 +17,12 @@ What one run does
    ``ctx-size`` for ``[Qwen]`` and the running server's ``/props`` geometry.
 3. **Per rung, apply ``LLAMA_CTX_SIZE=<size>`` through ``start-llama.sh``.** The
    committed preset is never edited; the override is applied as ``--ctx-size``
-   on the launch. Single-model mode is used so the model is loaded before the
-   probe. The requested geometry is verified against ``/props`` *before* any
-   measurement (per-slot ``n_ctx`` and slot count), so a silently ignored
-   override fails the run instead of producing a record for the wrong window.
+   on the launch. Router mode (no model argument) is the production launch, so
+   llama-server applies every per-model key in ``models.ini`` plus the
+   ``[global] ngl``; a one-token completion naming the model forces the load so
+   the requested geometry is verified against ``/props`` *before* any
+   measurement (per-slot ``n_ctx`` and slot count). A silently ignored override
+   fails the run instead of producing a record for the wrong window.
 4. **Warm the prompt cache** with a full-length prompt, then send the same
    prompt again and sample ``MemAvailable`` while it is in flight. That sample
    is the headroom the verdict uses: it is the figure taken *after* the cache
@@ -83,6 +85,7 @@ import json
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -130,18 +133,22 @@ DEFAULT_START_SCRIPT = REPO_ROOT / "start-llama.sh"
 DEFAULT_START_PROXY = REPO_ROOT / "proxy" / "scripts" / "start-proxy.sh"
 DEFAULT_OUT_DIR = REPO_ROOT / "benchmark-results" / "ctx-ladder"
 DEFAULT_LARGE_TOKENS = 10_000
+#: Output tokens requested per measurement prompt. One token would leave the
+#: decode rate unmeasurable (llama-server logs no ``eval time`` line for a
+#: single token); 64 gives a real decode sample at negligible cost.
+DECODE_SAMPLE_TOKENS = 64
 #: ``start-llama.sh`` load mode used for every rung (see LadderServer).
-SERVER_MODE = "single-model"
+SERVER_MODE = "router"
 
-#: Readiness budget for ``/props`` after a rung's server launch. A cold
-#: single-model load of the 58 GiB Qwen4 preset takes ~7-8 min on this host
-#: (LP-0MXFC28I70071WZQ), so the original 180 x 2 s = 6 min budget expired
-#: mid-load on the first real run (LP-0MXGHV4620098YTL, 2026-12-09). 900 x 2 s
-#: = 30 min leaves room for a cold page cache as well as a warm one; a server
-#: that is genuinely dead still fails loudly, just later.
+#: Readiness budget for ``/props`` after a rung's server launch. With a warm
+#: page cache the 58 GiB preset maps in seconds, but a post-reboot cold load is
+#: documented at ~7-8 min (LP-0MXFC28I70071WZQ), so the budget allows 30 min
+#: (900 x 2 s). A server that is genuinely dead still fails loudly, just later.
 DEFAULT_READY_ATTEMPTS = 900
 DEFAULT_READY_DELAY_S = 2.0
 DEFAULT_PROMPT_TIMEOUT_S = 1800.0
+#: A cold load of the 58 GiB preset can take minutes; the warm-up request blocks.
+DEFAULT_LOAD_TIMEOUT_S = 1800.0
 DEFAULT_RESTORE_TIMEOUT_S = 600.0
 
 
@@ -462,6 +469,90 @@ def _warm_cached_ratio(lines: Sequence[str], large_tokens: int) -> float | None:
     return round(max(0.0, (warm["total"] - warm["prefilled"]) / warm["total"]), 4)
 
 
+_TASK_IN_LINE_RE = re.compile(r"\btask (?P<task>\d+) \|")
+
+
+def _eval_lines(lines: Sequence[str]) -> list[dict]:
+    """Every ``prompt eval time`` / ``eval time`` line, in log order.
+
+    This build (b13115) prints per-task timing but not the
+    ``new prompt, n_ctx_slot`` / ``prompt processing progress`` vocabulary the
+    shared parser keys on, so task attribution here is by line order: the cold
+    full-length prompt is the last large prefill, and the next prompt-eval line
+    is the warm re-send of the same prompt.
+    """
+    out: list[dict] = []
+    for line in lines:
+        match = pc._EVAL_RE.search(line)
+        if not match:
+            continue
+        task = _TASK_IN_LINE_RE.search(line)
+        out.append(
+            {
+                "task": task.group("task") if task else None,
+                "kind": match.group("kind"),
+                "ms": float(match.group("ms")),
+                "tokens": int(match.group("tokens")),
+                "tok_s": float(match.group("tok_s")),
+            }
+        )
+    return out
+
+
+def _stats(values: Sequence[float]) -> dict:
+    if not values:
+        return _empty_stats()
+    ordered = sorted(values)
+    def _pct(p: float) -> float:
+        idx = min(len(ordered) - 1, max(0, int(round(p * (len(ordered) - 1)))))
+        return round(ordered[idx], 2)
+    return {
+        "samples": len(ordered),
+        "median": round(statistics.median(ordered), 2),
+        "p10": _pct(0.10),
+        "p90": _pct(0.90),
+    }
+
+
+def _fallback_timings(lines: Sequence[str], large_tokens: int) -> dict:
+    """Timings and cached ratio derived from eval lines alone.
+
+    ``cached_ratio`` is ``1 - warm_evaluated / cold_evaluated`` for the same
+    full-length prompt: the cold send prefills the whole prompt, the warm send
+    prefills only the uncached remainder.
+    """
+    evals = _eval_lines(lines)
+    prompt_evals = [e for e in evals if e["kind"] == "prompt eval time"]
+    result: dict = {
+        "prompt_eval_tok_s": _empty_stats(),
+        "decode_tok_s": _empty_stats(),
+        "cached_ratio": None,
+        "first_byte_ms": {"cold": None, "warm": None},
+    }
+
+    cold_index = None
+    for index, entry in enumerate(prompt_evals):
+        if entry["tokens"] >= large_tokens:
+            cold_index = index
+    if cold_index is not None:
+        cold = prompt_evals[cold_index]
+        result["prompt_eval_tok_s"] = _stats([entry["tok_s"] for entry in
+                                              prompt_evals[cold_index:]
+                                              if entry["tokens"] >= large_tokens])
+        result["first_byte_ms"]["cold"] = round(cold["ms"], 1)
+        warm = prompt_evals[cold_index + 1] if cold_index + 1 < len(prompt_evals) else None
+        if warm is not None and cold["tokens"] > 0:
+            result["first_byte_ms"]["warm"] = round(warm["ms"], 1)
+            if warm["tokens"] < cold["tokens"]:
+                result["cached_ratio"] = round(
+                    max(0.0, 1.0 - warm["tokens"] / cold["tokens"]), 4
+                )
+
+    decode = [e for e in evals if e["kind"] == "eval time" and e["tokens"] > 0 and e["ms"] > 0]
+    result["decode_tok_s"] = _stats([e["tok_s"] for e in decode])
+    return result
+
+
 def parse_llama_log(log_path: Path, *, large_tokens: int = DEFAULT_LARGE_TOKENS) -> dict:
     """Parse one llama-server log for the cache/throughput/buffer figures.
 
@@ -482,6 +573,8 @@ def parse_llama_log(log_path: Path, *, large_tokens: int = DEFAULT_LARGE_TOKENS)
         "evictions": 0,
         "prompt_eval_tok_s": _empty_stats(),
         "decode_tok_s": _empty_stats(),
+        "first_byte_ms": {"cold": None, "warm": None},
+        "cached_ratio_source": "unavailable",
         "buffers": [],
         "allocation_ok": True,
         "allocation_failures": 0,
@@ -496,6 +589,25 @@ def parse_llama_log(log_path: Path, *, large_tokens: int = DEFAULT_LARGE_TOKENS)
     lines = _read_log_lines(log_path)
     aggregate_ratio = round(float(summary["reuse_pct"]) / 100.0, 4)
     warm_ratio = _warm_cached_ratio(lines, large_tokens)
+    fallback = _fallback_timings(lines, large_tokens)
+    ratio_source = "task-progress"
+    if warm_ratio is None and fallback["cached_ratio"] is not None:
+        warm_ratio = fallback["cached_ratio"]
+        ratio_source = "eval-line-prefill"
+    # The eval-line fallback is authoritative for throughput: it is restricted
+    # to the full-length prefill and the generated tokens, whereas the shared
+    # parser can only attribute timing to tasks it recognises (this build's
+    # vocabulary leaves it with a stray warm-up line).
+    prompt_eval_tok_s = (
+        fallback["prompt_eval_tok_s"]
+        if fallback["prompt_eval_tok_s"].get("samples")
+        else summary["prompt_eval_tok_s"]
+    )
+    decode_tok_s = (
+        fallback["decode_tok_s"]
+        if fallback["decode_tok_s"].get("samples")
+        else summary["decode_tok_s"]
+    )
 
     prompt_counts: Counter[str] = Counter()
     buffers: list[dict] = []
@@ -524,8 +636,10 @@ def parse_llama_log(log_path: Path, *, large_tokens: int = DEFAULT_LARGE_TOKENS)
         "cache_prompts_max": int(summary["cache_prompts_max"]),
         "cache_peak_mib": float(summary["cache_peak_mib"]),
         "evictions": int(summary["evictions"]),
-        "prompt_eval_tok_s": summary["prompt_eval_tok_s"],
-        "decode_tok_s": summary["decode_tok_s"],
+        "prompt_eval_tok_s": prompt_eval_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "first_byte_ms": fallback["first_byte_ms"],
+        "cached_ratio_source": ratio_source,
         "buffers": buffers,
         "allocation_ok": allocation_failures == 0,
         "allocation_failures": allocation_failures,
@@ -574,9 +688,12 @@ def build_record(
         "throughput": {
             "prompt_eval_tok_s": log_data.get("prompt_eval_tok_s") or _empty_stats(),
             "decode_tok_s": log_data.get("decode_tok_s") or _empty_stats(),
+            "first_byte_ms": log_data.get("first_byte_ms")
+            or {"cold": None, "warm": None},
         },
         "cache": {
             "cached_ratio": log_data.get("cached_ratio"),
+            "cached_ratio_source": log_data.get("cached_ratio_source"),
             "cache_state_samples": log_data.get("cache_state_samples"),
             "cache_state_prompt_counts": log_data.get("cache_state_prompt_counts") or {},
             "cache_prompts_max": log_data.get("cache_prompts_max"),
@@ -858,6 +975,62 @@ def read_meminfo() -> dict:
     return out
 
 
+def _parent_map() -> dict[int, int]:
+    """pid -> ppid for every readable process (``/proc/<pid>/stat`` field 4)."""
+    out: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        # comm may contain spaces/parentheses, so split after the last ') '.
+        tail = stat.rfind(") ")
+        if tail < 0:
+            continue
+        fields = stat[tail + 2 :].split()
+        if len(fields) < 2:
+            continue
+        try:
+            out[int(entry.name)] = int(fields[1])
+        except ValueError:
+            continue
+    return out
+
+
+def family_pids(root_pid: int | None) -> list[int]:
+    """``root_pid`` plus all of its descendants.
+
+    In router mode the model runs in a child process, so the router's own RSS
+    is a few tens of MiB; the rung's resident set is the family total.
+    """
+    if not root_pid:
+        return []
+    parents = _parent_map()
+    family = [int(root_pid)]
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid in parents.items():
+            if ppid in family and pid not in family:
+                family.append(pid)
+                changed = True
+    return family
+
+
+def read_proc_family_status(root_pid: int | None) -> dict:
+    """Summed ``VmRSS`` and peak ``VmHWM`` across a process family."""
+    totals: dict[str, float] = {}
+    for pid in family_pids(root_pid):
+        one = read_proc_status(pid)
+        if "VmRSS" in one:
+            totals["VmRSS"] = totals.get("VmRSS", 0.0) + one["VmRSS"]
+        if "VmHWM" in one:
+            totals["VmHWM"] = max(totals.get("VmHWM", 0.0), one["VmHWM"])
+    return totals
+
+
 def read_proc_status(pid: int | None) -> dict:
     out: dict[str, float] = {}
     if not pid:
@@ -955,12 +1128,16 @@ def read_preset_ctx(preset_path: Path, model: str = DEFAULT_MODEL) -> int | None
 class LadderServer:
     """Launch one ``start-llama.sh`` server per rung (never edits models.ini).
 
-    Single-model mode (``start-llama.sh <model>``) is used deliberately: the
-    model is loaded during startup, so ``/props`` reports the real per-slot
-    ``n_ctx`` before the first request and the geometry check is meaningful.
-    Router mode would defer the load to a request, leaving ``/props`` without a
-    loaded model at probe time. Both modes read the committed preset; the
-    override is the ``LLAMA_CTX_SIZE`` environment variable either way.
+    Router mode (``start-llama.sh`` with no model argument) is used
+    deliberately: it is the production launch, so llama-server applies every
+    per-model key in ``models.ini`` (``flash-attn``, ``cache-ram``,
+    ``ctx-checkpoints``, ``cache-type-k/v``, load/lazy mode, ``override-tensor``)
+    plus the ``[global] ngl``. The single-model branch is the *embeddings*
+    launcher — it forces ``--embeddings --pooling mean`` and defaults ``ngl``
+    to 0 — so it measures a CPU-only embeddings server, not the live chat
+    geometry. The router defers the load to the first request, so ``start``
+    sends a one-token completion naming the model before ``/props`` is probed;
+    the override is the ``LLAMA_CTX_SIZE`` environment variable either way.
     """""
 
     def __init__(
@@ -1002,8 +1179,16 @@ class LadderServer:
             pass
         self._log_file = open(run_log, "ab")
         self.log_path = run_log
+        # Router mode (no model argument) is the production launch: every
+        # per-model key in models.ini ([Qwen] flash-attn, cache-ram,
+        # ctx-checkpoints, cache-type-k/v, load/lazy mode, override-tensor) and
+        # the [global] ngl are applied by llama-server itself. The single-model
+        # branch of start-llama.sh is the *embeddings* launcher (it forces
+        # --embeddings --pooling mean and defaults ngl to 0), so it measures a
+        # CPU-only embeddings server rather than the live chat geometry
+        # (observed 2026-12-09, LP-0MXGHV4620098YTL).
         self._proc = subprocess.Popen(
-            ["bash", str(self.start_script), self.model.lower()],
+            ["bash", str(self.start_script)],
             cwd=str(REPO_ROOT),
             env=env,
             stdout=self._log_file,
@@ -1011,6 +1196,61 @@ class LadderServer:
             start_new_session=True,
             text=True,
         )
+        self._wait_listening()
+        self._load_model()
+
+    def _wait_listening(self, timeout_s: float = 300.0) -> None:
+        """Wait until the router answers ``/health`` (it loads lazily)."""
+        deadline = time.monotonic() + float(timeout_s)
+        url = f"http://127.0.0.1:{self.port}/health"
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                raise HarnessError(
+                    f"start-llama.sh (router mode) exited with "
+                    f"{self._proc.returncode} before listening on port {self.port}"
+                )
+            try:
+                with urllib.request.urlopen(url, timeout=3.0):
+                    return
+            except Exception:
+                time.sleep(1.0)
+        raise HarnessError(
+            f"llama-server router did not answer /health on port {self.port} "
+            f"within {timeout_s:.0f}s"
+        )
+
+    def _load_model(self) -> None:
+        """Force the router to load ``self.model`` at the requested geometry.
+
+        The router defers the load to the first request, so a tiny completion
+        naming the model makes ``/props`` report real slot geometry *before*
+        the measurement prompts run. One output token keeps the warm-up
+        negligible against the full-length prompts that follow.
+        """
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "warm-up"}],
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "stream": False,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=DEFAULT_LOAD_TIMEOUT_S
+            ) as response:
+                response.read()
+        except Exception as exc:  # noqa: BLE001 - surfaced as a harness failure
+            raise HarnessError(
+                f"the router could not load {self.model!r} for the rung: {exc}"
+            ) from exc
 
     def stop(self) -> None:
         proc, self._proc = self._proc, None
@@ -1060,9 +1300,19 @@ def build_prompt(prompt_tokens: int, tokens_per_repeat: int | None) -> tuple[str
     return filler * repeats, repeats
 
 
-def _tokenize_count(port: int, text: str, timeout_s: float = 30.0) -> int | None:
-    """Count tokens with the server's own tokenizer, or None when unavailable."""
-    payload = json.dumps({"content": text}).encode("utf-8")
+def _tokenize_count(
+    port: int, text: str, *, model: str | None = None, timeout_s: float = 30.0
+) -> int | None:
+    """Count tokens with the server's own tokenizer, or None when unavailable.
+
+    Router mode requires the model name (``/tokenize`` answers
+    ``model name is missing from the request`` without it), and the length this
+    returns directly sets the full-length prompt size, so it must be supplied.
+    """
+    body: dict = {"content": text}
+    if model:
+        body["model"] = model
+    payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/tokenize",
         data=payload,
@@ -1083,6 +1333,7 @@ def send_full_length_prompt(
     prompt_tokens: int,
     on_in_flight: Callable[[], None] | None,
     *,
+    model: str | None = None,
     timeout_s: float = DEFAULT_PROMPT_TIMEOUT_S,
 ) -> None:
     """Send one near-full-length prompt to llama-server.
@@ -1093,10 +1344,20 @@ def send_full_length_prompt(
     ``MemAvailable`` must be sampled.
     """
     filler = "The quick brown fox jumps over the lazy dog. "
-    prompt, _repeats = build_prompt(prompt_tokens, _tokenize_count(port, filler))
-    payload = json.dumps(
-        {"prompt": prompt, "n_predict": 1, "temperature": 0.0, "stream": False}
-    ).encode("utf-8")
+    prompt, _repeats = build_prompt(
+        prompt_tokens, _tokenize_count(port, filler, model=model)
+    )
+    body: dict = {
+        "prompt": prompt,
+        "n_predict": DECODE_SAMPLE_TOKENS,
+        "temperature": 0.0,
+        "stream": False,
+    }
+    if model:
+        # Router mode routes on the model name; without it the router may
+        # autoload the wrong preset.
+        body["model"] = model
+    payload = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/completion",
         data=payload,
@@ -1306,7 +1567,7 @@ def production_ports(
     def _sample_host() -> dict:
         pid = find_process(["llama-server", f"--port {port}"])
         mem = read_meminfo()
-        rss = read_proc_status(pid)
+        rss = read_proc_family_status(pid)
         gtt = read_gtt()
         return {
             "mem_total_mib": mem.get("MemTotal"),
@@ -1321,7 +1582,9 @@ def production_ports(
         start_server=server.start,
         stop_server=server.stop,
         probe=lambda: probe_server(port, model),
-        send_prompt=lambda tokens, cb: send_full_length_prompt(port, tokens, cb),
+        send_prompt=lambda tokens, cb: send_full_length_prompt(
+            port, tokens, cb, model=model
+        ),
         sample_host=_sample_host,
         read_log=lambda: server.log_path,
         now=utc_now,
@@ -1427,7 +1690,7 @@ def _dry_run_text(sizes: Sequence[int], *, port: int, preset: Path, start_script
         )
     lines.append(
         "  command: PORT=<port> LLAMA_CTX_SIZE=<rung> LLAMA_PARALLEL=2 "
-        "bash start-llama.sh qwen"
+        "bash start-llama.sh  (router mode; a warm-up completion loads Qwen)"
     )
     return "\n".join(lines)
 

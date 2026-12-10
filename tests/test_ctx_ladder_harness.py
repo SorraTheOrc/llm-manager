@@ -477,7 +477,7 @@ def test_record_carries_the_required_provenance_and_measurements() -> None:
     record = make_record()
 
     assert record["ctx_size"] == 524_288
-    assert record["server_mode"] == "single-model"
+    assert record["server_mode"] == "router"
     assert record["measured_at"] == "2026-12-09T19:00:00Z"
     assert record["harness_git_revision"] == "abc1234"
     assert record["command_line"].endswith("--size 524288")
@@ -561,12 +561,17 @@ def test_server_start_passes_ctx_override_through_start_llama(
         start_script=tmp_path / "start-llama.sh",
         log_path=tmp_path / "logs" / "llama-server.log",
     )
+    monkeypatch.setattr(server, "_wait_listening", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_load_model", lambda *a, **k: None)
 
     server.start(524_288)
 
     assert captured["cmd"][0] == "bash"
     assert captured["cmd"][1].endswith("start-llama.sh")
-    assert captured["cmd"][2] == "qwen"
+    # Router mode: no model argument, so llama-server applies the production
+    # per-model keys from models.ini. The single-model (embeddings) branch of
+    # start-llama.sh must not be used (LP-0MXGHV4620098YTL).
+    assert len(captured["cmd"]) == 2
     assert captured["env"]["LLAMA_CTX_SIZE"] == "524288"
     assert captured["env"]["LLAMA_CTX_MODEL"] == "Qwen"
     assert captured["env"]["LLAMA_PARALLEL"] == "2"
@@ -865,3 +870,151 @@ def test_wait_for_probe_returns_as_soon_as_geometry_is_usable() -> None:
 
     assert result["per_slot_ctx"] == 262144
     assert sleeps == [2.0, 2.0]
+
+
+# ---------------------------------------------------------------------------
+# router-mode launch: load trigger, model-named prompts, process-family RSS
+# ---------------------------------------------------------------------------
+
+
+def test_load_model_requests_a_one_token_completion_naming_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The router loads lazily; the harness must force the load before probing."""
+    captured: dict = {}
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b"{}"
+
+    def fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["body"] = json.loads(request.data)
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(h.urllib.request, "urlopen", fake_urlopen)
+    server = h.LadderServer(
+        port=18081,
+        models_ini=tmp_path / "models.ini",
+        start_script=tmp_path / "start-llama.sh",
+        log_path=tmp_path / "llama-server.log",
+    )
+
+    server._load_model()
+
+    assert captured["url"] == "http://127.0.0.1:18081/v1/chat/completions"
+    assert captured["body"]["model"] == "Qwen"
+    assert captured["body"]["max_tokens"] == 1
+    assert captured["timeout"] == h.DEFAULT_LOAD_TIMEOUT_S
+
+
+def test_load_model_failure_is_an_actionable_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args, **_kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(h.urllib.request, "urlopen", boom)
+    server = h.LadderServer(
+        port=18082,
+        models_ini=tmp_path / "models.ini",
+        start_script=tmp_path / "start-llama.sh",
+        log_path=tmp_path / "llama-server.log",
+    )
+
+    with pytest.raises(h.HarnessError, match="could not load 'Qwen'"):
+        server._load_model()
+
+
+def test_family_pids_walks_descendants(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        h, "_parent_map", lambda: {100: 1, 101: 1, 200: 100, 201: 200, 300: 1}
+    )
+
+    assert sorted(h.family_pids(100)) == [100, 200, 201]
+    assert h.family_pids(None) == []
+
+
+def test_read_proc_family_status_sums_rss_and_takes_peak_hwm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Router mode keeps the model in a child, so RSS is the family total."""
+    monkeypatch.setattr(h, "family_pids", lambda _pid: [1, 2])
+    per_pid = {
+        1: {"VmRSS": 60.0, "VmHWM": 80.0},
+        2: {"VmRSS": 5_000.0, "VmHWM": 41_000.0},
+    }
+    monkeypatch.setattr(h, "read_proc_status", lambda pid: per_pid.get(pid, {}))
+
+    status = h.read_proc_family_status(1)
+
+    assert status["VmRSS"] == pytest.approx(5_060.0)
+    assert status["VmHWM"] == pytest.approx(41_000.0)
+
+
+# ---------------------------------------------------------------------------
+# build-b13115 fallback: eval lines alone (no task-progress vocabulary)
+# ---------------------------------------------------------------------------
+
+B13115_LOG = """\
+[41617] 0.05.669.800 I slot print_timing: id  0 | task 0 | prompt eval time =     304.61 ms /    24 tokens (   12.69 ms per token,    78.79 tokens per second)
+[41617] 1.44.561.801 I slot print_timing: id  1 | task 5 | prompt eval time =   98856.06 ms / 70541 tokens (    1.40 ms per token,   713.57 tokens per second)
+[41617] 1.44.561.806 I slot print_timing: id  1 | task 5 |        eval time =    2500.00 ms /    64 tokens (   39.06 ms per token,    25.60 tokens per second)
+[41617] 1.44.694.375 I slot print_timing: id  1 | task 17 | prompt eval time =     108.73 ms /     4 tokens (   27.18 ms per token,    36.79 tokens per second)
+[41617] 1.44.694.379 I slot print_timing: id  1 | task 17 |        eval time =    2600.00 ms /    64 tokens (   40.62 ms per token,    24.62 tokens per second)
+"""
+
+
+def test_log_parser_falls_back_to_eval_lines_for_this_build(tmp_path: Path) -> None:
+    """b13115 logs timing but not the task-progress vocabulary.
+
+    The cold full prompt is the last large prefill; the warm re-send evaluates
+    only the uncached remainder, so ``1 - 4/70541`` is the cached ratio.
+    """
+    log = tmp_path / "llama-server.log"
+    log.write_text(B13115_LOG, encoding="utf-8")
+
+    parsed = h.parse_llama_log(log)
+
+    assert parsed["cached_ratio"] == pytest.approx(0.9999, abs=1e-4)
+    assert parsed["cached_ratio_source"] == "eval-line-prefill"
+    assert parsed["prompt_eval_tok_s"]["median"] == pytest.approx(713.57)
+    assert parsed["decode_tok_s"]["median"] == pytest.approx(25.11)
+    assert parsed["first_byte_ms"] == {"cold": 98856.1, "warm": 108.7}
+
+
+def test_measurement_prompt_asks_for_a_decode_sample() -> None:
+    """One output token would leave decode throughput unmeasurable."""
+    assert h.DECODE_SAMPLE_TOKENS >= 32
+
+
+def test_tokenize_count_names_the_model_in_router_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict = {}
+
+    class FakeResponse:
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b'{"tokens": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]}'
+
+    def fake_urlopen(request, timeout=None):
+        captured["body"] = json.loads(request.data)
+        return FakeResponse()
+
+    monkeypatch.setattr(h.urllib.request, "urlopen", fake_urlopen)
+
+    assert h._tokenize_count(8080, "hello", model="Qwen") == 11
+    assert captured["body"]["model"] == "Qwen"
