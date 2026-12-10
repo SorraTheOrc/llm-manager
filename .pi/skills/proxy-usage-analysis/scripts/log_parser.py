@@ -326,6 +326,15 @@ RE_MEASUREMENT = re.compile(r"\bmeasurement=([A-Za-z_:]+)")
 # ``pool_exhausted`` line also names ``no_slot_holders=``; the report aggregates
 # the cause, so the holder list is deliberately left unparsed.
 RE_NO_SLOT_CAUSE = re.compile(r"\bno_slot_cause=([A-Za-z_]+)")
+# Slot-pin provenance (LP-0MXHNBJYD008YTRO AC4, consumed by
+# LP-0MXHNC12Y0028IQ7): every ``routing_resident_prefix`` decision line ends
+# with the additive ``id_slot_pinned=true|false`` field once the pinning fix is
+# deployed — ``true`` when the dispatch addressed the session's owned candidate
+# slot, ``false`` when it fell back to the previous unpinned dispatch and the
+# measurement therefore read a slot the request did not own. Tri-state on
+# purpose: ``None`` on lines predating the field (a pre-deploy process), so a
+# window is never reclassified as "unpinned".
+RE_ID_SLOT_PINNED = re.compile(r"\bid_slot_pinned=(true|false)\b")
 RE_TENANT_LIMIT = re.compile(r"\btenants=(\d+|none)\b")
 RE_TENANT_OCCUPANTS = re.compile(r"\boccupants=(\d+)")
 RE_EVICTION_REASON = re.compile(r"\breason=([A-Za-z_]+)")
@@ -902,6 +911,10 @@ class LogEvent:
     # ``measurement=unavailable:no_slot`` line. ``None`` when absent (a legacy
     # line or a decision that was measured), never a fabricated cause.
     no_slot_cause: str | None = None
+    # Slot-pin provenance (LP-0MXHNBSR0001E88G-era routing, emitted by
+    # LP-0MXHNBJYD008YTRO AC4): whether the dispatch addressed the session's
+    # owned candidate slot. ``None`` when the line predates the field.
+    id_slot_pinned: bool | None = None
     tenant_limit: int | None = None
     tenant_occupants: int | None = None
     # Eviction evidence (LP-0MVN1IQTF0037WTG AC6, ``local_eviction`` kind): the
@@ -1502,6 +1515,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             residency_source=_first(RE_RESIDENCY_SOURCE, msg),
             measurement=_first(RE_MEASUREMENT, msg),
             no_slot_cause=_first(RE_NO_SLOT_CAUSE, msg),
+            id_slot_pinned=_bool(RE_ID_SLOT_PINNED, msg),
             tenant_limit=(
                 int(_first(RE_TENANT_LIMIT, msg))
                 if _first(RE_TENANT_LIMIT, msg)
