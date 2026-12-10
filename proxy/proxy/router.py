@@ -168,6 +168,7 @@ async def _stamp_measured_prefill_record(srv, endpoint, session_id, measured) ->
 import proxy.metrics as metrics  # noqa: E402
 from proxy import cold_start  # noqa: E402
 from proxy import measured_prefill as _measured_prefill  # noqa: E402
+from proxy import slot_pin as _slot_pin  # noqa: E402
 from proxy.disconnect_reaper import client_disconnect_observed  # noqa: E402,F401
 from proxy.lifecycle import (  # noqa: E402
     _compute_adaptive_timeout,
@@ -1600,6 +1601,44 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             _suppress_progress_events = False
             _measured_abort_settings = None
 
+    # ── Slot affinity: serve the slot this session owns (LP-0MXHNBJYD008YTRO) ──
+    # Candidate-first admission already assigned and *measured* a slot, but
+    # nothing told llama-server which slot to serve, so ``kv_unified=false``
+    # (``--parallel 2``) meant the engine picked one and the owned slot's KV
+    # was never reused (measured 2026-12-10: 321 of 330 measured decisions read
+    # ``n_past_actual=0`` even when the session *was* the registry holder). The
+    # pin is applied to a COPY of the body, after every other body rewrite and
+    # before the send, so ``body_json`` (the recorded/client-visible payload)
+    # never carries the internal key; with no ownership the body is forwarded
+    # byte-for-byte unchanged (AC1). Best-effort: see ``_slot_pin.body()`` and
+    # the rejection fallback on both send paths (AC4).
+    _dispatch_slot_pin = _slot_pin.plan_pin(
+        session_id,
+        body_json,
+        body,
+        endpoint=endpoint,
+        server_config=server_config,
+    )
+
+    def _upstream_body() -> bytes:
+        """The body the next upstream attempt sends (pinned, unless degraded)."""
+        return _dispatch_slot_pin.body() if _dispatch_slot_pin is not None else body
+
+    async def _note_slot_pin_rejection(status_code, message) -> None:
+        """Fail open to the unpinned body when llama-server rejects the pin.
+
+        Called only on the client-error statuses (400/404/422): no generation
+        happened, so the single unpinned retry is free of side effects. The
+        ``slot_pin_fallback`` line is emitted once per dispatch.
+        """
+        if _dispatch_slot_pin is None or not _dispatch_slot_pin.can_degrade():
+            return
+        if not _slot_pin.is_slot_pin_rejection(status_code, message):
+            return
+        _dispatch_slot_pin.degrade(
+            status_code, session_id=session_id, endpoint=endpoint
+        )
+
     try:
         from proxy import priority as _priority_mod
 
@@ -2053,9 +2092,37 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             request.method,
                             target_url,
                             headers=headers,
-                            content=body,
+                            content=_upstream_body(),
                         )
                         stream_resp = await stream_cm.__aenter__()
+                        # Slot pin rejected upstream? Fail open once, unpinned
+                        # (LP-0MXHNBJYD008YTRO AC4): the error body is tiny and
+                        # only read for a client-error status.
+                        if (
+                            _dispatch_slot_pin is not None
+                            and _dispatch_slot_pin.can_degrade()
+                            and stream_resp.status_code
+                            in _slot_pin.SLOT_REJECTION_STATUSES
+                        ):
+                            try:
+                                _rejection_body = await stream_resp.aread()
+                            except Exception:
+                                _rejection_body = b""
+                            await _note_slot_pin_rejection(
+                                stream_resp.status_code, _rejection_body
+                            )
+                            if _dispatch_slot_pin.degraded:
+                                try:
+                                    await stream_cm.__aexit__(None, None, None)
+                                except Exception:
+                                    pass
+                                stream_cm = client.stream(
+                                    request.method,
+                                    target_url,
+                                    headers=headers,
+                                    content=_upstream_body(),
+                                )
+                                stream_resp = await stream_cm.__aenter__()
                         return stream_cm, stream_resp
 
                     # Enter the stream with bounded retries on transient backend failures.
@@ -4165,13 +4232,28 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             method = request.method.lower()
 
                             async def _send_once():
-                                return await getattr(
-                                    client, method
-                                )(
+                                _sent = await getattr(client, method)(
                                     target_url,
                                     headers=headers,
-                                    content=body,
+                                    content=_upstream_body(),
                                 )
+                                # Fail open once when the pin itself is what
+                                # upstream refused (LP-0MXHNBJYD008YTRO AC4).
+                                if (
+                                    _dispatch_slot_pin is not None
+                                    and _dispatch_slot_pin.can_degrade()
+                                ):
+                                    await _note_slot_pin_rejection(
+                                        _sent.status_code,
+                                        getattr(_sent, "content", b""),
+                                    )
+                                    if _dispatch_slot_pin.degraded:
+                                        _sent = await getattr(client, method)(
+                                            target_url,
+                                            headers=headers,
+                                            content=_upstream_body(),
+                                        )
+                                return _sent
 
                             try:
                                 response = (

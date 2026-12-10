@@ -2116,6 +2116,36 @@ server:
   slot_owner_ttl_s: 900
 
   # -----------------------------------------------------------------------
+  # Slot pinning: serve the slot the session owns (LP-0MXHNBJYD008YTRO)
+  # -----------------------------------------------------------------------
+  # Candidate-first admission assigns (and measures) a slot for every local
+  # admission, but llama.cpp picks the served slot per request unless the
+  # request names it. Without a pin, the registry entry is fiction: on
+  # 2026-12-10 321 of 330 measured decisions read ``n_past_actual=0`` even
+  # when the deciding session was the registry holder, so resident admission
+  # stayed at 0 with contention cleared.
+  #
+  # With pinning on, a local dispatch whose session owns slot N forwards
+  # ``id_slot: N`` to llama-server (on a copy of the body — the recorded
+  # client payload never gains the key). A dispatch with no ownership is
+  # forwarded byte-for-byte unchanged. The pin is best-effort: a build that
+  # rejects ``id_slot`` degrades to an unpinned dispatch after one non-
+  # generating retry, logging ``slot_pin_fallback`` (never a client error).
+  # Each ``routing_resident_prefix`` decision line records
+  # ``id_slot_pinned=true|false``, so the effect is measurable per window.
+  #
+  # Queueing consequence: a pinned slot serialises the session's own
+  # concurrent requests behind that one slot (the per-slot lock already did
+  # this for the owned slot) and llama-server may queue a pinned request
+  # behind another request holding it. That is the price of reusing the
+  # prefix; the eviction/ETA guards are unchanged.
+  #
+  # ROLLBACK: set ``local_slot_pin_enabled: 0`` (false/off/no accepted). One
+  # value restores the pre-change unpinned dispatch byte-for-byte. Absent or
+  # malformed keeps the shipped default (enabled).
+  local_slot_pin_enabled: true
+
+  # -----------------------------------------------------------------------
   # Prefill serialisation (LP-0MVGDUUV3001XFRJ)
   # -----------------------------------------------------------------------
   # Maximum concurrent local PREFILLS (dispatch → first byte). Decoding in

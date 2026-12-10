@@ -4489,13 +4489,33 @@ def _log_residency_decision(
             no_slot_suffix = f" no_slot_cause={closed_no_slot_cause}"
             if closed_no_slot_cause == NO_SLOT_CAUSE_POOL_EXHAUSTED:
                 no_slot_suffix += f" no_slot_holders={no_slot_holders or 'none'}"
+        # Slot affinity (LP-0MXHNBJYD008YTRO AC4): the additive final field says
+        # whether this admission's dispatch will ask llama-server to serve the
+        # slot the session **owns** (``session._slot_owners``) instead of
+        # letting llama.cpp pick one. It is derived from the same read-only
+        # registry lookup the dispatch itself uses, so the line and the
+        # upstream body agree; ``false`` means the pre-change unpinned dispatch
+        # (no ownership, or the single rollback key is off). Appended after the
+        # deployed tail, so every pre-existing key keeps its relative position.
+        try:
+            from proxy import slot_pin as _slot_pin_module
+
+            _pinned_slot = _slot_pin_module.pinned_slot_id(
+                session_id, endpoint=endpoint, server_config=server_config
+            )
+        except Exception:
+            _pinned_slot = None
+        pin_suffix = (
+            " id_slot_pinned=true" if _pinned_slot is not None
+            else " id_slot_pinned=false"
+        )
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
             "slot_owner_session=%s residency_source=%s measurement=%s min_ratio=%s "
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
-            "slot_candidate=%s new_tokens=%s" + cause_suffix + no_slot_suffix,
+            "slot_candidate=%s new_tokens=%s" + cause_suffix + no_slot_suffix + pin_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",

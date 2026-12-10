@@ -4721,6 +4721,10 @@ def test_overhead_budget_verdict_uses_the_measured_p95():
 #: move. The last three are the additive suffix this group appended, in the
 #: order the docs state: ``admission_overhead_ms=`` (F5),
 #: ``slot_candidate=`` (F6) and ``new_tokens=`` (this slice, appended last).
+#: Slot-affinity attribution field (LP-0MXHNBJYD008YTRO AC4): appended last
+#: on every decision line, so the dispatch's pin is countable per window.
+SLOT_PIN_FIELD = "id_slot_pinned"
+
 DECISION_LINE_KEYS = (
     "provider",
     "model",
@@ -4740,6 +4744,7 @@ DECISION_LINE_KEYS = (
     "admission_overhead_ms",
     "slot_candidate",
     "new_tokens",
+    SLOT_PIN_FIELD,
 )
 
 
@@ -4851,14 +4856,17 @@ def test_decision_line_grammar_is_pinned_for_admit_and_refuse(
     refused = _decision_keys(_decision_line(caplog))
 
     assert admitted == list(DECISION_LINE_KEYS)
-    # A refusal appends exactly the attribution tail (LP-0MXB3EN05005IIVL).
+    # A refusal appends exactly the attribution tail (LP-0MXB3EN05005IIVL),
+    # with the slot-affinity field still last (LP-0MXHNBJYD008YTRO AC4).
     assert refused == DECISION_LINE_KEYS_REFUSAL
-    # The priced count stays the deployed tail on both verdicts; the refusal
-    # only appends ``residency_cause=`` after it.
-    assert admitted[-1] == "new_tokens"
-    assert admitted[-2] == "slot_candidate" == refused[-3]
-    assert refused[-2] == "new_tokens"
-    assert refused[-1] == RESIDENCY_CAUSE_FIELD
+    # The priced count stays the deployed tail of the base grammar; the
+    # refusal appends ``residency_cause=`` after it.
+    assert admitted[-1] == SLOT_PIN_FIELD
+    assert admitted[-2] == "new_tokens"
+    assert admitted[-3] == "slot_candidate"
+    assert refused[-3] == "new_tokens"
+    assert refused[-2] == RESIDENCY_CAUSE_FIELD
+    assert refused[-1] == SLOT_PIN_FIELD
 
 
 def test_decision_line_reports_no_price_when_no_rung_priced(caplog, monkeypatch):
@@ -4959,8 +4967,11 @@ RESIDENCY_CAUSE_VOCABULARY = (
 )
 
 #: A `resident_prefix_insufficient` line is the deployed decision grammar plus
-#: exactly this one appended key — pinned here so the tail stays fixed.
-DECISION_LINE_KEYS_REFUSAL = list(DECISION_LINE_KEYS) + [RESIDENCY_CAUSE_FIELD]
+#: exactly one appended key (the refusal cause), then the slot-affinity field,
+#: which is last on every line — pinned here so the tail stays fixed.
+DECISION_LINE_KEYS_REFUSAL = (
+    list(DECISION_LINE_KEYS)[:-1] + [RESIDENCY_CAUSE_FIELD, SLOT_PIN_FIELD]
+)
 
 #: Pending `test_resident_prefix_*` pins -> owning item(s). Empty since
 #: LP-0MXB3EN05005IIVL shipped: a future pending pin must be added here with
@@ -5163,7 +5174,8 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
     deployed ``DECISION_LINE_KEYS``. The implementation child may append
     ``residency_cause=`` **after** ``new_tokens=`` (the deployed tail), then
     the no-slot attribution fields (``no_slot_cause=``, and
-    ``no_slot_holders=`` when the pool is exhausted), but must not move,
+    ``no_slot_holders=`` when the pool is exhausted), then the slot-affinity
+    field (``id_slot_pinned=``, LP-0MXHNBJYD008YTRO AC4), but must not move,
     rename or drop a pre-existing key, and the refusal keeps the denominator
     wording plus the configured ``min_ratio=`` unchanged.
     """
@@ -5185,7 +5197,8 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
     assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
     line = _decision_line(caplog)
     keys = _decision_keys(line)
-    baseline = list(DECISION_LINE_KEYS)
+    # The *deployed* grammar is the base keys without the newest appended field.
+    baseline = list(DECISION_LINE_KEYS)[:-1]
     assert keys[: len(baseline)] == baseline, (
         "a pre-existing decision-line key moved, was renamed or was dropped"
     )
@@ -5197,6 +5210,9 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
         expected_extras.append("no_slot_cause")
     if "no_slot_holders" in keys:
         expected_extras.append("no_slot_holders")
+    # Slot affinity is appended last on every decision line
+    # (LP-0MXHNBJYD008YTRO AC4).
+    expected_extras.append(SLOT_PIN_FIELD)
     assert extras == expected_extras, (
         "only the documented appended fields may follow the deployed tail, "
         f"got {extras}"

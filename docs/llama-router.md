@@ -578,6 +578,73 @@ server:
 > ceiling and effective warm/cold thresholds so an operator can confirm the
 > runtime value.
 
+### Slot affinity: the served slot is the owned candidate (`LP-0MXHNBJYD008YTRO`)
+
+A residency measurement is only worth the slot it is measured against.
+Candidate-first admission assigns the session a slot (`proxy/session.py`
+registry, `session._slot_owners`) and measures **that** slot's reusable prefix
+— but until this change the main local dispatch forwarded the client body
+unchanged, so llama.cpp picked the served slot per request (`kv_unified=false`,
+`--parallel N`). The registry entry was fiction: the session owned slot N, a
+different slot served the prompt, and N's KV cache was never reused.
+
+Measured 2026-12-10 (`docs/dev/residency-slot-ownership.md`, H3): **321 of 330**
+measured decisions read `n_past_actual=0` even though the deciding session
+*was* the registry holder, and with contention fully cleared (258/258
+measured) resident admission was still **0** because the measurement read
+zero. `id_slot` previously appeared in one sender only
+(`proxy/compaction_summarizer.py`, for the pinned summariser).
+
+The dispatch now asks for the slot the session owns:
+
+- `proxy/slot_pin.py::pinned_slot_id` reads the ownership registry
+  **read-only** (it never assigns) with the request's endpoint scope first and
+  the whole registry as fallback, so legacy single-server keys keep working.
+- The value is injected as `id_slot` on a **copy** of the parsed body after
+  every other body rewrite and immediately before the send. The recorded /
+  client-visible payload (`body_json`) never gains the key; the persisted
+  session history is unaffected.
+- **No ownership ⇒ no `id_slot`, byte-for-byte.** A session without a registry
+  binding (or a request that is not a JSON body) is forwarded exactly as
+  before, which is also what a client that already set its own `id_slot` sees.
+
+Each `routing_resident_prefix` decision line ends with the additive
+`id_slot_pinned=` field, derived from the same read-only lookup the dispatch
+uses, so the effect is countable per window:
+
+```
+routing_resident_prefix ... slot_candidate=0 new_tokens=… id_slot_pinned=true
+```
+
+**Fail-open (best effort).** llama-server may not support `id_slot` (older
+build) or may reject the pinned slot under contention. On a client-error
+status (`400`/`404`/`422`) whose message names the slot, the dispatch retries
+**once** with the unpinned body — no generation had started, so the retry is
+free of side effects — and logs:
+
+```
+slot_pin_fallback session=<id> slot=<n> status=<code> reason=upstream_rejected endpoint=<url|none>
+```
+
+The client sees the unpinned result; no user-visible error is introduced. Any
+error, unreadable registry or malformed config resolves to the pre-change
+unpinned dispatch.
+
+**Queueing consequence (accepted trade-off).** A pinned slot serialises the
+session's own concurrent requests behind that one slot — the per-slot lock
+(`SlotLockCoordinator`) already serialised them for the owned slot — and
+llama-server may queue a pinned request behind whatever else holds that slot.
+The alternative is not reusing the prefix at all. The eviction and
+prefill-ETA guards are unchanged; if a measured window shows the queueing cost
+outweighs the recovered reuse, set `server.local_slot_pin_enabled: 0` to
+restore the pre-change dispatch and record the trade-off on the work item
+rather than keeping the pin silently.
+
+**Rollback (single flag).** `server.local_slot_pin_enabled: 0` (`false` /
+`off` / `no` accepted; absent or malformed keeps the shipped `true`) restores
+the unpinned dispatch byte-for-byte. No code revert and no restart-ordering
+constraint beyond the usual process restart.
+
 ## Per-mode slot counts (operator-directed simplification LP-0MTZRM5HV0007S0V)
 
 Each resolved mode profile defines its slot count **once** via
