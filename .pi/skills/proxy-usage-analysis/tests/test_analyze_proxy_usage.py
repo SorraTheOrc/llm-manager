@@ -9229,16 +9229,39 @@ class TestPerformanceMetricInputs:
     # -- prompt cache ------------------------------------------------------
 
     def test_prompt_cache_stats_median_ratio_and_state_shares(self):
+        """The median medians measured ratios (LP-0MXHNAX6N000XIZ7)."""
         events = [
-            _ttft_event(WINDOW_START, cached_ratio=0.9, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.5, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.1, cache_state="cold"),
-            _ttft_event(WINDOW_START, cached_ratio=0.7, cache_state="restored"),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.9,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.5,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.1,
+                cache_state="cold",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.7,
+                cache_state="restored",
+                cache_ratio_basis="measured",
+            ),
         ]
         stats = aggregation.prompt_cache_stats(events)
         assert stats is not None
         assert stats.metric_id == "prompt_cache_hit_ratio"
         assert stats.samples == 4
+        assert stats.measured_samples == 4
+        assert stats.unmeasured_samples == 0
         assert stats.median_cached_ratio == 0.6
         # ``restored`` counts in neither share, so the shares need not sum to 100.
         assert stats.stated_samples == 4
@@ -9264,8 +9287,18 @@ class TestPerformanceMetricInputs:
         """``cached_ratio`` is logged to two decimals; a one-decimal median
         would collapse 0.935 onto 0.9 and hide a real improvement."""
         events = [
-            _ttft_event(WINDOW_START, cached_ratio=0.95, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.92, cache_state="warm"),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.95,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.92,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
         ]
         stats = aggregation.prompt_cache_stats(events)
         assert stats is not None
@@ -9681,17 +9714,19 @@ class TestPerformanceMetricInputs:
 #   reason sentence and the measured/unmeasured dispatch counts when nothing
 #   was measured, and the measured median when dispatches were measured.
 #
-# These cells are written ``pytest.mark.xfail(strict=True)`` (repository
+# These cells were written ``pytest.mark.xfail(strict=True)`` (repository
 # convention for a test-only slice landing green before its implementation
-# items): the pre-change tree fails them for the intended reasons, and a strict
-# xfail becomes an XPASS **failure** as soon as the behaviour ships
-# (parser/stamp LP-0MXHNAWEG000Y9OE, metric LP-0MXHNAX6N000XIZ7, rendering
-# LP-0MXHNB1IT005A0NU), which forces the markers to be removed.
+# items): a strict xfail becomes an XPASS **failure** as soon as the behaviour
+# ships, which forces the marker to be removed by the owning impl item. The
+# parser and aggregation cells below are live now (parser/stamp
+# LP-0MXHNAWEG000Y9OE, metric LP-0MXHNAX6N000XIZ7), and so is the measured
+# median's rendering; only the *absence* rendering (n/a plus a stated reason
+# and the provenance counts) still carries the marker, until the rendering item
+# (LP-0MXHNB1IT005A0NU) lands.
 
-_CACHE_PROVENANCE_PENDING = pytest.mark.xfail(
+_CACHE_RENDERING_PENDING = pytest.mark.xfail(
     strict=True,
-    reason="cache provenance not shipped yet (LP-0MXHNAWEG000Y9OE / "
-    "LP-0MXHNAX6N000XIZ7 / LP-0MXHNB1IT005A0NU)",
+    reason="cache provenance rendering not shipped yet (LP-0MXHNB1IT005A0NU)",
 )
 
 #: A dispatch line in the pre-change wire format: a predicted placeholder
@@ -9763,7 +9798,6 @@ def _scorecard_actual(report: str, label: str) -> str:
     raise AssertionError(f"scorecard row {label!r} not found in the report")
 
 
-@_CACHE_PROVENANCE_PENDING
 class TestPromptCacheProvenance:
     """Provenance parsing, the measured-only metric and its rendering."""
 
@@ -9865,8 +9899,33 @@ class TestPromptCacheProvenance:
         inputs = aggregation.performance_metric_inputs(summary)
         assert inputs["prompt_cache_hit_ratio"] is None
 
+    def test_mixed_window_medians_only_the_measured_ratio(self):
+        """Predictions are counted and named, but never enter the median."""
+        stats = aggregation.prompt_cache_stats(
+            [
+                _measured_event(0.98),
+                _predicted_cold_event("s2"),
+                _measured_event(0.96, session="s3"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s4",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.97)
+        assert stats.measured_samples == 2
+        assert stats.unmeasured_samples == 2
+        assert dict(stats.unmeasured_reasons) == {"predicted": 1, "unavailable": 1}
+        # The window is measured, so there is nothing to explain.
+        assert stats.median_na_reason is None
+
     # -- reporting ------------------------------------------------------
 
+    @_CACHE_RENDERING_PENDING
     def test_unmeasured_window_renders_na_with_a_reason_and_counts(self):
         summary = _prompt_cache_summary(
             [_predicted_cold_event(f"s{i}") for i in range(3)]

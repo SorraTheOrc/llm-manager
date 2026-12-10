@@ -850,7 +850,7 @@ key, the `--json` key and the detail-subsection prefix.
 | `time_to_first_token` | Time to first token | ms | lower is better | `dispatch_first_byte_ms` and `ttft_seconds` log lines |
 | `stream_error_rate` | Stream error rate | % | lower is better | `Stream error` and `Stream finished reason=error` lines |
 | `context_pressure` | Context-size pressure | % | lower is better | Per-session peak context (`max_context_size`) versus the effective per-slot context (`local_model_ctx_size` / active slots) |
-| `prompt_cache_hit_ratio` | Prompt cache hit ratio | ratio | higher is better | `cached_ratio` and `cache_state` log fields |
+| `prompt_cache_hit_ratio` | Prompt cache hit ratio | ratio | higher is better | measured cached_ratio / window_cached_ratio and cache_state log fields |
 | `contention_denials_per_hour` | Contention denials per hour | denials/h | lower is better | `local_dispatch_denied` log events |
 | `prefill_eta_accuracy` | Prefill ETA error | % | lower is better | median absolute relative error between the admission guard's priced prefill ETA and the dispatch's observed first byte (local_admission_guard and dispatch first-byte pairs) |
 
@@ -897,10 +897,18 @@ single roll-up that produces exactly these keys):
   sizes approaching per-slot limits** recommendation applies. Sessions whose
   per-slot limit cannot be resolved are excluded, and a window with no
   measurable session renders `n/a`, never `0`.
-- **`prompt_cache_hit_ratio`** — median `cached_ratio` across local dispatches
-  (a 0–1 ratio, rendered to three decimals); the warm/cold share comes from
-  the `cache_state` field. The underlying data section is **Time to first
-  token**, which carries the per-dispatch cache fields.
+- **`prompt_cache_hit_ratio`** — median of the **measured** prompt-cache
+  ratio across local dispatches — `window_cached_ratio` when the dispatch
+  stamps `window_ratio_basis=measured`, otherwise `cached_ratio` when its
+  `cache_ratio_basis=measured` — (a 0–1 ratio, rendered to three decimals).
+  A predicted or absent figure never enters the median: a window with no
+  measured dispatch renders `n/a` with a stated reason plus the
+  measured/unmeasured dispatch counts (`measured_samples` / `unmeasured_samples` /
+  `unmeasured_reasons` on `PromptCacheStats`), while a genuine measured `0.0`
+  stays `0.0`. The warm/cold share comes from the `cache_state` field
+  (`unknown` counts in neither share and stays visible in `state_counts`).
+  The underlying data section is **Time to first token**, which carries the
+  per-dispatch cache fields and their provenance.
 - **`contention_denials_per_hour`** — `local_dispatch_denied` events divided
   by the window length in hours (the **Local contention prediction vs
   reality** section's denials-per-hour row). `n/a` for a zero-length window.

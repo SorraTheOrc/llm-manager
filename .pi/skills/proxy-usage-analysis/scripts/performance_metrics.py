@@ -206,7 +206,10 @@ METRIC_REGISTRY: tuple[Metric, ...] = (
         label="Prompt cache hit ratio",
         unit="ratio",
         direction=HIGHER,
-        source="cached_ratio and cache_state log fields",
+        source=(
+            "measured cached_ratio / window_cached_ratio and cache_state "
+            "log fields"
+        ),
     ),
     Metric(
         id="contention_denials_per_hour",

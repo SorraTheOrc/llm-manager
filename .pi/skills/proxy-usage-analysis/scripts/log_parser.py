@@ -76,6 +76,14 @@ RE_DISPATCH_TO_FIRST_BYTE = re.compile(r"dispatch_to_first_byte_ms=([\d.]+)")
 RE_QUEUE_WAIT_MS = re.compile(r"queue_wait_ms=([\d.]+)")
 RE_CACHE_STATE = re.compile(r"\bcache_state=(\w+)")
 RE_CACHED_RATIO = re.compile(r"\bcached_ratio=([\d.]+)")
+# Provenance of the two fields above (LP-0MXHNAX6N000XIZ7, parent AC2): the
+# dispatch line states whether its cache figures are a measurement or a
+# prediction, so the metric never reads a predicted placeholder as evidence.
+# The ``\b`` anchors keep ``cached_ratio=`` from matching inside
+# ``window_cached_ratio=`` (``_`` is a word character, so it does not).
+RE_WINDOW_CACHED_RATIO = re.compile(r"\bwindow_cached_ratio=([\d.]+)")
+RE_WINDOW_RATIO_BASIS = re.compile(r"\bwindow_ratio_basis=(\w+)")
+RE_CACHE_RATIO_BASIS = re.compile(r"\bcache_ratio_basis=(\w+)")
 RE_TTFT_SECONDS = re.compile(
     r"ttft_seconds=([\d.]+)"
 )
@@ -763,6 +771,14 @@ class LogEvent:
     queue_wait_ms: float | None = None
     cache_state: str | None = None
     cached_ratio: float | None = None
+    #: Provenance of the cache figures above (LP-0MXHNAX6N000XIZ7): the
+    #: dispatch's resolved window ratio and the basis of each cache field —
+    #: ``measured`` / ``predicted`` / ``unavailable``. All three are ``None``
+    #: on lines predating the stamp (never ``0``), which is exactly how a
+    #: legacy placeholder is kept out of the measured median.
+    window_cached_ratio: float | None = None
+    window_ratio_basis: str | None = None
+    cache_ratio_basis: str | None = None
     # Chain-hold cycle stamp (LP-0MU5AIAAY003KVM0): 0 = first (pre-hold)
     # cycle, incremented on every hold restart; ``None`` when the line does
     # not carry the token (pre-chain-hold logs). Populated on
@@ -1825,6 +1841,9 @@ def parse_log_line(line: str) -> LogEvent | None:
                 queue_wait_ms=_float(RE_QUEUE_WAIT_MS, msg),
                 cache_state=_first(RE_CACHE_STATE, msg),
                 cached_ratio=_float(RE_CACHED_RATIO, msg),
+                window_cached_ratio=_float(RE_WINDOW_CACHED_RATIO, msg),
+                window_ratio_basis=_first(RE_WINDOW_RATIO_BASIS, msg),
+                cache_ratio_basis=_first(RE_CACHE_RATIO_BASIS, msg),
                 turn=_turn_from(msg),
                 raw=line,
             )

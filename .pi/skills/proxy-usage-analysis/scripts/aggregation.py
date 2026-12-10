@@ -2900,12 +2900,23 @@ def _float_or_none(value: object) -> float | None:
 class PromptCacheStats:
     """Prompt-cache outcome of the window's local dispatches.
 
-    ``median_cached_ratio`` is the median of the already-parsed
-    ``cached_ratio=`` field; ``warm_share_pct`` / ``cold_share_pct`` are the
-    shares of the samples that carried a ``cache_state=`` token, so a
-    ``restored`` dispatch counts in neither. ``state_counts`` preserves every
-    observed state (including future ones) so a new token is visible rather
-    than silently folded into a known bucket.
+    ``median_cached_ratio`` medians the **measured** ratios only
+    (``window_cached_ratio`` when ``window_ratio_basis=measured``, else
+    ``cached_ratio`` when ``cache_ratio_basis=measured``): a prediction is not
+    evidence, so a prediction-only window leaves it ``None`` (rendered ``n/a``)
+    instead of a ``0.000`` that reads as "the cache stopped working"
+    (LP-0MXHNAX6N000XIZ7, parent AC2/AC3). ``measured_samples`` and
+    ``unmeasured_samples`` carry the provenance — ``unmeasured_reasons``
+    names each reason (``predicted`` / ``unavailable`` / ``unrecorded``) and
+    ``median_na_reason`` states why the median is absent, ``None`` when it is
+    measured. ``samples`` stays the count of dispatches that logged a numeric
+    ``cached_ratio=`` (measured or predicted), for existing readers.
+
+    ``warm_share_pct`` / ``cold_share_pct`` are the shares of the samples that
+    carried a ``cache_state=`` token, so a ``restored`` dispatch counts in
+    neither. ``state_counts`` preserves every observed state (including
+    ``unknown`` and future ones) so a new token is visible rather than
+    silently folded into a known bucket.
     """
 
     metric_id: ClassVar[str] = PROMPT_CACHE_METRIC_ID
@@ -2916,6 +2927,51 @@ class PromptCacheStats:
     warm_share_pct: float | None
     cold_share_pct: float | None
     state_counts: tuple[tuple[str, int], ...] = ()
+    measured_samples: int = 0
+    unmeasured_samples: int = 0
+    unmeasured_reasons: tuple[tuple[str, int], ...] = ()
+    median_na_reason: str | None = None
+
+
+#: Basis token the proxy stamps when a cache figure is a measurement
+#: (``proxy/docs/routing.md``); anything else is a prediction or unavailable.
+CACHE_RATIO_BASIS_MEASURED = "measured"
+
+#: Reason recorded for a dispatch line that predates the provenance stamp: it
+#: cannot be read as a measured ``0.0``, but nothing says what it was either.
+CACHE_RATIO_BASIS_UNRECORDED = "unrecorded"
+
+
+def _measured_cache_ratio(event: LogEvent) -> float | None:
+    """The dispatch's measured prompt-cache ratio, ``None`` without one.
+
+    The resolved window ratio wins when it is a measurement (it already folds
+    in the observed prefill), else a ``cached_ratio`` explicitly stamped
+    ``measured`` is used. A predicted or unavailable figure — and every line
+    that predates the provenance fields — returns ``None``, never ``0.0``.
+    """
+    window_ratio = _float_or_none(getattr(event, "window_cached_ratio", None))
+    if (
+        getattr(event, "window_ratio_basis", None) == CACHE_RATIO_BASIS_MEASURED
+        and window_ratio is not None
+    ):
+        return window_ratio
+    cached_ratio = _float_or_none(getattr(event, "cached_ratio", None))
+    if (
+        getattr(event, "cache_ratio_basis", None) == CACHE_RATIO_BASIS_MEASURED
+        and cached_ratio is not None
+    ):
+        return cached_ratio
+    return None
+
+
+def _unmeasured_cache_reason(event: LogEvent) -> str:
+    """Why *event* carries no measured ratio today."""
+    return str(
+        getattr(event, "cache_ratio_basis", None)
+        or getattr(event, "window_ratio_basis", None)
+        or CACHE_RATIO_BASIS_UNRECORDED
+    )
 
 
 def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
@@ -2923,23 +2979,51 @@ def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
 
     *events* are the in-window TTFT events (``AnalysisResult.ttft_events``): the
     local ``dispatch_first_byte_ms=`` line is the only one that carries
-    ``cached_ratio=`` / ``cache_state=``, and remote ``ttft_seconds=`` lines
-    parse to ``None`` for both fields. Returns ``None`` when the window carries
-    neither a ratio nor a state — i.e. no cache evidence at all.
+    ``cached_ratio=`` / ``cache_state=`` / the provenance fields, and remote
+    ``ttft_seconds=`` lines parse to ``None`` for all of them (they are ignored
+    rather than counted as unmeasured). Returns ``None`` when the window carries
+    no cache evidence at all.
     """
     ratios: list[float] = []
+    measured_ratios: list[float] = []
     states: Counter = Counter()
+    unmeasured_reasons: Counter = Counter()
+    unmeasured = 0
     for event in events:
         ratio = _float_or_none(getattr(event, "cached_ratio", None))
+        state = getattr(event, "cache_state", None)
+        has_evidence = bool(
+            ratio is not None
+            or state
+            or getattr(event, "window_cached_ratio", None) is not None
+            or getattr(event, "window_ratio_basis", None)
+            or getattr(event, "cache_ratio_basis", None)
+        )
+        if not has_evidence:
+            continue
         if ratio is not None:
             ratios.append(ratio)
-        state = getattr(event, "cache_state", None)
         if state:
             states[str(state)] += 1
-    if not ratios and not states:
+        measured_ratio = _measured_cache_ratio(event)
+        if measured_ratio is None:
+            unmeasured += 1
+            unmeasured_reasons[_unmeasured_cache_reason(event)] += 1
+        else:
+            measured_ratios.append(measured_ratio)
+    if not ratios and not states and not unmeasured:
         return None
     stated = sum(states.values())
-    median_ratio = _interpolated_percentile(sorted(ratios), 50)
+    median_ratio = _interpolated_percentile(sorted(measured_ratios), 50)
+    reasons = tuple(sorted(unmeasured_reasons.items()))
+    median_na_reason = None
+    if median_ratio is None:
+        stated_reasons = ", ".join(f"{reason} {count}" for reason, count in reasons)
+        median_na_reason = (
+            "no measured prompt-cache ratio in the window "
+            f"(0 measured, {unmeasured} unmeasured"
+            f"{': ' + stated_reasons if stated_reasons else ''})"
+        )
     return PromptCacheStats(
         samples=len(ratios),
         # ``cached_ratio`` is logged to two decimals; three keeps the median
@@ -2951,6 +3035,10 @@ def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
         warm_share_pct=_share_pct(states.get(CACHE_STATE_WARM, 0), stated),
         cold_share_pct=_share_pct(states.get(CACHE_STATE_COLD, 0), stated),
         state_counts=tuple(sorted(states.items())),
+        measured_samples=len(measured_ratios),
+        unmeasured_samples=unmeasured,
+        unmeasured_reasons=reasons,
+        median_na_reason=median_na_reason,
     )
 
 

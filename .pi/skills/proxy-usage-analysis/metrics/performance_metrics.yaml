@@ -104,7 +104,7 @@ metrics:
     tolerance_pct: 10
     measurements: []
     why: "Prompt-cache reuse is what makes long, repeated conversations cheap locally; a falling hit ratio turns the same prompts into full prefill work."
-    calculation: "Median cached_ratio across local dispatches plus the warm share, from the cached_ratio and cache_state log fields on dispatch lines."
+    calculation: "Median of the measured prompt-cache ratio across local dispatches (window_cached_ratio when window_ratio_basis=measured, otherwise cached_ratio when cache_ratio_basis=measured) plus the warm share; a window with no measured dispatch reports n/a with a stated reason and the measured/unmeasured dispatch counts, from the measured cached_ratio / window_cached_ratio and cache_state log fields on dispatch lines."
     levers: "Prompt-cache slots and cache RAM, tenancy hold policy, slot-save and restore reliability, and the cache-warm routing threshold."
     trade_offs: "Holding cached prefixes resident improves reuse but consumes GPU memory that could serve another slot; aggressive eviction frees memory at the cost of cold prefill."
     data_section_anchor: "## Time to first token"
