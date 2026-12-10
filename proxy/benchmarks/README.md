@@ -27,6 +27,7 @@ python -m proxy.benchmarks.compare_results baseline_<timestamp>.json candidate_<
 | `quality_smoke.py` | Objective quality smoke set (exact answers, JSON, executable Python, diff) |
 | `compare_results.py` | Delta computation and gating policy checker |
 | `prometheus_snapshot.sh` | Helper that polls `/admin/metrics` and GPU/system memory endpoints during runs |
+| `slot_save_restore_benchmark.py` | Slot KV save/restore measurement core (native-token fixtures 38K/72K/100K/124K) |
 | `README.md` | This file — gating policy and usage documentation |
 
 ## Requirements
@@ -403,6 +404,87 @@ restarts). Triage of every recorded error in `benchmark-results/F3_candidates/`:
 The 503 `backend_unavailable` path itself is code-verified
 (`proxy/proxy/backend_health.py`, `proxy/proxy/router_helpers.py`) and
 test-covered (`proxy/tests/test_backend_resilience.py`).
+
+### slot_save_restore_benchmark.py (slot save/restore measurement core)
+
+The reusable measurement core behind the virtual-slot spike
+(LP-0MVGD9ZKI004ETTE, slice LP-0MVKU0RG0002WWF2). Every later save/restore
+measurement child drives this module instead of growing its own plumbing: it
+builds native-token prompts, drives llama-server's slot endpoints directly,
+issues a deterministic completion on the restored slot, and records failures as
+measurement outcomes rather than retrying them away.
+
+#### Fixtures (exact native token sizes)
+
+Four bands — **38K, 72K, 100K, 124K** — sized with the project's own tokenizer
+registry (`proxy.tokenizers.get_tokenizer` via the model's `tokenizer:` key in
+`config.yaml`, the same resolution the request path uses), so a "38K" fixture
+really is 38 000 Qwen tokens rather than a chars/4 guess. Each fixture leads
+with a unique salt so two bands (or two runs) can never share a KV prefix. The
+fitting loop measures, adjusts and refuses to undershoot: a band that cannot
+reach its target makes `--dry-run` **fail loudly** (exit 1, naming the band).
+
+```bash
+# Offline: validate the four fixture sizes — no llama-server, no GPU, no proxy
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run --json
+
+# A subset, or explicit token counts
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run --bands 38k,100k
+```
+
+#### Live run
+
+```bash
+python3 -m proxy.benchmarks.slot_save_restore_benchmark \
+    --base-url http://127.0.0.1:8080 --slot-id 0 --model Qwen \
+    --run-label bands-2026-01-01
+```
+
+Per band the harness issues `POST /slots/{slot-id}?action=save`, then
+`?action=restore`, then one `max_tokens: 1` completion pinned to the restored
+slot (`id_slot`, `cache_prompt: true`). The save/restore payload is
+`{"filename": <basename>}` (plus `model`), mirroring
+`proxy/proxy/session.py::_call_slot_endpoint`; each request carries the live
+adaptive timeout `min(3.0 + 0.0015 × tokens, 60)` from `config.yaml`.
+
+#### Results and the hit signal
+
+Results are append-only artifacts under `proxy/benchmarks/results/<run-label>/`:
+`raw.json` (one row per attempt: `outcome`, `elapsed_s`, `timeout_s`, `slot_id`,
+`filename`, and — when the completion ran — `prompt_n`, `prompt_total`,
+`cached_tokens`, `cached_ratio`) plus a markdown `report.md`. Override the root
+with `--output-dir`; the harness code can live in a worktree via
+`LLAMA_PROXY_BENCHMARK_ROOT` while operating on the live checkout's config.
+
+The hit signal is token based, never latency based:
+`cached_tokens = prompt_total - timings.prompt_n`, where `prompt_total` is the
+completion's `usage.prompt_tokens` (falling back to the fixture's native count)
+and `prompt_n` is what llama-server actually reprocessed. A zero-prefill
+completion (`prompt_n == 0`) is a full hit (`cached_ratio` 1.0). llama-server's
+save/restore response echo (`n_saved` / `n_restored`, `timings.save_ms` /
+`restore_ms`) is recorded as `server_tokens` / `server_ms` when present, so the
+harness needs neither that echo nor wall-clock timing to decide a hit; the
+llama-server log line (`prompt_save: ... length N`) remains a third check.
+
+A failed attempt is recorded with its outcome (`ok | http_error | timeout |
+exception | skipped`) and **never retried**: a retry would silently replace a
+timeout with a success. A failed save skips its restore and completion; a
+restore whose snapshot file is absent is `skipped` with
+`error=snapshot_missing`, mirroring `_restore_slot_snapshot`. The run continues
+to the next band. Save/restore requests are strictly serial per slot (llama-server
+serialises KV copies anyway), so a run is always safe to abort.
+
+#### Caveats inherited from the slot-count verdict
+
+The validity caveats of `docs/slot-count-verdict-lp-0mv9ungeb009xuz5.md` apply
+here: a live run only measures local behaviour when the local dispatch lease is
+held by the benchmark itself (otherwise requests queue-timeout to a remote
+provider), GPU memory capture on this host is unreliable (~0.2 GB readings) and
+non-available values are reported rather than hidden, and per-slot KV memory is
+read from the snapshot's own `n_written` echo, not inferred. The module is an
+analysis tool: no production module imports it (guard test), and its import
+graph stays stdlib + `httpx` (no request-path module is pulled in).
 
 ## Gating Policy
 
