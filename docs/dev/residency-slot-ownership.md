@@ -21,6 +21,9 @@ Related documentation: [slot-persistence-analysis-harness.md](../slot-persistenc
 (the log corpus reader), [local-slots-observability.md](../local-slots-observability.md)
 (what `available_slots` / `slots_stale` mean), and the analyser in
 `.pi/skills/proxy-usage-analysis/` (every figure below is reproducible with it).
+[`residency-slot-ownership-deploy-2026-12-10.md`](residency-slot-ownership-deploy-2026-12-10.md)
+records the deploy that put all three fixes in front of live traffic, with the
+window anchor the re-measurement must cite.
 
 ## Verdicts at a glance
 

@@ -510,6 +510,34 @@ in the working tree is either committed or reverted **and** the restart that
 loads it carries `--reason "<item id>: <what>"` (§ 4.5). A restart-free window on
 an uncommitted config certifies nothing.
 
+### 3.1i The 2026-12-10T20:59:40Z anchor — the residency slot-ownership deploy
+
+The `2026-12-10T20:59:40Z` restart (pid `853824`, loaded build
+`25d036ccb75fa414189c031c84c695ddfdb8c228`) deployed the three slot-ownership
+fixes — LP-0MXHNBSR0001E88G (`7e4a863de`), LP-0MXHNB0N2002WBOT (`209360296`) and
+LP-0MXHNBJYD008YTRO (`25d036ccb`) — that had all merged on `dev` while the
+pre-fix process (pid `387897`, started `2026-12-10T08:08:47Z`) kept serving. It
+is the restart that makes the post-fix metric observable at all:
+`id_slot_pinned` had never appeared in the corpus before it.
+
+Provenance, attribution line, `id_slot_pinned` evidence and the deploy probe are
+recorded in
+[`residency-slot-ownership-deploy-2026-12-10.md`](residency-slot-ownership-deploy-2026-12-10.md).
+The `--reason` names LP-0MXI1CNZ7009SYNX, and the startup log
+(`/tmp/proxy-startup-20261210T205940Z-853649.log`) holds exactly one
+`Proxy restart attribution` / `Application startup complete` pair.
+
+| Item | Window it needs | State after the 2026-12-10T20:59:40Z deploy | Action |
+|---|---|---|---|
+| **LP-0MXHNC12Y0028IQ7** (re-measure residency, make the report honest) | **≥ 24 h** restart-free | **Opened** — window `2026-12-10T21:00:00Z → 2026-12-11T21:00:00Z`, `startOn` set to the end | Measure from the recorded anchor; do not restart inside the window |
+| **LP-0MWBZVU04007OII2** (group-3 validation) | one attributed restart + ≥ 24 h | **Anchor available** — the attributed restart it asks for exists | Stays held on its producer review (`needsProducerReview`), not on an anchor |
+| **LP-0MWM0CRPQ000E2LJ** (V3, 7-day restart-free) | 7-day restart-free | No arm open (§ 3.1h took none); the restart settles nothing | No re-arm — `startOn` remains `2026-12-17T22:00:00Z` |
+| **LP-0MXB3EPG5006BEKC**, **LP-0MXF3MD9I004QM3G** (24 h post-deploy) | ≥ 24 h post-deploy | Unaffected — both still armed for `2026-12-17T22:00:00Z`, 7 days after this anchor | No action |
+
+The window start is the **first whole minute after** the attribution
+(`20:59:41`), per the lesson in § 3.4: pinning the raw instant would put the
+anchor's own `Logging initialised … pid=853824` line inside the window.
+
 ### 3.4 Measured windows (completed — precedent, not actionable)
 
 | Item | Window (UTC) | Anchor / loaded build | Outcome |
