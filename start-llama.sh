@@ -309,8 +309,12 @@ case "$model" in
     # `unsloth/unsloth/...` (an unresolvable repo id) in single-model mode.
     MODEL=Qwen4-35B-A3B-GGUF
     QUANTIZATION=UD-Q8_K_XL
-    # Geometry deliberately unchanged by the swap (Qwen4's native window is
-    # 1048576): keep 262144 so the quantisation measurement stays attributable.
+    # Last-resort fallback only: the live window comes from models.ini
+    # [Qwen] ctx-size (655,360 since LP-0MXGHV50F002J7BU) and this value is
+    # used only when the preset has no ctx-size for the model. It stays at the
+    # previous, conservative 262,144 rather than tracking the preset:
+    # a preset with a missing ctx-size is a broken preset, and serving the
+    # smaller window is the safe failure, not the 2.5x one.
     CONTEXT=262144
     BATCH_SIZE=8192
     # Prompt-processing micro-batch: 2048 was tried and REVERTED by
