@@ -9843,17 +9843,10 @@ class TestPerformanceMetricInputs:
 # These cells were written ``pytest.mark.xfail(strict=True)`` (repository
 # convention for a test-only slice landing green before its implementation
 # items): a strict xfail becomes an XPASS **failure** as soon as the behaviour
-# ships, which forces the marker to be removed by the owning impl item. The
-# parser and aggregation cells below are live now (parser/stamp
-# LP-0MXHNAWEG000Y9OE, metric LP-0MXHNAX6N000XIZ7), and so is the measured
-# median's rendering; only the *absence* rendering (n/a plus a stated reason
-# and the provenance counts) still carries the marker, until the rendering item
-# (LP-0MXHNB1IT005A0NU) lands.
-
-_CACHE_RENDERING_PENDING = pytest.mark.xfail(
-    strict=True,
-    reason="cache provenance rendering not shipped yet (LP-0MXHNB1IT005A0NU)",
-)
+# ships, which forces the marker to be removed by the owning impl item. All
+# the cells below are live now: the parser/stamp slice (LP-0MXHNAWEG000Y9OE),
+# the measured-only metric (LP-0MXHNAX6N000XIZ7) and the rendering of both the
+# measured median and the n/a-with-reason absence (LP-0MXHNB1IT005A0NU).
 
 #: A dispatch line in the pre-change wire format: a predicted placeholder
 #: ``cached_ratio=0.000``, no ``window_cached_ratio`` / basis tokens.
@@ -9922,6 +9915,12 @@ def _scorecard_actual(report: str, label: str) -> str:
         if cells and cells[0] == label:
             return cells[4]
     raise AssertionError(f"scorecard row {label!r} not found in the report")
+
+
+def _ttft_section(report: str) -> str:
+    """The prompt-cache data section (the TTFT section and its body)."""
+    section = report.split("## Time to first token", 1)[1]
+    return section.split("\n## ", 1)[0]
 
 
 class TestPromptCacheProvenance:
@@ -10051,7 +10050,6 @@ class TestPromptCacheProvenance:
 
     # -- reporting ------------------------------------------------------
 
-    @_CACHE_RENDERING_PENDING
     def test_unmeasured_window_renders_na_with_a_reason_and_counts(self):
         summary = _prompt_cache_summary(
             [_predicted_cold_event(f"s{i}") for i in range(3)]
@@ -10073,3 +10071,89 @@ class TestPromptCacheProvenance:
         )
         report = reporting.build_report(summary, None)
         assert _scorecard_actual(report, "Prompt cache hit ratio") == "0.980 ratio"
+        # A measured window needs no absence explanation.
+        assert "no measured prompt-cache ratio" not in report
+
+    def test_the_data_section_states_measured_and_unmeasured_counts(self):
+        """Parent AC3: the data section names both counts and the reasons."""
+        summary = _prompt_cache_summary(
+            [
+                _measured_event(0.99),
+                _predicted_cold_event("s2"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s3",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        text = " ".join(_ttft_section(report).lower().split())
+        assert "1 of 3 local dispatches measured" in text
+        assert "2 were unmeasured" in text
+        assert "predicted 1" in text
+        assert "unavailable 1" in text
+
+    def test_the_json_block_repeats_the_rendered_counts(self):
+        """The ``--json`` block and the Markdown can never disagree."""
+        summary = _prompt_cache_summary(
+            [
+                _measured_event(0.99),
+                _measured_event(0.97, session="s2"),
+                _predicted_cold_event("s3"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s4",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        block = reporting.summary_to_json(summary)["prompt_cache"]
+        assert block is not None
+        assert block["measured_samples"] == 2
+        assert block["unmeasured_samples"] == 2
+        assert block["unmeasured_reasons"] == {"predicted": 1, "unavailable": 1}
+        assert block["median_cached_ratio"] == pytest.approx(0.98)
+        assert block["median_na_reason"] is None
+        # The rendered provenance line states the very same counts.
+        text = " ".join(_ttft_section(report).lower().split())
+        assert f"{block['measured_samples']} of 4 local dispatches measured" in text
+        assert f"{block['unmeasured_samples']} were unmeasured" in text
+        for reason, count in block["unmeasured_reasons"].items():
+            assert f"{reason} {count}" in text
+
+    def test_the_json_block_is_null_without_a_cache_evidence_window(self):
+        """No dispatch evidence states nothing — never a measured ``0.0``."""
+        summary = _prompt_cache_summary([])
+        assert reporting.summary_to_json(summary)["prompt_cache"] is None
+
+    def test_provenance_renders_without_a_ttft_bucket_sample(self):
+        """A cache-evidence line without a first-byte figure still counts.
+
+        The ``## Time to first token`` table has no sample for it, but the
+        provenance line must still state the split, or the Markdown would
+        silently omit the counts the ``--json`` block reports.
+        """
+        summary = _prompt_cache_summary(
+            [
+                _ttft_event(
+                    WINDOW_START,
+                    ttft_ms=None,
+                    cache_state="cold",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="predicted",
+                )
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        text = " ".join(_ttft_section(report).lower().split())
+        assert "0 of 1 local dispatches measured" in text
+        assert "1 were unmeasured" in text
+        assert reporting.summary_to_json(summary)["prompt_cache"][
+            "unmeasured_samples"
+        ] == 1

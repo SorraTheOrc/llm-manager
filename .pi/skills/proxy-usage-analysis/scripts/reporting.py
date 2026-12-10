@@ -1348,6 +1348,34 @@ def _fmt_metric_tolerance(tolerance_pct: float) -> str:
     return f"±{float(tolerance_pct):g} %"
 
 
+def _prompt_cache_measurement_breakdown(
+    events: list[log_parser.LogEvent],
+) -> dict | None:
+    """The prompt-cache provenance shared by the report and ``--json``.
+
+    The single source of truth behind the scorecard's ``n/a`` reason, the
+    provenance line in the ``## Time to first token`` data section and the
+    additive ``prompt_cache`` ``summary_to_json`` block (LP-0MXHNB1IT005A0NU,
+    parent AC2/AC3), so the three can never disagree. Wraps
+    :func:`aggregation.prompt_cache_stats` — the measured-only computation the
+    scorecard actual already uses — and returns ``None`` when the window
+    carries no cache evidence, so "nothing logged" never reads as a measured
+    ``0``. ``median_na_reason`` is the stated absence reason (``None`` when a
+    measured median exists), and ``unmeasured_reasons`` names the basis split
+    (``predicted`` / ``unavailable`` / ``unrecorded``).
+    """
+    stats = aggregation.prompt_cache_stats(events)
+    if stats is None:
+        return None
+    return {
+        "measured_samples": stats.measured_samples,
+        "unmeasured_samples": stats.unmeasured_samples,
+        "unmeasured_reasons": dict(stats.unmeasured_reasons),
+        "median_cached_ratio": stats.median_cached_ratio,
+        "median_na_reason": stats.median_na_reason,
+    }
+
+
 def _append_performance_metrics_section(
     ap,
     summary: AnalysisResult,
@@ -1421,7 +1449,36 @@ def _append_performance_metrics_section(
             f"{_fmt_metric_value(row['actual'], metric.unit)} | {row['verdict']} |"
         )
 
+    _append_prompt_cache_na_reason(ap, summary, actuals)
     _append_cross_era_note(ap, state)
+
+
+def _append_prompt_cache_na_reason(
+    ap, summary: AnalysisResult, actuals: dict[str, float | None]
+) -> None:
+    """Explain an ``n/a`` prompt-cache row instead of leaving a bare absence.
+
+    The row already renders ``n/a`` for an unmeasured window; this sentence
+    names *why* (no measured ratio, with the measured/unmeasured dispatch
+    counts and the basis breakdown), so a ``n/a`` is never read as a cache
+    collapse (LP-0MXHNB1IT005A0NU, parent AC2). A measured window — including a
+    genuine measured ``0.0`` — renders nothing here, so existing consumers are
+    unaffected.
+    """
+    if actuals.get(aggregation.PROMPT_CACHE_METRIC_ID) is not None:
+        return
+    cache = _prompt_cache_measurement_breakdown(summary.ttft_events)
+    reason = (
+        cache["median_na_reason"]
+        if cache is not None
+        else "no prompt-cache evidence in the window (no measured ratio logged)"
+    )
+    ap("")
+    ap(
+        f"**Prompt cache hit ratio is `n/a`:** {reason}. A prediction is not a "
+        "measurement, so an absent ratio here is a missing measurement, not a "
+        "cache collapse."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -5069,6 +5126,7 @@ def _append_ttft_section(
     buckets = _ttft_buckets(ttft_events, sessions)
     if not buckets["total"]:
         ap("_No TTFT data in window._")
+        _append_prompt_cache_provenance(ap, ttft_events)
         return
     ap("Percentiles of time from dispatch to first token (ms), from local")
     ap("``dispatch_first_byte_ms=`` and remote ``ttft_seconds=`` log lines.")
@@ -5082,6 +5140,38 @@ def _append_ttft_section(
            f"{_ttft_cell(_percentile(values, 50))} | "
            f"{_ttft_cell(_percentile(values, 90))} |")
     ap("")
+
+    _append_prompt_cache_provenance(ap, ttft_events)
+
+
+def _append_prompt_cache_provenance(
+    ap, events: list[log_parser.LogEvent]
+) -> None:
+    """State the measured/unmeasured prompt-cache split and its reasons.
+
+    The same breakdown the scorecard reason and the ``prompt_cache``
+    ``--json`` block read (LP-0MXHNB1IT005A0NU, parent AC3), so the views can
+    never disagree. Rendered in the prompt-cache data section (Time to first
+    token) exactly when the window logged cache evidence; a window with none
+    states nothing rather than a measured ``0``.
+    """
+    cache = _prompt_cache_measurement_breakdown(events)
+    if cache is None:
+        return
+    dispatches = cache["measured_samples"] + cache["unmeasured_samples"]
+    reasons = ", ".join(
+        f"{reason} {count}"
+        for reason, count in cache["unmeasured_reasons"].items()
+    )
+    ap(
+        "**Prompt-cache measurement:** "
+        f"{cache['measured_samples']} of {dispatches} local dispatches "
+        "measured a prompt-cache ratio; "
+        f"{cache['unmeasured_samples']} were unmeasured"
+        + (f" ({reasons})" if reasons else "")
+        + ". The scorecard hit ratio is the median of the measured "
+        "dispatches only, so an unmeasured window reads `n/a`."
+    )
 
 
 def _append_ttc_section(
@@ -5692,6 +5782,13 @@ def summary_to_json(
         "decode_speed": _speed_json(summary.speed) if summary.speed else None,
         "prompt_eval_speed": _speed_json(summary.speed, "prompt_eval") if summary.speed else None,
         "ttft": _ttft_json(summary.ttft_events, summary.sessions),
+        # Prompt-cache measurement provenance (LP-0MXHNB1IT005A0NU): the same
+        # counts the rendered data section states, from the one breakdown
+        # helper, so `--json` and the Markdown can never disagree. ADDITIVE —
+        # `null` when the window logged no cache evidence, never a fabricated
+        # 0. `median_cached_ratio` is measured-only and `median_na_reason`
+        # states the absence when it is `null`.
+        "prompt_cache": _prompt_cache_measurement_breakdown(summary.ttft_events),
         # Local-turn coverage (LP-0MVM93DE6009JGBU): the same derivation the
         # Markdown section renders, so `--json` consumers need not scrape it.
         "local_turn_coverage": local_turn_coverage(summary),

@@ -904,11 +904,12 @@ single roll-up that produces exactly these keys):
   A predicted or absent figure never enters the median: a window with no
   measured dispatch renders `n/a` with a stated reason plus the
   measured/unmeasured dispatch counts (`measured_samples` / `unmeasured_samples` /
-  `unmeasured_reasons` on `PromptCacheStats`), while a genuine measured `0.0`
-  stays `0.0`. The warm/cold share comes from the `cache_state` field
-  (`unknown` counts in neither share and stays visible in `state_counts`).
-  The underlying data section is **Time to first token**, which carries the
-  per-dispatch cache fields and their provenance.
+  `unmeasured_reasons` on `PromptCacheStats`, with `median_na_reason` stating
+  the absence), while a genuine measured `0.0` stays `0.0`. The warm/cold share
+  comes from the `cache_state` field (`unknown` counts in neither share and
+  stays visible in `state_counts`). The underlying data section is **Time to
+  first token**, which carries the per-dispatch cache fields and states the
+  measured/unmeasured split with its basis breakdown.
 - **`contention_denials_per_hour`** — `local_dispatch_denied` events divided
   by the window length in hours (the **Local contention prediction vs
   reality** section's denials-per-hour row). `n/a` for a zero-length window.
@@ -1137,6 +1138,28 @@ relative band the verdict was judged against, `10.0` by default), `actual`
 (`null`, never `0`, when unmeasurable) and `verdict`. It is produced by the same
 derivation as the rendered table, so the two views can never disagree, and it
 is **read-only**: the single state write happens while the report is built.
+
+The prompt-cache provenance is additionally exposed as an additive top-level
+`prompt_cache` block, produced by the same breakdown helper that renders the
+scorecard `n/a` reason and the `## Time to first token` provenance line, so the
+Markdown and `--json` can never disagree:
+
+```json
+"prompt_cache": {
+  "measured_samples": 2,
+  "unmeasured_samples": 2,
+  "unmeasured_reasons": {"predicted": 1, "unavailable": 1},
+  "median_cached_ratio": 0.98,
+  "median_na_reason": null
+}
+```
+
+`median_cached_ratio` medians measured ratios only and is `null` for a
+prediction-only window, where `median_na_reason` states why it is absent
+(e.g. `no measured prompt-cache ratio in the window (0 measured, 3 unmeasured:
+predicted 3)`). The block is `null` when the window logged no cache evidence at
+all — never a fabricated `0`, so a missing measurement cannot read as a cache
+collapse.
 
 ## Wasted GPU compute (LP-0MW2SQNHJ0044PV6)
 
