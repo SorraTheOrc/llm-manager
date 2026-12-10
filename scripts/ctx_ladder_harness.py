@@ -1247,7 +1247,7 @@ class LadderServer:
                 request, timeout=DEFAULT_LOAD_TIMEOUT_S
             ) as response:
                 response.read()
-        except Exception as exc:  # noqa: BLE001 - surfaced as a harness failure
+        except Exception as exc:
             raise HarnessError(
                 f"the router could not load {self.model!r} for the rung: {exc}"
             ) from exc

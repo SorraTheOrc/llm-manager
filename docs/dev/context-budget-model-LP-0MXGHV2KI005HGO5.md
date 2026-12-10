@@ -309,6 +309,9 @@ reconciled.
   — `cache-ram`, the 12 % floor, checkpoint size.
 - **LP-0MXGHV3DB0040X1Z** — child 2: the increment harness that consumes this
   ladder; **LP-0MXGHV4620098YTL** — child 3: the measurement whose verdict the
-  ladder waits on.
+  ladder waits on. Its result is
+  [`ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](ctx-ladder-measurement-LP-0MXGHV4620098YTL.md):
+  the measured ladder, the adopted 655,360-token window and the
+  predicted-versus-measured delta table that feeds back into this model.
 - `models.ini` `[Qwen]` — the live preset: `ctx-size`, `cache-ram`,
   `ctx-checkpoints`, q8_0 K/V, load shape.

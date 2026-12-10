@@ -72,6 +72,18 @@ def load_records(paths: Iterable[Path]) -> list[dict]:
             raise RecordError(f"cannot read {path}: {exc}") from exc
         except ValueError as exc:
             raise RecordError(f"{path} is not valid JSON: {exc}") from exc
+        # A committed measurement record holds every size in one file as a
+        # ``records`` array; the harness emits one dict per file. Accept both
+        # so the aggregate record renders from the committed artefact alone.
+        if isinstance(payload, dict) and "records" in payload and "ctx_size" not in payload:
+            payload = payload["records"]
+        if isinstance(payload, list):
+            records.extend(
+                item
+                for item in payload
+                if isinstance(item, dict) and "ctx_size" in item
+            )
+            continue
         if not isinstance(payload, dict) or "ctx_size" not in payload:
             continue  # a directory may hold unrelated JSON; skip it
         records.append(payload)

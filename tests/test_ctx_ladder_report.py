@@ -178,3 +178,39 @@ def test_cli_exits_non_zero_when_no_records_are_found(
 
     assert exit_code == 1
     assert "no ladder records" in captured.err.lower()
+
+
+def test_load_records_unwraps_a_committed_measurement_record(tmp_path: Path) -> None:
+    """A committed record holds every size in one file as a ``records`` array."""
+    aggregate = tmp_path / "ctx-ladder-measurement.json"
+    harness_records = [
+        json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
+        for name in ("262144.json", "524288.json")
+    ]
+    aggregate.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "work_item": "LP-0MXGHV4620098YTL",
+                "records": harness_records,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    records = report.load_records([aggregate])
+
+    assert [r["ctx_size"] for r in records] == [262_144, 524_288]
+
+
+def test_load_records_unwraps_a_bare_array_record(tmp_path: Path) -> None:
+    aggregate = tmp_path / "ctx-ladder-measurement.json"
+    aggregate.write_text(
+        (FIXTURE_DIR / "262144.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    payload = json.loads(aggregate.read_text(encoding="utf-8"))
+    aggregate.write_text(json.dumps([payload, payload]), encoding="utf-8")
+
+    records = report.load_records([aggregate])
+
+    assert [r["ctx_size"] for r in records] == [262_144, 262_144]
