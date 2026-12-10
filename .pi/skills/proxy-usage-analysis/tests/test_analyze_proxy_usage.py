@@ -5394,6 +5394,132 @@ class TestEndToEnd:
         assert list(result.summary.sessions) == ["gzsession"]
 
 
+class TestReportRepopulationEndToEnd:
+    """LP-0MXHNBVHZ0046E5F: the report must not go dark again.
+
+    End-to-end over a synthetic window whose llama-server lines use the
+    current ``slot print_timing`` shape (the ``[<port>] <sec>.<msec>.<usec> I
+    slot print_timing: id N | task N |`` wrapper that broke the anchored
+    regex). Drives the real CLI so the rendered ``report.md`` **and** its
+    ``--json`` output are both pinned: non-empty ``## Decode speed`` /
+    ``## Prompt eval speed`` sample tables, both ``## Engine cross-check``
+    phases with numeric deltas, and non-null ``decode_speed`` /
+    ``prompt_eval_speed`` performance-metric actuals.
+    """
+
+    # One local stream: a 30 s prefill (dispatch -> first byte) then a 10 s
+    # decode, so the engine cross-check has a proxy side for both phases.
+    PROXY_LINES = (
+        "2026-08-02 14:00:30,000 - INFO - Stream started: provider=local "
+        "model=Qwen session=s1 request=[]",
+        "2026-08-02 14:00:40,000 - INFO - Stream finished: reason=stop "
+        "tokens=100/10/110 session=s1 provider=local model=Qwen request=[]",
+        "2026-08-02 14:00:30,000 - INFO - dispatch_first_byte_ms=30000 "
+        "dispatch_to_first_byte_ms=29999.0 cache_state=warm cached_ratio=0.900 "
+        "queue_wait_ms=1.0 session=s1 model=Qwen",
+    )
+
+    def _write_window(self, tmp_path: Path) -> Path:
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir()
+        (log_dir / "proxy.log").write_text("\n".join(self.PROXY_LINES) + "\n")
+        llama_log = fixtures.write_llama_log(
+            log_dir,
+            [
+                fixtures.QWEN_SPAWN_LINE,
+                *fixtures.slot_print_timing_lines(fixtures.QWEN_PORT),
+            ],
+        )
+        # The live llama-server log must look written inside the window.
+        mtime = datetime(2026, 8, 2, 14, 30, 0).timestamp()
+        os.utime(llama_log, (mtime, mtime))
+        return log_dir
+
+    @staticmethod
+    def _section(md: str, title: str) -> str:
+        return md.split(title, 1)[1].split("\n## ", 1)[0]
+
+    @staticmethod
+    def _engine_row(section: str, label: str) -> list[str]:
+        for line in section.splitlines():
+            if line.startswith(f"| {label} ("):
+                return [cell.strip() for cell in line.strip().strip("|").split("|")]
+        raise AssertionError(f"no {label!r} row in the engine cross-check section")
+
+    def test_new_shape_window_repopulates_report_and_json(self, tmp_path, capsys):
+        import analyze_proxy_usage as cli
+
+        log_dir = self._write_window(tmp_path)
+        out_dir = tmp_path / "usage"
+
+        code = cli.main(
+            [
+                "--log-dir",
+                str(log_dir),
+                "--llama-log-dir",
+                str(log_dir),
+                "--start",
+                "2026-08-02 14:00:00",
+                "--end",
+                "2026-08-02 15:00:00",
+                "--output-dir",
+                str(out_dir),
+                "--no-discord",
+                "--json",
+            ]
+        )
+        assert code == 0
+        data = json.loads(capsys.readouterr().out)
+        md = (out_dir / "report.md").read_text()
+
+        # --- rendered report: both speed sections carry a sample row -----
+        decode = self._section(md, "## Decode speed")
+        assert "No llama-server eval timing samples" not in decode
+        assert "| Qwen | Total | 1 | 26.3 |" in decode
+        prompt_eval = self._section(md, "## Prompt eval speed")
+        assert "No llama-server eval timing samples" not in prompt_eval
+        assert "| Qwen | Total | 1 | 65.1 |" in prompt_eval
+
+        # --- rendered report: both cross-check phases measured, with deltas
+        engine = self._section(md, "## Engine cross-check")
+        assert "_Unavailable — prefill:" not in engine
+        assert "_Unavailable — decode:" not in engine
+        for label, proxy_seconds in (("Prefill", 30.0), ("Decode", 10.0)):
+            cells = self._engine_row(engine, label)
+            assert cells[1] != "-", cells
+            assert cells[2] != "-", cells
+            # Delta (s) and delta (%) are numeric, never the placeholder.
+            assert cells[3] not in ("", "-"), cells
+            assert cells[4].endswith("%") and cells[4] not in ("-", "%"), cells
+            delta_seconds = float(cells[3].replace(",", ""))
+            delta_pct = float(cells[4].rstrip("%").replace(",", "").lstrip("+"))
+            assert delta_seconds != 0.0
+            assert delta_pct != 0.0
+            assert float(cells[1].replace(",", "")) == pytest.approx(proxy_seconds)
+
+        # --- --json: speed samples and both cross-check deltas -----------
+        assert data["decode_speed"]["samples"] == 1
+        assert data["prompt_eval_speed"]["samples"] == 1
+        cross = data["engine_cross_check"]
+        assert cross["status"] == "ok"
+        assert cross["available_phases"] == ["prefill", "decode"]
+        for phase in ("prefill", "decode"):
+            assert cross[phase]["available"] is True
+            assert isinstance(cross[phase]["delta_seconds"], float)
+            assert isinstance(cross[phase]["delta_pct"], float)
+
+        # --- --json: performance-metric actuals are non-null -------------
+        metrics = data["performance_metrics"]
+        assert metrics["decode_speed"]["actual"] is not None
+        assert metrics["decode_speed"]["actual"] == pytest.approx(
+            data["decode_speed"]["median_tok_s"]
+        )
+        assert metrics["prompt_eval_speed"]["actual"] is not None
+        assert metrics["prompt_eval_speed"]["actual"] == pytest.approx(
+            data["prompt_eval_speed"]["median_tok_s"]
+        )
+
+
 class TestDefaultOutputDir:
     """The default output directory is ~/proxy-usage-reports (expanded)."""
 
