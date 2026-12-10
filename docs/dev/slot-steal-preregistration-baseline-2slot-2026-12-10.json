@@ -1,0 +1,97 @@
+{
+  "command": "scripts/slot_steal_verdict.py --window-end now --prometheus-url http://127.0.0.1:9090 --prometheus-timeout 10 --log-dir /var/log/llama-proxy --label 'pre-window baseline (2 slots)'",
+  "conditions": {
+    "a": {
+      "comparison": ">=",
+      "description": "at least 5 steal events per 100 local turns",
+      "detail": "21.61 steals per 100 local turns >= 5",
+      "id": "a",
+      "met": true,
+      "observed": 21.609459086888158,
+      "status": "met",
+      "threshold": 5.0
+    },
+    "b": {
+      "comparison": "<=",
+      "description": "aggregate prefix reuse <= 50 % for prompts > 20,000 tokens, sustained across at least 2 sessions",
+      "detail": "93.40 % reuse for prompts > 20,000 tokens > 50 % across 114 session(s)",
+      "id": "b",
+      "met": false,
+      "min_prompt_tokens": 20000,
+      "min_sessions": 2,
+      "observed": 93.4,
+      "sessions_in_cohort": 114,
+      "status": "not met",
+      "threshold": 50.0
+    }
+  },
+  "generated_at": "2026-12-10 21:44:10",
+  "label": "pre-window baseline (2 slots)",
+  "per_reason_steal_split": {
+    "lease_evicted": 3.003,
+    "slot_assignment_freed": 145.026,
+    "tenancy_lease_expired": 706.129
+  },
+  "prometheus": {
+    "reachable": true,
+    "timeout_s": 10.0,
+    "url": "http://127.0.0.1:9090"
+  },
+  "reuse": {
+    "cold": 110.01974098746224,
+    "definition": "share of served local streams that reused any prefix (1 = all reused): reused / (reused + cold)",
+    "denominator_query": "sum(increase(llama_prefix_cache_reuse_total[24h]))",
+    "numerator_query": "sum(increase(llama_prefix_cache_reuse_total{outcome=\"reused\"}[24h]))",
+    "outcome_sum": 3952.7044553185756,
+    "outcome_sum_matches_total": true,
+    "pinned_expression": "sum(increase(llama_prefix_cache_reuse_total{outcome=\"reused\"}[24h]))\n  / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)",
+    "reused": 3842.6847143311134,
+    "total": 3952.7044553185756,
+    "unavailable_reason": null
+  },
+  "reuse_share": 0.9721659582113646,
+  "reuse_share_pct": 97.22,
+  "size_filtered": {
+    "available": true,
+    "definition": "aggregate_reuse_share",
+    "min_prompt_tokens": 20000,
+    "reason": null,
+    "reuse_pct": 93.4,
+    "samples": 814,
+    "sessions_in_cohort": 114,
+    "source": "scripts/size_filtered_prefix_reuse.py"
+  },
+  "source_of_truth": ".pi/skills/proxy-usage-analysis/REFERENCE.md \u2014 section 'Pre-registered steal threshold'",
+  "steals": {
+    "denominator_query": "sum(increase(llama_prefix_cache_reuse_total[24h]))",
+    "local_turns": 3952.7044553185756,
+    "local_turns_definition": "every counted stream \u2014 a served local stream is either reused or cold, so local turns = reused + cold = sum(increase(llama_prefix_cache_reuse_total))",
+    "numerator_query": "sum(increase(llama_slot_steal_total[24h]))",
+    "pinned_expression": "100 * sum(increase(llama_slot_steal_total[24h]))\n  / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)",
+    "split_query": "sum by (reason) (increase(llama_slot_steal_total[24h]))",
+    "split_unavailable_reason": null,
+    "total": 854.158052097673,
+    "unavailable_reason": null
+  },
+  "steals_per_100_local_turns": 21.609459086888158,
+  "thresholds": {
+    "condition_b_min_sessions": 2,
+    "large_prompt_min_tokens": 20000,
+    "large_prompt_reuse_pct": 50.0,
+    "steals_per_100_local_turns": 5.0,
+    "window_hours": 24
+  },
+  "tool": "slot_steal_verdict.py",
+  "verdict": {
+    "one_line": "steal DEMONSTRATED \u2014 (a) 21.61 steals per 100 local turns >= 5; (b) 93.40 % reuse for prompts > 20,000 tokens > 50 % across 114 session(s)",
+    "status": "demonstrated"
+  },
+  "window": {
+    "end": "2026-12-10 21:44:01.773321",
+    "hours": 24,
+    "query_time": "2026-12-10 21:44:01.773321",
+    "range": "[24h]",
+    "seconds": 86400,
+    "start": "2026-12-09 21:44:01.773321"
+  }
+}
