@@ -9651,3 +9651,240 @@ class TestPerformanceMetricInputs:
             _events(lines), WINDOW_START, WINDOW_END, _schedule()
         )
         assert summary.local_prompt_samples == [("s-local", 600)]
+
+
+# ---------------------------------------------------------------------------
+# Cache-ratio provenance — LP-0MXHNASKA004FDEX (parent AC1/AC2/AC4)
+# ---------------------------------------------------------------------------
+#
+# Test-first contract for the four layers of the parent bug
+# (LP-0MXHMKB22000800T: ``prompt_cache_hit_ratio`` reads ``0.000`` from a
+# predicted placeholder because nothing distinguishes "measured cold" from
+# "not measured"). The wire carries the measurement already; what is missing is
+# the provenance that lets the parser, the aggregation and the report consume
+# it and name its absence instead of reporting a fabricated zero.
+#
+# Pinned surface
+# --------------
+# * ``ttft`` ``LogEvent`` gains ``window_cached_ratio`` /
+#   ``window_ratio_basis`` / ``cache_ratio_basis``; all three are ``None`` —
+#   never ``0`` — on lines that predate the fields.
+# * ``PromptCacheStats`` gains ``measured_samples``, ``unmeasured_samples``,
+#   ``unmeasured_reasons`` (``(reason, count)`` pairs like ``state_counts``)
+#   and ``median_na_reason`` (a stated reason, ``None`` when measured).
+#   ``median_cached_ratio`` is the median of **measured** ratios only: a
+#   window of predicted-only dispatches yields ``None`` (rendered ``n/a``),
+#   never ``0.000``.
+# * ``cache_state=unknown`` stays visible in ``state_counts`` but counts in
+#   neither the warm nor the cold share.
+# * the scorecard row for ``prompt_cache_hit_ratio`` renders ``n/a`` with a
+#   reason sentence and the measured/unmeasured dispatch counts when nothing
+#   was measured, and the measured median when dispatches were measured.
+#
+# These cells are written ``pytest.mark.xfail(strict=True)`` (repository
+# convention for a test-only slice landing green before its implementation
+# items): the pre-change tree fails them for the intended reasons, and a strict
+# xfail becomes an XPASS **failure** as soon as the behaviour ships
+# (parser/stamp LP-0MXHNAWEG000Y9OE, metric LP-0MXHNAX6N000XIZ7, rendering
+# LP-0MXHNB1IT005A0NU), which forces the markers to be removed.
+
+_CACHE_PROVENANCE_PENDING = pytest.mark.xfail(
+    strict=True,
+    reason="cache provenance not shipped yet (LP-0MXHNAWEG000Y9OE / "
+    "LP-0MXHNAX6N000XIZ7 / LP-0MXHNB1IT005A0NU)",
+)
+
+#: A dispatch line in the pre-change wire format: a predicted placeholder
+#: ``cached_ratio=0.000``, no ``window_cached_ratio`` / basis tokens.
+_LEGACY_DISPATCH_LINE = (
+    "2026-08-02 14:30:00,100 - INFO - "
+    "dispatch_first_byte_ms=109.0 dispatch_to_first_byte_ms=106.0 "
+    "cache_state=cold cached_ratio=0.000 queue_wait_ms=3.0 "
+    "session=s-legacy model=Qwen3"
+)
+
+#: The same dispatch after the provenance stamp: the measured window ratio is
+#: present, so the placeholder is labelled and the basis is explicit.
+_STAMPED_DISPATCH_LINE = (
+    "2026-08-02 14:31:00,100 - INFO - "
+    "dispatch_first_byte_ms=109.0 dispatch_to_first_byte_ms=106.0 "
+    "cache_state=unknown cached_ratio=0.000 queue_wait_ms=3.0 "
+    "session=s-stamped model=Qwen3 priority=high estimated_tokens=22726 "
+    "window_cached_ratio=0.9996 window_ratio_basis=measured "
+    "cache_ratio_basis=unavailable"
+)
+
+
+def _prompt_cache_summary(events: list[log_parser.LogEvent]) -> aggregation.AnalysisResult:
+    """Aggregate bare TTFT events into a summary the report can render."""
+    return aggregation.aggregate(list(events), WINDOW_START, WINDOW_END, _schedule())
+
+
+def _predicted_cold_event(session: str = "s1") -> log_parser.LogEvent:
+    """A predicted-only dispatch: a ``0.0`` placeholder and no measurement."""
+    return _ttft_event(
+        WINDOW_START,
+        session=session,
+        cached_ratio=0.0,
+        cache_state="cold",
+        window_cached_ratio=None,
+        window_ratio_basis="predicted",
+        cache_ratio_basis="predicted",
+    )
+
+
+def _measured_event(measured_ratio: float, session: str = "s1") -> log_parser.LogEvent:
+    """A dispatch whose predicted placeholder is corrected by a measurement."""
+    return _ttft_event(
+        WINDOW_START,
+        session=session,
+        cached_ratio=0.0,
+        cache_state="warm",
+        window_cached_ratio=measured_ratio,
+        window_ratio_basis="measured",
+        cache_ratio_basis="measured",
+    )
+
+
+def _metrics_section(report: str) -> str:
+    """The scorecard table plus its detail blocks, and nothing else."""
+    section = report.split("## Performance metrics summary", 1)[1]
+    return section.split("\n## ", 1)[0]
+
+
+def _scorecard_actual(report: str, label: str) -> str:
+    """The ``Actual`` cell of one scorecard row (columns: metric … Result)."""
+    for line in _metrics_section(report).splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells and cells[0] == label:
+            return cells[4]
+    raise AssertionError(f"scorecard row {label!r} not found in the report")
+
+
+@_CACHE_PROVENANCE_PENDING
+class TestPromptCacheProvenance:
+    """Provenance parsing, the measured-only metric and its rendering."""
+
+    # -- parser ---------------------------------------------------------
+
+    def test_ttft_parses_the_three_provenance_fields(self):
+        ev = log_parser.parse_log_line(_STAMPED_DISPATCH_LINE)
+        assert ev is not None
+        assert ev.kind == "ttft"
+        assert ev.window_cached_ratio == pytest.approx(0.9996)
+        assert ev.window_ratio_basis == "measured"
+        assert ev.cache_ratio_basis == "unavailable"
+        # The pre-existing fields keep their meaning and position.
+        assert ev.cache_state == "unknown"
+        assert ev.cached_ratio == pytest.approx(0.0)
+
+    def test_pre_change_dispatch_line_leaves_the_fields_none_not_zero(self):
+        ev = log_parser.parse_log_line(_LEGACY_DISPATCH_LINE)
+        assert ev is not None
+        assert ev.kind == "ttft"
+        assert ev.window_cached_ratio is None
+        assert ev.window_ratio_basis is None
+        assert ev.cache_ratio_basis is None
+
+    # -- aggregation ----------------------------------------------------
+
+    def test_predicted_only_window_has_no_measured_median(self):
+        """Parent AC2's unit test: predicted-cold only ⇒ ``n/a``, not 0.000."""
+        stats = aggregation.prompt_cache_stats(
+            [_predicted_cold_event(f"s{i}") for i in range(3)]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio is None
+        assert stats.measured_samples == 0
+        assert stats.unmeasured_samples == 3
+        assert dict(stats.unmeasured_reasons) == {"predicted": 3}
+        assert stats.median_na_reason
+        assert re.search(r"measure", stats.median_na_reason.lower())
+        # The prediction stays visible — it simply is not a measurement.
+        assert dict(stats.state_counts) == {"cold": 3}
+
+    def test_measured_window_medians_the_measured_ratio(self):
+        """The real symptom: ``cached_ratio=0.000`` but measured ~0.99."""
+        stats = aggregation.prompt_cache_stats(
+            [_measured_event(0.99), _measured_event(0.97, session="s2")]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.98)
+        assert stats.measured_samples == 2
+        assert stats.unmeasured_samples == 0
+        assert stats.median_na_reason is None
+
+    def test_measured_ratio_falls_back_to_the_cached_ratio_when_it_is_measured(
+        self,
+    ):
+        """A measured ``cached_ratio`` (no window field) is still a measurement."""
+        event = _ttft_event(
+            WINDOW_START,
+            cached_ratio=0.7,
+            cache_state="warm",
+            cache_ratio_basis="measured",
+        )
+        stats = aggregation.prompt_cache_stats([event])
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.7)
+        assert stats.measured_samples == 1
+
+    def test_pre_change_line_is_unmeasured_never_a_measured_zero(self):
+        """A line predating the fields cannot be read as a measured 0.0."""
+        ev = log_parser.parse_log_line(_LEGACY_DISPATCH_LINE)
+        stats = aggregation.prompt_cache_stats([ev])
+        assert stats is not None
+        assert stats.median_cached_ratio is None
+        assert stats.measured_samples == 0
+        assert stats.unmeasured_samples == 1
+        assert sum(dict(stats.unmeasured_reasons).values()) == 1
+
+    def test_unknown_state_stays_outside_the_warm_and_cold_shares(self):
+        """``unknown`` is visible in ``state_counts``, not a cold measurement."""
+        stats = aggregation.prompt_cache_stats(
+            [
+                _ttft_event(
+                    WINDOW_START,
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                )
+            ]
+        )
+        assert stats is not None
+        assert dict(stats.state_counts) == {"unknown": 1}
+        assert stats.warm_share_pct == 0.0
+        assert stats.cold_share_pct == 0.0
+        assert stats.median_cached_ratio is None
+
+    def test_the_metric_input_is_none_on_a_prediction_only_window(self):
+        """End to end: the scorecard actual stays ``None``, never ``0.0``."""
+        summary = _prompt_cache_summary([_predicted_cold_event()])
+        inputs = aggregation.performance_metric_inputs(summary)
+        assert inputs["prompt_cache_hit_ratio"] is None
+
+    # -- reporting ------------------------------------------------------
+
+    def test_unmeasured_window_renders_na_with_a_reason_and_counts(self):
+        summary = _prompt_cache_summary(
+            [_predicted_cold_event(f"s{i}") for i in range(3)]
+        )
+        report = reporting.build_report(summary, None)
+        assert _scorecard_actual(report, "Prompt cache hit ratio") == "n/a"
+        text = " ".join(_metrics_section(report).lower().split())
+        assert "0.000 ratio" not in text
+        # A stated reason plus the measured / unmeasured dispatch counts.
+        assert "no measured" in text
+        assert re.search(r"(?:measured[^.]{0,40}\b0\b|\b0\b[^.]{0,40}measured)", text)
+        assert re.search(
+            r"(?:unmeasured[^.]{0,40}\b3\b|\b3\b[^.]{0,40}unmeasured)", text
+        )
+
+    def test_measured_window_renders_the_measured_median(self):
+        summary = _prompt_cache_summary(
+            [_measured_event(0.99), _measured_event(0.97, session="s2")]
+        )
+        report = reporting.build_report(summary, None)
+        assert _scorecard_actual(report, "Prompt cache hit ratio") == "0.980 ratio"
