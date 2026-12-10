@@ -787,6 +787,11 @@ class AnalysisResult:
     # decision time and whether the ratio came from the live measurement, from
     # slot ownership, or was unavailable.
     residency_events: list[LogEvent] = field(default_factory=list)
+    # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): one event per
+    # pool-state change (onset, or a change of holders) on a local backend
+    # whose pool is fully bound. Counted by the report so starvation is
+    # attributable per window instead of inferred from a raw log scan.
+    pool_exhausted_events: list[LogEvent] = field(default_factory=list)
     # Post-acceptance eviction events (LP-0MVN1IQTF0037WTG AC6): a resident
     # session's lease/slot was reclaimed, with the closed ``reason`` vocabulary
     # and whether its KV snapshot was persisted for the returning client.
@@ -2448,6 +2453,7 @@ def aggregate(
     status_request_events: list[LogEvent] = []
     idle_admit_events: list[LogEvent] = []
     residency_events: list[LogEvent] = []
+    pool_exhausted_events: list[LogEvent] = []
     eviction_events: list[LogEvent] = []
     eviction_after_acceptance_events: list[LogEvent] = []
     prefill_deadline_events: list[LogEvent] = []
@@ -2660,6 +2666,9 @@ def aggregate(
         if ev.kind == "residency_decision":
             residency_events.append(ev)
             continue
+        if ev.kind == "slot_pool_exhausted":
+            pool_exhausted_events.append(ev)
+            continue
         if ev.kind == "local_eviction_after_acceptance":
             # Must precede nothing else: the parser classifies it as its own
             # kind (never as ``local_eviction``), so no prefix sharing leaks
@@ -2809,6 +2818,7 @@ def aggregate(
         denial_attributions=denial_attributions,
         idle_admit_events=idle_admit_events,
         residency_events=residency_events,
+        pool_exhausted_events=pool_exhausted_events,
         eviction_events=eviction_events,
         eviction_after_acceptance_events=eviction_after_acceptance_events,
         prefill_deadline_events=prefill_deadline_events,

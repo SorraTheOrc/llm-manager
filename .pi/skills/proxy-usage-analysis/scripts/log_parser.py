@@ -437,6 +437,17 @@ PROVIDER_EXHAUSTED = "All providers exhausted"
 RE_PROVIDER_EXHAUSTED_MODEL = re.compile(
     r"All providers exhausted for model=(\S+?);"
 )
+# Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the proxy emits
+# ``slot_pool_exhausted endpoint=<url|none> pool_size=<n> holder_count=<n>
+# holders=<session>@slot<id>:<age>s,...`` once per pool-state change (the
+# onset of exhaustion, and any change of holders) when every slot of a local
+# backend's pool is bound. Counted by the report so starvation is attributable
+# per window instead of inferred from a raw log scan.
+SLOT_POOL_EXHAUSTED = "slot_pool_exhausted"
+RE_SLOT_POOL_ENDPOINT = re.compile(r"\bendpoint=(\S+)")
+RE_SLOT_POOL_SIZE = re.compile(r"\bpool_size=(\d+)")
+RE_SLOT_POOL_HOLDER_COUNT = re.compile(r"\bholder_count=(\d+)")
+RE_SLOT_POOL_HOLDERS = re.compile(r"\bholders=(\S+)")
 COMPACTION_EVENT = "compaction_event"
 COMPACTION_BACKSTOP = "compaction_backstop"
 COMPACTION_CHURN = "compaction_churn"
@@ -639,7 +650,7 @@ class LogEvent:
     ``chain_hold``, ``chain_planned_unavailable``,
     ``local_dispatch``, ``contention_dispatch``,
     ``contention_fallback_after_queue``, ``idle_admit``, ``mode_switch``,
-    ``restart``,
+    ``restart``, ``slot_pool_exhausted``,
     ``compaction_event``, ``compaction_backstop``, ``compaction_churn``, or an
     error kind (``stream_error``, ``stream_finish_error``, ``slot_save_error``,
     ``backend_retry``, ``upstream_http_error``,
@@ -896,6 +907,15 @@ class LogEvent:
     # Prefill-deadline overrun (``prefill_deadline_exceeded`` kind): the
     # configured deadline that was exceeded, in seconds.
     deadline_seconds: float | None = None
+    # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4,
+    # ``slot_pool_exhausted`` kind): the local backend whose pool was fully
+    # bound, its pool size, how many holders it had and their
+    # ``<session>@slot<id>:<age>s`` list. Counted as a pool-state change, not a
+    # per-request denial.
+    endpoint: str | None = None
+    pool_size: int | None = None
+    holder_count: int | None = None
+    holders: str | None = None
     # Buffered-reply marker on ``stream_finished`` events
     # (LP-0MVMHNVKT003PRIK AC1 non-streaming path): ``False`` when the line
     # carried ``stream=false`` (a single JSON reply, not a chunked stream), so
@@ -1516,6 +1536,28 @@ def parse_log_line(line: str) -> LogEvent | None:
             hold="taken",
             hold_seconds=_float(RE_CHAIN_HOLD_SECONDS, msg),
             turn=_turn_from(msg),
+            raw=line,
+        )
+    if msg.startswith(SLOT_POOL_EXHAUSTED):
+        # "slot_pool_exhausted endpoint=http://... pool_size=2 holder_count=2
+        #  holders=<session>@slot0:12.3s,<session>@slot1:250.0s"
+        # A pool-state change, not a per-request denial: ``holder_count`` is
+        # the number of bindings at the change, and ``holders`` keeps the
+        # session/age detail for attribution. Both stay ``None`` on a
+        # truncated line rather than being guessed.
+        endpoint = _first(RE_SLOT_POOL_ENDPOINT, msg)
+        if endpoint == "none":
+            endpoint = None
+        holders = _first(RE_SLOT_POOL_HOLDERS, msg)
+        if holders == "none":
+            holders = None
+        return LogEvent(
+            "slot_pool_exhausted",
+            ts,
+            endpoint=endpoint,
+            pool_size=_int(RE_SLOT_POOL_SIZE, msg),
+            holder_count=_int(RE_SLOT_POOL_HOLDER_COUNT, msg),
+            holders=holders,
             raw=line,
         )
     if msg.startswith(PROVIDER_EXHAUSTED):

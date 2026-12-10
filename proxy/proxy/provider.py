@@ -3681,11 +3681,21 @@ def _acquire_admission_candidate(
     if not session_id:
         return None
     try:
-        from proxy.session import acquire_slot_candidate, candidate_pool_size
+        from proxy.session import (
+            acquire_slot_candidate,
+            candidate_pool_size,
+            reap_idle_slot_owners,
+        )
 
         pool_size = candidate_pool_size(server_config)
         if pool_size <= 0:
             return None
+        # Liveness before admission (LP-0MXHNBSR0001E88G AC3/AC5): a binding
+        # whose holder is no longer live and whose age exceeds
+        # ``server.slot_owner_ttl_s`` is a stale registry entry, not a lease.
+        # Reaping here — never raising, and never before the TTL — is what lets
+        # a starved pool recover on its own instead of waiting for a restart.
+        reap_idle_slot_owners(server_config)
         return acquire_slot_candidate(
             session_id, endpoint=endpoint, pool_size=pool_size
         )

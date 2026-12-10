@@ -1191,6 +1191,35 @@ def _sanitize_session_id(session_id: str) -> str:
 _slot_owners: dict[tuple, str] = {}
 """Active slot assignments: ``{(endpoint_or_empty, slot_id): session_id}``."""
 
+_slot_bound_at: dict[tuple, float] = {}
+"""Monotonic time each registry key was bound: ``{key: bound_at}``.
+
+The holder's age, used by two liveness guarantees
+(LP-0MXHNBSR0001E88G):
+
+- the idle-holder reaper (:func:`reap_idle_slot_owners`) only reaps a
+  binding older than ``server.slot_owner_ttl_s`` whose session has no live
+  dispatch record, so a *leaked* binding self-heals instead of starving the
+  pool until a proxy restart;
+- the exhaustion line (:data:`_slot_pool_exhausted_state`) reports each
+  holder's age, so starvation is attributable from the log alone.
+
+A key with no entry here (a binding installed by a test fixture or a
+pre-change registry) is **adopted**, never reaped: the reaper stamps the
+current time and moves on, because an unknown age must not be read as a very
+old one."""
+
+_slot_pool_exhausted_state: dict[str, tuple] = {}
+"""Last logged exhaustion signature per endpoint: ``{endpoint: signature}``.
+
+``_assign_slot_locked`` refuses an admission when every slot of the endpoint's
+pool is bound. That refusal is logged once per **pool-state change** (the
+first exhaustion, and any change of holders), never once per denied request:
+a storm of thousands of denials must not produce thousands of lines, but the
+onset and every change of hands must be visible in the log
+(LP-0MXHNBSR0001E88G AC4). Cleared when an assignment succeeds, so a later
+exhaustion of the same pool is logged again."""
+
 _slot_registry_lock = threading.Lock()
 """Serialises registry mutation (assignment and release).
 
@@ -1335,7 +1364,13 @@ def _slot_id_for_session(
 def _assign_slot_locked(
     session_id: str, pool_size: int, endpoint: str | None
 ) -> int | None:
-    """The registry's assign step; callers hold :data:`_slot_registry_lock`."""
+    """The registry's assign step; callers hold :data:`_slot_registry_lock`.
+
+    Assignment stamps the binding's age in :data:`_slot_bound_at` and clears
+    the endpoint's exhaustion signature, so the reaper has an age to measure
+    and a later exhaustion is logged as a new pool state
+    (LP-0MXHNBSR0001E88G AC3/AC4).
+    """
     ep = endpoint or ""
     # Check existing assignment on this endpoint
     for key, owner in list(_slot_owners.items()):
@@ -1352,10 +1387,63 @@ def _assign_slot_locked(
             key = _slot_registry_key(endpoint, sid)
             _forget_previous_tenant(key, session_id)
             _slot_owners[key] = session_id
+            _slot_bound_at[key] = time.monotonic()
+            # A slot is free again: the pool is no longer exhausted, so the
+            # next exhaustion is a new state worth a line.
+            _slot_pool_exhausted_state.pop(ep, None)
             return sid
 
-    # All slots occupied — pool is exhausted
+    # All slots occupied — pool is exhausted. Log once per pool-state change
+    # (onset, or a change of holders) rather than once per denied request.
+    _log_slot_pool_exhausted_locked(ep, pool_size)
     return None
+
+
+def _slot_binding_age(key: tuple, now: float) -> float:
+    """Return how long *key* has been bound, in seconds (never negative)."""
+    bound_at = _slot_bound_at.get(key)
+    if bound_at is None:
+        return 0.0
+    return max(0.0, now - bound_at)
+
+
+def _log_slot_pool_exhausted_locked(ep: str, pool_size: int) -> bool:
+    """Log ``slot_pool_exhausted`` when the pool's holder set changed.
+
+    *ep* is the normalised endpoint label, and callers hold
+    :data:`_slot_registry_lock`. Returns ``True`` when a line was emitted.
+
+    The signature is the ordered set of ``(slot_id, holder)`` pairs, so a
+    change of *hands* is a new pool state while repeated denials against an
+    unchanged holder set are not. The line names every holder and its age
+    (``holders=<session>@<slot>:<age>s``), which is what makes starvation
+    attributable, and is countable by the usage report
+    (``residency_pool_exhausted_events``).
+    """
+    now = time.monotonic()
+    holders: list[tuple[int, str, float]] = []
+    for key, owner in list(_slot_owners.items()):
+        if _slot_key_endpoint(key) != ep:
+            continue
+        slot_id = _slot_key_slot_id(key)
+        if not isinstance(slot_id, int):
+            continue
+        holders.append((slot_id, owner, _slot_binding_age(key, now)))
+    holders.sort()
+    signature = tuple((sid, owner) for sid, owner, _age in holders)
+    if _slot_pool_exhausted_state.get(ep) == signature:
+        return False
+    _slot_pool_exhausted_state[ep] = signature
+    logger.info(
+        "slot_pool_exhausted endpoint=%s pool_size=%s holder_count=%s "
+        "holders=%s",
+        ep or "none",
+        pool_size,
+        len(holders),
+        ",".join(f"{owner}@slot{sid}:{age:.1f}s" for sid, owner, age in holders)
+        or "none",
+    )
+    return True
 
 
 def _release_slot_locked(key: tuple, session_id: str) -> bool:
@@ -1374,7 +1462,186 @@ def _release_slot_locked(key: tuple, session_id: str) -> bool:
     # what invalidates this session's measurement.
     _slot_last_tenant[key] = session_id
     _slot_owners.pop(key, None)
+    _slot_bound_at.pop(key, None)
     return True
+
+
+def _dispatch_record_is_live(record, now: float | None = None) -> bool:
+    """Whether a dispatch lease *record* still reserves its slot.
+
+    Live means *active* (a dispatch is in flight) or inactive but **inside**
+    its post-stream cooldown (``expires_at`` in the future) — the exact window
+    in which an idle lease holder legitimately looks busy. The same predicate
+    the status payload uses (``observability._build_status_slot_owners``), so
+    the reaper and the reported per-slot lease state cannot disagree
+    (LP-0MXHNBSR0001E88G AC3).
+
+    Fail-open by shape: a non-dict record, or an unreadable ``expires_at`` on
+    a record that is not active, reads as *not live* — the same reading the
+    status payload already used. A record is never assumed live on absent data.
+    """
+    if not isinstance(record, dict):
+        return False
+    if record.get("active"):
+        return True
+    try:
+        expires_at = float(record.get("expires_at", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return expires_at > (time.monotonic() if now is None else now)
+
+
+#: Default idle-holder TTL: 15 minutes. Rationale in ``proxy/config.yaml``
+#: (``slot_owner_ttl_s``) and ``docs/dev/residency-slot-ownership.md``.
+DEFAULT_SLOT_OWNER_TTL_S: float = 900.0
+
+
+def slot_owner_ttl_seconds(server_config: dict | None) -> float:
+    """Return the idle-holder TTL (``server.slot_owner_ttl_s``) in seconds.
+
+    Absent or unreadable reads as :data:`DEFAULT_SLOT_OWNER_TTL_S` (900 s); a
+    non-positive value **disables** the reaper, the documented operator
+    opt-out. Pure read: never mutates the config and never raises.
+    """
+    raw = None
+    if isinstance(server_config, dict):
+        raw = server_config.get("slot_owner_ttl_s")
+    if raw is None:
+        return DEFAULT_SLOT_OWNER_TTL_S
+    try:
+        ttl = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SLOT_OWNER_TTL_S
+    if ttl != ttl or ttl in (float("inf"), float("-inf")):  # NaN / infinity
+        return DEFAULT_SLOT_OWNER_TTL_S
+    return max(0.0, ttl)
+
+
+def _live_dispatch_session_ids(
+    records: dict | None, now: float
+) -> set[str]:
+    """Session ids with a live dispatch record, whatever the key shape.
+
+    Records are keyed by the bare session id (legacy single-server mode) or by
+    an ``(endpoint, session_id)`` tuple, so the session component is recovered
+    through ``router_helpers._dispatch_key_session_id`` — a key-form
+    normalisation, never a registry change. The record itself is judged by
+    :func:`_dispatch_record_is_live`. Never raises.
+    """
+    if not isinstance(records, dict) or not records:
+        return set()
+    try:
+        from proxy.router_helpers import _dispatch_key_session_id
+    except Exception:  # pragma: no cover - import cycle guard
+        def _dispatch_key_session_id(key):  # type: ignore[misc]
+            if isinstance(key, tuple) and len(key) == 2:
+                return key[1]
+            return key
+    live: set[str] = set()
+    for key, record in list(records.items()):
+        try:
+            if not _dispatch_record_is_live(record, now):
+                continue
+            session_id = _dispatch_key_session_id(key)
+        except Exception:
+            continue
+        if isinstance(session_id, str) and session_id:
+            live.add(session_id)
+    return live
+
+
+def _server_dispatch_records() -> dict:
+    """Best-effort read of the proxy's live dispatch-lease records.
+
+    Liveness lives in ``proxy.server.local_dispatch_records``; importing the
+    server module lazily keeps this module import-time free of it. Any failure
+    (a partially initialised server, a test harness without it) reads as *no
+    records*, which the reaper treats as "no live dispatch" — the same
+    conclusion the status payload draws, and the safe one for a leak.
+    """
+    try:
+        from proxy.server import local_dispatch_records
+    except Exception:
+        return {}
+    return local_dispatch_records if isinstance(local_dispatch_records, dict) else {}
+
+
+def reap_idle_slot_owners(
+    server_config: dict | None = None,
+    *,
+    records: dict | None = None,
+    now: float | None = None,
+) -> list[dict]:
+    """Reap registry bindings whose holder is no longer live (fail-open).
+
+    The liveness half of LP-0MXHNBSR0001E88G (AC3/AC5): a binding older than
+    ``server.slot_owner_ttl_s`` (default 900 s) whose session has **no live
+    dispatch record** is a stale registry entry, not a lease, and is released
+    here so a starved pool recovers on its own instead of waiting for a proxy
+    restart. A session with a live record — active, or inside its post-stream
+    cooldown — is never reaped.
+
+    This is the only sanctioned *time-based* release: it is not an
+    end-of-turn release, and it never fires before the TTL, so a deliberate
+    retention window is honoured. Each reap logs one ``slot_owner_reaped``
+    line naming the session, the slot, the endpoint and the held-for seconds.
+
+    Args:
+        server_config: The ``server:`` config section (absent = default TTL).
+        records: Dispatch-lease records to judge liveness from; ``None`` reads
+            the proxy's live records (tests pass an explicit mapping).
+        now: Monotonic clock override (tests); ``None`` reads the clock.
+
+    Returns the reaped entries (``session_id``, ``slot_id``, ``endpoint``,
+    ``held_s``). **Never raises** — the admission path calls it before
+    assigning a candidate, and a reaping failure must not refuse local work.
+    """
+    try:
+        ttl = slot_owner_ttl_seconds(server_config)
+        if ttl <= 0:
+            return []
+        _now = time.monotonic() if now is None else now
+        if records is None:
+            records = _server_dispatch_records()
+        live_sessions = _live_dispatch_session_ids(records, _now)
+        reaped: list[dict] = []
+        with _slot_registry_lock:
+            for key, owner in list(_slot_owners.items()):
+                if owner in live_sessions:
+                    continue
+                if key not in _slot_bound_at:
+                    # Unknown age (a fixture-installed or pre-change binding):
+                    # adopt it now rather than reaping on a fabricated age.
+                    _slot_bound_at[key] = _now
+                    continue
+                held_s = _slot_binding_age(key, _now)
+                if held_s < ttl:
+                    continue
+                session_id = _slot_owners.get(key)
+                if session_id is None:
+                    continue
+                if not _release_slot_locked(key, session_id):
+                    continue
+                entry = {
+                    "session_id": session_id,
+                    "slot_id": _slot_key_slot_id(key),
+                    "endpoint": _slot_key_endpoint(key),
+                    "held_s": round(held_s, 1),
+                }
+                reaped.append(entry)
+                logger.info(
+                    "slot_owner_reaped session=%s slot=%s endpoint=%s "
+                    "held_s=%.1f ttl_s=%.0f",
+                    session_id,
+                    entry["slot_id"],
+                    entry["endpoint"] or "none",
+                    held_s,
+                    ttl,
+                )
+        return reaped
+    except Exception:
+        logger.debug("slot-owner reap failed (fail-open)", exc_info=True)
+        return []
 
 
 def _clear_release_feedback(session_id: str) -> None:
@@ -1412,8 +1679,104 @@ def _log_candidate_released(
     )
 
 
+def _normalise_release_target(
+    session_id: str | tuple | None, endpoint: str | None
+) -> tuple[str, str | None, bool]:
+    """Normalise a release seam's identity and endpoint form.
+
+    Release call sites do not all speak the acquisition path's vocabulary
+    (LP-0MXHNBSR0001E88G AC2): the end-of-turn seam may be handed a
+    **dispatch-lease key** (``(endpoint, session_id)``, or a bare session id in
+    legacy mode) instead of the session id, and the endpoint may arrive as the
+    concrete URL, the empty label or the legacy ``"local"`` literal — while
+    the registry keys the binding by ``(endpoint_or_empty, slot_id)``. A
+    release that compares those forms literally matches nothing and leaks the
+    binding.
+
+    Returns ``(session_id, endpoint, wildcard)``:
+
+    - *session_id* is the session component (a tuple key is unwrapped);
+    - *endpoint* is ``""`` for "unspecified" (``None``, ``""``,
+      ``"local"``) and the concrete URL otherwise;
+    - *wildcard* is ``True`` exactly when the caller did not name an endpoint
+      (legacy single-server mode), in which case any owned binding is a
+      candidate — the pre-change contract.
+
+    Intentional ambiguity: an ``(endpoint, int)`` registry key is **not** a
+    release form; only the dispatch-lease key shape (its second element is a
+    non-empty session id) is unwrapped.
+    """
+    if isinstance(session_id, tuple) and len(session_id) == 2:
+        key_endpoint, key_session = session_id
+        if key_session and not isinstance(key_session, int):
+            if endpoint is None:
+                endpoint = key_endpoint
+            session_id = key_session
+    if not isinstance(session_id, str):
+        return "", endpoint, False
+    wildcard = endpoint is None
+    if endpoint in (None, "", "local"):
+        return session_id, "", wildcard
+    return session_id, endpoint, wildcard
+
+
+def _release_target_key_locked(
+    session_id: str, endpoint: str, wildcard: bool
+) -> tuple | None:
+    """Find the registry key a release should free; callers hold the lock.
+
+    Resolution order (LP-0MXHNBSR0001E88G AC2):
+
+    1. the session's binding on *endpoint* — the exact key, so a concrete
+       backend release never frees another backend's slot;
+    2. *wildcard* (no endpoint named): the first binding the session owns
+       (the legacy single-server contract);
+    3. the session's binding on the **other** endpoint form — the registry's
+       empty label when the caller named a URL, or any endpoint when the
+       caller's form was unspecified (``""`` / ``"local"``). This is the
+       URL-vs-empty mismatch that leaked a finished session's slot: the
+       release form did not name the backend the admission keyed with. A
+       **live** binding is never freed by this fallback: if a dispatch may
+       still be in flight under another endpoint, an early free would hand its
+       slot to a second session, which is worse than a stale entry (the
+       reaper's TTL bounds that).
+    """
+    if endpoint:
+        for key, owner in list(_slot_owners.items()):
+            if owner == session_id and _slot_key_endpoint(key) == endpoint:
+                return key
+    owned = [
+        (key, owner)
+        for key, owner in list(_slot_owners.items())
+        if owner == session_id
+    ]
+    if not owned:
+        return None
+    if wildcard:
+        return owned[0][0]
+    # A concrete URL release may only fall back to the registry's empty
+    # (legacy/single-server) label; an unspecified release may fall back to
+    # any endpoint. Both fallbacks require the binding to be provably not live.
+    fallback = [
+        key for key, _owner in owned if not endpoint or _slot_key_endpoint(key) == ""
+    ]
+    if not fallback:
+        return None
+    live = _live_dispatch_session_ids(_server_dispatch_records(), time.monotonic())
+    if session_id in live:
+        return None
+    return fallback[0]
+
+
 def _free_slot_assignment(session_id: str, endpoint: str | None = None) -> bool:
     """Release the slot assigned to *session_id* on *endpoint*, if any.
+
+    *session_id* may also be a **dispatch-lease key** (``(endpoint,
+    session_id)``), and *endpoint* may be a concrete URL, the empty label or
+    the legacy ``"local"`` literal: every form is normalised to the registry's
+    own key shape before matching (:func:`_normalise_release_target`), so a
+    release whose vocabulary differs from its acquisition's cannot silently
+    leak the binding (LP-0MXHNBSR0001E88G AC2).
 
     When *endpoint* is None (legacy single-server mode), the first matching
     assignment is released for backward compatibility.
@@ -1435,15 +1798,20 @@ def _free_slot_assignment(session_id: str, endpoint: str | None = None) -> bool:
     """
     if not session_id:
         return False
-    _clear_release_feedback(session_id)
-    ep = endpoint or ""
+    try:
+        target, endpoint_key, wildcard = _normalise_release_target(
+            session_id, endpoint
+        )
+    except Exception:
+        return False
+    if not target:
+        return False
+    _clear_release_feedback(target)
     with _slot_registry_lock:
-        for key, owner in list(_slot_owners.items()):
-            if owner == session_id and (
-                endpoint is None or _slot_key_endpoint(key) == ep
-            ):
-                return _release_slot_locked(key, session_id)
-    return False
+        key = _release_target_key_locked(target, endpoint_key, wildcard)
+        if key is None:
+            return False
+        return _release_slot_locked(key, target)
 
 
 def acquire_slot_candidate(
@@ -1536,25 +1904,31 @@ def release_session_candidate(
     caller holds — the contention-queue refusal, where the admission ladder
     ran inside the queue's bypass mirror (LP-0MW959PWL001WYSM AC2c). Falls back
     to the whole registry when *endpoint* is ``None`` (legacy single-server
-    mode, matching :func:`_free_slot_assignment`). Idempotent: ``False`` when
-    the session holds no candidate, so a second release is never a double-free.
+    mode, matching :func:`_free_slot_assignment`). The endpoint and identity
+    forms are normalised exactly like :func:`_free_slot_assignment`, so a
+    refusal cannot leak a candidate whose key form differs from its
+    acquisition's (LP-0MXHNBSR0001E88G AC2). Idempotent: ``False`` when the
+    session holds no candidate, so a second release is never a double-free.
     """
     if not session_id:
         return False
-    _clear_release_feedback(session_id)
-    ep = endpoint or ""
+    try:
+        target, endpoint_key, wildcard = _normalise_release_target(
+            session_id, endpoint
+        )
+    except Exception:
+        return False
+    if not target:
+        return False
+    _clear_release_feedback(target)
     released: int | None = None
     with _slot_registry_lock:
-        for key, owner in list(_slot_owners.items()):
-            if owner == session_id and (
-                endpoint is None or _slot_key_endpoint(key) == ep
-            ):
-                if _release_slot_locked(key, session_id):
-                    released = _slot_key_slot_id(key)
-                break
+        key = _release_target_key_locked(target, endpoint_key, wildcard)
+        if key is not None and _release_slot_locked(key, target):
+            released = _slot_key_slot_id(key)
     if released is None:
         return False
-    _log_candidate_released(session_id, released, ep, reason)
+    _log_candidate_released(target, released, endpoint_key, reason)
     return True
 
 

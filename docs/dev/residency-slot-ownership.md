@@ -346,6 +346,98 @@ fewer than 2 registry bindings (so neither a binding hold nor a genuine
 dispatch explains the refusal) — or, in the other direction, a binding count
 that grows monotonically across hours with `available_slots` reported > 0.
 
+## The ownership fix (LP-0MXHNBSR0001E88G)
+
+The two accepted halves of H2/H4 — a binding that outlives its dispatch, and a
+registry with no liveness check — are fixed here. The mechanisms were found in
+the code, not inferred from the logs, and each is pinned by
+`proxy/tests/test_slot_ownership_lifecycle.py`.
+
+### 1. Release coverage (the leak)
+
+`session._slot_owners` binds a session to `(endpoint, slot_id)` at admission
+and every terminal path must hand it back. Five end-of-turn shapes did not:
+
+| Path | Why the binding survived | Where it now releases |
+|---|---|---|
+| Normal completion (buffered) | `_cleanup_after_request` → `_release_completed_dispatch` skipped the *served* endpoint's record ("already transitioned"), and the endpoint-scoped decrement frees no slot | `router_helpers._release_completed_dispatch`, after the credit guard |
+| Normal completion (streamed) | same seam | same |
+| Client disconnect after the first byte | the disconnect release only frees when it removed the record/marker; the completion cleanup did not free the served slot | `_release_completed_dispatch` (completion cleanup) |
+| Post-acceptance eviction | emitted after the record transition, before any slot free | `_release_completed_dispatch` |
+| Prefill deadline / measured-cache early abort | `_release_unserved_dispatch` deleted the record, the marker and the abandoned identity, but never freed the assignment | `_release_unserved_dispatch` (last step) |
+
+The guard matters: a **live sibling** dispatch of the same session on the same
+endpoint (an overlapping credit on the shared record) keeps the slot, because
+that dispatch is still using it.
+
+### 2. Key-form agreement (the second leak)
+
+The end-of-turn seam received four different vocabularies while the registry
+keys bindings by `(endpoint_or_empty, slot_id)`:
+
+* the **identity** may be the session id *or* a dispatch-lease key
+  (`(endpoint, session_id)`, or a bare session id in legacy mode);
+* the **endpoint** may be the concrete URL, the empty label, or the legacy
+  `"local"` literal.
+
+A release that compared those forms literally matched nothing and silently
+leaked a finished session's slot. `session._free_slot_assignment` now
+normalises both forms (`_normalise_release_target`) and resolves the binding
+exactly first, then falls back to the other endpoint form — never freeing a
+binding whose session still has a live dispatch record. `release_session_candidate`
+shares the same resolution, so a refused admission cannot leak either.
+
+### 3. Holder liveness: the idle-holder TTL
+
+`server.slot_owner_ttl_s` (default **900 s**, `proxy/config.yaml`) bounds how
+long a binding may outlive its dispatch:
+
+* on every admission the proxy calls `session.reap_idle_slot_owners`;
+* a binding older than the TTL whose session has **no live dispatch record**
+  (not active, and past its post-stream cooldown) is released and logged once:
+
+  ```
+  slot_owner_reaped session=<id> slot=<n> endpoint=<url|none> held_s=<f> ttl_s=<n>
+  ```
+
+* a session with a live dispatch record is **never** reaped, and a binding with
+  an unknown age (a fixture-installed or pre-change entry) is adopted rather
+  than reaped on a fabricated age;
+* the reap never raises, so it can never refuse local work.
+
+**Why 900 s.** It is far longer than a normal turn, so a genuinely idle-but-live
+session is not robbed of its warm prefix; far shorter than the hours-long
+exhaustion of 2026-12-10 (139 denials within 60 s of `available_slots=2`), so a
+leak self-heals without a restart; and below the adaptive dispatch-lease cap
+(1500 s), so the reaper never fires while a lease can legitimately be live. A
+non-positive value disables the reaper (operator opt-out).
+
+The same predicate (`session._dispatch_record_is_live`) now drives
+`observability._build_status_slot_owners`, so the published per-slot lease
+state and the reap decision cannot disagree about "live".
+
+### 4. Attributable starvation
+
+When every slot of a backend's pool is bound, `session._assign_slot_locked`
+logs **once per pool-state change** (the onset, and any change of holders):
+
+```
+slot_pool_exhausted endpoint=<url|none> pool_size=<n> holder_count=<n> holders=<id>@slot<id>:<age>s,...
+```
+
+The counter is additive in the usage report as
+`residency_pool_exhausted_events` (plus
+`residency_pool_exhausted_by_endpoint`), so a window's starvation is countable
+from `--json` rather than inferred from a raw log scan.
+
+### What this does **not** fix
+
+H3 (no slot affinity: the main local dispatch never sends `id_slot`, so the
+served slot is not the owned one) is LP-0MXHNBJYD008YTRO's. With the pool
+healthy but the served slot unowned, admission is still 0: hold the two fixes
+apart when reading a post-fix window (a healthy `residency_measured_decisions`
+with `residency_resident_admits` still 0 means H3, not H2/H4).
+
 ## The 14:08 boundary is a log rotation, not a restart
 
 This is recorded explicitly (parent AC3) because the parent item's research

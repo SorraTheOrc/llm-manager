@@ -4046,6 +4046,7 @@ def _build_status_slot_owners(srv) -> dict[int, dict]:
     try:
         from proxy.router_helpers import _dispatch_key_session_id
         from proxy.session import (
+            _dispatch_record_is_live,
             _slot_key_endpoint,
             _slot_key_slot_id,
             _slot_owners,
@@ -4080,10 +4081,13 @@ def _build_status_slot_owners(srv) -> dict[int, dict]:
                 # A slot binding without a dispatch record is a stale
                 # registry entry, not a lease: do not report it as leased.
                 continue
-            remaining = max(0.0, float(rec.get("expires_at", 0) or 0) - now)
-            active = bool(rec.get("active"))
-            if not active and remaining <= 0:
+            # The same liveness predicate the idle-holder reaper uses
+            # (LP-0MXHNBSR0001E88G AC3), so the reported lease state and the
+            # reap decision cannot disagree.
+            if not _dispatch_record_is_live(rec, now):
                 continue  # expired lease: the slot is genuinely free
+            active = bool(rec.get("active"))
+            remaining = max(0.0, float(rec.get("expires_at", 0) or 0) - now)
             endpoint = _slot_key_endpoint(key)
             # A slot id can be registered on several backends; prefer the
             # local (empty-endpoint) registry entry for the local status.

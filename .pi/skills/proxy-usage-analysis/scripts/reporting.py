@@ -5682,6 +5682,20 @@ def summary_to_json(
         # values; ``unrecorded`` covers lines predating the field.
         "residency_measured_decisions": _measured_decisions,
         "residency_unmeasured_reasons": dict(_unmeasured_reasons),
+        # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the number
+        # of pool-state changes the proxy logged (``slot_pool_exhausted``,
+        # once per onset/change of holders) and the per-endpoint breakdown, so
+        # starvation is countable from the report. ADDITIVE — no key above
+        # changes meaning or value.
+        "residency_pool_exhausted_events": len(
+            getattr(summary, "pool_exhausted_events", []) or []
+        ),
+        "residency_pool_exhausted_by_endpoint": dict(
+            Counter(
+                ev.endpoint or "none"
+                for ev in (getattr(summary, "pool_exhausted_events", []) or [])
+            )
+        ),
         # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ):
         # the same nine fields the rendered
         # ``## Residency retention effectiveness`` section shows, plus the

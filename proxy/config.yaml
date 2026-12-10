@@ -2087,6 +2087,34 @@ server:
   # llama-server again (LP-0MVDT94F0003VHUA AC4).
   session_slot_pool_size: 2
 
+  # Idle-holder TTL for the slot-ownership registry (LP-0MXHNBSR0001E88G).
+  #
+  # ``proxy.session._slot_owners`` binds a session to a slot for the duration
+  # of its dispatch; every terminal path hands the binding back (normal
+  # completion, streamed completion, client disconnect, abandonment, eviction,
+  # refused admission, exception). A binding that nevertheless outlives its
+  # dispatch is a stale registry entry, not a lease — and with the pool at N
+  # such an entry refuses the pool to every other session.
+  #
+  # On each admission the proxy therefore reaps a binding whose holder is no
+  # longer live (no dispatch record, i.e. neither active nor inside its
+  # post-stream cooldown) once it is older than this TTL, logging
+  # ``slot_owner_reaped session=... slot=... endpoint=... held_s=...``. A
+  # session with a live dispatch record is never reaped.
+  #
+  # Why 900 s (15 min):
+  #   - far longer than a normal turn, so a genuinely idle-but-live session is
+  #     never robbed of its warm prefix;
+  #   - far shorter than the hours-long exhaustion observed on 2026-12-10
+  #     (25.0 % of denials happened while **both** slots were idle, and the
+  #     binding set only cleared when demand lapsed), so a leak self-heals
+  #     without a proxy restart;
+  #   - below the adaptive dispatch-lease cap (1500 s), so the reaper never
+  #     fires while a lease can still be legitimately live.
+  #
+  # Non-positive disables the reaper (operator opt-out); absent reads as 900.
+  slot_owner_ttl_s: 900
+
   # -----------------------------------------------------------------------
   # Prefill serialisation (LP-0MVGDUUV3001XFRJ)
   # -----------------------------------------------------------------------

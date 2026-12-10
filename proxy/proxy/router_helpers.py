@@ -6525,6 +6525,21 @@ async def _release_unserved_dispatch(
             )
         except Exception:
             pass
+        # Free the slot registry entry **last** (LP-0MXHNBSR0001E88G AC1): this
+        # path ends the dispatch, so the binding must not outlive it. It runs
+        # after the eviction snapshot, the abandoned-identity resolution and
+        # the record deletion — every one of which needs the assignment to
+        # still exist (the slot identity is read from it) — and before the
+        # caller returns. Without it the prefill-deadline and measured-cache
+        # early-abort paths deleted the record while leaving the session
+        # registered as the slot's holder, a leak that denied the pool to
+        # every other session until the idle-holder reap.
+        try:
+            from proxy.session import _free_slot_assignment
+
+            _free_slot_assignment(session_key, endpoint=endpoint)
+        except Exception:
+            pass
     return (removed, released_record)
 
 
@@ -7387,12 +7402,18 @@ async def _release_completed_dispatch(
         # the records lock — the documented order — so it cannot be nested in
         # this read pass without inverting that order.
         candidates: list = []
+        served_record = None
         async with lock:
             for key in list(records.keys()):
                 if key == served_key:
                     # The endpoint the request completed on already owns this
                     # record's end-of-request transition; only leftovers are
-                    # ghosts.
+                    # ghosts. Its *slot* is still this release's to hand back
+                    # (LP-0MXHNBSR0001E88G AC1): the endpoint-scoped decrement
+                    # transitions the record but frees no assignment, so
+                    # completion used to leave a finished session bound to its
+                    # slot until the idle-holder TTL reaped it.
+                    served_record = records.get(key)
                     continue
                 if _dispatch_key_session_id(key) != session_key:
                     continue
@@ -7421,6 +7442,30 @@ async def _release_completed_dispatch(
             released.append(record)
     except Exception:
         return False
+
+    # Hand back the served endpoint's slot binding (LP-0MXHNBSR0001E88G AC1).
+    # A live credit still held on the shared record means a sibling dispatch of
+    # this session is in flight on the same endpoint: its slot is still in use,
+    # so it must not be freed. Reached for every normal (buffered or streamed)
+    # completion — the one terminal path that used to leak the served slot.
+    served_has_live_lease = isinstance(served_record, dict) and (
+        bool(served_record.get("active"))
+        or bool(_dispatch_credit_tokens(served_record))
+    )
+    served_should_free_slot = not served_has_live_lease
+    served_slot_endpoint = (
+        _endpoint_from_record(served_record)
+        if isinstance(served_record, dict)
+        else served_endpoint
+    )
+
+    if served_should_free_slot:
+        try:
+            from proxy.session import _free_slot_assignment
+
+            _free_slot_assignment(session_key, endpoint=served_slot_endpoint)
+        except Exception:
+            pass
 
     if not released:
         return False
