@@ -910,6 +910,10 @@ single roll-up that produces exactly these keys):
   stays visible in `state_counts`). The underlying data section is **Time to
   first token**, which carries the per-dispatch cache fields and states the
   measured/unmeasured split with its basis breakdown.
+  This is a median across **all** prompt sizes — it is not the size-filtered
+  figure pre-registered condition (b) needs; use
+  `scripts/size_filtered_prefix_reuse.py` for that (see **Prefix-reuse and
+  slot-steal Prometheus series**).
 - **`contention_denials_per_hour`** — `local_dispatch_denied` events divided
   by the window length in hours (the **Local contention prediction vs
   reality** section's denials-per-hour row). `n/a` for a zero-length window.
@@ -2122,11 +2126,31 @@ sum(rate(llama_prefix_cache_reuse_total{outcome="reused"}[24h]))
 
 The size-filtered ratio for condition (b) (`prompts > 20,000` tokens) is not on
 the live counter — it carries no prompt-size label, to keep cardinality flat —
-so read it from the nightly report's per-dispatch `cached_ratio` for
-`prompt_tokens > 20000` (`## Prompt cache` / `prompt_cache_hit_ratio`); the
-report's `local_eviction` records are the log-side equivalent of
-`llama_slot_steal_total` (same reason vocabulary, same eviction chokepoint), so
-the two figures can always be cross-checked against the series.
+and the nightly report's `prompt_cache_hit_ratio` is **not** it either: that
+metric is a median over *every* prompt size. Reproduce the size-filtered figure
+in one command:
+
+```bash
+./scripts/size_filtered_prefix_reuse.py \
+    --since "2026-12-10 00:00" --until "2026-12-11 00:00" --json
+```
+
+It filters the per-dispatch `dispatch_first_byte_ms` lines on their
+`estimated_tokens` estimate (strict `> 20000` by default; `--inclusive` selects
+`>=`), records the aggregate **measured-ratio** reuse
+`sum(prompt_tokens × measured_ratio) / sum(prompt_tokens)` — applying the same
+`window_cached_ratio` / `cached_ratio` provenance rule as the nightly metric, so
+a predicted or unrecorded ratio is excluded rather than read as cold — and
+prints the sample count, `sessions_in_cohort` and the per-session breakdown.
+`condition_b.status` is `demonstrated` only with at least two sessions in the
+cohort, and `n/a` (never `0 %`) for an empty cohort.
+
+The same command cross-checks the whole-window logged stream reuse against
+`llama_prefix_cache_reuse_total{outcome="reused"}` over the identical window,
+reporting the divergence against a stated tolerance — or an explicit
+unavailability reason — and never reconciling the two silently. The report's
+`local_eviction` records remain the log-side equivalent of
+`llama_slot_steal_total` (same reason vocabulary, same eviction chokepoint).
 
 > **Verdict status.** The verdict itself is recorded on LP-0MVWPK2VH008YWBD once
 a pool-of-one window of at least 24 h exists. It cannot be produced from the
