@@ -1,5 +1,12 @@
 # Slot-geometry A/B protocol: 1 x 262,144 vs 2 x 131,072 (LP-0MVMHNUXW0061FGN)
 
+> **Historical protocol (2026-10/11; superseded 2026-12-10).** Written against
+> the then-current 262,144-token window. The live window is now **655,360**
+> tokens (2 x 327,680), adopted by measurement in
+> `docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`
+> (LP-0MXGHV50F002J7BU); the geometry comparison below keeps its original
+> figures so the measurement it documents stays auditable.
+
 Repeatable measurement protocol for the parent experiment *"1 slot at 262K ctx
 vs 2 slots at 131K ctx"*, delivered by child LP-0MVNCMDW50043RSP.
 

@@ -3532,7 +3532,7 @@ Two thresholds define the local serving envelope:
 | Threshold | Config key (shipped value) | What it bounds |
 |---|---|---|
 | Cold-prefill token cap | `server.local_cold_prefill_budget_tokens` (`25000`) | The **new (uncached)** tokens local is willing to prefill. The expected cached ratio is applied first, so a long prompt whose reusable prefix keeps its *new*-token count under the cap stays eligible; the comparison is `new_tokens > budget_tokens`. |
-| Local context limit | `server.local_model_ctx_size` (`262144`) per local slot — `local_model_ctx_size // slots` minus the output headroom — composed with a local entry's optional `max_context_tokens` ceiling | The physical KV-slot ceiling (the warm routing cap). A prompt at or over it can never be served locally, however long a client is willing to wait. |
+| Local context limit | `server.local_model_ctx_size` (`655360`) per local slot — `local_model_ctx_size // slots` minus the output headroom — composed with a local entry's optional `max_context_tokens` ceiling | The physical KV-slot ceiling (the warm routing cap). A prompt at or over it can never be served locally, however long a client is willing to wait. |
 
 The same classification reaches the pin from inside the loop too: a router skip
 that reports `context_too_large` (or the guard's `prefill_budget_exceeded`)

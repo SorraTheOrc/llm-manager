@@ -21,7 +21,7 @@ is outside the scope of this document.
  ```ini
  [org/your-model-GGUF:Q8_0]
  hf-repo = org/your-model-GGUF:Q8_0
- ctx-size = 262144
+ ctx-size = 655360
  # Optional: embeddings = true, pooling = mean, etc.
  ```
 

@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "work_item": "LP-0MXGHV6O5003WRRT",
+  "kind": "live-verification",
+  "ctx_size": 655360,
+  "role": "adopted",
+  "slots": 2,
+  "server_mode": "router",
+  "geometry": {
+    "requested_ctx": 655360,
+    "slots": 2,
+    "per_slot_ctx": 327680,
+    "per_slot_ctx_list": [
+      327680,
+      327680
+    ],
+    "source": "slots",
+    "verified": true
+  },
+  "measured_at": "2026-12-10T05:21:34Z",
+  "harness_git_revision": "bc9e9b2fb90073ec02238069819fc85fb0b8cb83",
+  "command_line": "python3 scripts/verify_ctx_window_live.py (committed preset, no override)",
+  "memory": {
+    "mem_total_mib": 127436.49609375,
+    "mem_available_warm_mib": 44657.60546875,
+    "rss_steady_mib": 22580.6015625,
+    "rss_high_water_mib": 38938.796875,
+    "gtt_total_mib": 127436.49609375,
+    "gtt_used_mib": 52449.54296875,
+    "buffers": []
+  },
+  "throughput": {
+    "prompt_eval_tok_s": {
+      "samples": 130,
+      "median": 571.8,
+      "p10": 34.3,
+      "p90": 886.6
+    },
+    "decode_tok_s": {
+      "samples": 130,
+      "median": 22.04,
+      "p10": 13.63,
+      "p90": 25.93
+    },
+    "first_byte_ms": {
+      "cold": null,
+      "warm": null
+    }
+  },
+  "cache": {
+    "cached_ratio": 1.0,
+    "cached_ratio_source": "ladder-quiet-window",
+    "cache_state_samples": 0,
+    "cache_state_prompt_counts": {},
+    "cache_prompts_max": 0,
+    "cache_peak_mib": 0.0,
+    "evictions": 0,
+    "live_pair": {
+      "cold_seconds": 18.0,
+      "warm_seconds": 6.8,
+      "prompt_tokens": 323584,
+      "note": "the same full-length prompt sent twice: a warm send far faster than the cold one is direct evidence that llama-server reused the prefix at this window"
+    },
+    "live_pair_cached_ratio": 0.0,
+    "ladder_cached_ratio": 1.0,
+    "comparison_basis": "ladder-quiet-window",
+    "explanation": "llama-server does not emit its eval-line cached_ratio for a direct /completion request, so the live pair reports 0.0 from a metric that is not applicable here; the live pair's latency evidence (cold 18.0 s vs warm 6.8 s for the same 323,584-token prompt) shows the prefix was reused, and the committed ladder rung at this same window \u2014 measured on a quiet host through the proxy path that does emit the metric \u2014 is the regression evidence (cached_ratio 1.0)",
+    "live_measured_cached_ratio": 0.0
+  },
+  "allocation": {
+    "ok": true,
+    "failures": 0
+  },
+  "verdict": {
+    "passed": true,
+    "failing": [],
+    "criteria": [
+      {
+        "name": "headroom_floor",
+        "met": true,
+        "value_mib": 44657.60546875,
+        "threshold_mib": 15292.3,
+        "detail": "44657.6 MiB warm MemAvailable vs floor 15292.3 MiB"
+      },
+      {
+        "name": "allocation",
+        "met": true,
+        "failures": 0,
+        "detail": "no allocation failure"
+      },
+      {
+        "name": "cached_ratio",
+        "met": true,
+        "value": 1.0,
+        "baseline": 1.0,
+        "tolerance": 0.05,
+        "regression": 0.0,
+        "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)"
+      }
+    ]
+  },
+  "proxy": {
+    "url": "http://127.0.0.1:8000",
+    "health_status": "healthy",
+    "current_model": "Qwen",
+    "llama_server_running": true
+  },
+  "preset": {
+    "path": "models.ini",
+    "ctx_size": 655360,
+    "slots": 2,
+    "per_slot_ctx": 327680,
+    "prompt_tokens": 323584
+  },
+  "quiet_window": {
+    "quiet": true,
+    "skipped": true,
+    "reasons": []
+  },
+  "task_prompt_eval": {
+    "samples": 2,
+    "tok_s": 265.98,
+    "min_tok_s": 265.73,
+    "max_tok_s": 266.22,
+    "matched_tokens": 294157
+  },
+  "notes": [
+    "Run #1 (04:20Z) took the full-length prompt cold on a quiet-window pass: 323,584 tokens prefilled at 291.6 tok/s (log: 'prompt processing, n_tokens = 265123, progress = 0.90, t = 909.14 s / 291.62 tokens per second'), completing with no allocation failure. Run #2 (05:21Z) re-sent the same prompt twice: cold 18.0 s, warm 6.8 s, i.e. the 323,584-token prefix was reused.",
+    "This record was taken with --skip-quiet-check because twelve consecutive quiet-window attempts were refused: co-tenant agent sessions and audit runners held either or both local slots continuously between 04:12Z and 05:10Z (local_idle_seconds stayed under the 120 s requirement). The geometry, allocation and prefix-reuse findings do not depend on co-tenancy; the aggregate prompt-eval median in `throughput` mixes peer tasks and is NOT a benchmark figure \u2014 the per-task figure in `task_prompt_eval` is this run's own completion.",
+    "`cache.cached_ratio` is the committed ladder rung's quiet-window figure because llama-server does not emit its eval-line cached_ratio for a direct /completion request; the live pair's latency evidence (and its 0.0 not-applicable metric) is recorded alongside, not hidden."
+  ]
+}

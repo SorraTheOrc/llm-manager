@@ -736,13 +736,13 @@ Code and config (`proxy/` relative to the repository root):
 
 | Citation | What it establishes |
 |---|---|
-| `proxy/config.yaml:1297` | `local_large_context_cold_cache_threshold: 38000` |
-| `proxy/config.yaml:1332` | `local_large_context_warm_cache_threshold: 120000` |
+| `proxy/config.yaml:1457` | `local_large_context_cold_cache_threshold: 38000` |
+| `proxy/config.yaml:1512` | `local_large_context_warm_cache_threshold: 300000` (655,360-token window; 120000 before LP-0MXGHV5TT0045D1W) |
 | `proxy/config.yaml:1666` | `local_session_tenants: 2` (commented override; the shipped bound is derived from the pool) |
-| `proxy/config.yaml:1410` | `local_large_context_economic_ceiling_ratio: 0.4578` |
+| `proxy/config.yaml:1739` | `local_large_context_economic_ceiling_ratio: 0.4578` |
 | `proxy/config.yaml:1412`-`1414` | hard-routing cap ratio keys retired |
 | `proxy/config.yaml:1261`-`1262` | slot-exhaustion retries 2 / 0.1 s |
-| `proxy/config.yaml:1431` | `local_model_ctx_size: 262144` |
+| `proxy/config.yaml:1770` | `local_model_ctx_size: 655360` |
 | `proxy/config.yaml:1445` | `compaction_trigger_ratio: 0` (advisory threshold disabled) |
 | `proxy/config.yaml:1704` | `session_slot_pool_size: 2` |
 | `proxy/config.yaml:1725` | `local_max_concurrent_prefills: 1` |

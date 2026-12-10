@@ -1709,8 +1709,10 @@ There is **no time-based slot schedule** (the previous `slot_schedule`
 mechanism was removed, LP-0MTZRM5HV0007S0V): the slot count changes only
 when the operating mode changes, because a mode switch restarts the proxy
 with the new profile. Each profile also pins its total context
-(`local_model_ctx_size`, 262144 in all three), so the per-slot context is
-always `local_model_ctx_size // session_slot_pool_size`.
+(`local_model_ctx_size`, **655,360** since LP-0MXGHV5TT0045D1W — the adopted
+context-ladder window), so the per-slot context is always
+`local_model_ctx_size // session_slot_pool_size` (327,680 at the shipped 2
+slots).
 
 #### Changing the slot count
 
@@ -3020,7 +3022,7 @@ Delta routing is only gated on explicit backend restore evidence when `server.se
   [Large-Context Routing](#large-context-routing-cache-aware-bypass)); sessions with
   confirmed cache persistence are **warm** (bypass threshold: 100K tokens). See
   [Large-Context Routing](#large-context-routing-cache-aware-bypass) for details.
-- **Context window limits**: llama-server's KV cache has finite capacity. The local chat preset is configured with a **262,144 (256k) token context window split across 2 slots** — 131,072 tokens per slot. Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
+- **Context window limits**: llama-server's KV cache has finite capacity. The local chat preset is configured with a **655,360-token context window split across 2 slots** — 327,680 tokens per slot (raised from 262,144 by LP-0MXGHV50F002J7BU on the measured ladder in [`docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](../docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md)). Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
 
   > **Resource note**: the live preset serves `Qwen4-35B-A3B` at `UD-Q8_K_XL` (58.0 GiB of weights across two files, the second being the Engram/n-gram table). It requires mmap rather than `--no-mmap` — `load-mode = mmap`, `lazy-mode = on` and `override-tensor = per_layer_token_embd=CPU` keep the ~20.7 GiB Engram table out of VRAM and off the resident set, which is what lets the weights, the 40 GiB prompt cache and the other host tenants coexist on a 124 GB unified-memory host. Do not switch this preset to `--load-mode none`: it would make ~78 GiB resident. Measured load shape, prompt-cache re-derivation (checkpoint size 63.094 MiB, ~1.87 GiB per full-context prompt) and the tokeniser parity corpus are recorded in [`docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md`](../docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md). The canonical size can be adjusted by changing `ctx-size` in `models.ini` and `CONTEXT` in `start-llama.sh`.
 - **Ephemeral sessions**: Sessions are held in memory and are lost when the proxy restarts. Cross-restart persistence is not supported in this version.
