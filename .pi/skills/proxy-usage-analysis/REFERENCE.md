@@ -1755,7 +1755,12 @@ entry is a local runtime edit, not a committed artifact.
    (`eval time = <ms> ms / <n> tokens (<x> tok/s)` and `prompt eval time =`)
    are streamed from `llama-server.log*`, filtered to the Qwen child port
    (discovered per file from the `name=Qwen on port <port>` spawn line;
-   the port changes on every restart). Rotation is recognised in both
+   the port changes on every restart). A current llama-server build interposes
+   `<sec>.<msec>.<usec> I slot print_timing: id N | task N |` between the
+   `[<port>]` prefix and the timing body; that prefix is tolerated (it may
+   contain no `=`) while the body still anchors at end of line, so
+   `slot print_timing` lines without a timing body and `total time` lines stay
+   unparsed (LP-0MXHNBS2S009WCPA). Rotation is recognised in both
    schemes: numbered in-process rotations (`llama-server.N.log`) and the
    logrotate daily archives (`llama-server.log-YYYY-MM-DD`), decompressing
    `.gz` transparently. When rotation splits the Qwen spawn line away from a

@@ -14,6 +14,17 @@ timestamp**:
     [32999] prompt eval time =   29504.01 ms / 11449 tokens (    2.58 ms per token,   388.05 tokens per second)
     [32999]        eval time =    3776.71 ms /   153 tokens (   24.68 ms per token,    40.51 tokens per second)
 
+Current builds additionally interpose a timestamped slot prefix between the
+``[<port>]`` prefix and the timing body (LP-0MXHNBS2S009WCPA):
+
+    [44367] 0.09.488.341 I slot print_timing: id  0 | task 0 | prompt eval time =     445.67 ms /    29 tokens (   15.37 ms per token,    65.07 tokens per second)
+    [44367] 0.09.488.344 I slot print_timing: id  0 | task 0 |        eval time =     266.53 ms /      8 tokens (   38.08 ms per token,    26.26 tokens per second)
+
+That interposed prefix is tolerated, but only while it contains no ``=`` and
+the timing body still ends the line: ``slot print_timing`` lines without a
+timing body, ``total time`` lines and other malformed lines stay unparsed.
+The ``[<port>]`` prefix remains the only port-attribution source.
+
 Because there are no per-line timestamps, each sample's timestamp is
 approximated by the log file's last-write (mtime) time; fast/cheap bucketing
 and window filtering use that approximation (documented in the report).
@@ -48,11 +59,15 @@ from pathlib import Path
 
 import bucketing
 
-# Optional "[<port>] " prefix + eval timing body. llama.cpp aligns columns with
+# Optional "[<port>] " prefix, an optional interposed log prefix that may not
+# contain "=" (current builds: "<sec>.<msec>.<usec> I slot print_timing:
+# id N | task N | "), then the eval timing body. llama.cpp aligns columns with
 # variable whitespace, so all separators are whitespace-tolerant:
 #   "eval time = <ms> ms / <n> tokens (<ms/token> ms per token, <x> tokens per second)"
+# The interposed prefix is lazy, so a legacy line (no interposed text) still
+# matches with an empty one, and the end-of-line anchor keeps the body bounded.
 EVAL_LINE_RE = re.compile(
-    r"^(?:\[(\d+)\]\s*)?(?P<kind>prompt eval time|eval time)\s*=\s*"
+    r"^(?:\[(\d+)\]\s*)?[^=\n]*?(?P<kind>prompt eval time|eval time)\s*=\s*"
     r"(?P<ms>[\d.]+)\s*ms\s*/\s*(?P<tokens>\d+)\s*tokens\s*\(\s*[\d.]+\s*ms per token,\s*"
     r"(?P<tok_s>[\d.]+)\s*tokens per second\)\s*$"
 )

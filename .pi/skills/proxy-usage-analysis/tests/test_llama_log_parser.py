@@ -108,32 +108,27 @@ class TestEvalLineParsing:
 
 
 # ---------------------------------------------------------------------------
-# New ``slot print_timing`` timing shape (LP-0MXHNBRC2005GBOV, red-first)
+# New ``slot print_timing`` timing shape (LP-0MXHNBRC2005GBOV red-first,
+# LP-0MXHNBS2S009WCPA parses it)
 # ---------------------------------------------------------------------------
 # The current llama-server build interposes
 # ``<sec>.<msec>.<usec> I slot print_timing: id N | task N |`` between the
 # ``[<port>]`` prefix and the eval-timing body (fixtures.SLOT_PRINT_TIMING_*).
-# ``EVAL_LINE_RE`` anchors the timing body at line start, so these lines parse
-# to nothing and the report's decode speed, prompt eval speed and engine
-# cross-check go dark (parent LP-0MXHMJTE0007GZS7).
+# ``EVAL_LINE_RE`` used to anchor the timing body at line start, so these lines
+# parsed to nothing and the report's decode speed, prompt eval speed and engine
+# cross-check went dark (parent LP-0MXHMJTE0007GZS7); the anchor is relaxed
+# now, so the interposed prefix is tolerated while its content stays free of
+# ``=`` and the timing body still ends the line.
 #
-# These expectations are pinned **red-first** under ``xfail(strict=True)``: the
-# next slice (LP-0MXHNBS2S009WCPA) relaxes the anchor and removes the markers.
-# The legacy-shape guard below is deliberately *not* xfailed — the pre-change
-# shapes must keep parsing while the new one is still red.
-RED_FIRST = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "EVAL_LINE_RE anchors the timing body at line start, so the new slot "
-        "print_timing shape does not parse yet (LP-0MXHNBS2S009WCPA fixes it)"
-    ),
-)
+# These expectations were pinned red-first under ``xfail(strict=True)`` by
+# LP-0MXHNBRC2005GBOV; LP-0MXHNBS2S009WCPA relaxed the anchor, so they are now
+# plain passing tests. The legacy-shape guard below keeps the pre-change shapes
+# green, so the relaxed anchor can never "fix" the new shape by regression.
 
 NEW_SHAPE_PORT = fixtures.SLOT_PRINT_TIMING_PORT
 
 
 class TestSlotPrintTimingShape:
-    @RED_FIRST
     def test_prompt_eval_line_parses(self):
         ev = llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_PROMPT_EVAL)
         assert ev is not None
@@ -143,7 +138,6 @@ class TestSlotPrintTimingShape:
         assert ev.tokens == 29
         assert ev.tok_s == pytest.approx(65.07)
 
-    @RED_FIRST
     def test_decode_line_parses(self):
         ev = llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_DECODE)
         assert ev is not None
@@ -153,7 +147,6 @@ class TestSlotPrintTimingShape:
         assert ev.tokens == 8
         assert ev.tok_s == pytest.approx(26.26)
 
-    @RED_FIRST
     def test_streams_one_prefill_and_one_decode_for_the_prefix_port(self, tmp_path):
         log = fixtures.write_llama_log(tmp_path, fixtures.SLOT_PRINT_TIMING_LINES)
         _set_mtime(log, MOCK_MTIME)
@@ -172,7 +165,6 @@ class TestSlotPrintTimingShape:
         assert timings[1].tokens == 8
         assert timings[1].tok_s == pytest.approx(26.26)
 
-    @RED_FIRST
     def test_speed_stats_attribute_new_shape_to_the_prefix_port(self, tmp_path):
         log_dir = tmp_path / "logs_new_shape"
         log = fixtures.write_llama_log(log_dir, fixtures.SLOT_PRINT_TIMING_LINES)
@@ -182,9 +174,10 @@ class TestSlotPrintTimingShape:
             files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
         )
         assert stats.decode["total"].count == 1
-        assert stats.decode["total"].median == pytest.approx(26.26)
+        # SpeedBucket percentiles are rounded to one decimal by design.
+        assert stats.decode["total"].median == pytest.approx(26.3)
         assert stats.prompt_eval["total"].count == 1
-        assert stats.prompt_eval["total"].median == pytest.approx(65.07)
+        assert stats.prompt_eval["total"].median == pytest.approx(65.1)
         # The prefix is the only attribution source: with no spawn line the
         # single unannounced port is inferred from it.
         diagnostic = stats.file_diagnostics[0]
@@ -196,7 +189,6 @@ class TestSlotPrintTimingShape:
         assert stats.engine_seconds["prompt_eval"] == pytest.approx(0.44567)
         assert stats.engine_seconds["decode"] == pytest.approx(0.26653)
 
-    @RED_FIRST
     def test_only_the_non_qwen_port_yields_no_qwen_samples(self, tmp_path):
         # mxbai-embed child announced on 51973; the new-shape timing lines carry
         # only that port, so nothing may be attributed to the chat model — and
@@ -223,7 +215,6 @@ class TestSlotPrintTimingShape:
             for reason in llama_log_parser.empty_window_reasons(stats)
         )
 
-    @RED_FIRST
     def test_ambiguous_multi_port_file_is_still_skipped(self, tmp_path):
         # Two otherwise-unannounced ports in the new shape: still ambiguous, so
         # the file contributes nothing and names both ports.
@@ -248,8 +239,8 @@ class TestSlotPrintTimingShape:
         assert "ambiguous" in diagnostic.reason
 
     def test_legacy_shapes_still_parse_unchanged(self):
-        # Not xfailed: the pre-change shapes stay green throughout the red
-        # window, so the red-first slice can never "fix" drift by regression.
+        # The pre-change shapes are pinned unchanged, so relaxing the anchor can
+        # never "fix" the new shape by regressing the legacy ones.
         expected = {
             fixtures.PROMPT_EVAL_REAL: ("prompt_eval", 32999, 29504.01, 11449, 388.05),
             fixtures.DECODE_EVAL_REAL: ("decode", 32999, 3776.71, 153, 40.51),
@@ -266,9 +257,20 @@ class TestSlotPrintTimingShape:
         # A bare ``slot print_timing`` prefix with no timing body stays ignored.
         assert llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_IGNORED) is None
 
+    def test_interposed_prefix_containing_equals_stays_unparsed(self):
+        # Tolerance is bounded: the interposed prefix may not contain "=", so a
+        # stray key=value fragment before the body can never be mistaken for a
+        # timing line (only the real log prefix, which carries no "=", is
+        # tolerated).
+        line = fixtures.SLOT_PRINT_TIMING_PROMPT_EVAL.replace(
+            "slot print_timing: id  0 | task 0 |", "slot print_timing: id=0 | task 0 |"
+        )
+        assert "id=0" in line
+        assert llama_log_parser.parse_eval_line(line) is None
+
     def test_fixtures_keep_the_interposed_prefix(self):
         # Guard: if the fixtures were "tidied" back to the legacy shape these
-        # tests would pass against today's parser and stop being red.
+        # tests would stop exercising the interposed prefix at all.
         for line in fixtures.SLOT_PRINT_TIMING_LINES:
             assert line.startswith(f"[{NEW_SHAPE_PORT}] 0.09.488.34")
             assert " I slot print_timing: id  0 | task 0 |" in line
@@ -1000,6 +1002,51 @@ class TestEndToEnd:
         with (out_dir / "standard_sessions.csv").open() as f:
             rows = list(csv.DictReader(f))
         assert "decode_tok_s" in rows[0].keys()
+
+    def test_new_shape_recovers_report_and_engine_surfaces(self, tmp_path):
+        # LP-0MXHNBS2S009WCPA: with the relaxed anchor the new
+        # ``slot print_timing`` shape feeds ``## Decode speed`` / ``## Prompt eval
+        # speed`` and the engine cross-check engine figures with no separate
+        # downstream change (both consume build_speed_stats).
+        log_dir = tmp_path / "logs_new_shape_e2e"
+        log_dir.mkdir()
+        (log_dir / "proxy.log").write_text("\n".join(fixtures.E2E_LINES) + "\n")
+        (log_dir / "llama-server.log").write_text(
+            fixtures.QWEN_SPAWN_LINE.replace(
+                "32999", str(fixtures.SLOT_PRINT_TIMING_PORT)
+            )
+            + "\n"
+            + "\n".join(fixtures.SLOT_PRINT_TIMING_LINES)
+            + "\n"
+        )
+        _set_mtime(log_dir / "llama-server.log", MOCK_MTIME)
+        out_dir = tmp_path / "out_new_shape"
+
+        result = reporting.run_analysis(
+            log_dir=log_dir,
+            window_start=WINDOW_START,
+            window_end=WINDOW_END,
+            output_dir=out_dir,
+            config=None,
+        )
+        md = (out_dir / "report.md").read_text()
+
+        decode_section = md.split("## Decode speed", 1)[1].split("## ", 1)[0]
+        assert "No llama-server eval timing samples" not in decode_section
+        assert "| Qwen | Total | 1 | 26.3 |" in decode_section
+        pe_section = md.split("## Prompt eval speed", 1)[1].split("## ", 1)[0]
+        assert "| Qwen | Total | 1 | 65.1 |" in pe_section
+
+        data = reporting.summary_to_json(result.summary)
+        assert data["decode_speed"]["samples"] == 1
+        assert data["prompt_eval_speed"]["samples"] == 1
+        # Engine cross-check: the engine side is populated from the same lines.
+        decode_cross = data["engine_cross_check"]["decode"]
+        assert decode_cross["engine_samples"] == 1
+        assert decode_cross["engine_seconds"] == pytest.approx(0.267)
+        prefill_cross = data["engine_cross_check"]["prefill"]
+        assert prefill_cross["engine_samples"] == 1
+        assert prefill_cross["engine_seconds"] == pytest.approx(0.446)
 
     def test_no_llama_logs_renders_empty_section(self, tmp_path):
         log_dir = tmp_path / "logs_none"
