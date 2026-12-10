@@ -2993,8 +2993,11 @@ server:
         schedules = bucketing.ModeScheduleMap.from_profiles(
             configs["profiles"], configs["analysis_mode"], None
         )
-        assert schedules.ctx_for("fast") == 262144
-        assert schedules.ctx_for("cheap") == 262144
+        # Re-derived at the 655,360-token window (LP-0MXGHV5TT0045D1W): the
+        # loader must follow proxy/config.yaml's local_model_ctx_size so
+        # bucketing attribution stays aligned with the router.
+        assert schedules.ctx_for("fast") == 655360
+        assert schedules.ctx_for("cheap") == 655360
 
 
 # ---------------------------------------------------------------------------

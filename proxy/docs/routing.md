@@ -2047,7 +2047,8 @@ fail-opens to the predicted sidecar ratio — that relaxation is exactly what
 admitted the 2026-11-07 20:48:51 55 492-token prompt on
 `cached_ratio=1.00 new_tokens=172` and evicted it at 180.1 s. Only a
 *measured-resident* basis (`measured` / `measured_last_dispatch` /
-`session_slot`) keeps the 120 000 warm threshold. The denial is deliberately
+`session_slot`) keeps the 300 000 warm threshold (655,360-token window;
+120 000 before LP-0MXGHV5TT0045D1W raised the window). The denial is deliberately
 **not** idle-overridable (`IDLE_OVERRIDABLE_SKIP_REASONS`): it reports a missing
 measurement, not a price an idle GPU can beat — `local_last_resort_*` stays the
 final local override when no remote can serve the request. Absent data never
@@ -2177,7 +2178,8 @@ a pre-change line (no `measurement=` field) parses unchanged.
 *whether* residency was measured; `threshold_applied=` says *which token
 threshold* the verdict was held to, and `threshold_value=` is that threshold's
 configured value (`local_large_context_cold_cache_threshold` cells default
-38 000, `local_large_context_warm_cache_threshold` default 120 000). Both are
+38 000, `local_large_context_warm_cache_threshold` default 300 000 at the
+655,360-token window; it was 120 000 at the previous 262,144 window). Both are
 **appended after `session=`**, so every pre-existing key keeps its relative
 order and the `proxy-usage-analysis` parser reads a new line unchanged (the
 values are a closed vocabulary, `provider.THRESHOLD_APPLIED_VOCABULARY`):
@@ -2185,7 +2187,7 @@ values are a closed vocabulary, `provider.THRESHOLD_APPLIED_VOCABULARY`):
 | `threshold_applied=` | `threshold_value=` | Emitted when |
 |---|---|---|
 | `cold` | the cold cap (38 000) | no measured residency backs the prompt — the unmeasured-cold denial (`unmeasured_residency_cold`, `residency_source=unknown`) and the measured-zero denial (`resident_prefix_insufficient` with `residency_source=non_resident`) both fall here, because the warm cap has no measurement to stand on |
-| `warm` | the warm cap (120 000) | the decision is measured-resident (`measured` / `measured_last_dispatch` / `session_slot`), so the warm cap governs and the prompt may be served locally above the cold threshold |
+| `warm` | the warm cap (300 000) | the decision is measured-resident (`measured` / `measured_last_dispatch` / `session_slot`), so the warm cap governs and the prompt may be served locally above the cold threshold |
 | `none` | `none` | the decision has no residency basis at all (the ladder is disabled: `local_resident_prefix_min_ratio: 0`), so no token threshold is attributed |
 
 So a local admission of a >38 000-token prompt is attributable from the line

@@ -173,14 +173,17 @@ class TestShippedConfigDerivesExpectedValues:
         cfg = self._load("config.yaml")
         server = cfg["server"]
         assert server["local_large_context_economic_ceiling_ratio"] == 0.4578
-        assert server["local_large_context_warm_cache_threshold"] == 120000
+        # Re-derived at the 655,360 window (LP-0MXGHV5TT0045D1W):
+        # round(0.4578 x 655360) = 300,024, bounded down by this absolute cap.
+        assert server["local_large_context_warm_cache_threshold"] == 300000
 
     def test_fast_profile_effective_warm(self):
         cold, warm = _effective_large_context_thresholds(
             self._load("config.yaml")
         )
         assert cold == 38000
-        assert warm == 120000
+        # 655,360 window: min(economic 300,024, absolute 300,000) = 300,000.
+        assert warm == 300000
 
     def test_shipped_ratio_does_not_shadow_the_absolute_cap(self):
         """LP-0MVHSET0A008VU95 AC1/AC3: the shipped ratio must be large enough
@@ -199,7 +202,7 @@ class TestShippedConfigDerivesExpectedValues:
         # The unified profile resolves through the base alone.
         cold, warm = _effective_large_context_thresholds(self._load("config.yaml"))
         assert cold == 38000
-        assert warm == 120000
+        assert warm == 300000
 
 
 class TestWarmCapCeilingShadowing:

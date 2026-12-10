@@ -35,6 +35,30 @@
 # The kernel's own watermark on this host is ~0.2 % of RAM (min_free_kbytes), so
 # every threshold here fires well before it.
 #
+# RE-CHECKED FOR THE 655,360 WINDOW (LP-0MXGHV5TT0045D1W, measured 2026-12-09/10
+# in docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md)
+# -------------------------------------------------------------------------
+# Raising the model window is exactly the change these rules exist to survive,
+# because the larger KV/indexer state is GTT and GTT is invisible to RSS. The
+# measured state at the adopted window (2 slots, q8_0 K/V, router-mode
+# production launch) against the thresholds above:
+#
+#   GTT used        48,670.9 MiB = 38.2 % of MemTotal 127,436 MiB
+#                   -> 76 % of the 50 % warning (63,718 MiB) and 59 % of the
+#                      65 % critical (82,834 MiB): the rule still has 15 GiB of
+#                      warning room above the adopted window's residency.
+#   warm MemAvailable 74,299.6 MiB = 58.3 % of MemTotal
+#                   -> 4.9x the 12 % warning (15,292 MiB) and 9.7x the 6 %
+#                      critical (7,646 MiB).
+#   RSS steady      1,991.7 MiB (alerted in llama_memory_alerts.yaml).
+#
+# Both are re-derived rather than re-tuned: the fractions are the host-pressure
+# fractions (proxy/proxy/host_pressure.py announces the same 12 % floor to the
+# router), so they scale with MemTotal and stay valid. What changed is the
+# arithmetic they are checked against, and the ladder's rejected next increment
+# (786,432) would have added a further ~3.4 GiB of GTT — still under the warning
+# but eating the co-tenant margin, which is why the window stopped where it did.
+#
 # Evaluation interval is the Prometheus default (15 s); the sampler feeding
 # `gpu_gtt_used_bytes` refreshes every 10 s, hence the `for:` durations.
 

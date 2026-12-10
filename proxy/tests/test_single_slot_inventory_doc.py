@@ -50,8 +50,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DOC_PATH = REPO_ROOT / "docs/dev/single-slot-impact.md"
 
-#: Geometry the report is written against (``proxy/config.yaml:1431``).
-TOTAL_CTX = 262_144
+#: Geometry the report is written against: the adopted 655,360-token window
+#: (``proxy/config.yaml`` ``local_model_ctx_size``; re-derived by
+#: LP-0MXGHV5TT0045D1W, measured in
+#: ``docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md``).
+TOTAL_CTX = 655_360
 
 #: The three canonical classifications (report §2).
 CLASSIFICATIONS = ("derived-auto", "static-needs-manual-change", "not-applicable")
@@ -171,7 +174,7 @@ def _first_int(cell: str) -> int:
 
 
 def _geometry(slots: int) -> dict:
-    """Shipped server block at *slots* slots (ctx held at 262,144)."""
+    """Shipped server block at *slots* slots (ctx held at 655,360)."""
     return geometry_config(slots)
 
 
@@ -297,8 +300,8 @@ class TestDerivedThresholdFidelity:
     def test_double_per_slot_context_routes_nothing_extra(self) -> None:
         """AC4: the warm ceiling is identical at both geometries.
 
-        The key sentence of the report: the physical clamp doubles to 258,048
-        but the warm ceiling stays at 120,000, so doubling the per-slot context
+        The key sentence of the report: the physical clamp doubles to 651,264
+        but the warm ceiling stays at 300,000, so doubling the per-slot context
         routes nothing extra until the warm cap and the ratio move together.
         """
         _, warm_1 = _effective_large_context_thresholds(_geometry(1))

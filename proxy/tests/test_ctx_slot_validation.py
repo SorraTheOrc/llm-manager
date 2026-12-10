@@ -296,14 +296,16 @@ class TestLiveConfigsValidate:
 
     def test_unified_profile_cold_below_warm(self):
         """Unified profile (config.yaml, 2 slots): cold 38000 < effective
-        warm min(120000 economic, per-slot clamp 262144//2 - 4096 = 126976)
-        = 120000 (LP-0MVHSET0A008VU95 raised the cap from 100000). The
-        fast/cheap mode profiles no longer exist (LP-0MVDT94F0003VHUA AC4)."""
+        warm min(300000 economic, per-slot clamp 655360//2 - 4096 = 323584)
+        = 300000 at the 655,360 window (LP-0MXGHV5TT0045D1W; the cap was
+        120000 at the previous 262,144 window, LP-0MVHSET0A008VU95 raised it
+        from 100000). The fast/cheap mode profiles no longer exist
+        (LP-0MVDT94F0003VHUA AC4)."""
         from proxy.provider import _effective_large_context_thresholds
 
         cold, warm = _effective_large_context_thresholds(self._load("config.yaml"))
         assert cold == 38000
-        assert warm == 120000
+        assert warm == 300000
         assert cold < warm
 
 

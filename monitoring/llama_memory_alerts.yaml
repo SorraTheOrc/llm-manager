@@ -46,6 +46,21 @@
 # therefore page the operator on every model load, so both rules evaluate
 # over 10 minutes: genuine weight retention is persistent and still fires,
 # while a load transient has cleared long before the window elapses.
+#
+# RE-CHECKED FOR THE 655,360 WINDOW (LP-0MXGHV5TT0045D1W, measured 2026-12-09/10
+# in docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md)
+# -------------------------------------------------------------------------
+# The budget and both thresholds are UNCHANGED, and the measurement is why:
+# the RSS budget models the *mapped weight pages*, which do not scale with the
+# context window — KV/indexer/recurrent state is GTT (alerted elsewhere). The
+# new window's measured RSS is 1,991.7 MiB steady and 38,939.1 MiB high-water,
+# i.e. inside the same band as the 262,144 measurement (1,720.2 / 38,938.4
+# MiB), so 75 % (31.5 GiB) and 90 % (37.8 GiB) of the 42 GiB budget still mean
+# "weight pages are being held", not "the window grew". Re-deriving them from
+# the new steady state would be wrong on purpose: a 2 GiB steady state under a
+# 42 GiB budget is the reclaimable-page-cache condition, not pressure.
+# The window's real memory cost is visible in the host rule file
+# (GTT 48,670.9 MiB and warm MemAvailable 74,299.6 MiB at this window).
 
 groups:
   - name: llama-memory.rules

@@ -51,11 +51,11 @@ DOC_PATH = REPO_ROOT / "docs/dev/single-slot-impact.md"
 REGISTER_PATH = REPO_ROOT / "docs/dev/single-slot-throughput-baseline-2026-10-31.json"
 
 #: Geometry the prediction is written against (``proxy/config.yaml``).
-TOTAL_CTX = 262_144
+TOTAL_CTX = 655_360
 
 #: The §1.3 co-change that makes the extra per-slot context reachable.
-ARM_B_ECONOMIC_RATIO = 0.9844
-ARM_B_WARM_CAP = 258_048
+ARM_B_ECONOMIC_RATIO = 0.9938
+ARM_B_WARM_CAP = 651_264
 
 #: Provenance classes the register may use.
 PROVENANCE_CLASSES = ("measured", "derived-estimate", "config-derived")
@@ -433,8 +433,8 @@ class TestProductionGeometry:
         entries = _entries()
         assert warm_1 == warm_2 == _value(entries, "D17.warm_ceiling_arm_b_without_cochange")
         assert warm_2 == _value(entries, "D15.warm_ceiling_arm_a")
-        assert effective_per_slot_threshold(TOTAL_CTX, 1) == 258_048
-        assert effective_per_slot_threshold(TOTAL_CTX, 2) == 126_976
+        assert effective_per_slot_threshold(TOTAL_CTX, 1) == 651_264
+        assert effective_per_slot_threshold(TOTAL_CTX, 2) == 323_584
 
     def test_warm_ceiling_at_one_slot_with_cochange(self) -> None:
         config = geometry_config(1)
@@ -442,7 +442,7 @@ class TestProductionGeometry:
         config["server"]["local_large_context_warm_cache_threshold"] = ARM_B_WARM_CAP
         _, warm = _effective_large_context_thresholds(config)
         entries = _entries()
-        assert warm == _value(entries, "D16.warm_ceiling_arm_b_with_cochange") == 258_048
+        assert warm == _value(entries, "D16.warm_ceiling_arm_b_with_cochange") == 651_264
 
     def test_register_geometry_block_matches_the_helpers(self) -> None:
         geometry = _register()["geometry"]

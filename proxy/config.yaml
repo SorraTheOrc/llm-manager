@@ -1489,7 +1489,27 @@ server:
   # problem, not a capacity one. Resolves to 120000 at 1-2 slots (physical
   # clamp 258048 / 126976) and is still bounded by the 83285 physical clamp
   # at 3 slots.
-  local_large_context_warm_cache_threshold: 120000
+  #
+  # RAISED 120000 -> 300000 by LP-0MXGHV5TT0045D1W with the window raise
+  # (models.ini [Qwen] ctx-size 262144 -> 655360, adopted by
+  # LP-0MXGHV50F002J7BU from the measured ladder in
+  # docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md). DERIVED, not
+  # chosen: it is the economic-ceiling ratio applied to the new window —
+  #   round(0.4578 x 655360) = 300,024 -> 300,000 (rounded down to a clean
+  #   thousand so the cap stays below the physical clamp)
+  # so the share of the window that may route local is unchanged while the
+  # absolute the operator actually experiences grows with the window. The
+  # physical clamp is now 655360 // 2 - 4096 = 323,584, so this economic cap
+  # is the binding one at two slots (unchanged precedence).
+  #
+  # LATENCY CONSEQUENCE (measured, child 3 of LP-0MXFC2R2Q001QFV1): prompt
+  # processing at the new window runs 301.6 t/s versus 562.4 t/s at 262144, so
+  # a COLD 300,000-token prompt now prefills in ~995 s (versus ~213 s for the
+  # old 120,000 cap at the old throughput). That is the price of serving long
+  # sessions locally instead of diverting them; warm prompts are unaffected
+  # (measured warm first byte 221 ms, cached_ratio 1.000 across the ladder).
+  # Lower this value (and the ratio with it) if the cold tail is unacceptable.
+  local_large_context_warm_cache_threshold: 300000
 
   # Engine cross-check divergence threshold, in percent
   # (LP-0MVNWULLI006ZYXX). The proxy-usage-analysis report compares its
@@ -1703,11 +1723,19 @@ server:
   # slot count) needs no manual threshold recalculation. Shipped 0.4578 =
   # 120000 / 262144 (was 0.3815 = 100000/262144, LP-0MVHSET0A008VU95), which
   # keeps the ~37 tok/s @100K prefill floor as the reference point while
-  # letting the ceiling reach the configured 120K warm cap: warm contexts are
+  # letting the ceiling reach the configured warm cap: warm contexts are
   # capped at ~30-46% of the model context. 0 falls back to the absolute
   # local_large_context_warm_cache_threshold; both 0 disables the warm cap.
   # This ratio and the absolute warm value are a CO-CHANGE — raising the
   # absolute alone is a silent no-op (LP-0MVHSET0A008VU95).
+  #
+  # UNCHANGED by the window raise (LP-0MXGHV5TT0045D1W): 0.4578 is the
+  # *share* of the model context that is allowed to route local, i.e. the
+  # latency policy, and the policy does not change because the KV cache can
+  # now hold more. The absolute it produces does: round(0.4578 x 655360) =
+  # 300,024 tokens, rounded down to the 300,000 warm cap below. A
+  # drift guard (proxy/tests/test_window_derived_constants_drift.py) pins
+  # ratio x models.ini ctx-size == the configured absolute.
   local_large_context_economic_ceiling_ratio: 0.4578
 
   # `local_hard_routing_cap_ratio_fast` RETIRED (LP-0MTVXP7DG00613ZB AC3):
@@ -1729,7 +1757,17 @@ server:
   # rate-limited (opencode 429s observed 2026-08-18); the runtime already
   # serves 262144 ctx and the 120 GB GPU has headroom (context ~47 GB at
   # 3x262144 q8_0).
-  local_model_ctx_size: 262144
+  #
+  # RAISED 262144 -> 655360 by LP-0MXGHV5TT0045D1W (2026-12-10), matching
+  # models.ini [Qwen] ctx-size exactly. Nothing derives this value from
+  # models.ini at startup (config_merge.py only hashes the file), so the two
+  # must be edited together and a drift guard now fails the suite when they
+  # disagree (proxy/tests/test_window_derived_constants_drift.py). The size
+  # is the measured adoption of the context ladder — see
+  # docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md: 2 slots, q8_0
+  # K/V, warm MemAvailable 74,299.6 MiB (floor + co-tenant still clear by
+  # 639 MiB with a full 40 GiB prompt cache).
+  local_model_ctx_size: 655360
   # Session context-pressure advisory (LP-0MSDCLQ2W001LGWC; unified by
   # LP-0MTVXP7DG00613ZB AC3): the advisory fires at the single
   # `compaction_trigger_ratio` below — the legacy

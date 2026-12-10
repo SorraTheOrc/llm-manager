@@ -475,9 +475,12 @@ context-size check before committing to local, in
    dominates when `slots == 1`. The absolute
    `local_large_context_warm_cache_threshold` is retained as an upper bound;
    a ratio of `0` falls back to the absolute value, and both `0` disables the
-   warm cap. The shipped ratio is `0.4578` (= `120000 / 262144`, raised from
-   `0.3815` by LP-0MVHSET0A008VU95), which resolves to fast 1-slot = 120000,
-   2-slot = 120000, cheap 3-slot = 83285 (the physical clamp binds there).
+   warm cap. The shipped ratio is `0.4578` (raised from `0.3815` by
+   LP-0MVHSET0A008VU95, unchanged by the window raise), which now resolves to
+   1 slot = 300000 and 2 slots = 300000 at the 655,360-token window
+   (`round(0.4578 x 655360) = 300024`, bounded down by the absolute cap), and
+   to 214357 at 3 slots (the physical clamp binds there). It resolved to
+   120000 at the previous 262,144 window.
 
    > **The absolute value and the ratio are a co-change.** Because the
    > absolute warm value only caps the economic ceiling, setting it *above*
@@ -545,7 +548,7 @@ Config keys (both nested under `server:` and flat forms are supported):
 ```yaml
 server:
   local_large_context_cold_cache_threshold: 38000     # cold-cache new-token cap
-  local_large_context_warm_cache_threshold: 120000    # absolute warm upper bound
+  local_large_context_warm_cache_threshold: 300000    # absolute warm upper bound
   local_large_context_economic_ceiling_ratio: 0.4578  # warm scales with model ctx
 ```
 
@@ -557,10 +560,10 @@ server:
 > - `proxy/config.yaml` (authoritative base, default/fallback) — `38000`.
 > - `proxy/config-fast.yaml` — inherits `38000` from the base (fast mode runs
 >   1 slot × 262144 total ctx, LP-0MU03AL730000B5W, so the warm clamp is
->   `min(120000, 262144//1 − 4096 = 258048) = 120000`; recaptures the old
+>   `min(300000, 655360//1 − 4096 = 651264) = 300000`; recaptures the old
 >   (30000, 38000] cold-cache bypass band).
 > - `proxy/config-cheap.yaml` — overrides to `42000` (3 slots → warm resolves
->   to `min(120000, 262144//3 − 4096 = 83285) = 83285`; the 60000 raise failed
+>   to `min(300000, 655360//3 − 4096 = 214357) = 214357`; the 60000 raise failed
 >   guardrails and was reverted to 38000 before the cheap-only raise to 42000
 >   — LP-0MSOMVOPH004ATAK / LP-0MSRM54YO007YG0K / LP-0MSY0V4ZO002ANPL /
 >   LP-0MT50SMU1005ZAD6 / LP-0MT50WCCP000DU00).

@@ -202,7 +202,7 @@ class TestCitationsStillResolve:
     #: (relative path, 1-based line, needle that must be present on that line)
     CITATIONS: tuple[tuple[str, int, str], ...] = (
         # 1 — pool size exported as --parallel
-        ("proxy/config.yaml", 1998, "session_slot_pool_size: 2"),
+        ("proxy/config.yaml", 2088, "session_slot_pool_size: 2"),
         ("proxy/proxy/lifecycle.py", 2071, "LLAMA_PARALLEL"),
         ("start-llama.sh", 239, "LLAMA_PARALLEL:=1"),
         ("start-llama.sh", 252, "--parallel"),
@@ -231,8 +231,8 @@ class TestCitationsStillResolve:
         ("proxy/proxy/session.py", 956, "def plan_eviction_snapshot"),
         # 8 — tenancy default
         ("proxy/proxy/router_helpers.py", 4680, "def _default_tenants"),
-        ("proxy/config.yaml", 1583, "session_slot_pool_size"),
-        ("proxy/config.yaml", 1591, "local_session_tenants: 2"),
+        ("proxy/config.yaml", 1655, "session_slot_pool_size"),
+        ("proxy/config.yaml", 1666, "local_session_tenants: 2"),
         # 9 — capacity admission + status fail-open
         ("proxy/proxy/capacity_admission.py", 124, "def _slots"),
         ("proxy/proxy/handlers.py", 665, "session_slot_pool_size"),

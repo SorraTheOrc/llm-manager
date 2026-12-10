@@ -3207,7 +3207,7 @@ switch that disables the whole residency ladder.
 
 ```yaml
 local_large_context_cold_cache_threshold: 38000   # fast mode: 38K (was 30K); 0 = disable cold bypass
-local_large_context_warm_cache_threshold: 120000  # absolute warm upper bound; 0 = disable
+local_large_context_warm_cache_threshold: 300000  # absolute warm upper bound; 0 = disable
 local_large_context_economic_ceiling_ratio: 0.4578  # warm economic ceiling = ratio x model ctx
 ```
 
@@ -3241,8 +3241,9 @@ which does not override it) uses `38000`; `config-cheap.yaml` overrides it to
 raise breached the cheap queue guardrails and was reverted —
 LP-0MSRM54YO007YG0K AC7).
 Each value stays below its mode's effective warm threshold (fast resolves to
-`min(258048, min(round(0.4578 x 262144), 120000)) = 120000`; cheap resolves to
-`min(83285, 120000) = 83285`) so the (cold, warm] band never collapses
+`min(651264, min(round(0.4578 x 655360), 300000)) = 300000` at the
+655,360-token window (121,000-scale numbers were the 262,144 window); a 3-slot
+geometry resolves to `min(214357, 300000) = 214357`) so the (cold, warm] band never collapses
 (LP-0MSI2M5BT004BCDP). Prompts above the effective warm threshold are never
 routed local (`context_too_large` — physical capacity).
 

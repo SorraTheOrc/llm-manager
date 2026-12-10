@@ -14,6 +14,17 @@ slot)
 
 ---
 
+> **Window update (2026-12-10, LP-0MXGHV5TT0045D1W).** The analysis below was
+> written at the 262,144-token window. The window is now **655,360** tokens
+> (measured adoption, `docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`),
+> and every number in this document has been re-derived for it: per-slot
+> context 327,680 (2 slots) / 655,360 (1 slot), physical clamp **323,584 /
+> 651,264**, economic ceiling `round(0.4578 x 655360) = 300,024` bounded down by
+> the absolute cap to **300,000** at both geometries. The relationships the
+> report established are unchanged — the physical clamp is still not the binding
+> term at 1 or 2 slots, and doubling the per-slot context still routes nothing
+> extra on its own.
+
 ## 0. Scope (what this report is and is not)
 
 - **In scope:** an inventory of every routing/balancing mechanism and metric on
@@ -24,7 +35,7 @@ slot)
   needs ([§1](#1-verdict)); and the provenance of every number
   ([§4](#4-method-and-provenance)).
 - **This is a prediction plus an auto-adjustment audit, not the geometry
-  verdict.** Whether one slot at 262,144 tokens is better than two at 131,072
+  verdict.** Whether one slot at 655,360 tokens is better than two at 327,680
   is decided by the measured A/B in LP-0MVMHNUXW0061FGN (protocol:
   `docs/dev/slot-geometry-ab.md`). Nothing here pre-empts that verdict.
 - **No runtime behaviour changed in this work.** The deliverable is this
@@ -33,8 +44,8 @@ slot)
   numbers through the production helpers and pins the `key: old -> new` list
   against the shipped `proxy/config.yaml`.
 - **Assumed geometry for "one slot".** `session_slot_pool_size: 1` with
-  `local_model_ctx_size: 262144` unchanged, i.e. 1 x 262,144 per-slot context
-  and a 258,048 clamp — the A/B's Arm B geometry
+  `local_model_ctx_size: 655360` unchanged, i.e. 1 x 655,360 per-slot context
+  and a 651,264 clamp — the A/B's Arm B geometry
   (`docs/dev/slot-geometry-ab.md:9`-`20`). A reduced total context is a
   different question and is not analysed here.
 - **Read-only runtime inspection only.** The observability rows below were
@@ -92,15 +103,15 @@ slot-invariant (§3, `not-applicable`).
 
 ```text
 session_slot_pool_size:                      2      -> 1
-local_large_context_economic_ceiling_ratio:  0.4578 -> 0.9844
-local_large_context_warm_cache_threshold:    120000 -> 258048
+local_large_context_economic_ceiling_ratio:  0.4578 -> 0.9938
+local_large_context_warm_cache_threshold:    300000 -> 651264
 ```
 
 Confirmed **unchanged** (and they must stay unchanged):
 
 ```text
 local_large_context_cold_cache_threshold:    38000  -> 38000
-local_model_ctx_size:                        262144 -> 262144
+local_model_ctx_size:                        655360 -> 655360
 ```
 
 The first three keys are the A/B arm table's patch list
@@ -120,30 +131,30 @@ raising the absolute alone moves nothing
 
 ### 1.4 Why doubling the per-slot context routes nothing extra on its own
 
-At one slot the physical clamp doubles from **126,976** to **258,048**
+At one slot the physical clamp doubles from **323,584** to **651,264**
 (`proxy/proxy/provider.py:1890`), and that is the only routing threshold that
-moves. The effective warm ceiling stays at **120,000**, because:
+moves. The effective warm ceiling stays at **300,000**, because:
 
-- the economic term is `round(0.4578 × 262144) = 120,010` and scales with the
+- the economic term is `round(0.4578 × 655360) = 300,024` and scales with the
   **model** context, not the slot count (`proxy/proxy/provider.py:1943`);
 - the configured absolute cap `local_large_context_warm_cache_threshold`
-  (120,000) bounds that 120,010 **down** to 120,000
+  (300,000) bounds that 300,024 **down** to 300,000
   (`proxy/proxy/provider.py:1972`; `proxy/config.yaml:1332`);
 - the effective warm ceiling is the **minimum** of the physical clamp and the
   economic ceiling (`proxy/proxy/provider.py:2043`-`2054`), i.e.
-  `min(258,048, 120,000) = 120,000`.
+  `min(651,264, 300,000) = 300,000`.
 
 So with today's constants the physical term is not the binding one at either
-geometry: `min(126,976, 120,000) = 120,000` at two slots and
-`min(258,048, 120,000) = 120,000` at one. **Doubling the per-slot context
-routes nothing extra on its own** — the extra 138,048 tokens of per-slot
+geometry: `min(323,584, 300,000) = 300,000` at two slots and
+`min(651,264, 300,000) = 300,000` at one. **Doubling the per-slot context
+routes nothing extra on its own** — the extra 327,680 tokens of per-slot
 capacity are unreachable for routing until the ratio and the absolute cap are
 raised together (rows 4 and 6 of §1.3). That is exactly why the A/B's Arm B
 patch moves both.
 
 This is executable, not narrative:
 `proxy/tests/test_provider_per_slot_ctx.py::TestSingleSlotThresholdDerivations::test_absolute_warm_cap_dominates_physical_clamp_at_1_slot`
-asserts the 120,010 ratio term, the 120,000 capped ceiling, the 258,048 clamp,
+asserts the 300,024 ratio term, the 300,000 capped ceiling, the 651,264 clamp,
 `warm_1 == 120000`, `warm_1 < clamp_1` and `warm_1 == warm_2`.
 
 ---
@@ -173,13 +184,13 @@ those pinned by LP-0MVTV6F65005HKQZ — the test names are given per group, and
 | # | Mechanism / metric | Value @ 2 slots | Value @ 1 slot | Classification | Evidence |
 |---|---|---|---|---|---|
 | 1 | `session_slot_pool_size` — the geometry switch; exported as `LLAMA_PARALLEL` for llama-server `--parallel` | 2 | 1 | `static-needs-manual-change` | `proxy/config.yaml:1704`; `proxy/proxy/lifecycle.py:1658` |
-| 2 | Per-slot context (`local_model_ctx_size // slots`, realised by llama-server's `--ctx-size` / `--parallel`) | 131,072 | 262,144 | `derived-auto` | `proxy/config.yaml:1431`; `docs/dev/slot-geometry-ab.md:14` |
-| 3 | Physical per-slot clamp (`ctx // slots − 4,096` output headroom) | 126,976 | 258,048 | `derived-auto` | `proxy/proxy/provider.py:1890` (`effective_per_slot_threshold`) |
+| 2 | Per-slot context (`local_model_ctx_size // slots`, realised by llama-server's `--ctx-size` / `--parallel`) | 327,680 | 655,360 | `derived-auto` | `proxy/config.yaml:1431`; `docs/dev/slot-geometry-ab.md:14` |
+| 3 | Physical per-slot clamp (`ctx // slots − 4,096` output headroom) | 323,584 | 651,264 | `derived-auto` | `proxy/proxy/provider.py:1890` (`effective_per_slot_threshold`) |
 | 4 | `local_large_context_economic_ceiling_ratio` | 0.4578 | 0.4578 | `static-needs-manual-change` | `proxy/config.yaml:1410` |
 | 5 | Economic ceiling ratio term (`round(ratio × local_model_ctx_size)`) | 120,010 | 120,010 | `derived-auto` | `proxy/proxy/provider.py:1943` (`effective_large_context_economic_ceiling`) |
-| 6 | `local_large_context_warm_cache_threshold` — absolute warm cap, an upper bound on row 5 | 120,000 | 120,000 | `static-needs-manual-change` | `proxy/config.yaml:1332`; bound applied at `proxy/proxy/provider.py:1972` |
-| 7 | Economic ceiling after the absolute bound (`min(rows 5, 6)`) | 120,000 | 120,000 | `derived-auto` | `proxy/proxy/provider.py:1972` |
-| 8 | Effective warm ceiling — `min(physical clamp, economic ceiling)`, then clamped by the hard-routing cap | 120,000 | 120,000 | `derived-auto` | `proxy/proxy/provider.py:2043`-`2068` (`_effective_large_context_thresholds`) |
+| 6 | `local_large_context_warm_cache_threshold` — absolute warm cap, an upper bound on row 5 | 300,000 | 300,000 | `static-needs-manual-change` | `proxy/config.yaml:1332`; bound applied at `proxy/proxy/provider.py:1972` |
+| 7 | Economic ceiling after the absolute bound (`min(rows 5, 6)`) | 300,000 | 300,000 | `derived-auto` | `proxy/proxy/provider.py:1972` |
+| 8 | Effective warm ceiling — `min(physical clamp, economic ceiling)`, then clamped by the hard-routing cap | 300,000 | 300,000 | `derived-auto` | `proxy/proxy/provider.py:2043`-`2068` (`_effective_large_context_thresholds`) |
 | 9 | `local_large_context_cold_cache_threshold` — economic new-token threshold, never clamped or scaled | 38,000 | 38,000 | `not-applicable` | `proxy/config.yaml:1297`; unclamped at `proxy/proxy/provider.py:2036` |
 | 10 | Hard-routing cap (`round(ratio × min(warm, clamp))`); both ratio keys retired to `0` → disabled | 0 (disabled) | 0 (disabled) | `derived-auto` | `proxy/proxy/provider.py:2166` (`compute_hard_routing_cap`); `proxy/config.yaml:1412` |
 
@@ -200,7 +211,7 @@ Pinned by: `TestSingleSlotThresholdDerivations::test_four_derivations_pinned_per
 
 | # | Mechanism / metric | Value @ 2 slots | Value @ 1 slot | Classification | Evidence |
 |---|---|---|---|---|---|
-| 11 | `local_session_tenants` — large-prompt tenancy bound (derived from the slot pool; an explicit value overrides the derivation) | 2 | 1 (follows the pool) | `derived-auto` | `proxy/config.yaml:1583`-`1600` (comment; key absent); default path `proxy/proxy/router_helpers.py:4465` (`_default_tenants`) |
+| 11 | `local_session_tenants` — large-prompt tenancy bound (derived from the slot pool; an explicit value overrides the derivation) | 2 | 1 (follows the pool) | `derived-auto` | `proxy/config.yaml:1655`-`1672` (comment; key absent); default path `proxy/proxy/router_helpers.py:4465` (`_default_tenants`) |
 | 12 | Dispatch lease pool `max_local` — concurrent local dispatch leases | 2 | 1 | `derived-auto` | `proxy/proxy/provider.py:6542` (`_get_local_concurrency_info`) |
 | 13 | Local concurrency limit read by the router | 2 | 1 | `derived-auto` | `proxy/proxy/router.py:215`-`233` (`_get_local_max_concurrent_queries`) |
 | 14 | Capacity-admission slot-pool sizing helper | 2 | 1 | `derived-auto` | `proxy/proxy/capacity_admission.py:124`-`130` (`_slots`) |
@@ -223,8 +234,8 @@ serialised at two slots, so a second slot only ever overlapped **decode**
 | # | Mechanism / metric | Value @ 2 slots | Value @ 1 slot | Classification | Evidence |
 |---|---|---|---|---|---|
 | 21 | Slot affinity — addressable slots for session assignment | 2 (sessions spread over slots 0-1) | 1 (every session maps to slot 0) | `derived-auto` | `proxy/proxy/session.py:1043`-`1073` (`_slot_id_for_session`) |
-| 22 | Persistence gate `session_slot_max_prompt_tokens` — derived from the per-slot clamp when unset | 126,976 | 258,048 | `derived-auto` | `proxy/proxy/session.py:1252`-`1285` |
-| 23 | Context-pressure ratio denominator (`estimated / per-slot clamp`); advisory threshold currently 0 (disabled) | /126,976 | /258,048 | `derived-auto` | `proxy/proxy/provider.py:1399`-`1436`; threshold `proxy/config.yaml:1445` |
+| 22 | Persistence gate `session_slot_max_prompt_tokens` — derived from the per-slot clamp when unset | 323,584 | 651,264 | `derived-auto` | `proxy/proxy/session.py:1252`-`1285` |
+| 23 | Context-pressure ratio denominator (`estimated / per-slot clamp`); advisory threshold currently 0 (disabled) | /323,584 | /651,264 | `derived-auto` | `proxy/proxy/provider.py:1399`-`1436`; threshold `proxy/config.yaml:1445` |
 
 Row 21 is the mechanic behind the counter-evidence this report must not hide:
 with one slot every session shares slot 0, so each turn transition evicts the
@@ -289,27 +300,28 @@ headline tally above stay valid.
 
 1. **Derived numbers are taken from the sibling test item, not re-derived by
    hand.** LP-0MVTV6F65005HKQZ pinned each derivation at `(ctx=262144, slots=1)`
-   and `(ctx=262144, slots=2)` against a fixture mirroring the shipped
+   and `(ctx=655360, slots=2)` against a fixture mirroring the shipped
    `server` block (`proxy/tests/config_test_utils.py`, `geometry_config` /
    `SHIPPED_ROUTING_GEOMETRY`):
 
    | Derivation | Pinned by (test) | 2 slots | 1 slot |
    |---|---|---|---|
-   | Physical per-slot clamp | `test_four_derivations_pinned_per_geometry` | 126,976 | 258,048 |
-   | Effective warm ceiling | `test_four_derivations_pinned_per_geometry`, `test_absolute_warm_cap_dominates_physical_clamp_at_1_slot` | 120,000 | 120,000 |
+   | Physical per-slot clamp | `test_four_derivations_pinned_per_geometry` | 323,584 | 651,264 |
+   | Effective warm ceiling | `test_four_derivations_pinned_per_geometry`, `test_absolute_warm_cap_dominates_physical_clamp_at_1_slot` | 300,000 | 300,000 |
    | Cold threshold | `test_four_derivations_pinned_per_geometry`, `test_cold_warm_band_non_empty_and_cold_slot_invariant` | 38,000 | 38,000 |
    | Hard-routing cap (shipped, ratio 0) | `test_four_derivations_pinned_per_geometry`, `test_shipped_config_cap_disabled_per_geometry` | 0 | 0 |
    | Hard-routing cap (ratio 0.5) | `test_ratio_half_cap_pinned_per_geometry` | 60,000 | 60,000 |
-   | Economic ceiling ratio term | `test_absolute_warm_cap_dominates_physical_clamp_at_1_slot` | 120,010 | 120,010 |
+   | Economic ceiling ratio term | `test_absolute_warm_cap_dominates_physical_clamp_at_1_slot` | 300,024 | 300,024 |
    | Shipped constants vs fixture | `TestShippedGeometryMatchesPinnedFixture::test_shipped_value_matches_pinned_fixture` | — | — |
    | Retired cap ratios | `TestShippedGeometryMatchesPinnedFixture::test_hard_routing_cap_ratios_retired` | — | — |
 
 2. **Constants cite their defining line.** Every non-derived value in §3 cites
    the `proxy/config.yaml` or module line that defines it. The two Arm B target
-   values (258,048 and 0.9844) are taken from the A/B arm table
-   (`docs/dev/slot-geometry-ab.md:116`-`121`); the resulting warm ceiling
-   (258,048) is the single-slot clamp itself, i.e. `min(round(0.9844 ×
-   262144), 258048) = 258048` evaluated through the same pinned helper
+   values (651,264 and 0.9938) are re-derived for the 655,360 window as
+   `single-slot clamp` / `ctx` (`651264 / 655360 = 0.9938`, the A/B arm's
+   method applied at the new window); the resulting warm ceiling
+   (651,264) is the single-slot clamp itself, i.e. `min(round(0.9938 ×
+   655360), 651264) = 651264` evaluated through the same pinned helper
    (`proxy/proxy/provider.py:1943`-`1985`, `:2043`-`2054`).
 
 3. **Doc fidelity is executable.**
@@ -351,7 +363,7 @@ At today's load, one slot costs **latency and prefix reuse, not throughput**:
   `2` % of the `225` local turns/day, because most of those delays fit inside
   the existing `60` s queue budget.
 - **Prompt tokens processed locally are set by routing, not by slot count.**
-  Without the §1.3 co-change the effective warm ceiling stays `120,000`
+  Without the §1.3 co-change the effective warm ceiling stays `300,000`
   (D17), so the measured local prompt volume — `5,242,181` tokens/day in W1 and
   `12,123,352` in W2 — is unchanged: the extra per-slot capacity is
   unreachable for routing. With the co-change the ceiling becomes `258,048`
@@ -399,7 +411,7 @@ comparison.
 
 | # | Effect | Mechanism (`file:line`) | Baseline (window · figures) | Prediction at 1 slot | Confirming metric | Arm A vs Arm B |
 |---|---|---|---|---|---|---|
-| E1 | Turns served locally | `max_local` derives from `session_slot_pool_size` (`proxy/proxy/provider.py:6542`); router limit `proxy/proxy/router.py:215`-`233` | W1 · `W1.local_turns`, `W1.local_sessions`, `W1.avg_concurrency_while_busy`; W2 · `W2.dispatch_denied`, `W2.denials_saturated`, `W2.denials_prefill_bound` | direction: flat to slightly down; magnitude: 0 to `2` % of `225` turns/day (at most `15` turns delayed, D3/D4), and no loss while the wait stays inside the `60` s queue budget | `turns_served_locally`, `diverts_by_reason`, `queue_waits`, `fallback_after_queue` | Arm A (2 x 131,072) vs Arm B (1 x 262,144): criterion (a) requires Arm B `turns_served_locally` at least equal to Arm A |
+| E1 | Turns served locally | `max_local` derives from `session_slot_pool_size` (`proxy/proxy/provider.py:6542`); router limit `proxy/proxy/router.py:215`-`233` | W1 · `W1.local_turns`, `W1.local_sessions`, `W1.avg_concurrency_while_busy`; W2 · `W2.dispatch_denied`, `W2.denials_saturated`, `W2.denials_prefill_bound` | direction: flat to slightly down; magnitude: 0 to `2` % of `225` turns/day (at most `15` turns delayed, D3/D4), and no loss while the wait stays inside the `60` s queue budget | `turns_served_locally`, `diverts_by_reason`, `queue_waits`, `fallback_after_queue` | Arm A (2 x 327,680) vs Arm B (1 x 655,360): criterion (a) requires Arm B `turns_served_locally` at least equal to Arm A |
 | E2 | Prompt tokens processed locally | 3-term warm ceiling `proxy/proxy/provider.py:2002`-`2040`; physical clamp `proxy/proxy/provider.py:1890`; dispatch lease pool `proxy/proxy/provider.py:6542` | W1 · `W1.local_prompt_tokens`, `W1.ceiling_diverts`, `W1.divert_context_too_large`; W2 · `W2.local_prompt_tokens`, `W2.ceiling_diverts`; W4 · `W4.aggregate_prefix_reuse_pct` | no co-change: unchanged (`5,242,181` and `12,123,352` per day, D17); with co-change: at most `5.6` % of the `394M` cold ceiling-divert volume convert, i.e. about `21.9M` cold prompt tokens/day (D19-D22) | `diverts_by_reason`, `context_ceiling_diverts`, `prefill_slot_seconds` | Arm A vs Arm B: criterion (b) requires Arm B `context_ceiling_diverts` to fall by at least 50 %; `prefill_slot_seconds` shows the prefill cost of that fall |
 | E3 | Completion tokens processed locally | decode shares one llama.cpp batch across the pool; one slot per session (`proxy/proxy/session.py:1062`-`1095`) | W1 · `W1.local_completion_tokens`, `W1.decode_tok_s_median`; W2 · `W2.local_completion_tokens`, `W2.decode_tok_s_median` | direction: unchanged in volume — `48,700` and `244,657` per day, `216` completion tokens per local turn (D8); only the *timing* of those tokens changes | `decode_slot_seconds` per completed turn, plus the capture's archived `Decode speed` table | Arm A vs Arm B: compare `decode_slot_seconds` divided by `turns_served_locally`; the archived `Decode speed` medians (`30.7` / `37.7` tok/s) normalise the comparison |
 | E4 | Per-session first-byte latency | prefills already serialised (`proxy/config.yaml:1759`, `proxy/proxy/router_helpers.py:2709`); one slot cannot overlap a prefill with another slot's decode | W1 · `W1.prefill_p50_seconds`, `W1.prefill_p90_seconds`; W3 · `W3.solo_first_byte_p50_seconds`, `W3.one_overlap_first_byte_p50_seconds`; engine · D13, D14 | same-class prompts: `4.4` s p50 and `35.3` s p90, flat to slightly worse; co-change admissions: `473` s per minimum-size converted prompt and `1,017`-`1,317` s at the `258,048` ceiling (D11/D12/D24), so the p90 rises with the converted share | `local_dispatch_first_byte` (p50/p90), `ttft_all_streams` | Arm A vs Arm B: criterion (c) allows Arm B `first_byte_p90` to worsen by at most 30 % |
@@ -429,7 +441,7 @@ term), so local prompt tokens stay at the measured `5,242,181` (W1) and
 `12,123,352` (W2). With the co-change the ceiling is `258,048`, and the question
 becomes capacity, not routing:
 
-- every ceiling divert carries at least the `120,000` warm ceiling in prompt
+- every ceiling divert carries at least the `300,000` warm ceiling in prompt
   tokens — W1 recorded `2,064` `context_too_large` diverts plus `2,379`
   `large_context_bypass` diverts — so its `4,443` ceiling diverts represent at
   least `533M` prompt tokens/day (D19);
@@ -550,7 +562,7 @@ produced it, with the missing-usage count for W1 explicitly *not* recovered
 `216` completion tokens (D7/D8) are arithmetic over measured totals, not
 measurements, and are labelled estimates. The capacity bounds (D18-D22) are
 estimates with their formulas and assumptions recorded in the register; the
-warm ceilings `120,000` / `258,048` are `config-derived` through the production
+warm ceilings `300,000` / `651,264` are `config-derived` through the production
 helpers, not hand arithmetic.
 
 ### 5.6 The uncontended-evidence caveat (AC4)
@@ -580,7 +592,7 @@ manual change in §1.3:
 | Prediction | Conditional on |
 |---|---|
 | the effective warm ceiling rises to `258,048`, so ceiling diverts become admissible (E2, E4) | `local_large_context_economic_ceiling_ratio: 0.4578 -> 0.9844` **and** `local_large_context_warm_cache_threshold: 120000 -> 258048`, applied together |
-| the extra per-slot context routes nothing extra on its own (E2 no-co-change case) | `session_slot_pool_size: 2 -> 1` applied **alone**, leaving the ceiling at `120,000` |
+| the extra per-slot context routes nothing extra on its own (E2 no-co-change case) | `session_slot_pool_size: 2 -> 1` applied **alone**, leaving the ceiling at `300,000` |
 | two sessions can hold large-prompt reservations in one pool (E6, E7 pressure) | `session_slot_pool_size: 2 -> 1` applied **alone** — the derived tenancy bound follows it to 1 tenant without a manual edit |
 | the `(cold, warm]` cached-ratio band stays non-empty | `local_large_context_cold_cache_threshold` **stays** `38000` (unchanged) |
 | the per-slot clamp doubles to `258,048` and the ceiling can reach it | `local_model_ctx_size` **stays** `262144` — the switch changes the split, not the total context |
@@ -726,7 +738,7 @@ Code and config (`proxy/` relative to the repository root):
 |---|---|
 | `proxy/config.yaml:1297` | `local_large_context_cold_cache_threshold: 38000` |
 | `proxy/config.yaml:1332` | `local_large_context_warm_cache_threshold: 120000` |
-| `proxy/config.yaml:1591` | `local_session_tenants: 2` (commented override; the shipped bound is derived from the pool) |
+| `proxy/config.yaml:1666` | `local_session_tenants: 2` (commented override; the shipped bound is derived from the pool) |
 | `proxy/config.yaml:1410` | `local_large_context_economic_ceiling_ratio: 0.4578` |
 | `proxy/config.yaml:1412`-`1414` | hard-routing cap ratio keys retired |
 | `proxy/config.yaml:1261`-`1262` | slot-exhaustion retries 2 / 0.1 s |

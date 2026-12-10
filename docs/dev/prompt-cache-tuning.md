@@ -76,6 +76,19 @@ checkpoint term alone is:
 > 40,960 MiB) and the alert-window correction for the 38 GiB load transient —
 > is [qwen4-validation-LP-0MXFC2BIF002GNC1.md](qwen4-validation-LP-0MXFC2BIF002GNC1.md).
 > The derivation below is the historical Qwen3.6 record and is kept intact.
+>
+> **Window raise (LP-0MXGHV50F002J7BU / LP-0MXGHV5TT0045D1W, 2026-12-10).** The
+> window is now 655,360 tokens (327,680 per slot), so a checkpoint grows with the
+> tokens it covers: 63.094 MiB at 131,072 per slot becomes **~157.7 MiB** at
+> 327,680 per slot, and a full-context prompt's state grows from ~2,010 MiB to
+> **~5,047 MiB**. `cache-ram` stays 40,960 MiB — the largest 1 GiB step the
+> measured headroom permits once the floor and the ~17 GB co-tenant are
+> preserved — so it now holds about **8 full-context prompts** instead of ≈21.
+> Real prompts are usually far shorter, so total retained token volume is
+> similar, but a workload of many long sessions can now evict where it used to
+> fit. Measurement and arithmetic:
+> [ctx-ladder-measurement-LP-0MXGHV4620098YTL.md](ctx-ladder-measurement-LP-0MXGHV4620098YTL.md);
+> the preset commentary carries the same derivation.
 
 which is why a single prompt consumes ~1.5 GiB and only a handful fit in
 8 GiB. Upstream guidance (ggml-org/llama.cpp#21831) is to size the cache as

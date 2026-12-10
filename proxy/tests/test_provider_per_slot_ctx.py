@@ -576,9 +576,15 @@ class TestEffectiveLargeContextThresholds1Slot:
 # ``config_test_utils.geometry_config``).
 
 #: Derivation -> {slot count: pinned value}.
+#: Re-derived with the 655,360-token window (LP-0MXGHV5TT0045D1W):
+#:   physical clamp = 655360 // slots - 4096 -> 651,264 at 1 slot, 323,584 at 2
+#:   economic ceiling = round(0.4578 x 655360) = 300,024, bounded down by the
+#:   configured absolute 300,000, so warm is 300,000 at both geometries.
+#: The relationship the tests guard is unchanged: the physical clamp is never
+#: the binding term at 1 or 2 slots, and the absolute cap dominates.
 _PINNED_DERIVATIONS: dict[str, dict[int, int]] = {
-    "physical per-slot clamp": {1: 258048, 2: 126976},
-    "effective warm ceiling": {1: 120000, 2: 120000},
+    "physical per-slot clamp": {1: 651264, 2: 323584},
+    "effective warm ceiling": {1: 300000, 2: 300000},
     "cold threshold": {1: 38000, 2: 38000},
     "hard-routing cap": {1: 0, 2: 0},
 }
@@ -593,7 +599,7 @@ def _derivation_message(
         for count, value in _PINNED_DERIVATIONS[derivation].items()
     )
     return (
-        f"{derivation} @{slots} slot(s) (ctx=262144): expected {expected}, "
+        f"{derivation} @{slots} slot(s) (ctx=655360): expected {expected}, "
         f"got {actual} — pinned derivations are {pinned}; "
         "docs/dev/single-slot-impact.md cites these values"
     )
@@ -626,7 +632,10 @@ class TestSingleSlotThresholdDerivations:
 
         config = geometry_config(slots)
 
-        clamp = effective_per_slot_threshold(262144, slots)
+        from config_test_utils import SHIPPED_ROUTING_GEOMETRY
+
+        ctx = int(SHIPPED_ROUTING_GEOMETRY["local_model_ctx_size"])
+        clamp = effective_per_slot_threshold(ctx, slots)
         expected_clamp = _PINNED_DERIVATIONS["physical per-slot clamp"][slots]
         assert clamp == expected_clamp, _derivation_message(
             "physical per-slot clamp", slots, expected_clamp, clamp
@@ -651,8 +660,8 @@ class TestSingleSlotThresholdDerivations:
         )
 
     def test_absolute_warm_cap_dominates_physical_clamp_at_1_slot(self):
-        """AC2: at 1 slot the physical clamp (258048) is NOT the binding term;
-        the economic ceiling (120010) is capped to 120000 by the absolute warm
+        """AC2: at 1 slot the physical clamp (651264) is NOT the binding term;
+        the economic ceiling (300024) is capped to 300000 by the absolute warm
         config, so doubling per-slot context raises no routing threshold."""
         from config_test_utils import geometry_config
         from proxy.provider import (
@@ -661,21 +670,21 @@ class TestSingleSlotThresholdDerivations:
             effective_per_slot_threshold,
         )
 
-        ratio_ceiling = round(0.4578 * 262144)
-        assert ratio_ceiling == 120010, (
-            "economic ceiling ratio term @both geometries (ctx=262144): "
-            f"round(0.4578 x 262144) must be 120010, got {ratio_ceiling}"
+        ratio_ceiling = round(0.4578 * 655360)
+        assert ratio_ceiling == 300024, (
+            "economic ceiling ratio term @both geometries (ctx=655360): "
+            f"round(0.4578 x 655360) must be 300024, got {ratio_ceiling}"
         )
 
         ceiling_1 = effective_large_context_economic_ceiling(geometry_config(1))
-        assert ceiling_1 == 120000, (
+        assert ceiling_1 == 300000, (
             "economic ceiling after the absolute warm cap @1 slot "
-            f"(ctx=262144, slots=1): expected 120000 "
-            f"(min(120010, absolute 120000)), got {ceiling_1}; "
+            f"(ctx=655360, slots=1): expected 300000 "
+            f"(min(300024, absolute 300000)), got {ceiling_1}; "
             "the absolute local_large_context_warm_cache_threshold must dominate"
         )
 
-        clamp_1 = effective_per_slot_threshold(262144, 1)
+        clamp_1 = effective_per_slot_threshold(655360, 1)
         assert clamp_1 == _PINNED_DERIVATIONS["physical per-slot clamp"][1], (
             "physical per-slot clamp @1 slot (ctx=262144, slots=1): expected "
             f"{_PINNED_DERIVATIONS['physical per-slot clamp'][1]}, got {clamp_1}"
@@ -684,9 +693,9 @@ class TestSingleSlotThresholdDerivations:
         _, warm_1 = _effective_large_context_thresholds(geometry_config(1))
         _, warm_2 = _effective_large_context_thresholds(geometry_config(2))
 
-        assert warm_1 == 120000, (
-            "effective warm ceiling @1 slot (ctx=262144, slots=1): expected "
-            f"120000, got {warm_1} — the absolute cap must dominate"
+        assert warm_1 == 300000, (
+            "effective warm ceiling @1 slot (ctx=655360, slots=1): expected "
+            f"300000, got {warm_1} — the absolute cap must dominate"
         )
         assert warm_1 < clamp_1, (
             "absolute-cap dominance @1 slot (ctx=262144, slots=1): warm "
