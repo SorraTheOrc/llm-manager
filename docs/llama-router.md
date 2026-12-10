@@ -645,6 +645,15 @@ rather than keeping the pin silently.
 the unpinned dispatch byte-for-byte. No code revert and no restart-ordering
 constraint beyond the usual process restart.
 
+**Head-byte stability is a precondition, not a consequence.** Pinning the
+served slot only recovers a prefix that is still *byte-identical* to what the
+slot holds; llama-server matches the prompt cache from the first token, so one
+volatile byte near the head (a timestamp, a reordered tool list, per-turn
+metadata in the system block) re-prefills everything after it regardless of
+ownership. The audit of every head contributor — with the regression test that
+asserts an unchanged conversation serialises to an identical head — is
+[`docs/dev/prompt-head-stability.md`](dev/prompt-head-stability.md).
+
 ## Per-mode slot counts (operator-directed simplification LP-0MTZRM5HV0007S0V)
 
 Each resolved mode profile defines its slot count **once** via
