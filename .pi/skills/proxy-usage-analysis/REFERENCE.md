@@ -2116,13 +2116,19 @@ The reproducible queries (Prometheus, 24 h window):
 
 ```promql
 # Share of served local streams that reused any prefix (1 = all reused).
-sum(rate(llama_prefix_cache_reuse_total{outcome="reused"}[24h]))
-  / clamp_min(sum(rate(llama_prefix_cache_reuse_total[24h])), 1)
+sum(increase(llama_prefix_cache_reuse_total{outcome="reused"}[24h]))
+  / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)
 
 # Steal/eviction events per 100 local turns (local turns = every counted stream).
 100 * sum(increase(llama_slot_steal_total[24h]))
   / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)
 ```
+
+`./scripts/slot_steal_verdict.py --window-end "2026-12-11 00:00" --json`
+computes both figures over one exact 24 h window, prints the per-reason steal
+split, and evaluates the two conditions below: its `increase`-based expressions
+are the executable form of the queries above, and its pinned constants are
+these thresholds (values unchanged, and neither side may be loosened).
 
 The size-filtered ratio for condition (b) (`prompts > 20,000` tokens) is not on
 the live counter — it carries no prompt-size label, to keep cardinality flat —
