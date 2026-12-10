@@ -8,6 +8,9 @@ analysis must tolerate this).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
+
 # --- Stream started ---------------------------------------------------------
 
 STREAM_STARTED_LOCAL = (
@@ -811,6 +814,56 @@ SLOT_RELEASE_IGNORED = (
 )
 SRV_LOAD_IGNORED = "srv          load: spawning server instance with name=mxbai-embed on port 51973"
 MALFORMED_EVAL_LINE = "[32999] eval time = not-a-number ms / many tokens"
+
+# --- New ``slot print_timing`` timing shape ---------------------------------
+#
+# The current llama-server build interposes
+# ``<sec>.<msec>.<usec> I slot print_timing: id N | task N |`` between the
+# ``[<port>]`` prefix and the eval-timing body (real lines from
+# /var/log/llama-proxy/llama-server.log). The interposed prefix contains no
+# ``=``; the timing body still ends the line. Reproduced **verbatim** — do not
+# "tidy" the column alignment, it is the evidence that EVAL_LINE_RE anchors
+# the body at line start and therefore parses nothing (LP-0MXHNBRC2005GBOV,
+# parent LP-0MXHMJTE0007GZS7).
+
+SLOT_PRINT_TIMING_PORT = 44367
+
+SLOT_PRINT_TIMING_PROMPT_EVAL = (
+    "[44367] 0.09.488.341 I slot print_timing: id  0 | task 0 | prompt eval time = "
+    "    445.67 ms /    29 tokens (   15.37 ms per token,    65.07 tokens per second)"
+)
+
+SLOT_PRINT_TIMING_DECODE = (
+    "[44367] 0.09.488.344 I slot print_timing: id  0 | task 0 |        eval time = "
+    "    266.53 ms /      8 tokens (   38.08 ms per token,    26.26 tokens per second)"
+)
+
+# Both lines of one llama-server task, in the order llama-server writes them.
+SLOT_PRINT_TIMING_LINES = (
+    SLOT_PRINT_TIMING_PROMPT_EVAL,
+    SLOT_PRINT_TIMING_DECODE,
+)
+
+
+def slot_print_timing_lines(port: int = SLOT_PRINT_TIMING_PORT) -> list[str]:
+    """Return the new-shape lines with their ``[<port>]`` prefix rewritten.
+
+    Only the attribution prefix changes; every other byte — including the
+    interposed ``slot print_timing`` text and the column alignment — stays
+    verbatim, so port filtering is exercised on the real production shape.
+    """
+    prefix = f"[{SLOT_PRINT_TIMING_PORT}]"
+    return [f"[{port}]" + line[len(prefix) :] for line in SLOT_PRINT_TIMING_LINES]
+
+
+def write_llama_log(
+    directory: Path, lines: Sequence[str], name: str = "llama-server.log"
+) -> Path:
+    """Write ``lines`` (one log line each) to ``directory/<name>``; return it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text("\n".join(lines) + "\n")
+    return path
 
 # --- Empty eval-timing diagnostic fixtures ---------------------------------
 #

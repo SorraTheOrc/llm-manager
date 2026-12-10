@@ -108,6 +108,176 @@ class TestEvalLineParsing:
 
 
 # ---------------------------------------------------------------------------
+# New ``slot print_timing`` timing shape (LP-0MXHNBRC2005GBOV, red-first)
+# ---------------------------------------------------------------------------
+# The current llama-server build interposes
+# ``<sec>.<msec>.<usec> I slot print_timing: id N | task N |`` between the
+# ``[<port>]`` prefix and the eval-timing body (fixtures.SLOT_PRINT_TIMING_*).
+# ``EVAL_LINE_RE`` anchors the timing body at line start, so these lines parse
+# to nothing and the report's decode speed, prompt eval speed and engine
+# cross-check go dark (parent LP-0MXHMJTE0007GZS7).
+#
+# These expectations are pinned **red-first** under ``xfail(strict=True)``: the
+# next slice (LP-0MXHNBS2S009WCPA) relaxes the anchor and removes the markers.
+# The legacy-shape guard below is deliberately *not* xfailed — the pre-change
+# shapes must keep parsing while the new one is still red.
+RED_FIRST = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "EVAL_LINE_RE anchors the timing body at line start, so the new slot "
+        "print_timing shape does not parse yet (LP-0MXHNBS2S009WCPA fixes it)"
+    ),
+)
+
+NEW_SHAPE_PORT = fixtures.SLOT_PRINT_TIMING_PORT
+
+
+class TestSlotPrintTimingShape:
+    @RED_FIRST
+    def test_prompt_eval_line_parses(self):
+        ev = llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_PROMPT_EVAL)
+        assert ev is not None
+        assert ev.kind == "prompt_eval"
+        assert ev.port == NEW_SHAPE_PORT
+        assert ev.ms == pytest.approx(445.67)
+        assert ev.tokens == 29
+        assert ev.tok_s == pytest.approx(65.07)
+
+    @RED_FIRST
+    def test_decode_line_parses(self):
+        ev = llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_DECODE)
+        assert ev is not None
+        assert ev.kind == "decode"
+        assert ev.port == NEW_SHAPE_PORT
+        assert ev.ms == pytest.approx(266.53)
+        assert ev.tokens == 8
+        assert ev.tok_s == pytest.approx(26.26)
+
+    @RED_FIRST
+    def test_streams_one_prefill_and_one_decode_for_the_prefix_port(self, tmp_path):
+        log = fixtures.write_llama_log(tmp_path, fixtures.SLOT_PRINT_TIMING_LINES)
+        _set_mtime(log, MOCK_MTIME)
+        timings = list(
+            llama_log_parser.iter_eval_timings(
+                log, NEW_SHAPE_PORT, WINDOW_START, WINDOW_END
+            )
+        )
+        assert [t.kind for t in timings] == ["prompt_eval", "decode"]
+        assert all(t.port == NEW_SHAPE_PORT for t in timings)
+        assert all(t.model == "Qwen" for t in timings)
+        assert timings[0].ms == pytest.approx(445.67)
+        assert timings[0].tokens == 29
+        assert timings[0].tok_s == pytest.approx(65.07)
+        assert timings[1].ms == pytest.approx(266.53)
+        assert timings[1].tokens == 8
+        assert timings[1].tok_s == pytest.approx(26.26)
+
+    @RED_FIRST
+    def test_speed_stats_attribute_new_shape_to_the_prefix_port(self, tmp_path):
+        log_dir = tmp_path / "logs_new_shape"
+        log = fixtures.write_llama_log(log_dir, fixtures.SLOT_PRINT_TIMING_LINES)
+        _set_mtime(log, MOCK_MTIME)
+        files = llama_log_parser.discover_llama_logs(log_dir, WINDOW_START)
+        stats = llama_log_parser.build_speed_stats(
+            files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
+        )
+        assert stats.decode["total"].count == 1
+        assert stats.decode["total"].median == pytest.approx(26.26)
+        assert stats.prompt_eval["total"].count == 1
+        assert stats.prompt_eval["total"].median == pytest.approx(65.07)
+        # The prefix is the only attribution source: with no spawn line the
+        # single unannounced port is inferred from it.
+        diagnostic = stats.file_diagnostics[0]
+        assert diagnostic.status == llama_log_parser.STATUS_PARSED
+        assert diagnostic.port == NEW_SHAPE_PORT
+        assert diagnostic.port_source == "inferred"
+        assert diagnostic.eval_lines_matched == 2
+        # Engine totals sum the same samples (parent AC / engine cross-check).
+        assert stats.engine_seconds["prompt_eval"] == pytest.approx(0.44567)
+        assert stats.engine_seconds["decode"] == pytest.approx(0.26653)
+
+    @RED_FIRST
+    def test_only_the_non_qwen_port_yields_no_qwen_samples(self, tmp_path):
+        # mxbai-embed child announced on 51973; the new-shape timing lines carry
+        # only that port, so nothing may be attributed to the chat model — and
+        # the file is skipped with the existing named reason.
+        log_dir = tmp_path / "logs_mxbai"
+        log = fixtures.write_llama_log(
+            log_dir,
+            [fixtures.SRV_LOAD_IGNORED, *fixtures.slot_print_timing_lines(51973)],
+        )
+        _set_mtime(log, MOCK_MTIME)
+        files = llama_log_parser.discover_llama_logs(log_dir, WINDOW_START)
+        stats = llama_log_parser.build_speed_stats(
+            files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
+        )
+        assert stats.decode["total"].count == 0
+        assert stats.prompt_eval["total"].count == 0
+        assert stats.files_skipped == 1
+        diagnostic = stats.file_diagnostics[0]
+        assert diagnostic.status == llama_log_parser.STATUS_MISSING_PORT
+        assert "non-Qwen child port" in diagnostic.reason
+        assert "51973" in diagnostic.reason
+        assert any(
+            "attribution" in reason
+            for reason in llama_log_parser.empty_window_reasons(stats)
+        )
+
+    @RED_FIRST
+    def test_ambiguous_multi_port_file_is_still_skipped(self, tmp_path):
+        # Two otherwise-unannounced ports in the new shape: still ambiguous, so
+        # the file contributes nothing and names both ports.
+        log_dir = tmp_path / "logs_ambiguous"
+        log = fixtures.write_llama_log(
+            log_dir,
+            [
+                fixtures.slot_print_timing_lines(50193)[0],
+                fixtures.slot_print_timing_lines(51973)[1],
+            ],
+        )
+        _set_mtime(log, MOCK_MTIME)
+        files = llama_log_parser.discover_llama_logs(log_dir, WINDOW_START)
+        stats = llama_log_parser.build_speed_stats(
+            files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
+        )
+        assert stats.decode["total"].count == 0
+        assert stats.prompt_eval["total"].count == 0
+        diagnostic = stats.file_diagnostics[0]
+        assert diagnostic.status == llama_log_parser.STATUS_MISSING_PORT
+        assert "50193" in diagnostic.reason and "51973" in diagnostic.reason
+        assert "ambiguous" in diagnostic.reason
+
+    def test_legacy_shapes_still_parse_unchanged(self):
+        # Not xfailed: the pre-change shapes stay green throughout the red
+        # window, so the red-first slice can never "fix" drift by regression.
+        expected = {
+            fixtures.PROMPT_EVAL_REAL: ("prompt_eval", 32999, 29504.01, 11449, 388.05),
+            fixtures.DECODE_EVAL_REAL: ("decode", 32999, 3776.71, 153, 40.51),
+            fixtures.PROMPT_EVAL_NO_PORT: ("prompt_eval", None, 190.91, 19, 99.53),
+        }
+        for line, (kind, port, ms, tokens, tok_s) in expected.items():
+            ev = llama_log_parser.parse_eval_line(line)
+            assert ev is not None, line
+            assert ev.kind == kind
+            assert ev.port == port
+            assert ev.ms == pytest.approx(ms)
+            assert ev.tokens == tokens
+            assert ev.tok_s == pytest.approx(tok_s)
+        # A bare ``slot print_timing`` prefix with no timing body stays ignored.
+        assert llama_log_parser.parse_eval_line(fixtures.SLOT_PRINT_TIMING_IGNORED) is None
+
+    def test_fixtures_keep_the_interposed_prefix(self):
+        # Guard: if the fixtures were "tidied" back to the legacy shape these
+        # tests would pass against today's parser and stop being red.
+        for line in fixtures.SLOT_PRINT_TIMING_LINES:
+            assert line.startswith(f"[{NEW_SHAPE_PORT}] 0.09.488.34")
+            assert " I slot print_timing: id  0 | task 0 |" in line
+            interposed = line.split("slot print_timing:", 1)[1].split("task 0 |", 1)[0]
+            assert "=" not in interposed
+        assert len(fixtures.SLOT_PRINT_TIMING_LINES) == 2
+
+
+# ---------------------------------------------------------------------------
 # Qwen child-port discovery
 # ---------------------------------------------------------------------------
 
