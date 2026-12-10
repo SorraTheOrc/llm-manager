@@ -6396,6 +6396,8 @@ def _speed_json(speed: llama_log_parser.SpeedStats, kind: str = "decode") -> dic
             "eval_lines_matched": d.eval_lines_matched,
             "samples_in_window": d.samples_in_window,
             "ports_seen": d.ports_seen,
+            "unparsed_timing_lines": d.unparsed_timing_lines,
+            "unparsed_timing_sample": d.unparsed_timing_sample,
         }
         for d in speed.file_diagnostics
     ]

@@ -869,8 +869,96 @@ class TestEmptyEvalDiagnostics:
         d = stats.file_diagnostics[0]
         assert d.status == llama_log_parser.STATUS_PARSED
         assert d.eval_lines == 0
+        # No timing-like text at all: no drift evidence, verbosity/build stands.
+        assert d.unparsed_timing_lines == 0
+        assert d.unparsed_timing_sample is None
         reasons = llama_log_parser.empty_window_reasons(stats)
         assert any("verbosity" in r and "no `eval time`" in r for r in reasons)
+        assert not any("format drift" in r for r in reasons)
+
+    def test_format_drift_diagnostic(self, tmp_path):
+        # Timing-like text is present but no supported shape parses it: the
+        # diagnostic must name format drift, quote the offending file + line,
+        # and never fall back to the verbosity/build misdiagnosis
+        # (LP-0MXHNBUPY009OZBO).
+        log_dir = self._dir(
+            tmp_path, {"llama-server.log": fixtures.LLAMA_LOG_DRIFTED_TIMING_SHAPE + "\n"}
+        )
+        _set_mtime(log_dir / "llama-server.log", MOCK_MTIME)
+        files = llama_log_parser.discover_llama_logs(log_dir, WINDOW_START)
+        stats = llama_log_parser.build_speed_stats(
+            files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
+        )
+        assert stats.decode["total"].count == 0
+        d = stats.file_diagnostics[0]
+        assert d.status == llama_log_parser.STATUS_PARSED
+        assert d.eval_lines == 0
+        assert d.unparsed_timing_lines == 2
+        assert d.unparsed_timing_sample is not None
+        assert "prompt eval time" in d.unparsed_timing_sample
+
+        reasons = llama_log_parser.empty_window_reasons(stats)
+        drift = [r for r in reasons if "format drift" in r]
+        assert len(drift) == 1
+        assert "llama-server.log" in drift[0]
+        assert d.unparsed_timing_sample in drift[0]
+        # Never the misdiagnosis: no verbosity/build reason at all.
+        assert not any(r.startswith("verbosity/build:") for r in reasons)
+        assert not any("running without eval-timing output" in r for r in reasons)
+
+    def test_unparsed_sample_is_bounded(self, tmp_path):
+        # The retained offending line is bounded so a pathological log line
+        # can never blow up the report rendering.
+        long_line = "[32999] eval time = " + "x" * 500
+        log_dir = self._dir(
+            tmp_path,
+            {"llama-server.log": "\n".join([fixtures.QWEN_SPAWN_LINE, long_line]) + "\n"},
+        )
+        _set_mtime(log_dir / "llama-server.log", MOCK_MTIME)
+        files = llama_log_parser.discover_llama_logs(log_dir, WINDOW_START)
+        stats = llama_log_parser.build_speed_stats(
+            files, WINDOW_START, WINDOW_END, _schedule(), log_dir=log_dir
+        )
+        d = stats.file_diagnostics[0]
+        assert d.unparsed_timing_lines == 1
+        assert d.unparsed_timing_sample is not None
+        assert d.unparsed_timing_sample.endswith("…")
+        assert len(d.unparsed_timing_sample) == llama_log_parser.MAX_UNPARSED_SAMPLE_CHARS + 1
+
+    def test_format_drift_surfaces_in_report_and_cross_check(self, tmp_path):
+        # The report's no-samples block and the engine cross-check reuse the
+        # shared helper, so the drift reason must appear in both with no
+        # reporting-side vocabulary of their own (LP-0MXHNBUPY009OZBO).
+        log_dir = tmp_path / "logs_drift_e2e"
+        log_dir.mkdir()
+        (log_dir / "llama-server.log").write_text(
+            fixtures.LLAMA_LOG_DRIFTED_TIMING_SHAPE + "\n"
+        )
+        _set_mtime(log_dir / "llama-server.log", MOCK_MTIME)
+        (log_dir / "proxy.log").write_text("\n".join(fixtures.E2E_LINES) + "\n")
+        out_dir = tmp_path / "out_drift"
+
+        result = reporting.run_analysis(
+            log_dir=log_dir,
+            window_start=WINDOW_START,
+            window_end=WINDOW_END,
+            output_dir=out_dir,
+            config=None,
+        )
+        md = (out_dir / "report.md").read_text()
+        assert "format drift" in md
+        assert "verbosity/build" not in md
+
+        data = reporting.summary_to_json(result.summary)
+        speed = data["decode_speed"]
+        assert speed["file_diagnostics"][0]["unparsed_timing_lines"] == 2
+        assert speed["file_diagnostics"][0]["unparsed_timing_sample"]
+        assert any("format drift" in r for r in speed["empty_window_reasons"])
+        cross = data["engine_cross_check"]
+        assert cross["status"] == "unavailable"
+        assert any(
+            "format drift" in r for r in cross["engine_unavailable_reasons"]
+        )
 
     def test_port_inference_restores_ingestion(self, tmp_path):
         # No Qwen spawn line, but every eval-timing line carries the same,

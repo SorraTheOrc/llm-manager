@@ -377,8 +377,8 @@ scalar as a float).
 **Honest degradation.** When the llama logs are absent, unreadable, or carry no
 Qwen-attributed eval lines for the window, the section renders an explicit
 `Unavailable — <phase>: <reason>` note (reusing the parser's named
-`verbosity/build` / `rotation` / `attribution failure` diagnostics) with `-`
-deltas — never a misleading `0` or `100 %`. `--json` exposes the same
+`format drift` / `verbosity/build` / `rotation` / `attribution failure`
+diagnostics) with `-` deltas — never a misleading `0` or `100 %`. `--json` exposes the same
 comparison additively under `engine_cross_check`.
 
 ## Post-acceptance evictions (alert threshold + triage rule)

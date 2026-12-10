@@ -894,6 +894,22 @@ LLAMA_LOG_UNDISCOVERABLE_QWEN3_PORT = "\n".join(
     ]
 )
 
+# A synthetic third log shape: timing-like text is present, so llama-server IS
+# emitting eval timing, but no supported line shape parses it (square brackets
+# and a ``ms/token`` suffix instead of the ``(... ms per token, ... tokens per
+# second)`` body). This is the format-drift case of LP-0MXHNBUPY009OZBO: the
+# no-samples diagnostic must name the drift and the offending line, never
+# claim llama-server is running without eval-timing output.
+LLAMA_LOG_DRIFTED_TIMING_SHAPE = "\n".join(
+    [
+        QWEN_SPAWN_LINE,
+        "[32999] 0.09.488.341 I slot print_timing: id  0 | task 0 | prompt eval time = "
+        "445.67 ms / 29 tokens [15.37 ms/token, 65.07 tok/s]",
+        "[32999] 0.09.488.344 I slot print_timing: id  0 | task 0 |        eval time = "
+        "266.53 ms / 8 tokens [38.08 ms/token, 26.26 tok/s]",
+    ]
+)
+
 
 # --- Config fixture (proxy/config.yaml fragment, real values) ---------------
 

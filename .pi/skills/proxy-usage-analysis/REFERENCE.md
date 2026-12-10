@@ -1775,10 +1775,12 @@ entry is a local runtime edit, not a committed artifact.
    time (approximate; documented in the report). An empty window is
    **self-diagnosing**: the section prints
    the log directory scanned, the files scanned, the eval lines matched and
-   a named cause — `verbosity/build` (no `eval time` lines in the files at
-   all), `rotation` (files outside the window), or `attribution failure`
-   (Qwen port undeterminable) — instead of an unattributed blank
-   (LP-0MVJNIZRO008S031). The same context is in the `--json` summary under
+   a named cause — `format drift` (timing-like text present but no supported
+   line shape parsed; a sample offending line is quoted), `verbosity/build`
+   (no `eval time` lines in the files at all), `rotation` (files outside the
+   window), or `attribution failure` (Qwen port undeterminable) — instead of
+   an unattributed blank (LP-0MVJNIZRO008S031,
+   LP-0MXHNBUPY009OZBO). The same context is in the `--json` summary under
    `decode_speed` / `prompt_eval_speed` (`log_dir`, `files_discovered`,
    `files_outside_window`, `files_unrecognised`, `qwen3_ports`,
    `eval_lines_total`, `eval_lines_matched`, `file_diagnostics`, and
@@ -2198,7 +2200,10 @@ figure is a defect signal, never a trend.
   compaction or slot-count rebalancing, never a larger context.
 - **Decode speed / Prompt eval speed**: when these sections are empty, read
   the **Why no eval-timing samples** block rather than assuming a data
-  problem: `verbosity/build` means the files were read but carry no
+  problem: `format drift` means timing-like text is present but matches no
+  supported line shape (the log format changed; a sample offending line is
+  quoted — this is a parser problem, not missing output),
+  `verbosity/build` means the files were read but carry no
   `eval time` lines (llama-server log verbosity or build flags), `rotation`
   means every `llama-server*` file falls outside the window (retention/-
   rotation too aggressive for the window), and `attribution failure` means

@@ -183,8 +183,8 @@ def _engine_reasons(speed: object | None) -> list[str]:
 
     Reuses ``llama_log_parser.empty_window_reasons`` so the cross-check speaks
     the same diagnostic vocabulary as the ``## Decode speed`` /
-    ``## Prompt eval speed`` sections (missing logs, rotation, verbosity/build,
-    attribution failure) instead of inventing a new one.
+    ``## Prompt eval speed`` sections (missing logs, rotation, format drift,
+    verbosity/build, attribution failure) instead of inventing a new one.
     """
     if speed is None:
         return []

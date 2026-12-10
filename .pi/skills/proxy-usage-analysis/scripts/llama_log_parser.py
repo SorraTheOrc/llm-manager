@@ -196,6 +196,24 @@ class _ScanResult:
     eval_ports: Counter = field(default_factory=Counter)
     spawn_port: int | None = None
     excluded_ports: set[int] = field(default_factory=set)
+    # Timing-like lines (they contain ``eval time``) that no supported line
+    # shape parsed. A non-zero count is direct evidence of log-format drift
+    # (LP-0MXHNBUPY009OZBO), not of missing llama-server verbosity.
+    unparsed_timing_lines: int = 0
+    unparsed_timing_sample: str | None = None
+
+
+# Bounded copy of an offending line kept for the drift diagnostic (the report
+# renders it inline, so it must never be a whole multi-KB log line).
+MAX_UNPARSED_SAMPLE_CHARS = 200
+
+
+def _bounded_sample(line: str) -> str:
+    """Return ``line`` stripped and truncated for a report diagnostic."""
+    stripped = line.strip()
+    if len(stripped) > MAX_UNPARSED_SAMPLE_CHARS:
+        return stripped[:MAX_UNPARSED_SAMPLE_CHARS] + "…"
+    return stripped
 
 
 def _scan_log(path: Path) -> _ScanResult:
@@ -227,6 +245,12 @@ def _scan_log(path: Path) -> _ScanResult:
                     result.events.append(ev)
                     if ev.port is not None:
                         result.eval_ports[ev.port] += 1
+                elif "eval time" in line:
+                    # Cheap substring pre-check: the line carries eval-timing
+                    # text but no supported shape parsed it — format drift.
+                    result.unparsed_timing_lines += 1
+                    if result.unparsed_timing_sample is None:
+                        result.unparsed_timing_sample = _bounded_sample(line)
         except OSError:
             # Corrupt gzip body / read error: keep what was scanned so far.
             return result
@@ -412,6 +436,12 @@ class FileDiagnostic:
     outcome for this file. ``eval_lines`` counts every parseable eval-timing
     line (any port) and ``eval_lines_matched`` those attributed to the chat model and
     inside the window (equal to ``samples_in_window``).
+
+    ``unparsed_timing_lines`` counts timing-like lines (containing ``eval
+    time`` / ``prompt eval time``) that no supported shape parsed, and
+    ``unparsed_timing_sample`` keeps one bounded offending line — the evidence
+    that a non-zero count is log-format drift rather than missing llama-server
+    verbosity (LP-0MXHNBUPY009OZBO).
     """
 
     name: str
@@ -425,6 +455,8 @@ class FileDiagnostic:
     eval_lines_matched: int
     samples_in_window: int
     ports_seen: list[int] = field(default_factory=list)
+    unparsed_timing_lines: int = 0
+    unparsed_timing_sample: str | None = None
 
 
 @dataclass
@@ -685,6 +717,8 @@ def build_speed_stats(
                     eval_lines_matched=0,
                     samples_in_window=0,
                     ports_seen=sorted(scan.eval_ports),
+                    unparsed_timing_lines=scan.unparsed_timing_lines,
+                    unparsed_timing_sample=scan.unparsed_timing_sample,
                 )
             )
             continue
@@ -727,6 +761,8 @@ def build_speed_stats(
                 eval_lines=len(scan.events),
                 eval_lines_matched=matched,
                 samples_in_window=matched,
+                unparsed_timing_lines=scan.unparsed_timing_lines,
+                unparsed_timing_sample=scan.unparsed_timing_sample,
             )
         )
 
@@ -763,6 +799,10 @@ def empty_window_reasons(stats: SpeedStats) -> list[str]:
 
     - nothing to scan — no llama-server log files found (missing dir/rotation);
     - rotation — recognised log files fall outside the window;
+    - format drift — files carry ``eval time`` / ``prompt eval time`` text
+      that no supported line shape parsed, so the log format changed (a
+      sample offending line is quoted); the verbosity/build reason is
+      suppressed whenever this evidence exists;
     - verbosity/build — parsed files contain no ``eval time`` lines at all,
       so llama-server is not emitting eval timing;
     - attribution — eval-timing lines exist but the Qwen child port cannot
@@ -800,7 +840,24 @@ def empty_window_reasons(stats: SpeedStats) -> list[str]:
             "cannot be matched to a model"
         )
     no_eval = [d.name for d in parsed if d.eval_lines == 0 and d.lines_scanned > 0]
-    if no_eval:
+    drift = [d for d in stats.file_diagnostics if d.unparsed_timing_lines > 0]
+    if drift:
+        total_unparsed = sum(d.unparsed_timing_lines for d in drift)
+        samples = "; ".join(
+            f"{d.name}: {d.unparsed_timing_sample}" if d.unparsed_timing_sample else d.name
+            for d in drift[:5]
+        )
+        reasons.append(
+            f"format drift: {total_unparsed} eval-timing line(s) across "
+            f"{len(drift)} file(s) contain `eval time` / `prompt eval time` text "
+            "that matches no supported line shape — the log format changed "
+            f"(a sample offending line: {samples}); llama-server *is* emitting "
+            "eval timing, so this is a parser/format problem, not missing "
+            "verbosity or build flags"
+        )
+    # The verbosity/build claim is only valid when no timing-like text was
+    # seen at all; drift evidence means llama-server is emitting timing.
+    if no_eval and not drift:
         reasons.append(
             f"verbosity/build: {len(no_eval)} parsed file(s) ({', '.join(no_eval)}) "
             "contain no `eval time` / `prompt eval time` lines at all — llama-server "
