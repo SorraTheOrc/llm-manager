@@ -141,10 +141,11 @@ returns `None` **only** when every slot is bound (`# All slots occupied — pool
 is exhausted` in `session.py::_assign_slot_locked`, reached from
 `acquire_slot_candidate` via `_slot_id_for_session`).
 
-**Consequence.** No fix. LP-0MXHNB0N2002WBOT should log the acquisition
-outcome (`acquired` / `pool_exhausted` / `first_dispatch`) as the `no_slot`
-cause so this stays falsifiable per window; ordering must not be re-opened
-without a line that shows a measured verdict preceding an acquisition.
+**Consequence.** No fix. LP-0MXHNB0N2002WBOT logs the acquisition outcome as
+the `no_slot_cause=` token (`first_dispatch` / `pool_exhausted` /
+`reassigned_in_turn`) so this stays falsifiable per window; ordering must not
+be re-opened without a line that shows a measured verdict preceding an
+acquisition.
 
 ## H2 — long tenancy: REFRAMED
 

@@ -1446,6 +1446,37 @@ def _log_slot_pool_exhausted_locked(ep: str, pool_size: int) -> bool:
     return True
 
 
+def slot_pool_holders(
+    endpoint: str | None = None,
+) -> tuple[tuple[int, str, float], ...]:
+    """Snapshot every slot registered as held on *endpoint*.
+
+    Each entry is ``(slot_id, session_id, age_seconds)``, sorted by slot id, so
+    the admission line's ``no_slot_cause=pool_exhausted`` attribution can name
+    the holders and their ages without a second log join
+    (LP-0MXHNB0N2002WBOT AC2). Read-only: it takes the registry lock only
+    across pure dict work, mutates nothing and adopts no binding, so it is safe
+    on the admission hot path. Never raises — a bookkeeping/snapshot failure
+    must not become an admission failure mode.
+    """
+    try:
+        ep = endpoint or ""
+        now = time.monotonic()
+        holders: list[tuple[int, str, float]] = []
+        with _slot_registry_lock:
+            for key, owner in list(_slot_owners.items()):
+                if _slot_key_endpoint(key) != ep:
+                    continue
+                slot_id = _slot_key_slot_id(key)
+                if not isinstance(slot_id, int):
+                    continue
+                holders.append((slot_id, owner, _slot_binding_age(key, now)))
+        holders.sort()
+        return tuple(holders)
+    except Exception:  # pragma: no cover - defensive
+        return ()
+
+
 def _release_slot_locked(key: tuple, session_id: str) -> bool:
     """Pop *key*'s assignment when *session_id* still owns it.
 

@@ -8752,6 +8752,88 @@ class TestResidencyMeasurementProvenance:
 
 
 # ---------------------------------------------------------------------------
+# No-slot cause attribution: grammar (LP-0MXHNB0N2002WBOT)
+# ---------------------------------------------------------------------------
+
+#: The closed ``no_slot_cause=`` vocabulary (AC2).
+NO_SLOT_CAUSES = ("first_dispatch", "pool_exhausted", "reassigned_in_turn")
+
+
+class TestNoSlotCauseProvenance:
+    """The additive ``no_slot_cause=`` grammar on ``unavailable:no_slot`` lines.
+
+    The parent defect (LP-0MXHML0OJ0045WL6) is that 99.1 % of unmeasured
+    residency decisions collapse into one ``unavailable:no_slot`` token, while
+    the three populations behind it need different fixes. The proxy now names
+    the acquisition outcome on the line (``first_dispatch`` /
+    ``pool_exhausted`` / ``reassigned_in_turn``), so the report can aggregate
+    them instead of inferring them by joining ``slot_owner_session=`` against
+    ``session=``.
+
+    Backward compatibility: a line predating the field (or a line that is not
+    a no-slot decision) reads ``None`` — its cause is never fabricated.
+    """
+
+    TS = "2026-12-10 11:20:17,225"
+    PREFIX = (
+        f"{TS} - INFO - routing_resident_prefix provider=local model=Qwen3 "
+        "decision=resident_prefix_insufficient n_past_actual=none "
+        "estimated_tokens=208534 reuse_ratio=none "
+        "slot_owner_session=audit-sess residency_source=non_resident "
+        "measurement=unavailable:no_slot min_ratio=0.50 tenants=none "
+        "occupants=0 session=sess-c threshold_applied=cold "
+        "threshold_value=38000 admission_overhead_ms=0.412 "
+        "slot_candidate=none new_tokens=none"
+    )
+
+    def _line(self, suffix: str = "") -> str:
+        return self.PREFIX + suffix
+
+    @pytest.mark.parametrize("cause", NO_SLOT_CAUSES)
+    def test_parser_reads_each_cause_verbatim(self, cause):
+        """AC5: the parser reads the closed-vocabulary cause verbatim."""
+        ev = log_parser.parse_log_line(
+            self._line(f" no_slot_cause={cause}")
+        )
+
+        assert ev is not None
+        assert ev.kind == "residency_decision"
+        assert ev.measurement == NO_SLOT
+        assert ev.no_slot_cause == cause
+
+    def test_parser_reads_the_holders_token_without_disturbing_the_cause(self):
+        """A pool_exhausted line also names holders; the cause still parses."""
+        ev = log_parser.parse_log_line(
+            self._line(
+                " no_slot_cause=pool_exhausted "
+                "no_slot_holders=sess-a@slot0:912.4s,sess-b@slot1:0.5s"
+            )
+        )
+
+        assert ev.no_slot_cause == "pool_exhausted"
+
+    def test_legacy_no_slot_line_has_no_cause(self):
+        """A pre-change line has no cause and is never reclassified."""
+        ev = log_parser.parse_log_line(self._line())
+
+        assert ev.measurement == NO_SLOT
+        assert ev.no_slot_cause is None
+
+    def test_non_no_slot_line_has_no_cause(self):
+        """Only a no-slot measurement carries the field."""
+        ev = log_parser.parse_log_line(
+            "2026-12-10 11:20:17,225 - INFO - routing_resident_prefix "
+            "provider=local model=Qwen3 decision=admit n_past_actual=49103 "
+            "estimated_tokens=49103 reuse_ratio=1.0000 "
+            "slot_owner_session=sess-a residency_source=measured "
+            "measurement=measured min_ratio=0.50 tenants=2 occupants=1 "
+            "session=sess-a"
+        )
+
+        assert ev.no_slot_cause is None
+
+
+# ---------------------------------------------------------------------------
 # Explicit no-usage marker (LP-0MVMBM6N400541EH)
 # ---------------------------------------------------------------------------
 

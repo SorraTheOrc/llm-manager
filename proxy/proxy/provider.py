@@ -3565,6 +3565,137 @@ def _closed_residency_cause(cause: str | None) -> str | None:
     return RESIDENCY_CAUSE_NOT_RESIDENT
 
 
+#: ``no_slot_cause=`` vocabulary (LP-0MXHNB0N2002WBOT AC2). A
+#: ``measurement=unavailable:no_slot`` line carries exactly one of these,
+#: derived from the admission's **acquisition outcome** — never from the
+#: decision ordering, which the adjudication item LP-0MXHNBAPZ002Y9HP refuted
+#: (candidate-first admission is exercised on every decision):
+#:
+#: - ``first_dispatch`` — the session holds no slot and the configured pool was
+#:   not full: this admission's session simply had no slot yet (the first
+#:   dispatch of a turn, or a deployment without slot bookkeeping);
+#: - ``pool_exhausted`` — every slot of the configured pool is registered as
+#:   held by another session, so the candidate acquisition could not assign
+#:   one. The line also names the holders and their ages
+#:   (``no_slot_holders=<session>@slot<id>:<age>s,…``), which is the
+#:   starvation/leak evidence H2's reframing needs;
+#: - ``reassigned_in_turn`` — a candidate was acquired before the verdict and
+#:   the registry no longer held it when the residency facts were resolved
+#:   (released or re-assigned within the same admission).
+NO_SLOT_CAUSE_FIRST_DISPATCH: str = "first_dispatch"
+NO_SLOT_CAUSE_POOL_EXHAUSTED: str = "pool_exhausted"
+NO_SLOT_CAUSE_REASSIGNED_IN_TURN: str = "reassigned_in_turn"
+
+#: The whole closed vocabulary, in report order.
+NO_SLOT_CAUSE_VOCABULARY: tuple[str, ...] = (
+    NO_SLOT_CAUSE_FIRST_DISPATCH,
+    NO_SLOT_CAUSE_POOL_EXHAUSTED,
+    NO_SLOT_CAUSE_REASSIGNED_IN_TURN,
+)
+
+
+def no_slot_cause(
+    *,
+    candidate_acquired: bool,
+    pool_size: int,
+    holder_count: int,
+) -> str:
+    """Return the ``no_slot_cause=`` token for one unmeasurable admission.
+
+    The three causes are exactly the acquisition outcomes the admission
+    already holds:
+
+    - a candidate handed back by the acquisition is
+      ``reassigned_in_turn`` — the registry lost it between acquisition and
+      resolution (a release or a change of hands inside the same admission), so
+      this is the re-assignment race, not a cold pool;
+    - no candidate and every slot of the configured pool registered as held is
+      ``pool_exhausted`` (starvation/leak — see ``no_slot_holders=``);
+    - anything else — no candidate while a slot was free, or no slot
+      bookkeeping at all — is ``first_dispatch``: the session simply had no
+      slot at decision time.
+
+    Never raises: a metric derivation must not become an admission failure
+    mode.
+    """
+    try:
+        if candidate_acquired:
+            return NO_SLOT_CAUSE_REASSIGNED_IN_TURN
+        if pool_size > 0 and holder_count >= pool_size:
+            return NO_SLOT_CAUSE_POOL_EXHAUSTED
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return NO_SLOT_CAUSE_FIRST_DISPATCH
+
+
+def _closed_no_slot_cause(cause: str | None) -> str | None:
+    """Normalise *cause* into the closed vocabulary (``None`` stays ``None``).
+
+    A future producer that sets an unrecognised value must not widen the
+    vocabulary or masquerade as a documented cause: an out-of-vocabulary string
+    is reported as ``first_dispatch`` (no slot was held, nothing named the
+    cause), never logged as free text. ``None`` (no residency facts at all —
+    the ladder is disabled) remains absent, so a disabled ladder logs no
+    ``no_slot_cause=`` at all.
+    """
+    if cause is None:
+        return None
+    if isinstance(cause, str) and cause in NO_SLOT_CAUSE_VOCABULARY:
+        return cause
+    return NO_SLOT_CAUSE_FIRST_DISPATCH
+
+
+def _no_slot_attribution(
+    candidate_slot,
+    *,
+    endpoint: str | None = None,
+    server_config: dict | None = None,
+) -> tuple[str, str]:
+    """Return ``(cause, holders)`` for a ``measurement=unavailable:no_slot`` line.
+
+    Derived only from state the admission already holds — the candidate
+    acquisition outcome (``candidate_slot`` is ``None`` when none was
+    assigned), the configured pool size and the live ownership registry — so
+    the attribution is a pure reading of the same evidence the verdict used,
+    never a re-measurement and never a routing input. ``holders`` is the
+    ``<session>@slot<id>:<age>s,…`` list (or ``none``) named on a
+    ``pool_exhausted`` line only.
+
+    Never raises and never refuses local work: any failure reads as
+    ``first_dispatch`` with no holders, the least-specific honest explanation.
+    """
+    try:
+        candidate_acquired = candidate_slot is not None
+        pool_size = 0
+        holders: tuple[tuple[int, str, float], ...] = ()
+        if not candidate_acquired:
+            from proxy.session import candidate_pool_size, slot_pool_holders
+
+            pool_size = candidate_pool_size(server_config)
+            holders = slot_pool_holders(endpoint)
+        in_pool = [
+            (slot_id, owner, age)
+            for slot_id, owner, age in holders
+            if pool_size > 0 and 0 <= slot_id < pool_size
+        ]
+        cause = no_slot_cause(
+            candidate_acquired=candidate_acquired,
+            pool_size=pool_size,
+            holder_count=len({slot_id for slot_id, _owner, _age in in_pool}),
+        )
+        holders_text = (
+            ",".join(
+                f"{owner}@slot{slot_id}:{age:.1f}s"
+                for slot_id, owner, age in in_pool
+            )
+            if cause == NO_SLOT_CAUSE_POOL_EXHAUSTED
+            else "none"
+        )
+        return cause, holders_text or "none"
+    except Exception:  # pragma: no cover - defensive
+        return NO_SLOT_CAUSE_FIRST_DISPATCH, "none"
+
+
 def _server_section(config: dict | None) -> dict | None:
     """Return the ``server:`` mapping of *config* (flat configs pass through).
 
@@ -4202,6 +4333,9 @@ def _log_residency_decision(
     admission_overhead_ms: float | None = None,
     slot_candidate: int | None = None,
     new_tokens: int | None = None,
+    candidate_slot=None,
+    endpoint: str | None = None,
+    server_config: dict | None = None,
 ) -> None:
     """Emit the residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5).
 
@@ -4256,6 +4390,19 @@ def _log_residency_decision(
     this refusal class recoverable from the one line instead of a
     ``slot_owner_session``-vs-``session=`` join. Every other decision keeps its
     pre-change grammar byte-for-byte.
+
+    ``no_slot_cause=`` (LP-0MXHNB0N2002WBOT AC2) is appended on a
+    ``measurement=unavailable:no_slot`` line only — the one place an operator
+    could previously only guess *why* there was no slot. It names the
+    acquisition outcome from :data:`NO_SLOT_CAUSE_VOCABULARY`
+    (``first_dispatch`` / ``pool_exhausted`` / ``reassigned_in_turn``), and a
+    ``pool_exhausted`` line also names ``no_slot_holders=``
+    (``<session>@slot<id>:<age>s,…``). The attribution is derived here from the
+    same evidence the verdict used (``candidate_slot``, ``server_config`` and
+    the live registry), so a line cannot be logged without a cause; a disabled
+    ladder has no residency facts (``measurement=unavailable:stale_view``) and
+    logs neither field. Both fields are additive suffixes after the deployed
+    grammar, so positional consumers keep working.
     """
     try:
         n_past = getattr(facts, "n_past_actual", None)
@@ -4263,6 +4410,19 @@ def _log_residency_decision(
         owner = getattr(facts, "slot_owner_session", None)
         source = getattr(facts, "source", "none")
         measurement = _closed_measurement_value(getattr(facts, "measurement", None))
+        # No-slot attribution (LP-0MXHNB0N2002WBOT AC2): every
+        # ``unavailable:no_slot`` line names its acquisition outcome, derived
+        # from the same evidence the verdict used. A disabled ladder has no
+        # residency facts, so the measurement is ``unavailable:stale_view`` and
+        # neither additive field is emitted.
+        no_slot_cause_value = None
+        no_slot_holders = None
+        if measurement == MEASUREMENT_UNAVAILABLE_NO_SLOT:
+            no_slot_cause_value, no_slot_holders = _no_slot_attribution(
+                candidate_slot,
+                endpoint=endpoint,
+                server_config=server_config,
+            )
         occupants = len(getattr(tenancy, "occupants", ()) or ())
         tenant_limit = getattr(tenancy, "tenant_limit", None)
         # ``reuse_ratio`` is a *measurement*, so it must be reported as
@@ -4314,13 +4474,28 @@ def _log_residency_decision(
             else None
         )
         cause_suffix = f" residency_cause={cause}" if cause is not None else ""
+        # No-slot attribution suffix (LP-0MXHNB0N2002WBOT AC2): appended after
+        # the deployed tail (and after ``residency_cause=``), so the grammar
+        # only grows. A closed-vocabulary value is always emitted on a no-slot
+        # line; ``None`` (ladder disabled) adds nothing.
+        no_slot_suffix = ""
+        if measurement == MEASUREMENT_UNAVAILABLE_NO_SLOT:
+            closed_no_slot_cause = _closed_no_slot_cause(no_slot_cause_value)
+            # The derivation never returns ``None`` for a no-slot measurement;
+            # this guard keeps the contract (exactly one vocabulary value on
+            # every no-slot line) if that ever changes.
+            if closed_no_slot_cause is None:
+                closed_no_slot_cause = NO_SLOT_CAUSE_FIRST_DISPATCH
+            no_slot_suffix = f" no_slot_cause={closed_no_slot_cause}"
+            if closed_no_slot_cause == NO_SLOT_CAUSE_POOL_EXHAUSTED:
+                no_slot_suffix += f" no_slot_holders={no_slot_holders or 'none'}"
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
             "slot_owner_session=%s residency_source=%s measurement=%s min_ratio=%s "
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
-            "slot_candidate=%s new_tokens=%s" + cause_suffix,
+            "slot_candidate=%s new_tokens=%s" + cause_suffix + no_slot_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",
@@ -4659,6 +4834,12 @@ def _should_skip_local_verdict(
             # LP-0MW959SE30012HJJ AC6a: the price this verdict was held to, so
             # a wrong price is traceable from the one line.
             new_tokens=priced_new_tokens,
+            # LP-0MXHNB0N2002WBOT AC2: the acquisition evidence the no-slot
+            # cause is derived from (the candidate handed back, the pool
+            # geometry and the endpoint whose registry is read).
+            candidate_slot=candidate_slot,
+            endpoint=endpoint,
+            server_config=server_config,
         )
 
     if resident_prefix_min_ratio > 0.0:

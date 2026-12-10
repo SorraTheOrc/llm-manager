@@ -167,6 +167,22 @@ UNMEASURABLE_DECISION_REASONS: tuple[str, ...] = (
     "unavailable:no_prior_measurement",
 )
 
+#: ``no_slot_cause=`` closed vocabulary (LP-0MXHNB0N2002WBOT AC2), in report
+#: order. The three causes are the acquisition outcomes behind an
+#: ``unavailable:no_slot`` residency decision, so the by-cause table can name
+#: every one of them even on a window that has none of it:
+#:
+#: - ``first_dispatch`` — the session held no slot and the pool was not full;
+#: - ``pool_exhausted`` — every slot of the configured pool was registered as
+#:   held by another session (starvation/leak);
+#: - ``reassigned_in_turn`` — a candidate was acquired then lost within the
+#:   same admission.
+NO_SLOT_CAUSE_VOCABULARY: tuple[str, ...] = (
+    "first_dispatch",
+    "pool_exhausted",
+    "reassigned_in_turn",
+)
+
 #: Pre-change counts behind the measurable denominator, from the same archived
 #: report as :data:`BASELINE_VALUES`: 14,043 decisions, 8,090 `no_slot` and 391
 #: `no_prior_measurement` unmeasurable ⇒ 5,562 measurable, 93 measured = 1.67 %.

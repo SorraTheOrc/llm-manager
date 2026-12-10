@@ -318,6 +318,14 @@ RE_RESIDENCY_SOURCE = re.compile(r"\bresidency_source=([A-Za-z_]+)")
 # parsed verbatim — never collapsed to the old ambiguous ``none`` — and is
 # ``None`` on lines predating the field (old log files).
 RE_MEASUREMENT = re.compile(r"\bmeasurement=([A-Za-z_:]+)")
+# No-slot cause (LP-0MXHNB0N2002WBOT AC5): the additive ``no_slot_cause=``
+# field carried on every ``measurement=unavailable:no_slot`` line, from the
+# closed vocabulary ``first_dispatch`` / ``pool_exhausted`` /
+# ``reassigned_in_turn``. Parsed verbatim (never normalised here) and ``None``
+# on lines predating the field, so old logs are not reclassified. A
+# ``pool_exhausted`` line also names ``no_slot_holders=``; the report aggregates
+# the cause, so the holder list is deliberately left unparsed.
+RE_NO_SLOT_CAUSE = re.compile(r"\bno_slot_cause=([A-Za-z_]+)")
 RE_TENANT_LIMIT = re.compile(r"\btenants=(\d+|none)\b")
 RE_TENANT_OCCUPANTS = re.compile(r"\boccupants=(\d+)")
 RE_EVICTION_REASON = re.compile(r"\breason=([A-Za-z_]+)")
@@ -889,6 +897,11 @@ class LogEvent:
     # ``unavailable:<reason>``), parsed verbatim. ``None`` when the line
     # predates the field — old logs are never reclassified.
     measurement: str | None = None
+    # No-slot acquisition outcome (LP-0MXHNB0N2002WBOT AC5): ``first_dispatch`` /
+    # ``pool_exhausted`` / ``reassigned_in_turn`` on a
+    # ``measurement=unavailable:no_slot`` line. ``None`` when absent (a legacy
+    # line or a decision that was measured), never a fabricated cause.
+    no_slot_cause: str | None = None
     tenant_limit: int | None = None
     tenant_occupants: int | None = None
     # Eviction evidence (LP-0MVN1IQTF0037WTG AC6, ``local_eviction`` kind): the
@@ -1488,6 +1501,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             slot_owner_session=None if not owner or owner == "none" else owner,
             residency_source=_first(RE_RESIDENCY_SOURCE, msg),
             measurement=_first(RE_MEASUREMENT, msg),
+            no_slot_cause=_first(RE_NO_SLOT_CAUSE, msg),
             tenant_limit=(
                 int(_first(RE_TENANT_LIMIT, msg))
                 if _first(RE_TENANT_LIMIT, msg)

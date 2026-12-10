@@ -1312,6 +1312,22 @@ Below the field table, a **Post-acceptance evictions by cause** table lists
 (`none` when absent) and baseline count, so a regression in reclaim behaviour
 names its cause even on a quiet window.
 
+**`no_slot` decisions by cause (LP-0MXHNB0N2002WBOT).** The section also renders
+a by-cause table for the `measurement=unavailable:no_slot` population — the
+decisions whose session held no slot to measure. The cause is the admission's
+**acquisition outcome**, named on the decision line as `no_slot_cause=`:
+
+| Cause | Meaning | Operator reading |
+|---|---|---|
+| `first_dispatch` | no slot held and the pool was not full (first dispatch of a turn, or no slot bookkeeping) | expected at the start of every turn |
+| `pool_exhausted` | every slot of the configured pool was registered as held by another session; the line names the holders and their ages (`no_slot_holders=<session>@slot<id>:<age>s,…`) | starvation/leak — a long or unreleased binding is blocking newcomers |
+| `reassigned_in_turn` | a candidate was acquired then released or re-assigned within the same admission | a scheduling race, not a cold pool |
+
+Every cause is named even when the window has none of it (an explicit `none`
+rather than a missing row), so a quiet window stays auditable. A line predating
+the field is reported separately as unattributed and is never folded into
+`first_dispatch`.
+
 Interpretation: a higher measured-ratio share, more resident admits and fewer
 evicted denials, refusals and skips all read as retention improving; an
 increasing wasted-prefill or post-acceptance-eviction figure is a defect
@@ -1329,6 +1345,9 @@ One additive top-level key:
   "measurable_decisions": 2,
   "unmeasurable_decisions": 0,
   "unmeasured_reasons": {"unavailable:no_slot": 0},
+  "no_slot_causes": null,
+  "no_slot_cause_shares": null,
+  "slot_pool_exhaustion_share": null,
   "measured_ratio_share_measurable": 0.5,
   "measured_ratio_gate": 0.05,
   "measured_ratio_gate_met": true,
@@ -1375,13 +1394,18 @@ Contract:
   is `null` when there is nothing measurable and `true`/`false` otherwise; `gpu_busy_share` is a percentage-point number (same unit as
   `gpu_busy.busy_pct`); `gpu_busy_share` is `null` (rendered `n/a`) when no
   GPU result was collected.
+- The no-slot attribution keys (`no_slot_causes`, `no_slot_cause_shares`,
+  `slot_pool_exhaustion_share`) are additive and aggregate the parsed
+  `no_slot_cause=` field over the `unavailable:no_slot` decisions. Shares are
+  fractions over the attributed decisions; all three report `null` when the
+  window has no attributed no-slot decision (never a missing key).
 - `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
   (`BASELINE_VALUES`), so the follow-up measurement item
   (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.
 - The key is **additive**: no existing `--json` key is renamed, removed or
   retyped (asserted by `test_summary_json_key_set_is_additive`). The section
-  introduces **no new log fields** — every figure derives from already-parsed
-  events.
+  reads one additive log field, `no_slot_cause=` (and, on an exhausted pool,
+  `no_slot_holders=`); every other figure derives from already-parsed events.
 
 ## Verifying the daily path is agent-free
 

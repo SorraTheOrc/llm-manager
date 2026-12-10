@@ -320,6 +320,41 @@ UNKNOWN_LABEL = "(unknown)"
 # proxy actually emitted.
 UNRECORDED_MEASUREMENT_LABEL = "unrecorded"
 
+#: The ``measurement=`` value of a decision that had no slot to measure. The
+#: per-cause breakdown (LP-0MXHNB0N2002WBOT) only reads these decisions.
+NO_SLOT_MEASUREMENT_LABEL = "unavailable:no_slot"
+
+
+def _no_slot_cause_breakdown(
+    summary: AnalysisResult,
+) -> tuple[int, Counter, int]:
+    """Return ``(no_slot_total, cause_counts, unrecorded)`` for residency.
+
+    The single source of truth behind both the rendered by-cause table and the
+    machine-readable ``no_slot_causes`` / ``no_slot_cause_shares`` /
+    ``slot_pool_exhaustion_share`` keys (LP-0MXHNB0N2002WBOT AC1/AC3). Every
+    decision carrying ``measurement=unavailable:no_slot`` is counted; the
+    cause is the parsed ``no_slot_cause=`` value verbatim. A no-slot decision
+    whose line predates the field (or came from a producer that omitted it) is
+    *not* attributed — it is reported separately rather than folded into
+    ``first_dispatch``, so an old log is never reclassified. Never fabricates a
+    cause.
+    """
+    events = [
+        ev
+        for ev in (getattr(summary, "residency_events", []) or [])
+        if getattr(ev, "measurement", None) == NO_SLOT_MEASUREMENT_LABEL
+    ]
+    counts = Counter(
+        ev.no_slot_cause
+        for ev in events
+        if getattr(ev, "no_slot_cause", None)
+    )
+    unrecorded = sum(
+        1 for ev in events if not getattr(ev, "no_slot_cause", None)
+    )
+    return len(events), counts, unrecorded
+
 
 def _residency_measurement_breakdown(
     summary: AnalysisResult,
@@ -2798,6 +2833,29 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     residency_events = list(getattr(summary, "residency_events", []) or [])
     measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
     total_decisions = len(residency_events)
+    # No-slot attribution (LP-0MXHNB0N2002WBOT AC1/AC3): how many decisions
+    # could not be measured because the session held no slot, split by the
+    # acquisition outcome. Shares are over the *attributed* decisions (every
+    # new line carries a cause); a legacy line without the field is reported
+    # separately by the renderer and never fabricates a cause.
+    _, no_slot_counts, _ = _no_slot_cause_breakdown(summary)
+    no_slot_causes = {
+        cause: int(no_slot_counts.get(cause, 0))
+        for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY
+    }
+    no_slot_attributed = sum(no_slot_causes.values())
+    if no_slot_attributed:
+        no_slot_cause_shares = {
+            cause: no_slot_causes[cause] / no_slot_attributed
+            for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY
+        }
+        slot_pool_exhaustion_share = no_slot_cause_shares["pool_exhausted"]
+    else:
+        # A window with no attributed no-slot decision reports ``none`` rather
+        # than omitting the keys, so a quiet window stays auditable.
+        no_slot_causes = None
+        no_slot_cause_shares = None
+        slot_pool_exhaustion_share = None
     # AC4(a) gate denominator (LP-0MVZ9U8E7007AXPL, producer decision
     # 2026-12-02): decisions with nothing to measure are excluded — no slot, or
     # no prior measurement to reuse. Every other unmeasured reason is a defect
@@ -2852,6 +2910,12 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
         "local_input_tokens": local_in,
         "local_output_tokens": local_out,
         "gpu_busy_share": aggregation.gpu_busy_pct(summary.gpu_busy),
+        # No-slot acquisition-outcome attribution (LP-0MXHNB0N2002WBOT AC1/AC3):
+        # additive keys, absent-before-the-field is ``None`` rather than a
+        # missing key or a fabricated cause. No existing key changes.
+        "no_slot_causes": no_slot_causes,
+        "no_slot_cause_shares": no_slot_cause_shares,
+        "slot_pool_exhaustion_share": slot_pool_exhaustion_share,
     }
 
 
@@ -2968,6 +3032,37 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
 
     ap("")
     ap(_measured_ratio_gate_block(metrics))
+
+    # No-slot attribution by acquisition outcome (LP-0MXHNB0N2002WBOT AC1/AC4).
+    # Every closed-vocabulary cause is named even when the window has none of
+    # it (an explicit ``none`` rather than a missing row), so a quiet window
+    # stays auditable and a cause can never silently disappear from the report.
+    ap("")
+    ap("**`no_slot` decisions by cause** — why a residency decision had no slot "
+       "to measure (`measurement=unavailable:no_slot`, from the acquisition "
+       "outcome). `pool_exhausted` is the starvation/leak signal: every slot "
+       "was registered as held by another session.")
+    ap("")
+    ap("| Cause | Decisions | Share |")
+    ap("|---|---|---|")
+    window_causes = metrics["no_slot_causes"] or {}
+    window_shares = metrics["no_slot_cause_shares"] or {}
+    for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY:
+        count = window_causes.get(cause)
+        share = window_shares.get(cause)
+        ap(
+            f"| `{cause}` | {'none' if not count else f'{count:,}'} | "
+            f"{'none' if not share else f'{share * 100:.1f}%'} |"
+        )
+    no_slot_total, _no_slot_counts, no_slot_unrecorded = (
+        _no_slot_cause_breakdown(summary)
+    )
+    if no_slot_unrecorded:
+        ap("")
+        ap(
+            f"{no_slot_unrecorded:,} of {no_slot_total:,} no-slot decision(s) "
+            "predate the `no_slot_cause=` field and are not attributed."
+        )
 
     ap("")
     ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "

@@ -5161,9 +5161,11 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
 
     A foreign-lease refusal is captured and its key order compared with the
     deployed ``DECISION_LINE_KEYS``. The implementation child may append
-    ``residency_cause=`` **after** ``new_tokens=`` (the deployed tail) but must
-    not move, rename or drop a pre-existing key, and the refusal keeps the
-    denominator wording plus the configured ``min_ratio=`` unchanged.
+    ``residency_cause=`` **after** ``new_tokens=`` (the deployed tail), then
+    the no-slot attribution fields (``no_slot_cause=``, and
+    ``no_slot_holders=`` when the pool is exhausted), but must not move,
+    rename or drop a pre-existing key, and the refusal keeps the denominator
+    wording plus the configured ``min_ratio=`` unchanged.
     """
     import logging
 
@@ -5188,11 +5190,15 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
         "a pre-existing decision-line key moved, was renamed or was dropped"
     )
     extras = keys[len(baseline):]
-    expected_extras = (
-        [RESIDENCY_CAUSE_FIELD] if RESIDENCY_CAUSE_FIELD in keys else []
-    )
+    expected_extras = []
+    if RESIDENCY_CAUSE_FIELD in keys:
+        expected_extras.append(RESIDENCY_CAUSE_FIELD)
+    if "no_slot_cause" in keys:
+        expected_extras.append("no_slot_cause")
+    if "no_slot_holders" in keys:
+        expected_extras.append("no_slot_holders")
     assert extras == expected_extras, (
-        f"only {RESIDENCY_CAUSE_FIELD}= may be appended after the deployed tail, "
+        "only the documented appended fields may follow the deployed tail, "
         f"got {extras}"
     )
     assert f"decision={SKIP_RESIDENT_PREFIX}" in line
