@@ -30,8 +30,10 @@ window and reports:
 
 - local-dispatch `dispatch_to_first_byte_ms` (service time once the proxy
   slot lock is held) and `dispatch_first_byte_ms` (total), split
-  `cache_state=warm|cold` (routing cached-ratio ≥ 0.5 ⇒ warm, fail-open to
-  cold);
+  `cache_state=warm|restored|cold|unknown` (routing cached-ratio ≥ 0.5 ⇒ warm,
+  fail-open to `unknown` — never `cold` — when no ratio was recorded), with
+  `cache_ratio_basis=measured|predicted|unavailable` saying whether the cache
+  fields are evidence or a prediction (LP-0MXHNAWEG000Y9OE);
 - `queue_wait_ms` (proxy-side dispatch→slot-acquired) p50/p90/p99/max.
 
 The verdict evalates the re-scoped targets and emits `PASS`/`WARN`:

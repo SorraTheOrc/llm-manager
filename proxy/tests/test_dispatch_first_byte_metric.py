@@ -7,16 +7,14 @@ dispatches is segmented so warm-cache dispatches are identifiable
 single-slot queue wait is separated (``queue_wait_ms``) from service time
 (``dispatch_to_first_byte_ms``).
 
-Warm/cold classification must be fail-open: an absent ratio, a missing
-( model, session ) cache entry, or a non-numeric value all classify COLD so
-the conservative target (warm-cache p99) is never accidentally diluted by
-unknown cases.
-
-The cache-ratio **provenance** contract (LP-0MXHNASKA004FDEX) supersedes the
-``cold`` half of that fail-open rule and is pinned in the
-``Cache-ratio provenance`` section below: an unseeded, unmeasured dispatch is
-``unknown`` (basis ``unavailable``) and is never stamped ``cold``, because a
-predicted placeholder is not a measurement.
+Classification is fail-open and evidence-based: an absent ratio, a missing
+( model, session ) cache entry, or a non-numeric value is ``unknown`` — never
+``cold`` — because a predicted placeholder is not a measurement
+(LP-0MXHNAWEG000Y9OE). The cache-ratio **provenance** contract
+(LP-0MXHNASKA004FDEX) is pinned in the ``Cache-ratio provenance`` section
+below: an unseeded, unmeasured dispatch is ``unknown`` with basis
+``unavailable``, a seeded prediction is labelled ``predicted`` and a measured
+window ratio is labelled ``measured``.
 """
 
 from __future__ import annotations
@@ -67,10 +65,14 @@ def test_classify_cache_state_threshold(ratio, expected):
 
 
 def test_classify_cache_state_fail_open():
-    """Non-numeric / missing values classify COLD (never warm)."""
-    assert _classify_cache_state(None) == "cold"
-    assert _classify_cache_state("n/a") == "cold"
-    assert _classify_cache_state(float("nan")) == "cold"
+    """Non-numeric / missing values are UNKNOWN — never warm, never cold.
+
+    A missing value is an absence of evidence, so it must not be readable as a
+    measured cold cache (LP-0MXHNAWEG000Y9OE).
+    """
+    assert _classify_cache_state(None) == "unknown"
+    assert _classify_cache_state("n/a") == "unknown"
+    assert _classify_cache_state(float("nan")) == "unknown"
 
 
 # ===================================================================
@@ -85,33 +87,35 @@ def test_lookup_warm_uses_provider_ratio():
     assert ratio == pytest.approx(0.93)
 
 
-def test_lookup_cold_when_ratio_absent():
+def test_lookup_unknown_when_ratio_absent():
+    """No seeded ratio ⇒ ``unknown``; the priced ratio stays the 0.0 fallback."""
     state, ratio = _lookup_dispatch_cache_state("Qwen3", "sess-absent")
-    assert state == "cold"
+    assert state == "unknown"
     assert ratio == pytest.approx(0.0)
 
 
-def test_lookup_cold_when_session_unknown():
-    """No session id (or provider rejecting a falsy session) => cold, never
-    an exception in the logging path."""
+def test_lookup_unknown_when_session_unknown():
+    """No session id (or provider rejecting a falsy session) => unknown, never
+    cold and never an exception in the logging path."""
     state, ratio = _lookup_dispatch_cache_state("Qwen3", None)
-    assert state == "cold"
+    assert state == "unknown"
     assert ratio == pytest.approx(0.0)
 
     state, ratio = _lookup_dispatch_cache_state("Qwen3", "unknown")
-    assert state == "cold"
+    assert state == "unknown"
     assert ratio == pytest.approx(0.0)
 
 
 def test_lookup_fail_open_on_provider_error(monkeypatch):
     """Even if the provider lookup explodes, the metric path still resolves
-    to cold/0.0 instead of raising into the streaming loop."""
+    to unknown/0.0 instead of raising into the streaming loop: a failed
+    lookup is an absence of evidence, not a cold measurement."""
     def _boom(_m, _s):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(provider, "_get_cached_ratio", _boom)
     state, ratio = _lookup_dispatch_cache_state("Qwen3", "sess-2")
-    assert state == "cold"
+    assert state == "unknown"
     assert ratio == pytest.approx(0.0)
 
 
@@ -135,48 +139,16 @@ def test_lookup_fail_open_on_provider_error(monkeypatch):
 #   prefill-ETA / residency pricing paths and the calibration sample recorded
 #   for the dispatch stay byte-identical to the pre-change behaviour.
 #
-# These cells are written ``pytest.mark.xfail(strict=True)`` (repository
-# convention for a test-only slice landing green before its implementation
-# item): the pre-change tree fails them for the intended reasons, and a strict
-# xfail turns into an XPASS **failure** the moment LP-0MXHNAWEG000Y9OE ships
-# the stamp, which forces the markers to be removed. Cells that pin *unchanged*
-# behaviour ("a seeded ratio still classifies warm|cold|restored") carry no
-# marker: they pass before and after the change and are the regression half of
-# the contract. The pre-change ``cold`` assertions above
-# (``test_classify_cache_state_fail_open``,
-# ``test_lookup_cold_when_ratio_absent``, ``test_lookup_cold_when_session_unknown``)
-# encode the superseded contract and flip with that item.
-
-_PROVENANCE_PENDING = pytest.mark.xfail(
-    strict=True,
-    reason="cache_ratio_basis stamp not shipped yet (LP-0MXHNAWEG000Y9OE)",
-)
+# The cells below were pinned ``pytest.mark.xfail(strict=True)`` by the
+# test-only slice (LP-0MXHNASKA004FDEX) so the tree stayed green before this
+# implementation landed; that strict marker would now XPASS-fail, so the
+# deliverable stamp (LP-0MXHNAWEG000Y9OE) removes it. The superseded ``cold``
+# assertions above (``test_classify_cache_state_fail_open``,
+# ``test_lookup_unknown_when_ratio_absent``,
+# ``test_lookup_unknown_when_session_unknown``,
+# ``test_lookup_fail_open_on_provider_error``) now assert ``unknown``.
 
 MODEL = "Qwen3"
-
-
-@_PROVENANCE_PENDING
-def test_lookup_reports_unknown_when_no_ratio_was_seeded():
-    """No seeded ratio, no measurement ⇒ ``unknown``, never ``cold``.
-
-    The priced ratio stays ``0.0`` (the conservative fallback the pricing
-    paths already receive), so only the label changes.
-    """
-    state, ratio = _lookup_dispatch_cache_state(MODEL, "sess-never-seeded")
-    assert state == "unknown"
-    assert ratio == pytest.approx(0.0)
-
-
-@_PROVENANCE_PENDING
-def test_lookup_reports_unknown_when_the_provider_lookup_fails(monkeypatch):
-    """A failing lookup is an absence of evidence, not a cold measurement."""
-
-    def _boom(_m, _s):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(provider, "_get_cached_ratio", _boom)
-    state, _ratio = _lookup_dispatch_cache_state(MODEL, "sess-broken")
-    assert state == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -204,7 +176,6 @@ def test_lookup_keeps_the_restored_label_for_a_snapshot_seeded_ratio():
     assert ratio == pytest.approx(0.93)
 
 
-@_PROVENANCE_PENDING
 @pytest.mark.parametrize(
     "cache_state,window_ratio_basis,expected",
     [
@@ -231,7 +202,6 @@ def test_cache_ratio_basis_names_the_provenance(
     )
 
 
-@_PROVENANCE_PENDING
 def test_an_unseeded_unmeasured_dispatch_is_unknown_and_unavailable():
     """The two helpers compose to the line the fix must emit."""
     state, ratio = _lookup_dispatch_cache_state(MODEL, "sess-absent")
@@ -244,7 +214,6 @@ def test_an_unseeded_unmeasured_dispatch_is_unknown_and_unavailable():
     )
 
 
-@_PROVENANCE_PENDING
 def test_predicted_basis_prices_identically_to_the_pre_change_path():
     """Parent AC4: the provenance marker is never a priced input.
 
@@ -277,7 +246,6 @@ def test_predicted_basis_prices_identically_to_the_pre_change_path():
     assert stamped == pre_change
 
 
-@_PROVENANCE_PENDING
 def test_measured_basis_is_what_the_priced_window_reads():
     """A measurement still prices (and is recorded) as the measurement."""
     measured = 0.9996

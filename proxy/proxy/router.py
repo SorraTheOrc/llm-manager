@@ -3430,7 +3430,9 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                 try:
                                                     from proxy.router_helpers import _lookup_dispatch_cache_state
                                                 except Exception:
-                                                    _cache_state, _cached_ratio = "cold", 0.0
+                                                    # No helper ⇒ no evidence: "unknown", never "cold"
+                                                    # (LP-0MXHNAWEG000Y9OE).
+                                                    _cache_state, _cached_ratio = "unknown", 0.0
                                                 else:
                                                     _cache_state, _cached_ratio = _lookup_dispatch_cache_state(
                                                         model_name, session_id
@@ -3486,11 +3488,37 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                     _window_measured = None
                                                     _window_ratio = _cached_ratio
                                                     _window_ratio_basis = "predicted"
+                                                # Provenance of the two cache fields above
+                                                # (LP-0MXHNAWEG000Y9OE, parent AC1): the line
+                                                # now says whether they are evidence, so a
+                                                # predicted 0.000 can never be read as "the
+                                                # cache stopped working". Derived from the
+                                                # same resolution that made
+                                                # ``window_ratio_basis`` — ``measured``
+                                                # exactly when that is ``measured`` — and it
+                                                # is metadata only: the priced ratio and the
+                                                # recorded calibration sample are untouched
+                                                # (parent AC4). Fail-open: a marker that
+                                                # cannot be resolved says ``unavailable``
+                                                # rather than claiming a measurement.
+                                                try:
+                                                    from proxy.router_helpers import (
+                                                        _dispatch_cache_ratio_basis,
+                                                    )
+
+                                                    _cache_ratio_basis = (
+                                                        _dispatch_cache_ratio_basis(
+                                                            _cache_state,
+                                                            _window_ratio_basis,
+                                                        )
+                                                    )
+                                                except Exception:
+                                                    _cache_ratio_basis = "unavailable"
                                                 srv.logger.info(
                                                     "dispatch_first_byte_ms=%.1f dispatch_to_first_byte_ms=%.1f "
                                                     "cache_state=%s cached_ratio=%.3f queue_wait_ms=%.1f session=%s model=%s "
                                                     "priority=%s estimated_tokens=%d "
-                                                    "window_cached_ratio=%.4f window_ratio_basis=%s%s",
+                                                    "window_cached_ratio=%.4f window_ratio_basis=%s cache_ratio_basis=%s%s",
                                                     _first_byte_total_ms,
                                                     _first_byte_service_ms,
                                                     _cache_state,
@@ -3502,6 +3530,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                     int(_estimated_tokens or 0),
                                                     _window_ratio,
                                                     _window_ratio_basis,
+                                                    _cache_ratio_basis,
                                                     turn_field(),
                                                 )
                                                 # Feed the prefill-ETA calibration window

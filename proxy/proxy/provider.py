@@ -903,11 +903,27 @@ def update_cached_ratio(
 def _get_cached_ratio(model_name: str, session_id: str | None) -> float:
     """Get the cached-tokens ratio for a (model, session) pair.
 
-    Returns 0.0 (cold) when no entry exists (conservative default).
+    Returns 0.0 (the conservative price) when no entry exists. The value alone
+    cannot tell "never measured" from "measured cold"; use
+    :func:`_has_cached_ratio` when that distinction matters
+    (LP-0MXHNAWEG000Y9OE).
     """
     if not model_name or not session_id:
         return 0.0
     return _last_cached_ratio.get((model_name, session_id), 0.0)
+
+
+def _has_cached_ratio(model_name: str, session_id: str | None) -> bool:
+    """Whether a routing cached-tokens ratio was recorded for this pair.
+
+    Distinguishes an **absent** ratio (no evidence: the dispatch is
+    ``cache_state=unknown``) from a genuinely recorded ``0.0`` (a measured or
+    predicted cold cache), which the ``0.0`` default of
+    :func:`_get_cached_ratio` cannot express (LP-0MXHNAWEG000Y9OE).
+    """
+    if not model_name or not session_id:
+        return False
+    return (model_name, session_id) in _last_cached_ratio
 
 
 def _get_cached_ratio_source(model_name: str, session_id: str | None) -> str | None:

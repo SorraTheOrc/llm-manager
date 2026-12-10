@@ -1020,6 +1020,37 @@ separately from genuine prompt-cache hits. `slot_ratio_restored` is logged once
 per seed with `cached_tokens`, `estimated_tokens` and the credited
 `cached_ratio`.
 
+### Dispatch-line cache provenance (LP-0MXHNAWEG000Y9OE, parent LP-0MXHMKB22000800T)
+
+The `dispatch_first_byte_ms` line's cache fields say **whether they are
+evidence**. Before this change a dispatch whose routing ratio was never seeded
+printed `cache_state=cold cached_ratio=0.000` — indistinguishable from a
+measured cold cache — which is how a predicted placeholder came to be read as
+"the prompt cache stopped working".
+
+| Token | Values | Meaning |
+| --- | --- | --- |
+| `cache_state=` | `warm` `restored` `cold` `unknown` | Classification of the routing ratio. `unknown` means **no ratio was recorded** (nothing was measured *and* nothing was predicted) — it is never used for a recorded `0.0`, which stays `cold`. |
+| `cached_ratio=` | `0.000`–`1.000` | The **priced** routing ratio. Unchanged: still the `0.0` conservative fallback when nothing was recorded, so pricing and its fallbacks are untouched. |
+| `window_cached_ratio=` | `0.0000`–`1.0000` | The ratio the prefill-ETA calibration window was fed, after `resolve_window_ratio` (a measurement outranks the prediction). |
+| `window_ratio_basis=` | `measured` `predicted` | Which of the two that window ratio came from. |
+| `cache_ratio_basis=` | `measured` `predicted` `unavailable` | Provenance marker for the pair above: `measured` exactly when `window_ratio_basis=measured`; `unavailable` when there is no ratio at all (`cache_state=unknown` with no measurement); `predicted` for a recorded prediction with no measurement. |
+
+So an unseeded, unmeasured dispatch reads
+`cache_state=unknown cache_ratio_basis=unavailable cached_ratio=0.000`, while a
+seeded prediction keeps `cache_state=warm|cold|restored` with
+`cache_ratio_basis=predicted`, and a `prompt_progress` measurement stamps
+`cache_ratio_basis=measured`. Every pre-existing field keeps its name and
+position, so existing regexes and consumers keep parsing the line.
+
+`cache_ratio_basis` is **metadata only**: it is not an input to
+`prefill_eta`, the admission paths or the recorded calibration sample, so it
+cannot re-price a dispatch (and does not double-count with
+LP-0MWRQ6LSV009DVP4). The routing-time `cache_state=` on `routing_check` /
+`routing_skip_local` / `routing_economic_bypass_local` lines is out of scope
+and keeps its own `warm|cold|restored` classification of the routing
+prediction.
+
 ### Seed-outcome instrumentation (`slot_ratio_seed`, LP-0MVJYZWWW005XGW7)
 
 A ≥24 h measurement (LP-0MVGGPSVM003W35K) found the seeding path made **zero

@@ -2757,23 +2757,58 @@ def _classify_cache_state(cached_ratio: float, source: str | None = None) -> str
       reaches the warm threshold, i.e. a restored-prefix win
       (LP-0MVGD9YXH008O304 AC4);
     - ``"warm"`` — *cached_ratio* >= _WARM_CACHE_RATIO_THRESHOLD;
-    - ``"cold"`` — everything else.
+    - ``"cold"`` — a numeric ratio below the threshold;
+    - ``"unknown"`` — no usable ratio (missing / non-numeric / NaN): an
+      absence of evidence, which must never be readable as a measured cold
+      cache (LP-0MXHNAWEG000Y9OE, parent LP-0MXHMKB22000800T).
 
     Keeping ``restored`` distinct from ``warm`` lets reporting separate
     restored-prefix wins from genuine prompt-cache hits. A restored ratio
     below the warm threshold classifies cold so a weak credit never inflates
     the restored/warm statistics.
 
-    Fail-open: non-numeric / NaN / missing values classify COLD so the
-    warm-cache p99 target is never diluted by unknown cases.
+    Fail-open: non-numeric / NaN / missing values classify UNKNOWN so a
+    predicted ``0.0`` placeholder is not mistaken for a measurement. Note that
+    this helper only sees a value, so a caller that can distinguish "never
+    recorded" from "recorded as 0.0" must do so itself
+    (``_lookup_dispatch_cache_state`` does, via
+    ``provider._has_cached_ratio``).
     """
     try:
         warm = float(cached_ratio) >= _WARM_CACHE_RATIO_THRESHOLD
     except (TypeError, ValueError):
-        return "cold"
+        return "unknown"
+    if math.isnan(float(cached_ratio)):
+        return "unknown"
     if warm and source == "restored":
         return "restored"
     return "warm" if warm else "cold"
+
+
+def _dispatch_cache_ratio_basis(
+    cache_state: str | None, window_ratio_basis: str | None
+) -> str:
+    """Return the provenance marker for a dispatch line's cache fields.
+
+    ``cache_ratio_basis`` says whether the ratio the line reports is
+    **evidence** or a **prediction**, so a predicted ``cached_ratio=0.000`` can
+    never again be read as "the cache stopped working"
+    (LP-0MXHNAWEG000Y9OE, parent AC1):
+
+    - ``"measured"`` — the same resolution that priced the line
+      (``prefill_eta.resolve_window_ratio``) produced a measurement; the
+      measurement always outranks the prediction;
+    - ``"unavailable"`` — there is no ratio at all (``cache_state=unknown``
+      with no measurement): nothing was measured and nothing was predicted;
+    - ``"predicted"`` — a routing ratio exists but no measurement does.
+
+    Pure and side-effect free: it never prices anything (parent AC4).
+    """
+    if window_ratio_basis == "measured":
+        return "measured"
+    if cache_state == "unknown":
+        return "unavailable"
+    return "predicted"
 
 
 def _lookup_dispatch_cache_state(model_name: str, session_id: str | None):
@@ -2785,16 +2820,29 @@ def _lookup_dispatch_cache_state(model_name: str, session_id: str | None):
     reported as ``restored`` rather than ``warm`` (LP-0MVGD9YXH008O304 AC4).
     Feeds the ``dispatch_first_byte_ms`` log line so warm-cache dispatches are
     identifiable and the warm-cache p99 can be measured
-    (LP-0MV6CFMU9005WU2E). Never raises: the metric path must not break the
-    streaming loop (provider failures classify cold/0.0).
+    (LP-0MV6CFMU9005WU2E).
+
+    An **unrecorded** ratio is ``unknown``, never ``cold``
+    (LP-0MXHNAWEG000Y9OE): no evidence is not a measurement. A recorded
+    ``0.0`` still classifies ``cold``. The returned ratio keeps its priced
+    meaning — the ``0.0`` conservative fallback — so pricing is unchanged.
+    Never raises: the metric path must not break the streaming loop (provider
+    failures resolve to unknown/0.0).
     """
     try:
-        from proxy.provider import _get_cached_ratio, _get_cached_ratio_source
+        from proxy.provider import (
+            _get_cached_ratio,
+            _get_cached_ratio_source,
+            _has_cached_ratio,
+        )
 
         ratio = float(_get_cached_ratio(model_name, session_id) or 0.0)
         source = _get_cached_ratio_source(model_name, session_id)
+        recorded = _has_cached_ratio(model_name, session_id)
     except Exception:
-        return "cold", 0.0
+        return "unknown", 0.0
+    if not recorded:
+        return "unknown", ratio
     return _classify_cache_state(ratio, source), ratio
 
 
