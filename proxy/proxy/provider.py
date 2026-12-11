@@ -43,7 +43,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -3374,6 +3374,11 @@ IDLE_OVERRIDABLE_SKIP_REASONS: tuple[str, ...] = (
 #: Provenance of a residency measurement, reported in the admission log line.
 RESIDENCY_SOURCE_MEASURED = "measured"       # live context_tokens from /slots
 RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH = "measured_last_dispatch"
+#: A live slot measured exactly 0 but the session has a **recorded prefix**
+#: whose message fingerprints still prefix-match the incoming conversation, so
+#: the restored snapshot the dispatcher is about to load is priced from that
+#: record instead of the empty slot (LP-0MXI6I52V0027124 D2).
+RESIDENCY_SOURCE_RECORDED_PREFIX = "recorded_prefix"
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
@@ -4010,6 +4015,38 @@ def _measured_capture_enabled(server_config=None) -> bool:
         return False
 
 
+def _recorded_prompt_prefix_facts(
+    model_name: str | None,
+    session_id: str | None,
+    messages: Sequence | None,
+    estimated_tokens: int,
+) -> int | None:
+    """The recorded prefix token count, only when it still covers *messages*.
+
+    LP-0MXI6I52V0027124. The recorded prefix is what the slot snapshot holds
+    for this session; it can price a restored dispatch only while its message
+    fingerprints still prefix-match the incoming conversation. Any mismatch, a
+    missing record, or any exception reads as *no measurement* — never as a
+    fabricated prefix.
+    """
+    if not model_name or not session_id or not messages:
+        return None
+    try:
+        from proxy.slot_cache_ratio import message_fingerprints, prefix_matches
+
+        recorded = get_recorded_prompt_prefix(model_name, session_id)
+        if not recorded:
+            return None
+        tokens, fingerprints = recorded
+        if int(tokens) <= 0:
+            return None
+        if not prefix_matches(fingerprints, message_fingerprints(list(messages))):
+            return None
+        return int(tokens)
+    except Exception:
+        return None
+
+
 def _measured_last_dispatch_total(
     model_name: str | None, session_id: str | None
 ) -> int | None:
@@ -4048,6 +4085,7 @@ def resolve_resident_prefix(
     endpoint: str | None = None,
     model_name: str | None = None,
     server_config: dict | None = None,
+    messages: Sequence | None = None,
 ) -> ResidentPrefixFacts:
     """Measure the session's reusable prefix and classify its residency.
 
@@ -4146,7 +4184,19 @@ def resolve_resident_prefix(
     if slot is not None and owner is None:
         owner = _session_owns_slot(session_id, endpoint)
 
-    if context_tokens is not None and estimated_tokens > 0:
+    # D2 (LP-0MXI6I52V0027124): a live slot reporting exactly **0** is not
+    # the end of the ladder. The snapshot path saves the session's context
+    # after every served turn and restores it during dispatch, so at decision
+    # time an empty slot usually means "the prefix has not been restored yet",
+    # not "the session has no prefix". Returning here on 0 shadowed every
+    # recorded rung — measured 2026-12-10 as ``residency_source=measured`` 607
+    # against ``measured_last_dispatch`` 0 — so admission could never see a
+    # restorable prefix. The zero is remembered and returned unchanged if no
+    # recorded rung can answer, which keeps ``residency_cause=measured_zero``
+    # honest for a genuinely cold session.
+    zero_measured_context = context_tokens is not None and int(context_tokens) == 0
+
+    if context_tokens is not None and not zero_measured_context and estimated_tokens > 0:
         reusable = min(int(context_tokens), int(estimated_tokens))
         return ResidentPrefixFacts(
             n_past_actual=int(context_tokens),
@@ -4188,6 +4238,54 @@ def resolve_resident_prefix(
                 view_known=known,
                 measurement=MEASUREMENT_MEASURED,
             )
+
+    # Rung 2b — the **recorded prefix** (LP-0MXI6I52V0027124 D2). The
+    # dispatcher is about to restore the session's snapshot; the recorded
+    # prompt prefix describes exactly what that snapshot will contain, and the
+    # fingerprint check proves it still covers the incoming conversation's
+    # head (a changed system prompt or a truncated history earns nothing).
+    # Only consulted for a live *zero*, so the pre-change behaviour of every
+    # other rung is untouched.
+    if (
+        zero_measured_context
+        # Ownership evidence comes from either source: the registry binding
+        # (``owned_slot``) or the snapshot's own ``owner_session`` — both are
+        # the same registry joined differently, and the record is only trusted
+        # while the session still owns a slot.
+        and (owned_slot is not None or owner is not None)
+        and estimated_tokens > 0
+        and capture_enabled
+        and isinstance(messages, (list, tuple))
+    ):
+        recorded = _recorded_prompt_prefix_facts(
+            model_name, session_id, messages, estimated_tokens
+        )
+        if recorded is not None:
+            recorded_tokens = recorded
+            reusable = min(recorded_tokens, int(estimated_tokens))
+            return ResidentPrefixFacts(
+                n_past_actual=recorded_tokens,
+                reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_RECORDED_PREFIX,
+                view_known=known,
+                measurement=MEASUREMENT_MEASURED,
+            )
+
+    # A live zero that no recorded rung could answer stays a measured zero:
+    # the slot is genuinely empty and the session has no usable record, which
+    # is the honest refusal (``residency_cause=measured_zero``). Returning it
+    # here — before the ownership-only rung — keeps the verbatim zero the
+    # ladder has always reported.
+    if zero_measured_context:
+        return ResidentPrefixFacts(
+            n_past_actual=0,
+            reuse_ratio=0.0,
+            slot_owner_session=owner or session_id,
+            source=RESIDENCY_SOURCE_MEASURED,
+            view_known=known,
+            measurement=MEASUREMENT_MEASURED,
+        )
 
     # Unknown size: ownership is the authoritative signal (restore path).
     if owned_slot is not None:
@@ -5002,6 +5100,14 @@ def _should_skip_local_verdict(
             view=residency_view,
             endpoint=endpoint,
             model_name=model_name,
+            # LP-0MXI6I52V0027124 D2: a live zero may be answered by the
+            # session's recorded prefix, but only when its fingerprints still
+            # cover this conversation's head.
+            messages=(
+                (body_json or {}).get("messages")
+                if isinstance(body_json, dict)
+                else None
+            ),
         )
         # Stop the overhead clock the moment the added work is done: the figure
         # then covers candidate acquisition + residency resolution and *not* the
