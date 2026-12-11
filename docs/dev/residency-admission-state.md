@@ -22,7 +22,18 @@ The ladder now continues past a zero, in this order:
 | 1 | `measured` | Live `context_tokens > 0` (unchanged) |
 | 2 | `measured_last_dispatch` | Zero (now reachable — was shadowed) |
 | 2b | `recorded_prefix` | Zero + a recorded prompt prefix whose message fingerprints still prefix-match the incoming conversation |
+| 2c | `routing_credit` | Zero + the router's own `expected_cached_ratio` > 0 — i.e. `seed_cached_ratio` already found the session's snapshot **on disk** and the routing decision priced the request at that reuse |
 | — | `measured` (n_past 0) | Zero that **no** recorded rung could answer — the honest `measured_zero` refusal |
+
+Rung 2c exists because rung 2b alone was not enough. `recorded_prefix` reads an
+**in-process** dict (`_last_prompt_prefix`), so it is blind to a prefix restored
+from the on-disk sidecar by `seed_cached_ratio()` — which is how the restores
+actually happen. In the 2026-12-10 window `slot_ratio_seed` returned `found` on
+**3 539** of 4 328 seeds at ratio **0.90** (90.4 % above 0.5), while the ladder
+reported a zero on every one of them and admitted once in 3 021 decisions. Rung
+2c prices the verdict from `expected_cached_ratio` — the very number the routing
+decision already trusts and logs as `routing_check cached_ratio=` — so the
+admission and the routing price can no longer disagree.
 
 Rung 2b is the AC1 alternative: the decision now **reads the recorded / restored
 prefix size the restore will apply**, rather than requiring the restore call in
@@ -63,7 +74,14 @@ the decision that needed it.
 - a live zero with no record refuses;
 - a non-zero measurement is unchanged (rung-1 regression pin);
 - an unreadable record fails open to the honest zero;
-- a zero without the conversation cannot be repriced blind.
+- a zero without the conversation cannot be repriced blind;
+- a restored sidecar credit (0.90) prices a zero at 45 000 tokens
+  (`source=routing_credit`);
+- a credit above 1.0 is clamped (no over-admission);
+- a live measurement still beats the credit, and an in-memory record still beats
+  it;
+- no credit (`None` / `0.0`) leaves the honest zero;
+- the credit clears the gate's own `min_ratio` comparison end to end.
 
 ## What this does not do
 

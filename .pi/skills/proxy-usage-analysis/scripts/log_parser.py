@@ -391,7 +391,8 @@ ROUTING_IDLE_ADMIT = "routing_idle_admit"
 # ``routing_resident_prefix provider=local model=... decision=<verdict>
 # n_past_actual=<n|none> estimated_tokens=<n> reuse_ratio=<f|none>
 # slot_owner_session=<id|none> residency_source=<measured|measured_last_dispatch|
-# session_slot|non_resident|unknown> measurement=<measured|unavailable:<reason>>
+# recorded_prefix|routing_credit|session_slot|non_resident|unknown>
+# measurement=<measured|unavailable:<reason>>
 # min_ratio=<f> tenants=<n> occupants=<n> session=<id>
 # threshold_applied=<cold|warm|none> threshold_value=<n|none>``
 # once per admission decision. ``decision`` is one of ``admit``,

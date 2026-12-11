@@ -155,3 +155,92 @@ def test_zero_without_messages_cannot_be_repriced():
     facts = _facts(0, messages=None)
 
     assert facts.n_past_actual == 0
+
+
+# ---------------------------------------------------------------------------
+# Rung 2c — the router's routing credit (the disk-sidecar store)
+#
+# Rung 2b reads an **in-process** dict, so it cannot see a prefix restored from
+# the on-disk sidecar — the store that answers 82 % of restores at ratio 0.90
+# (2026-12-10 window). Rung 2c prices the verdict from ``expected_cached_ratio``,
+# the ratio the routing decision already trusts, so the two cannot disagree.
+# ---------------------------------------------------------------------------
+
+
+def _facts_with_credit(context_tokens, credit, *, tokens=50_000, messages=CONVERSATION):
+    return provider.resolve_resident_prefix(
+        SESSION,
+        tokens,
+        view=_View(_Slot(context_tokens)),
+        model_name=MODEL,
+        messages=messages,
+        routing_cached_ratio=credit,
+    )
+
+
+def test_restored_sidecar_credit_prices_a_zero_measurement():
+    """The production case: nothing in memory, but the router seeded 0.90.
+
+    ``seed_cached_ratio`` found the session's snapshot on disk and the routing
+    decision already priced the request at 90 % reuse. The residency verdict
+    used to report zero here and refuse.
+    """
+    facts = _facts_with_credit(0, 0.90)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_ROUTING_CREDIT
+    assert facts.reuse_ratio == pytest.approx(0.90)
+    assert facts.n_past_actual == 45_000
+    assert facts.measurement == provider.MEASUREMENT_MEASURED
+
+
+def test_routing_credit_is_clamped_to_one():
+    """A credit above 1.0 cannot be inflated into over-admission."""
+    facts = _facts_with_credit(0, 1.4)
+
+    assert facts.reuse_ratio == 1.0
+    assert facts.n_past_actual == 50_000
+
+
+def test_a_live_measurement_beats_the_routing_credit():
+    """A non-zero live measurement stays authoritative (rung 1 unchanged)."""
+    facts = _facts_with_credit(10_000, 0.90)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 10_000
+
+
+def test_an_in_memory_record_beats_the_routing_credit():
+    """The in-memory record is more recent than the disk sidecar."""
+    _record(CONVERSATION, 30_000)
+
+    facts = _facts_with_credit(0, 0.90)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_RECORDED_PREFIX
+    assert facts.n_past_actual == 30_000
+
+
+def test_no_credit_leaves_the_honest_zero():
+    """Without a credit the ladder still refuses — no invented prefix."""
+    for credit in (None, 0.0):
+        facts = _facts_with_credit(0, credit)
+
+        assert facts.n_past_actual == 0
+        assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+
+
+def test_credit_admits_through_the_real_gate():
+    """End-to-end: rung 2c turns a refusal into an admission.
+
+    Pins that the credit survives the ladder's own ``min_ratio`` comparison —
+    the verdict the deployed proxy prints must actually change.
+    """
+    facts = provider.resolve_resident_prefix(
+        SESSION,
+        50_000,
+        view=_View(_Slot(0)),
+        model_name=MODEL,
+        messages=CONVERSATION,
+        routing_cached_ratio=0.90,
+    )
+
+    assert facts.reuse_ratio >= 0.50

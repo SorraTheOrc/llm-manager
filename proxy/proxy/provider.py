@@ -3379,6 +3379,12 @@ RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH = "measured_last_dispatch"
 #: the restored snapshot the dispatcher is about to load is priced from that
 #: record instead of the empty slot (LP-0MXI6I52V0027124 D2).
 RESIDENCY_SOURCE_RECORDED_PREFIX = "recorded_prefix"
+#: The router's own routing credit (:func:`expected_cached_ratio`) — the ratio
+#: it already trusts and logs as ``routing_check cached_ratio=``. Covers the
+#: case the in-memory record cannot: a prefix restored from the **disk
+#: sidecar** by :func:`proxy.slot_cache_ratio.seed_cached_ratio`, which is how
+#: 82 % of restores are found (LP-0MXI6I52V0027124).
+RESIDENCY_SOURCE_ROUTING_CREDIT = "routing_credit"
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
@@ -4086,6 +4092,7 @@ def resolve_resident_prefix(
     model_name: str | None = None,
     server_config: dict | None = None,
     messages: Sequence | None = None,
+    routing_cached_ratio: float | None = None,
 ) -> ResidentPrefixFacts:
     """Measure the session's reusable prefix and classify its residency.
 
@@ -4271,6 +4278,36 @@ def resolve_resident_prefix(
                 view_known=known,
                 measurement=MEASUREMENT_MEASURED,
             )
+
+    # Rung 2c — the router's own routing credit (LP-0MXI6I52V0027124).
+    # ``expected_cached_ratio`` is the ratio the routing decision already
+    # trusts and logs as ``routing_check cached_ratio=``; when it is non-zero
+    # the router has *already established* that this request's prefix is
+    # resident — usually from a snapshot restored off the on-disk sidecar by
+    # ``seed_cached_ratio``, which the in-memory record above cannot see. In
+    # the 2026-12-10 window that store answered 82 % of restores at ratio
+    # 0.90 while this ladder reported zero on every one of them.
+    #
+    # The ratio is *priced back into tokens* so the facts stay in the shape
+    # every other rung returns; ``reuse_ratio`` is the credit verbatim, so the
+    # gate admits exactly when the router already believed the prefix was
+    # resident and never a token more.
+    if (
+        zero_measured_context
+        and estimated_tokens > 0
+        and routing_cached_ratio
+        and float(routing_cached_ratio) > 0.0
+    ):
+        credit = min(1.0, max(0.0, float(routing_cached_ratio)))
+        credited_tokens = int(round(credit * int(estimated_tokens)))
+        return ResidentPrefixFacts(
+            n_past_actual=credited_tokens,
+            reuse_ratio=credit,
+            slot_owner_session=owner or session_id,
+            source=RESIDENCY_SOURCE_ROUTING_CREDIT,
+            view_known=known,
+            measurement=MEASUREMENT_MEASURED,
+        )
 
     # A live zero that no recorded rung could answer stays a measured zero:
     # the slot is genuinely empty and the session has no usable record, which
@@ -4732,6 +4769,7 @@ def _should_skip_local(
     own_candidate: bool | None = None,
     overhead_start: float | None = None,
     dispatch_estimated_tokens: int | None = None,
+    routing_cached_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """The local admission ladder, owning its slot candidate's lifecycle.
 
@@ -4796,6 +4834,7 @@ def _should_skip_local(
             candidate_slot=candidate_slot,
             overhead_start=overhead_start,
             dispatch_estimated_tokens=dispatch_estimated_tokens,
+            routing_cached_ratio=routing_cached_ratio,
         )
     except BaseException:
         # An exception inside the decision never leaves the candidate behind
@@ -4826,6 +4865,7 @@ def _should_skip_local_verdict(
     candidate_slot=None,
     overhead_start: float | None = None,
     dispatch_estimated_tokens: int | None = None,
+    routing_cached_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """Determine whether a local provider should be skipped due to large context.
 
@@ -5100,6 +5140,10 @@ def _should_skip_local_verdict(
             view=residency_view,
             endpoint=endpoint,
             model_name=model_name,
+            # The router's routing credit, when the caller already computed it
+            # (LP-0MXI6I52V0027124 rung 2c): a zero measurement is then priced
+            # from the ratio the routing decision already trusts.
+            routing_cached_ratio=routing_cached_ratio,
             # LP-0MXI6I52V0027124 D2: a live zero may be answered by the
             # session's recorded prefix, but only when its fingerprints still
             # cover this conversation's head.
@@ -18363,6 +18407,7 @@ async def _proxy_with_fallback_cycle(
                     own_candidate=False,
                     overhead_start=_admission_overhead_clock,
                     dispatch_estimated_tokens=_dispatch_estimate,
+                    routing_cached_ratio=_routing_cached_ratio,
                 )
                 # LP-0MVODJ3P6000AIUM: initialised here so the admission-evidence
                 # stamp below can consult the idle-admit verdict even on the
@@ -18676,6 +18721,7 @@ async def _proxy_with_fallback_cycle(
                                 _resident_min_ratio > 0.0
                             ),
                             dispatch_estimated_tokens=_dispatch_estimate,
+                            routing_cached_ratio=_routing_cached_ratio,
                         )
                         if _skip_after:
                             logger.info(
