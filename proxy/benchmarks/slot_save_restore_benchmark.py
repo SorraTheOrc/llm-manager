@@ -1170,6 +1170,135 @@ def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
     )
 
 
+def _meminfo() -> dict[str, int]:
+    """Current ``/proc/meminfo`` as KiB integers (empty when unreadable)."""
+    from proxy.benchmarks import memory_pressure
+
+    try:
+        return memory_pressure.parse_meminfo(Path("/proc/meminfo").read_text())
+    except OSError:
+        return {}
+
+
+def _read_bandwidth(path: Path | None) -> tuple[int | None, float | None]:
+    """Sequential read of *path* to /dev/null, as the restore path would read it.
+
+    Returns ``(bytes, elapsed_s)``. Reading the file is the measurement: the
+    proxy's restore reads the whole snapshot, so the page-cache residency of the
+    file is exactly what makes that read cheap or expensive.
+    """
+    if path is None:
+        return None, None
+    started = time.monotonic()
+    total = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+    except OSError:
+        return None, None
+    return total, round(time.monotonic() - started, 4)
+
+
+def run_memory_mode(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    model: str = "Qwen",
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    max_write_mib: float | None = None,
+    n_target: int = 8,
+    run_label: str | None = None,
+    vram_mib: float | None = None,
+) -> dict[str, Any]:
+    """Save up to *n_target* distinct snapshots under a page-cache budget.
+
+    The budget is applied **before** the first save (LP-0MVKU49K1002FJ2X
+    constraint): a measurement that fills the page cache and harms live inference
+    is not a measurement. Snapshots that do not fit are recorded as truncation.
+    """
+    from proxy.benchmarks import memory_pressure
+
+    before = _meminfo()
+    budget = memory_pressure.budget_bytes(
+        before.get("MemAvailable", 0), max_write_mib
+    )
+    entries: list[dict[str, Any]] = []
+    spent = 0
+    truncated_at: int | None = None
+
+    for index, fixture in enumerate(fixtures):
+        if index >= n_target:
+            break
+        prompt = render_prompt(
+            fixture.band.target_tokens, f"{fixture.salt}-mem{index}", len(fixture.text)
+        )
+        completion = completion_row(
+            client, base_url=base_url, prompt=prompt, model=model,
+            timeout_s=completion_timeout, id_slot=slot_id,
+            prompt_total_hint=fixture.native_tokens, sequence=index,
+            band=fixture.band.name, target_tokens=fixture.band.target_tokens,
+            fixture_tokens=fixture.native_tokens,
+        )
+        if completion.get("outcome") != OUTCOME_OK:
+            entries.append({"size_bytes": None, "prompt_tokens": None,
+                            "error": f"completion_{completion.get('outcome')}"})
+            continue
+        filename = snapshot_filename(fixture, slot_id, run_label)
+        save = slot_action_row(
+            client, base_url=base_url, slot_id=slot_id, action="save",
+            filename=filename, timeout_s=timeout_model.timeout_for(
+                fixture.band.target_tokens
+            ), model=model, sequence=index, band=fixture.band.name,
+            target_tokens=fixture.band.target_tokens,
+            fixture_tokens=fixture.native_tokens,
+        )
+        path = Path(snapshot_dir, Path(filename).name) if snapshot_dir else None
+        size = None
+        try:
+            size = path.stat().st_size if path else None
+        except OSError:
+            size = None
+        if size is not None and spent + size > budget["bytes"]:
+            # Budget reached: stop and record it. Deleting the just-written
+            # snapshot would hide that the run stopped early.
+            truncated_at = index
+            break
+        spent += size or 0
+        read_bytes, read_elapsed = _read_bandwidth(path)
+        entries.append(
+            {
+                "size_bytes": size if size is not None else read_bytes,
+                "prompt_tokens": completion.get("prompt_total"),
+                "read_elapsed_s": read_elapsed,
+                "save_outcome": save.get("outcome"),
+                "slot_id": slot_id,
+            }
+        )
+
+    after = _meminfo()
+    result = memory_pressure.summarise(
+        entries,
+        before=before,
+        after=after,
+        budget=budget,
+        n_target=n_target,
+        vram_mib=vram_mib,
+    )
+    if truncated_at is not None:
+        result["budget"]["truncated"] = True
+        result["budget"]["truncated_at"] = truncated_at
+        result["budget"]["planned_bytes"] = spent
+    return result
+
+
 def _log_size(path: Path | None) -> int:
     """Byte size of the llama-server log, or 0 when it is not readable.
 
@@ -1589,13 +1718,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--completion-timeout", type=float, default=600.0, help="Verification timeout, seconds")
     parser.add_argument(
         "--mode",
-        choices=("save", "restore", "invalidation", "restore-verify"),
+        choices=("save", "restore", "invalidation", "memory", "restore-verify"),
         default="restore-verify",
         help="save = size/cost table only (LP-0MVKU2ID0005FOJN); "
         "restore = paired cold-vs-restored hit-rate (LP-0MVKU2IOR000T1OD); "
         "invalidation = the five restore shapes + marker attribution "
         "(LP-0MVKU2J0T0023RRW); "
+        "memory = footprint/page-cache pressure for N snapshots "
+        "(LP-0MVKU49K1002FJ2X); "
         "restore-verify = the save/restore/verify run (default)",
+    )
+    parser.add_argument(
+        "--n-target",
+        type=int,
+        default=8,
+        help="memory mode: snapshots to hold (default: 8, the spike geometry)",
+    )
+    parser.add_argument(
+        "--max-write-mib",
+        type=float,
+        default=None,
+        help="memory mode: hard cap on bytes written (default: a quarter of "
+        "MemAvailable, so live inference keeps its headroom)",
     )
     parser.add_argument(
         "--second-slot-id",
@@ -1705,6 +1849,41 @@ def main(argv: list[str] | None = None) -> int:
 
     run_label = args.run_label or f"slot_save_restore_{salt}"
     snapshot_dir = args.snapshot_dir or resolve_snapshot_dir(args.config)
+    if args.mode == "memory":
+        from proxy.benchmarks import memory_pressure
+
+        with httpx.Client() as client:
+            result = run_memory_mode(
+                fixtures=fixtures,
+                client=client,
+                base_url=args.base_url,
+                slot_id=args.slot_id,
+                model=args.model,
+                timeout_model=timeout_model,
+                snapshot_dir=snapshot_dir,
+                completion_timeout=args.completion_timeout,
+                max_write_mib=args.max_write_mib,
+                n_target=args.n_target,
+                run_label=run_label,
+            )
+        result.update(
+            {
+                "run_label": run_label,
+                "generated_at": _now(),
+                "model": args.model,
+                "slot_id": int(args.slot_id),
+                "salt": salt,
+            }
+        )
+        result["verdict"] = memory_pressure.verdict_line(result)
+        directory = memory_pressure.write_artifact(result, args.output_dir, run_label)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(memory_pressure.render_markdown(result))
+            print(f"raw results: {directory / 'memory.json'}")
+        return 0
+
     if args.mode == "invalidation":
         from proxy.benchmarks import invalidation as invalidation_module
 
