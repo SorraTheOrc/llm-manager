@@ -1183,7 +1183,10 @@ def _meminfo() -> dict[str, int]:
     try:  # run as `python3 -m benchmarks.…` from proxy/
         from benchmarks import memory_pressure
     except ImportError:  # repo root on sys.path
-        from proxy.benchmarks import memory_pressure
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import memory_pressure
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import memory_pressure
 
     try:
         return memory_pressure.parse_meminfo(Path("/proc/meminfo").read_text())
@@ -1235,7 +1238,10 @@ def run_memory_mode(
     constraint): a measurement that fills the page cache and harms live inference
     is not a measurement. Snapshots that do not fit are recorded as truncation.
     """
-    from proxy.benchmarks import memory_pressure
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import memory_pressure
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import memory_pressure
 
     before = _meminfo()
     budget = memory_pressure.budget_bytes(
@@ -1375,7 +1381,10 @@ def run_invalidation(
     try:  # run as `python3 -m benchmarks.…` from proxy/
         from benchmarks import invalidation as invalidation_module
     except ImportError:  # repo root on sys.path
-        from proxy.benchmarks import invalidation as invalidation_module
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import invalidation as invalidation_module
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import invalidation as invalidation_module
 
     attempts: list[dict[str, Any]] = []
     spans: list[dict[str, Any]] = []
@@ -1864,7 +1873,10 @@ def main(argv: list[str] | None = None) -> int:
     run_label = args.run_label or f"slot_save_restore_{salt}"
     snapshot_dir = args.snapshot_dir or resolve_snapshot_dir(args.config)
     if args.mode == "memory":
-        from proxy.benchmarks import memory_pressure
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import memory_pressure
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import memory_pressure
 
         with httpx.Client() as client:
             result = run_memory_mode(
@@ -1899,7 +1911,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "invalidation":
-        from proxy.benchmarks import invalidation as invalidation_module
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import invalidation as invalidation_module
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import invalidation as invalidation_module
 
         with httpx.Client() as client:
             result = run_invalidation(
@@ -1947,7 +1962,10 @@ def main(argv: list[str] | None = None) -> int:
         try:  # run as `python3 -m benchmarks.…` from proxy/
             from benchmarks import restore_hit as restore_module
         except ImportError:  # repo root on sys.path
-            from proxy.benchmarks import restore_hit as restore_module
+            try:  # run as `python3 -m benchmarks.…` from proxy/
+                from benchmarks import restore_hit as restore_module
+            except ImportError:  # repo root on sys.path
+                from proxy.benchmarks import restore_hit as restore_module
 
         with httpx.Client() as client:
             pairs = run_restore_pairs(
@@ -1986,7 +2004,10 @@ def main(argv: list[str] | None = None) -> int:
         try:  # run as `python3 -m benchmarks.…` from proxy/
             from benchmarks import save_cost as save_cost_module
         except ImportError:  # repo root on sys.path
-            from proxy.benchmarks import save_cost as save_cost_module
+            try:  # run as `python3 -m benchmarks.…` from proxy/
+                from benchmarks import save_cost as save_cost_module
+            except ImportError:  # repo root on sys.path
+                from proxy.benchmarks import save_cost as save_cost_module
 
         with httpx.Client() as client:
             rows = run_save_cost(
