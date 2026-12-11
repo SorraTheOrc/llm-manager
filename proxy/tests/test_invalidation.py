@@ -158,3 +158,34 @@ def test_artifact_written(tmp_path):
 
     assert (directory / "invalidation.json").is_file()
     assert (directory / "invalidation-report.md").is_file()
+
+
+def test_cold_control_must_not_report_a_hit():
+    """A cold replay with no snapshot in the slot cannot reuse anything.
+
+    The first real run reported 100 % for `cold_control` because the erase was
+    refused (no `model` in the payload), leaving the previous shape's prefix in
+    place. The driver fix passes `model`; this pins the *interpretation*: a cold
+    control that hits means the measurement is broken, not that the cache is good.
+    """
+    cold_hit = invalidation.summarise([_attempt(shape="cold_control", prompt_n=4)])
+    cold_miss = invalidation.summarise(
+        [_attempt(shape="cold_control", prompt_n=38_000)]
+    )
+
+    assert cold_hit["cells"]["cold_control|38000|same_slot"]["hit_rate"] == 1.0
+    assert cold_miss["cells"]["cold_control|38000|same_slot"]["hit_rate"] == 0.0
+
+
+def test_save_before_prefill_shows_up_as_a_cold_replay():
+    """An empty slot saved and restored is a miss, not a 100 % hit.
+
+    This is the signature of the missing-prefill defect: every save-bearing shape
+    measured a full re-prefill (100 % re-processed) while reporting `restore: ok`.
+    """
+    result = invalidation.summarise([_attempt(shape="exact_replay", prompt_n=38_000)])
+
+    cell = result["cells"]["exact_replay|38000|same_slot"]
+    assert cell["restore_ok_rate"] == 1.0
+    assert cell["hit_rate"] == 0.0
+    assert cell["tokens_reprocessed_median"] == 1.0

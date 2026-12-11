@@ -1409,14 +1409,28 @@ def run_invalidation(
         span_start = _log_size(llama_log)
         save = restore = None
         if save_first:
+            # A save snapshots whatever the slot currently holds, so the slot must
+            # hold this session's prefix BEFORE the save. Without this prefill the
+            # snapshot is empty and every shape measures a cold replay while
+            # looking like a restore measurement (first real run, 2026-12-11).
+            completion_row(
+                client, base_url=base_url, prompt=prompt, model=model,
+                timeout_s=completion_timeout, id_slot=use_slot,
+                prompt_total_hint=fixture.native_tokens, filename=filename,
+                sequence=index, **common
+            )
             save = slot_action_row(
                 client, base_url=base_url, slot_id=use_slot, action="save",
                 filename=filename, timeout_s=timeout_s, model=model,
                 sequence=index, **common
             )
+            # Erase must carry ``model``: llama-server refuses a model-less slot
+            # action with 400, which silently left the prefix in place and made
+            # ``cold_control`` report a 100 % hit-rate.
             slot_action_row(
                 client, base_url=base_url, slot_id=use_slot, action="erase",
-                filename=filename, timeout_s=timeout_s, sequence=index, **common
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
             )
             restore = slot_action_row(
                 client, base_url=base_url, slot_id=use_slot, action="restore",
@@ -1426,7 +1440,8 @@ def run_invalidation(
         else:
             slot_action_row(
                 client, base_url=base_url, slot_id=use_slot, action="erase",
-                filename=filename, timeout_s=timeout_s, sequence=index, **common
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
             )
         replay = completion_row(
             client, base_url=base_url, prompt=prompt, model=model,
