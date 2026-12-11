@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Attribute every prefill-ETA eviction to the rule that admitted the work.
+
+LP-0MXIW5Y69002FRRC. The proxy releases a local lease with
+``reason=prefill_eta_exceeded`` when a prefill cannot finish inside the
+deadline. The event names the session but **not** the admission decision that
+let the request run, so ``prefill_eta_exceeded`` has been a single undifferentiated
+counter: it cannot say whether the residency ladder admitted lost work or
+whether some other rung did, and it cannot distinguish the two fixes that are
+completely different in kind:
+
+* **oversized** — the prompt was admitted even though the predicted prefill
+  (``eta_prefill_s``) already exceeded the deadline. The gate was wrong to let
+  it in; the fix is an admission rule.
+* **eta_error** — the prediction said it would finish in time and the prefill
+  overran. The admission was reasonable; the fix is ETA calibration.
+
+The join is per session, nearest preceding admission decision within a bounded
+lookback, so an attribution is always traceable to one line and an unattributable
+eviction is reported as ``unattributed`` rather than guessed.
+
+Usage:
+  ./scripts/prefill_eta_eviction_attribution.py                 # since last restart
+  ./scripts/prefill_eta_eviction_attribution.py --hours 3
+  ./scripts/prefill_eta_eviction_attribution.py --json
+  ./scripts/prefill_eta_eviction_attribution.py --since '2026-12-11 09:07' --markdown
+
+Exit codes:
+  0 - success (including "no evictions in the window")
+  2 - no proxy logs found or bad arguments
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from lib.proxy_logs import discover_proxy_log_files, open_proxy_log_text  # noqa: E402
+
+_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+")
+_RESTART_RE = re.compile(r"Proxy restart attribution")
+_KV_RE = re.compile(r"\b([a-z_0-9]+)=([^\s,]+)")
+
+EVICTION = "prefill_eta_exceeded"
+
+#: Rules that can put a request on the local GPU, newest-wins per session. The
+#: residency line is checked before the router lines because it is emitted first
+#: in the same decision and carries the authoritative verdict.
+_ADMISSION_RULES = (
+    ("routing_economic_bypass_local", None, "economic_bypass"),
+    ("routing_idle_admit ", None, "idle_admit"),
+    ("routing_last_resort", None, "last_resort"),
+    ("routing_force_local", None, "forced_local"),
+    ("local_admission_guard", None, "admission_guard"),
+    ("routing_skip_local", None, "router_skip"),
+)
+
+#: How far back to look for the admitting decision of a session. A dispatch
+#: decision immediately precedes its request; ten minutes covers a queued
+#: request without attributing across sessions' unrelated history.
+LOOKBACK_S = 600
+
+
+def _ts(line: str) -> dt.datetime | None:
+    m = _TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        return dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _kv(line: str) -> dict[str, str]:
+    return dict(_KV_RE.findall(line))
+
+
+def latest_restart(log_dir: Path) -> dt.datetime | None:
+    found: list[dt.datetime] = []
+    for path in discover_proxy_log_files(log_dir):
+        try:
+            with open_proxy_log_text(path) as fh:
+                for line in fh:
+                    if _RESTART_RE.search(line):
+                        stamp = _ts(line)
+                        if stamp:
+                            found.append(stamp)
+        except OSError:
+            continue
+    return max(found) if found else None
+
+
+def _rule_of(line: str) -> str | None:
+    """The rule a decision line belongs to, or ``None``.
+
+    A **refusal** is labelled ``refused:<reason>`` rather than attributed as an
+    admission: when the nearest decision before an eviction is a refusal, the
+    request ran locally anyway through a fallback path, and calling that
+    refusal an "admitting rule" would hide the interesting case — the one where
+    the ladder said no and the work happened regardless.
+    """
+    kv = _kv(line)
+    if "routing_resident_prefix" in line:
+        if kv.get("decision") == "admit":
+            return "residency_admit"
+        return f"refused:{kv.get('residency_cause') or 'resident_prefix'}"
+    if "local_admission_guard" in line:
+        if kv.get("decision") == "admit":
+            return f"admission_guard:{kv.get('reason') or 'admit'}"
+        return f"refused:guard_{kv.get('reason') or 'reject'}"
+    if "routing_skip_local" in line:
+        return f"refused:{kv.get('reason') or 'skip_local'}"
+    for needle, event, name in _ADMISSION_RULES:
+        if event is not None:
+            continue
+        if needle in line:
+            return name
+    return None
+
+
+def classify(eviction: dict, admission: dict | None) -> str:
+    """``oversized`` / ``eta_error`` / ``unattributed``."""
+    if admission is None:
+        return "unattributed"
+    eta = admission.get("eta_prefill_s")
+    deadline = admission.get("deadline_s")
+    if eta is None or deadline is None:
+        # No prediction to compare: the eviction is real but the admission
+        # basis is unknown, which is a different (weaker) statement than
+        # "unattributed" — the rule is known, its price is not.
+        return "no_prediction"
+    try:
+        if float(eta) > float(deadline):
+            return "oversized"
+    except (TypeError, ValueError):
+        return "no_prediction"
+    return "eta_error"
+
+
+def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
+    evictions: list[dict] = []
+    # session -> [(ts, rule, kv)] admission decisions seen so far
+    decisions: dict[str, list[tuple[dt.datetime, str, dict]]] = defaultdict(list)
+
+    for path in discover_proxy_log_files(log_dir):
+        try:
+            fh = open_proxy_log_text(path)
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                stamp = _ts(line)
+                if stamp is None or stamp < since or stamp > until:
+                    continue
+                kv = _kv(line)
+                session = kv.get("session")
+                if "lease_released" in line and kv.get("reason") == EVICTION:
+                    evictions.append({"ts": stamp, "session": session, **kv})
+                    continue
+                rule = _rule_of(line)
+                if rule and session:
+                    decisions[session].append((stamp, rule, kv))
+
+    for ev in evictions:
+        candidates = [
+            (stamp, rule, kv)
+            for stamp, rule, kv in decisions.get(ev["session"], [])
+            if 0 <= (ev["ts"] - stamp).total_seconds() <= LOOKBACK_S
+        ]
+        best = max(candidates, key=lambda c: c[0]) if candidates else None
+        ev["admission_rule"] = best[1] if best else None
+        ev["admission_kv"] = best[2] if best else {}
+        ev["classification"] = classify(ev, best[2] if best else None)
+
+    def elapsed(rows):
+        vals = []
+        for r in rows:
+            try:
+                vals.append(float(r.get("elapsed_s", "")))
+            except (TypeError, ValueError):
+                continue
+        return vals
+
+    by_rule = Counter(e["admission_rule"] or "unattributed" for e in evictions)
+    by_class = Counter(e["classification"] for e in evictions)
+    per_rule: dict[str, dict] = {}
+    for rule in by_rule:
+        rows = [e for e in evictions if (e["admission_rule"] or "unattributed") == rule]
+        vals = elapsed(rows)
+        per_rule[rule] = {
+            "count": len(rows),
+            "elapsed_mean_s": round(statistics.mean(vals), 1) if vals else None,
+            "elapsed_median_s": round(statistics.median(vals), 1) if vals else None,
+            "elapsed_max_s": round(max(vals), 1) if vals else None,
+            "classes": dict(Counter(e["classification"] for e in rows)),
+        }
+
+    hours = max((until - since).total_seconds() / 3600.0, 1e-9)
+    return {
+        "window_start": since.strftime("%Y-%m-%d %H:%M:%S"),
+        "window_end": until.strftime("%Y-%m-%d %H:%M:%S"),
+        "hours": round(hours, 2),
+        "evictions": len(evictions),
+        "evictions_per_h": round(len(evictions) / hours, 1),
+        "by_admission_rule": dict(by_rule.most_common()),
+        "by_classification": dict(by_class.most_common()),
+        "per_rule": per_rule,
+        "elapsed_median_s": (
+            round(statistics.median(elapsed(evictions)), 1)
+            if elapsed(evictions)
+            else None
+        ),
+        "sessions": len({e["session"] for e in evictions if e["session"]}),
+        "detail": [
+            {
+                "ts": e["ts"].strftime("%H:%M:%S"),
+                "session": e["session"],
+                "elapsed_s": e.get("elapsed_s"),
+                "admission_rule": e["admission_rule"],
+                "classification": e["classification"],
+                "new_tokens": e["admission_kv"].get("new_tokens"),
+                "eta_prefill_s": e["admission_kv"].get("eta_prefill_s"),
+                "deadline_s": e["admission_kv"].get("deadline_s"),
+            }
+            for e in evictions
+        ],
+    }
+
+
+def markdown(result: dict) -> str:
+    lines = [
+        f"# Prefill-ETA evictions {result['window_start']} → {result['window_end']}",
+        "",
+        f"{result['evictions']} evictions in {result['hours']} h "
+        f"({result['evictions_per_h']}/h) across {result['sessions']} sessions; "
+        f"median lease {result['elapsed_median_s']} s of discarded work.",
+        "",
+        "| admitting rule | count | median s | max s | oversized | eta_error | no prediction |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for rule, data in sorted(result["per_rule"].items(), key=lambda kv: -kv[1]["count"]):
+        cls = data["classes"]
+        lines.append(
+            f"| {rule} | {data['count']} | {data['elapsed_median_s']} | "
+            f"{data['elapsed_max_s']} | {cls.get('oversized', 0)} | "
+            f"{cls.get('eta_error', 0)} | {cls.get('no_prediction', 0)} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--log-dir", type=Path, default=Path("/var/log/llama-proxy"))
+    ap.add_argument("--since", help="window start (default: last restart attribution)")
+    ap.add_argument("--until", help="window end (default: now)")
+    ap.add_argument("--hours", type=float, help="look back N hours from --until")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--markdown", action="store_true")
+    args = ap.parse_args()
+
+    if not discover_proxy_log_files(args.log_dir):
+        print(f"no proxy logs under {args.log_dir}", file=sys.stderr)
+        return 2
+
+    now = dt.datetime.now().replace(microsecond=0)
+    until = now
+    if args.until:
+        until = dt.datetime.strptime(args.until, "%Y-%m-%d %H:%M:%S")
+    since = None
+    if args.hours:
+        since = until - dt.timedelta(hours=args.hours)
+    elif args.since:
+        since = dt.datetime.strptime(args.since, "%Y-%m-%d %H:%M:%S")
+    else:
+        since = latest_restart(args.log_dir)
+        if since is None:
+            print("no restart attribution; pass --since or --hours", file=sys.stderr)
+            return 2
+
+    result = analyse(args.log_dir, since, until)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif args.markdown:
+        print(markdown(result))
+    else:
+        print(markdown(result))
+        print(json.dumps({k: v for k, v in result.items() if k != "detail"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

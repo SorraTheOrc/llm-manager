@@ -1,0 +1,207 @@
+"""Tests for the prefill-ETA eviction attribution (LP-0MXIW5Y69002FRRC).
+
+The tool's whole value is that an eviction is joined to **one** admitting
+decision. These tests pin the join, both classification branches, and the two
+ways the join must refuse to guess — no decision in range, and a decision
+without a prediction to compare against.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "prefill_eta_eviction_attribution.py"
+
+SINCE = dt.datetime(2026, 12, 11, 10, 0, 0)
+UNTIL = dt.datetime(2026, 12, 11, 11, 0, 0)
+
+def _line(minute: int, second: int, body: str) -> str:
+    return f"2026-12-11 10:{minute:02d}:{second:02d},000 - INFO - {body}\n"
+
+
+def _eviction(minute: int, second: int, session: str, elapsed: float) -> str:
+    return _line(
+        minute,
+        second,
+        f"lease_released session={session} reason=prefill_eta_exceeded "
+        f"endpoint=http://localhost:8080 elapsed_s={elapsed} stalled_for_s=0.0",
+    )
+
+
+def _guard_admit(minute: int, second: int, session: str, eta: float, deadline: float) -> str:
+    return _line(
+        minute,
+        second,
+        f"local_admission_guard decision=admit reason=inert_admit enforced=false "
+        f"eta_prefill_s={eta} deadline_s={deadline} new_tokens=5000 session={session}",
+    )
+
+
+@pytest.fixture(scope="module")
+def module():
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("eta_attribution", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(module, tmp_path: Path, lines: list[str]):
+    log = tmp_path / "proxy.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    return module.analyse(tmp_path, SINCE, UNTIL)
+
+
+def test_eviction_is_attributed_to_the_nearest_prior_admission(module, tmp_path):
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(1, 0, "s1", eta=5.0, deadline=180.0),
+            _guard_admit(2, 0, "s1", eta=6.0, deadline=180.0),
+            _eviction(3, 0, "s1", 42.0),
+        ],
+    )
+
+    assert result["evictions"] == 1
+    detail = result["detail"][0]
+    assert detail["admission_rule"].startswith("admission_guard:")
+    assert detail["eta_prefill_s"] == "6.0"
+
+
+def test_eta_overran_is_classified_eta_error(module, tmp_path):
+    """Prediction said it would finish; it did not. That is calibration."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(1, 0, "s1", eta=12.0, deadline=180.0),
+            _eviction(3, 0, "s1", 190.0),
+        ],
+    )
+
+    assert result["by_classification"]["eta_error"] == 1
+
+
+def test_prediction_over_deadline_is_classified_oversized(module, tmp_path):
+    """Admitted knowing it could not finish. That is an admission-rule defect."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(1, 0, "s1", eta=400.0, deadline=180.0),
+            _eviction(3, 0, "s1", 190.0),
+        ],
+    )
+
+    assert result["by_classification"]["oversized"] == 1
+
+
+def test_no_prior_decision_is_reported_as_unattributed(module, tmp_path):
+    """Never guess: an eviction with no join is ``unattributed``."""
+    result = _run(module, tmp_path, [_eviction(3, 0, "orphan", 20.0)])
+
+    assert result["evictions"] == 1
+    assert result["detail"][0]["admission_rule"] is None
+    assert result["by_classification"]["unattributed"] == 1
+
+
+def test_a_decision_outside_the_lookback_is_not_used(module, tmp_path):
+    """A decision 20 minutes earlier belongs to different work."""
+    lines = [
+        _guard_admit(1, 0, "s1", eta=5.0, deadline=180.0),
+        _eviction(21, 0, "s1", 30.0),
+    ]
+    result = _run(module, tmp_path, lines)
+
+    assert result["detail"][0]["admission_rule"] is None
+
+
+def test_a_decision_without_a_prediction_is_no_prediction(module, tmp_path):
+    """Rule known, price unknown — a weaker statement than ``unattributed``."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _line(1, 0, "routing_economic_bypass_local estimated_tokens=5000 session=s1"),
+            _eviction(3, 0, "s1", 30.0),
+        ],
+    )
+
+    detail = result["detail"][0]
+    assert detail["admission_rule"] == "economic_bypass"
+    assert detail["classification"] == "no_prediction"
+
+
+def test_residency_refusal_is_not_called_an_admission(module, tmp_path):
+    """The interesting case: the ladder refused and the work ran anyway."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _line(
+                1,
+                0,
+                "routing_resident_prefix decision=resident_prefix_insufficient "
+                "residency_cause=measured_zero session=s1",
+            ),
+            _eviction(3, 0, "s1", 30.0),
+        ],
+    )
+
+    assert result["detail"][0]["admission_rule"] == "refused:measured_zero"
+
+
+def test_evictions_outside_the_window_are_ignored(module, tmp_path):
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _line(1, 0, "lease_released session=s1 reason=prefill_eta_exceeded elapsed_s=9"),
+            # 12:00 is outside SINCE..UNTIL
+            "2026-12-11 12:00:00,000 - INFO - lease_released session=s2 "
+            "reason=prefill_eta_exceeded elapsed_s=9\n",
+        ],
+    )
+
+    assert result["evictions"] == 1
+    assert result["detail"][0]["session"] == "s1"
+
+
+def test_other_release_reasons_are_not_counted(module, tmp_path):
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _line(1, 0, "lease_released session=s1 reason=completed elapsed_s=9"),
+            _line(2, 0, "lease_released session=s2 reason=no_progress_watchdog elapsed_s=9"),
+        ],
+    )
+
+    assert result["evictions"] == 0
+    assert result["by_admission_rule"] == {}
+
+
+def test_markdown_reports_a_row_per_rule(module, tmp_path):
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(1, 0, "s1", eta=5.0, deadline=180.0),
+            _eviction(2, 0, "s1", 30.0),
+            _guard_admit(3, 0, "s2", eta=5.0, deadline=180.0),
+            _eviction(4, 0, "s2", 50.0),
+        ],
+    )
+    text = module.markdown(result)
+
+    assert "admitting rule" in text
+    assert "admission_guard:inert_admit" in text
+    assert "| 2 |" in text
