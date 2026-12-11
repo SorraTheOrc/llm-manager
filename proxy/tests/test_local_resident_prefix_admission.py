@@ -4745,6 +4745,10 @@ DECISION_LINE_KEYS = (
     "slot_candidate",
     "new_tokens",
     SLOT_PIN_FIELD,
+    # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis, appended after
+    # the deployed tail like every other additive field.
+    "dispatch_estimated_tokens",
+    "pricing_basis",
 )
 
 
@@ -4860,13 +4864,19 @@ def test_decision_line_grammar_is_pinned_for_admit_and_refuse(
     # with the slot-affinity field still last (LP-0MXHNBJYD008YTRO AC4).
     assert refused == DECISION_LINE_KEYS_REFUSAL
     # The priced count stays the deployed tail of the base grammar; the
-    # refusal appends ``residency_cause=`` after it.
-    assert admitted[-1] == SLOT_PIN_FIELD
-    assert admitted[-2] == "new_tokens"
-    assert admitted[-3] == "slot_candidate"
-    assert refused[-3] == "new_tokens"
-    assert refused[-2] == RESIDENCY_CAUSE_FIELD
-    assert refused[-1] == SLOT_PIN_FIELD
+    # refusal appends ``residency_cause=`` after it, and the pricing basis is
+    # appended after the slot-affinity field on every line
+    # (LP-0MXI6I6WP007C1XD AC2).
+    assert admitted[-1] == "pricing_basis"
+    assert admitted[-2] == "dispatch_estimated_tokens"
+    assert admitted[-3] == SLOT_PIN_FIELD
+    assert admitted[-4] == "new_tokens"
+    assert admitted[-5] == "slot_candidate"
+    assert refused[-5] == "new_tokens"
+    assert refused[-4] == RESIDENCY_CAUSE_FIELD
+    assert refused[-3] == SLOT_PIN_FIELD
+    assert refused[-2] == "dispatch_estimated_tokens"
+    assert refused[-1] == "pricing_basis"
 
 
 def test_decision_line_reports_no_price_when_no_rung_priced(caplog, monkeypatch):
@@ -4970,7 +4980,12 @@ RESIDENCY_CAUSE_VOCABULARY = (
 #: exactly one appended key (the refusal cause), then the slot-affinity field,
 #: which is last on every line — pinned here so the tail stays fixed.
 DECISION_LINE_KEYS_REFUSAL = (
-    list(DECISION_LINE_KEYS)[:-1] + [RESIDENCY_CAUSE_FIELD, SLOT_PIN_FIELD]
+    # Drop the three appended fields (pin + the two pricing fields), then
+    # re-append the refusal tail in emission order
+    # (LP-0MXI6I6WP007C1XD AC2 moved the pricing fields last).
+    list(DECISION_LINE_KEYS)[:-3]
+    + [RESIDENCY_CAUSE_FIELD, SLOT_PIN_FIELD,
+       "dispatch_estimated_tokens", "pricing_basis"]
 )
 
 #: Pending `test_resident_prefix_*` pins -> owning item(s). Empty since
@@ -5197,8 +5212,9 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
     assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
     line = _decision_line(caplog)
     keys = _decision_keys(line)
-    # The *deployed* grammar is the base keys without the newest appended field.
-    baseline = list(DECISION_LINE_KEYS)[:-1]
+    # The *deployed* grammar is the base keys without the appended tail
+    # (pin + the two pricing fields).
+    baseline = list(DECISION_LINE_KEYS)[:-3]
     assert keys[: len(baseline)] == baseline, (
         "a pre-existing decision-line key moved, was renamed or was dropped"
     )
@@ -5210,9 +5226,14 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
         expected_extras.append("no_slot_cause")
     if "no_slot_holders" in keys:
         expected_extras.append("no_slot_holders")
-    # Slot affinity is appended last on every decision line
-    # (LP-0MXHNBJYD008YTRO AC4).
+    # Slot affinity is appended after the cause fields
+    # (LP-0MXHNBJYD008YTRO AC4)...
     expected_extras.append(SLOT_PIN_FIELD)
+    # ...and the pricing basis after it (LP-0MXI6I6WP007C1XD AC2): every
+    # decision line names the size the gate priced and whether that basis was
+    # the dispatched delta or the full conversation.
+    expected_extras.append("dispatch_estimated_tokens")
+    expected_extras.append("pricing_basis")
     assert extras == expected_extras, (
         "only the documented appended fields may follow the deployed tail, "
         f"got {extras}"

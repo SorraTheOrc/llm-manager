@@ -498,14 +498,18 @@ def test_admission_line_appends_slot_candidate_last(caplog, tmp_path):
 
     line = _admission_line(caplog)
     keys = [part.split("=", 1)[0] for part in line.split() if "=" in part]
-    assert keys[-3] == "slot_candidate"
-    assert keys[-2] == "new_tokens"
-    assert keys[-1] == "id_slot_pinned"
+    assert keys[-5] == "slot_candidate"
+    assert keys[-4] == "new_tokens"
+    assert keys[-3] == "id_slot_pinned"
+    # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis are appended
+    # after the slot-affinity field.
+    assert keys[-2] == "dispatch_estimated_tokens"
+    assert keys[-1] == "pricing_basis"
     assert line.startswith("routing_resident_prefix provider=local model=")
     assert keys[:3] == ["provider", "model", "decision"]
     assert "measurement" in keys and "residency_source" in keys
     # Every pre-existing key still precedes the appended fields.
-    assert keys[-4] == "admission_overhead_ms"
+    assert keys[-6] == "admission_overhead_ms"
 
 
 def test_refused_admission_records_no_association_and_no_lease(caplog, tmp_path):

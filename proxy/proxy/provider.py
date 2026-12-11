@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-LP-0MXI7UXW9003EV0L
+# smell: unused_import
+# severity: critical
+# description: Undefined name `pricing_tokens`
+# -->
+
 # <!-- REFACTOR-LP-0MSI4ZIF60064EOR
 # smell: modernization
 # severity: medium
@@ -3188,6 +3194,64 @@ async def _estimate_effective_prompt_tokens_for_routing(
         return estimated_tokens
 
 
+async def _projected_dispatch_tokens(
+    request,
+    body_json: dict,
+    estimated_tokens: int,
+    tokenizer=None,
+) -> int | None:
+    """Project the token size of the body the dispatcher will actually send.
+
+    A returning session does **not** resend its conversation: ``_handle_session``
+    forwards only the delta (``delta_messages``) once the stored history matches.
+    The residency ladder can only price what is sent, so this projects that
+    body's size from the same session store and the same ``compute_delta`` the
+    dispatcher itself uses.
+
+    Returns ``None`` — keeping the pre-change full-prompt pricing — whenever a
+    projection is not justified: no request/session header, no store, no stored
+    history, a history mismatch, an empty delta, or a projection that is not
+    smaller than the conversation. Fail-open by contract: any exception reads
+    as "cannot project", never as an error and never as a fabricated delta.
+    """
+    try:
+        from proxy.session import _resolve_session_id_header
+
+        session_id, _ = _resolve_session_id_header(getattr(request, "headers", {}))
+        if not session_id:
+            return None
+
+        import proxy.server as _srv
+
+        session_manager = getattr(_srv, "session_manager", None)
+        if session_manager is None:
+            return None
+
+        session = await session_manager.get(session_id)
+        if session is None:
+            return None
+
+        stored = getattr(session, "messages", None)
+        incoming = body_json.get("messages") if isinstance(body_json, dict) else None
+        if not isinstance(stored, list) or not stored:
+            return None
+        if not isinstance(incoming, list) or not incoming:
+            return None
+
+        delta, history_matches = session_manager.compute_delta(stored, incoming)
+        if not history_matches or not delta:
+            return None
+
+        dispatch_tokens = _estimate_prompt_tokens_for_routing(
+            {"messages": delta}, tokenizer=tokenizer
+        )
+        if dispatch_tokens <= 0 or dispatch_tokens >= int(estimated_tokens):
+            return None
+        return int(dispatch_tokens)
+    except Exception:
+        return None
+
+
 class _RoutingEstimateCache:
     """Lazily-computed, per-cycle routing token estimate.
 
@@ -4336,6 +4400,8 @@ def _log_residency_decision(
     candidate_slot=None,
     endpoint: str | None = None,
     server_config: dict | None = None,
+    pricing_tokens: int | None = None,
+    pricing_basis: str | None = None,
 ) -> None:
     """Emit the residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5).
 
@@ -4509,13 +4575,24 @@ def _log_residency_decision(
             " id_slot_pinned=true" if _pinned_slot is not None
             else " id_slot_pinned=false"
         )
+        # Pricing basis (LP-0MXI6I6WP007C1XD AC2): the size the gate actually
+        # priced, and whether that basis was the dispatched delta or the full
+        # conversation — so a refusal is traceable to the basis it was decided
+        # on rather than reconstructed from a second log line.
+        pricing_suffix = (
+            f" dispatch_estimated_tokens={int(pricing_tokens)}"
+            f" pricing_basis={pricing_basis}"
+            if pricing_tokens is not None and pricing_basis is not None
+            else ""
+        )
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
             "slot_owner_session=%s residency_source=%s measurement=%s min_ratio=%s "
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
-            "slot_candidate=%s new_tokens=%s" + cause_suffix + no_slot_suffix + pin_suffix,
+            "slot_candidate=%s new_tokens=%s"
+            + cause_suffix + no_slot_suffix + pin_suffix + pricing_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",
@@ -4556,6 +4633,7 @@ def _should_skip_local(
     candidate_slot=None,
     own_candidate: bool | None = None,
     overhead_start: float | None = None,
+    dispatch_estimated_tokens: int | None = None,
 ) -> tuple[bool, str | None]:
     """The local admission ladder, owning its slot candidate's lifecycle.
 
@@ -4619,6 +4697,7 @@ def _should_skip_local(
             server_config=server_config,
             candidate_slot=candidate_slot,
             overhead_start=overhead_start,
+            dispatch_estimated_tokens=dispatch_estimated_tokens,
         )
     except BaseException:
         # An exception inside the decision never leaves the candidate behind
@@ -4648,6 +4727,7 @@ def _should_skip_local_verdict(
     server_config: dict | None = None,
     candidate_slot=None,
     overhead_start: float | None = None,
+    dispatch_estimated_tokens: int | None = None,
 ) -> tuple[bool, str | None]:
     """Determine whether a local provider should be skipped due to large context.
 
@@ -4792,6 +4872,31 @@ def _should_skip_local_verdict(
     if estimated_tokens is None:
         estimated_tokens = _estimate_prompt_tokens_for_routing(body_json)
 
+    # ── Pricing basis (LP-0MXI6I6WP007C1XD) ────────────────────────────────
+    # ``estimated_tokens`` is the **client conversation**, and it stays the
+    # capacity figure: it is what must fit the window (Checks 1 and 2).
+    #
+    # It is *not* what the residency ladder can price. A returning session
+    # dispatches only its delta (``_handle_session`` → ``delta_messages``), so
+    # pricing the conversation asked "is this 49 821-token prefix warm?" of a
+    # 7 922-token body that will never be sent — unanswerable by construction,
+    # and measured on 2026-12-10 as 672 of 674 refusals with 0 admissions while
+    # the same requests were admitted locally on a restored ratio.
+    #
+    # ``dispatch_estimated_tokens`` is the projected size of the body the
+    # dispatcher will send (``None`` when it cannot be projected, which keeps
+    # the pre-change full-prompt pricing byte-for-byte). Every *cost* figure
+    # below — the residency measurement, ``priced_new_tokens`` and the
+    # predicted-ratio price — is computed from this basis, and the decision
+    # line names which basis was used.
+    pricing_tokens = (
+        int(dispatch_estimated_tokens)
+        if isinstance(dispatch_estimated_tokens, int)
+        and 0 < int(dispatch_estimated_tokens) < int(estimated_tokens)
+        else int(estimated_tokens)
+    )
+    pricing_basis = "delta" if pricing_tokens < int(estimated_tokens) else "full"
+
     # Check 1: Warm-cache threshold (hard cap on total context)
     if warm_cache_threshold > 0 and estimated_tokens > warm_cache_threshold:
         return (True, "context_too_large")
@@ -4860,6 +4965,11 @@ def _should_skip_local_verdict(
             candidate_slot=candidate_slot,
             endpoint=endpoint,
             server_config=server_config,
+            # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis travel
+            # with the decision, so the line names what the gate actually
+            # priced instead of leaving it to be reconstructed.
+            pricing_tokens=pricing_tokens,
+            pricing_basis=pricing_basis,
         )
 
     if resident_prefix_min_ratio > 0.0:
@@ -4888,7 +4998,7 @@ def _should_skip_local_verdict(
             )
         facts = resolve_resident_prefix(
             session_id,
-            estimated_tokens,
+            pricing_tokens,
             view=residency_view,
             endpoint=endpoint,
             model_name=model_name,
@@ -4906,11 +5016,11 @@ def _should_skip_local_verdict(
             # *instead of*). A wrong admission or a wrong refusal is then
             # traceable from the line alone (LP-0MW959SE30012HJJ AC6a/AC6e).
             reusable = (
-                min(facts.n_past_actual, estimated_tokens)
+                min(facts.n_past_actual, pricing_tokens)
                 if facts.n_past_actual is not None
-                else estimated_tokens
+                else pricing_tokens
             )
-            priced_new_tokens = max(0, estimated_tokens - reusable)
+            priced_new_tokens = max(0, pricing_tokens - reusable)
         if facts.source == RESIDENCY_SOURCE_UNKNOWN:
             if unmeasured_cold_enabled:
                 # Unmeasured is COLD (LP-0MW81DFML006O5KL). With no
@@ -4992,11 +5102,11 @@ def _should_skip_local_verdict(
     ratio = expected_cached_ratio(
         model_name,
         session_id,
-        estimated_tokens,
+        pricing_tokens,
         (body_json or {}).get("messages") if isinstance(body_json, dict) else None,
         server_config=server_config,
     )
-    new_tokens = int(estimated_tokens * (1 - ratio))
+    new_tokens = int(pricing_tokens * (1 - ratio))
     # The predicted price is the one this path's verdict uses, so it is the one
     # the decision line reports (AC6a) — same field, same meaning on whichever
     # rung priced the prompt.
@@ -9344,6 +9454,12 @@ async def _queue_context_bypass(
     # Pass the priority-driven recovery flag (AC3): low priority recovers
     # economic bypasses locally even when the base config flag is off.
     _recover_economic = _economic_bypass_serves_local(config, priority)
+    # Same pricing basis as the main gate (LP-0MXI6I6WP007C1XD): the queue
+    # decision must not price a prompt the dispatcher will not send, or a
+    # request the main gate admits would be refused here for a different basis.
+    _dispatch_estimate = await _projected_dispatch_tokens(
+        request, body_json, _estimated_tokens
+    )
     _skip_local, _skip_reason = _should_skip_local(
         _llama_model, session_id, body_json, _cold_threshold,
         estimated_tokens=_estimated_tokens,
@@ -9355,6 +9471,7 @@ async def _queue_context_bypass(
         session_tenants=_resolve_tenants(config),
         tenancy_idle_seconds=_resolve_tenancy_idle(config),
         server_config=_server_section(config),
+        dispatch_estimated_tokens=_dispatch_estimate,
     )
     return _skip_local, _skip_reason
 
@@ -18115,6 +18232,13 @@ async def _proxy_with_fallback_cycle(
                             server_config=_server_section(config),
                         )
                     )
+                # Price the body the dispatcher will send, not the client
+                # conversation (LP-0MXI6I6WP007C1XD): a returning session
+                # forwards only its delta, so pricing the conversation asked a
+                # question that body can never answer.
+                _dispatch_estimate = await _projected_dispatch_tokens(
+                    request, body_json, _estimated_tokens
+                )
                 _skip_local, _skip_reason = _should_skip_local(
                     _llama_model,
                     _session_id,
@@ -18132,6 +18256,7 @@ async def _proxy_with_fallback_cycle(
                     candidate_slot=_candidate_lease.candidate,
                     own_candidate=False,
                     overhead_start=_admission_overhead_clock,
+                    dispatch_estimated_tokens=_dispatch_estimate,
                 )
                 # LP-0MVODJ3P6000AIUM: initialised here so the admission-evidence
                 # stamp below can consult the idle-admit verdict even on the
@@ -18444,6 +18569,7 @@ async def _proxy_with_fallback_cycle(
                             overhead_start=_admission_overhead_start(
                                 _resident_min_ratio > 0.0
                             ),
+                            dispatch_estimated_tokens=_dispatch_estimate,
                         )
                         if _skip_after:
                             logger.info(

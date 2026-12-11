@@ -379,6 +379,10 @@ def test_existing_keys_keep_their_order_and_new_keys_are_appended(
         "slot_candidate",
         "new_tokens",
         "id_slot_pinned",
+        # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis, appended
+        # after the slot-affinity field.
+        "dispatch_estimated_tokens",
+        "pricing_basis",
     ], line
 
 
