@@ -116,3 +116,33 @@ def test_artifact_is_written(tmp_path):
 
     assert (directory / "save.json").is_file()
     assert (directory / "save-report.md").is_file()
+
+
+def test_completion_rows_are_excluded_from_the_save_table():
+    """The first real run mixed a 44.8 s prefill into the save p90.
+
+    The driver records each completion beside its save for auditability, so the
+    summariser must select save rows explicitly — otherwise the cost table's tail
+    is a different operation's latency.
+    """
+    rows = [
+        {"action": "completion", "outcome": "ok", "elapsed_s": 44.8,
+         "target_tokens": 38_000, "prompt_total": 38_000},
+        _save(seconds=0.424),
+    ]
+    cell = save_cost.save_cell(rows)
+
+    assert cell["attempts"] == 1
+    assert cell["save_s_p90"] == 0.424
+    assert cell["save_s_max"] == 0.424
+
+
+def test_bytes_per_token_falls_back_to_the_fixture_size():
+    """A missing usage block must not erase the B/token column."""
+    row = _save(size=38_000 * 4096)
+    row.pop("prompt_total")
+    row["target_tokens"] = 38_000
+
+    cell = save_cost.save_cell([row])
+
+    assert cell["bytes_per_token"] == pytest.approx(4096.0, rel=1e-6)

@@ -48,14 +48,34 @@ def percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[rank]
 
 
+#: Only rows describing the save itself belong in the cost table. The driver
+#: appends the completion that precedes each save so the pair is auditable, and a
+#: completion's latency is a *prefill* (tens of seconds), not a save (sub-second).
+#: Mixing them inflated p90/max by two orders of magnitude on the first real run.
+SAVE_ACTION = "save"
+
+
+def save_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The save attempts in *rows*, excluding completions and other actions."""
+    return [r for r in rows if (r.get("action") or SAVE_ACTION) == SAVE_ACTION]
+
+
 def save_cell(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate one size's save attempts into its cost row."""
+    rows = save_rows(rows)
     outcomes = Counter(str(row.get("outcome") or "unknown") for row in rows)
     ok_rows = [row for row in rows if row.get("outcome") == OUTCOME_OK]
     ok = len(ok_rows)
     seconds = [s for s in (_num(r.get("elapsed_s")) for r in ok_rows) if s is not None]
     sizes = [n for n in (_num(r.get("snapshot_bytes")) for r in ok_rows) if n is not None]
-    tokens = [n for n in (_num(r.get("prompt_total")) for r in ok_rows) if n and n > 0]
+    tokens = [
+        n
+        for n in (
+            _num(r.get("prompt_total") or r.get("target_tokens") or r.get("fixture_tokens"))
+            for r in ok_rows
+        )
+        if n and n > 0
+    ]
 
     bytes_per_token = None
     if sizes and tokens and len(sizes) == len(tokens):
