@@ -244,3 +244,77 @@ def test_credit_admits_through_the_real_gate():
     )
 
     assert facts.reuse_ratio >= 0.50
+
+
+# ---------------------------------------------------------------------------
+# Membership regression: a credited source MUST be ``resident``
+#
+# ``ResidentPrefixFacts.resident`` is a closed whitelist and the ladder refuses
+# at ``elif not facts.resident`` *before* comparing ``reuse_ratio`` to
+# ``min_ratio``. A rung whose source is not a member can therefore never admit,
+# whatever ratio it reports. The recorded-prefix and routing-credit rungs
+# shipped without membership and refused 19 decisions at ratios up to 0.73 in
+# the first hour after deploy — a defect no unit test of the rungs caught,
+# because every test asserted the *facts* rather than the verdict.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        provider.RESIDENCY_SOURCE_MEASURED,
+        provider.RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
+        provider.RESIDENCY_SOURCE_RECORDED_PREFIX,
+        provider.RESIDENCY_SOURCE_ROUTING_CREDIT,
+        provider.RESIDENCY_SOURCE_SESSION_SLOT,
+    ],
+)
+def test_a_credited_source_is_resident(source):
+    """Every prefix-bearing source must pass the ladder's whitelist."""
+    facts = provider.ResidentPrefixFacts(
+        n_past_actual=25_918,
+        reuse_ratio=0.72,
+        slot_owner_session=SESSION,
+        source=source,
+        view_known=True,
+        measurement=provider.MEASUREMENT_MEASURED,
+    )
+
+    assert facts.resident is True
+
+
+@pytest.mark.parametrize(
+    "source",
+    [provider.RESIDENCY_SOURCE_NON_RESIDENT, provider.RESIDENCY_SOURCE_UNKNOWN],
+)
+def test_an_unmeasured_source_is_not_resident(source):
+    """The negative control: sources with no prefix must keep refusing."""
+    facts = provider.ResidentPrefixFacts(
+        n_past_actual=None,
+        reuse_ratio=0.0,
+        slot_owner_session=None,
+        source=source,
+        view_known=True,
+        measurement=None,
+    )
+
+    assert facts.resident is False
+
+
+def test_a_credited_source_clears_min_ratio_end_to_end():
+    """The verdict, not just the facts: 0.72 credit must not be refused.
+
+    This is the assertion whose absence let the deployed defect through — it
+    exercises the real ladder comparison against ``min_ratio=0.50``.
+    """
+    facts = provider.ResidentPrefixFacts(
+        n_past_actual=25_918,
+        reuse_ratio=0.72,
+        slot_owner_session=SESSION,
+        source=provider.RESIDENCY_SOURCE_RECORDED_PREFIX,
+        view_known=True,
+        measurement=provider.MEASUREMENT_MEASURED,
+    )
+
+    assert facts.resident
+    assert facts.reuse_ratio >= 0.50

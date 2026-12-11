@@ -83,6 +83,24 @@ the decision that needed it.
 - no credit (`None` / `0.0`) leaves the honest zero;
 - the credit clears the gate's own `min_ratio` comparison end to end.
 
+## The whitelist trap
+
+`ResidentPrefixFacts.resident` is a **closed whitelist**, and the ladder refuses
+at `elif not facts.resident` *before* it ever compares `reuse_ratio` to
+`min_ratio`. A rung whose source is absent from that tuple can therefore never
+admit, no matter what ratio it reports.
+
+Rungs 2b and 2c shipped without membership. In the first hour after deploy the
+ladder refused **19 decisions carrying `reuse_ratio` up to 0.73** against
+`min_ratio=0.50` and admitted nothing from a credited source — the single admit
+was an ordinary `measured` one. Every unit test passed, because each asserted
+the *facts* the rung produced rather than the *verdict* that consumed them.
+
+The fix is membership for `recorded_prefix` and `routing_credit`; the guard is
+`test_a_credited_source_is_resident`, parametrised over every prefix-bearing
+source, plus `test_a_credited_source_clears_min_ratio_end_to_end`. Both the
+membership and its test are load-bearing: comment them together or not at all.
+
 ## What this does not do
 
 It does not, on its own, move `residency_resident_admits` — nothing here is

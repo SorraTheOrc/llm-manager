@@ -3499,10 +3499,28 @@ class ResidentPrefixFacts:
 
     @property
     def resident(self) -> bool:
-        """True when the session owns a slot (measured or restore path)."""
+        """True when the session has a reusable prefix (measured or restore path).
+
+        This is a *closed whitelist*, and a source missing from it can never
+        admit: the ladder refuses at ``elif not facts.resident`` **before** it
+        ever compares ``reuse_ratio`` to ``min_ratio``. Adding a rung therefore
+        means adding its source here — the recorded-prefix and routing-credit
+        rungs shipped without doing so and refused 19 decisions carrying
+        ``reuse_ratio`` up to 0.73 (2011-12-11, LP-0MXI6I52V0027124), which is
+        what this membership and its test exist to prevent.
+        """
         return self.source in (
             RESIDENCY_SOURCE_MEASURED,
             RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
+            # Restore-path bases (LP-0MXI6I52V0027124). Both describe a prefix
+            # the dispatcher restores for this session: the recorded one is
+            # fingerprint-checked against the incoming conversation, and the
+            # routing credit was validated the same way when it was seeded.
+            # ``session_slot`` above is weaker than either — pure ownership with
+            # no measurement at all — so excluding these two while admitting
+            # that one would be incoherent.
+            RESIDENCY_SOURCE_RECORDED_PREFIX,
+            RESIDENCY_SOURCE_ROUTING_CREDIT,
             RESIDENCY_SOURCE_SESSION_SLOT,
         )
 
