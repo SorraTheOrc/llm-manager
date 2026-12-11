@@ -875,9 +875,17 @@ async def _update_session_and_slot(
                                 slot_id,
                                 srv.current_model,
                             )
-                    except Exception:
-                        srv.logger.debug(
-                            "slot ratio sidecar write failed", exc_info=True
+                    except Exception as exc:
+                        # INFO, not DEBUG (LP-0MXIXXGIU001MEBY): a pairing
+                        # failure that only exists at DEBUG makes an unpaired
+                        # snapshot indistinguishable from one written by a path
+                        # with no sidecar step at all.
+                        srv.logger.info(
+                            "slot_sidecar_write_failed reason=exception error=%s "
+                            "source=dispatch pairing=no_sidecar session=%s slot=%s",
+                            type(exc).__name__,
+                            session_id[:8] if session_id else "unknown",
+                            slot_id,
                         )
 
         except Exception:

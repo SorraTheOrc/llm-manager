@@ -1154,7 +1154,7 @@ def _write_eviction_sidecar(
             )
             return
         cached_tokens, fingerprints = recorded
-        write_slot_ratio_sidecar(
+        written = write_slot_ratio_sidecar(
             slot_filename,
             session_id=session_id,
             model=model,
@@ -1162,8 +1162,32 @@ def _write_eviction_sidecar(
             prompt_tokens=cached_tokens,
             fingerprints=fingerprints,
         )
-    except Exception:
-        logger.debug("eviction sidecar write failed", exc_info=True)
+        if not written:
+            # A trustworthy count existed and the write still did not happen.
+            # Before LP-0MXIXXGIU001MEBY this was silent: the snapshot stayed
+            # unpaired, the later seed reported ``missing_sidecar``, and the
+            # writer looked innocent. 27 % of snapshots were unpaired with only
+            # two skip events logged, so the unpaired population had no
+            # attributable cause at all.
+            logger.info(
+                "slot_sidecar_write_failed reason=write_returned_false "
+                "source=eviction pairing=no_sidecar session=%s slot=%s model=%s",
+                session_id[:8],
+                slot_id,
+                model,
+            )
+    except Exception as exc:
+        # INFO, not DEBUG: a swallowed pairing failure is indistinguishable
+        # from "this path never runs", which is precisely how 38 unpaired
+        # snapshots went unexplained (LP-0MXIXXGIU001MEBY AC1).
+        logger.info(
+            "slot_sidecar_write_failed reason=exception error=%s "
+            "source=eviction pairing=no_sidecar session=%s slot=%s model=%s",
+            type(exc).__name__,
+            session_id[:8] if session_id else "unknown",
+            slot_id,
+            model,
+        )
 
 
 # ===================================================================
