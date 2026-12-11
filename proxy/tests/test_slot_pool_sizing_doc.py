@@ -69,12 +69,22 @@ def _resolve_citation(
 
     Returns ``(nearest_line, drift)``, or ``(None, -1)`` when the needle does
     not appear anywhere in the file (the cited behaviour was removed).
+
+    A **unique** needle resolves with zero drift (LP-0MXIVALRQ007X8VL): when it
+    occurs exactly once, the line number carries no information the needle does
+    not already carry, and demanding stability made every edit that grew the
+    file by more than ``CITATION_DRIFT_TOLERANCE`` lines above a cited symbol
+    fail — three times on 2026-12-11 alone, each a full-suite cycle to bump one
+    integer. The drift check stays for an **ambiguous** needle, where the line
+    number is the only thing distinguishing the intended hit.
     """
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     hits = [n for n, text in enumerate(lines, start=1) if needle in text]
     if not hits:
         return None, -1
     nearest = min(hits, key=lambda hit: abs(hit - line_no))
+    if len(hits) == 1:
+        return nearest, 0
     return nearest, abs(nearest - line_no)
 
 
@@ -288,13 +298,45 @@ class TestCitationDriftGuard:
         assert nearest == 21
         assert drift <= CITATION_DRIFT_TOLERANCE
 
-    def test_large_drift_is_reported(self, tmp_path: Path) -> None:
+    def test_large_drift_is_reported_for_an_ambiguous_needle(
+        self, tmp_path: Path
+    ) -> None:
+        """The drift guard still bites where the line number disambiguates.
+
+        LP-0MXIVALRQ007X8VL: a *unique* needle no longer drifts (its line
+        number adds nothing), so the guard's ability to fail is proven on the
+        ambiguous case — two occurrences, where the cited line decides which
+        one the doc meant.
+        """
         src = tmp_path / "mod.py"
         offset = CITATION_DRIFT_TOLERANCE + 10
-        src.write_text("\n" * offset + "def target():\n    pass\n", encoding="utf-8")
+        src.write_text(
+            "\n" * offset + "def target():\n    pass\n\n\ndef target():\n    pass\n",
+            encoding="utf-8",
+        )
         nearest, drift = _resolve_citation(src, 1, "def target")
         assert nearest == offset + 1
         assert drift > CITATION_DRIFT_TOLERANCE
+
+    def test_unique_needle_survives_arbitrary_drift(self, tmp_path: Path) -> None:
+        """A symbol that occurs once resolves wherever it has moved to.
+
+        This is the regression pin for the three red builds of 2026-12-11: the
+        cited code was correct every time, only its line number had moved.
+        """
+        src = tmp_path / "mod.py"
+        offset = CITATION_DRIFT_TOLERANCE * 20
+        src.write_text("\n" * offset + "def target():\n    pass\n", encoding="utf-8")
+        nearest, drift = _resolve_citation(src, 1, "def target")
+        assert nearest == offset + 1
+        assert drift == 0
+
+    def test_unique_needle_still_reported_when_absent(self, tmp_path: Path) -> None:
+        """The removal case must keep failing — it is the whole point."""
+        src = tmp_path / "mod.py"
+        src.write_text("\n" * 500 + "def something_else():\n    pass\n", encoding="utf-8")
+        nearest, _ = _resolve_citation(src, 1, "def target")
+        assert nearest is None
 
     def test_missing_symbol_is_reported(self, tmp_path: Path) -> None:
         src = tmp_path / "mod.py"
