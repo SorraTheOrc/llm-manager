@@ -1,0 +1,160 @@
+"""Restored-cache invalidation arithmetic (LP-0MVKU2J0T0023RRW).
+
+The item's risk is a measurement that averages two different things: hybrid
+invalidation and slot-affinity churn. These tests pin the properties that keep
+them apart — per-(shape, slot relation) cells that are never merged, marker
+attribution by byte span with unattributed markers surfaced, and the prefix-drift
+guard that fails the run when a deliberately broken head is still credited.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "proxy"))
+
+from benchmarks import invalidation  # noqa: E402
+
+
+def _attempt(shape="exact_replay", relation="same_slot", prompt_n=0, tokens=38_000,
+             restore="ok", markers=None, slot_id=0):
+    return {
+        "shape": shape,
+        "slot_relation": relation,
+        "target_tokens": tokens,
+        "slot_id": slot_id,
+        "restore": {"outcome": restore},
+        "restored": {"outcome": "ok", "prompt_total": tokens, "prompt_n": prompt_n},
+        "markers": markers or [],
+    }
+
+
+def test_markers_parsed_with_offsets():
+    markers = invalidation.parse_markers(
+        "a forcing full prompt re-processing b n_past = 4096 c restored context checkpoint"
+    )
+    kinds = [m["kind"] for m in markers]
+    assert kinds == ["full_reprocessing", "n_past", "checkpoint_restored"]
+    assert markers[1]["n_past"] == 4096
+
+
+def test_marker_attribution_uses_byte_spans_not_guesses():
+    text = "x" * 10 + "forcing full prompt re-processing"
+    markers = invalidation.parse_markers(text)
+    spans = [{"attempt": 0, "start": 0, "end": 5}, {"attempt": 1, "start": 10, "end": 100}]
+
+    out = invalidation.attribute(markers, spans)
+
+    assert 1 in out["by_attempt"]
+    assert out["by_attempt"][1][0]["kind"] == "full_reprocessing"
+    assert out["unattributed"] == []
+
+
+def test_marker_outside_every_span_is_unattributed():
+    markers = invalidation.parse_markers("x" * 50 + "forcing full prompt re-processing")
+    out = invalidation.attribute(markers, [{"attempt": 0, "start": 0, "end": 10}])
+
+    assert out["by_attempt"] == {}
+    assert len(out["unattributed"]) == 1
+
+
+def test_same_slot_and_cross_slot_are_never_merged():
+    attempts = [
+        _attempt(shape="one_turn_extension", relation="same_slot", prompt_n=1_000),
+        _attempt(shape="one_turn_extension", relation="cross_slot", prompt_n=38_000,
+                 slot_id=1),
+    ]
+    result = invalidation.summarise(attempts)
+
+    keys = set(result["cells"])
+    assert "one_turn_extension|38000|same_slot" in keys
+    assert "one_turn_extension|38000|cross_slot" in keys
+    assert result["cells"]["one_turn_extension|38000|same_slot"]["hit_rate"] == 1.0
+    assert result["cells"]["one_turn_extension|38000|cross_slot"]["hit_rate"] == 0.0
+
+
+def test_full_reprocessing_rate_comes_from_markers():
+    attempts = [
+        _attempt(markers=[{"kind": "full_reprocessing", "offset": 0}]),
+        _attempt(markers=[{"kind": "checkpoint_restored", "offset": 0}]),
+    ]
+    result = invalidation.summarise(attempts)
+
+    cell = result["cells"]["exact_replay|38000|same_slot"]
+    assert cell["full_reprocessing_rate"] == 0.5
+
+
+def test_reprocessed_fraction_is_one_minus_cached_ratio():
+    attempts = [_attempt(prompt_n=9_500)]  # 0.75 cached
+    result = invalidation.summarise(attempts)
+
+    cell = result["cells"]["exact_replay|38000|same_slot"]
+    assert cell["median_cached_ratio"] == pytest.approx(0.75, abs=1e-3)
+    assert cell["tokens_reprocessed_median"] == pytest.approx(0.25, abs=1e-3)
+
+
+def test_cross_slot_shape_is_recorded_as_skipped_not_dropped():
+    attempts = [_attempt(shape="cold_control"),
+                {"shape": "cross_slot", "slot_relation": "skipped:no_second_slot",
+                 "target_tokens": 38_000}]
+    result = invalidation.summarise(attempts)
+
+    assert result["skipped_no_second_slot"] == 1
+    assert "cross_slot" in result["shapes_skipped"]
+
+
+def test_drift_guard_fails_when_a_broken_head_is_still_credited():
+    """AC3: a drifted head must not restore; a hit here means over-crediting."""
+    good = invalidation.summarise([_attempt(shape="prefix_drift", prompt_n=38_000)])
+    bad = invalidation.summarise([_attempt(shape="prefix_drift", prompt_n=0)])
+
+    assert good["drift_guard"]["ok"] is True
+    assert bad["drift_guard"]["ok"] is False
+    assert "over-crediting" in bad["drift_guard"]["why"]
+
+
+def test_drift_guard_reports_when_the_shape_was_not_run():
+    result = invalidation.summarise([_attempt(shape="exact_replay")])
+
+    assert result["drift_guard"]["checked"] is False
+    assert "not exercised" in result["drift_guard"]["why"]
+
+
+def test_slot_relation_verdict_names_the_direction_and_cost():
+    attempts = [
+        _attempt(relation="same_slot", prompt_n=1_000),
+        _attempt(relation="cross_slot", prompt_n=38_000, slot_id=1),
+    ]
+    result = invalidation.summarise(attempts)
+    sentence = invalidation.slot_relation_verdict(result)
+
+    assert "Cross-slot invalidation is worse" in sentence
+    assert "slot churn" in sentence
+
+
+def test_verdict_refuses_to_invent_a_delta():
+    result = invalidation.summarise([_attempt(relation="same_slot")])
+
+    assert "Cannot state" in invalidation.slot_relation_verdict(result)
+
+
+def test_markdown_never_merges_relations(tmp_path):
+    result = invalidation.summarise(
+        [_attempt(relation="same_slot"), _attempt(relation="cross_slot", slot_id=1)]
+    )
+    text = invalidation.render_markdown(result)
+
+    assert "same_slot" in text and "cross_slot" in text
+    assert text.count("| exact_replay |") == 2
+
+
+def test_artifact_written(tmp_path):
+    result = invalidation.summarise([_attempt()])
+    directory = invalidation.write_artifact(result, tmp_path, "demo")
+
+    assert (directory / "invalidation.json").is_file()
+    assert (directory / "invalidation-report.md").is_file()

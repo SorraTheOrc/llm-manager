@@ -1170,6 +1170,178 @@ def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
     )
 
 
+def _log_size(path: Path | None) -> int:
+    """Byte size of the llama-server log, or 0 when it is not readable.
+
+    llama.cpp lines carry no timestamps, so byte offsets are the only way to tie
+    a marker to an attempt (LP-0MVKU2J0T0023RRW AC4).
+    """
+    try:
+        return path.stat().st_size if path else 0
+    except OSError:
+        return 0
+
+
+def _read_span(path: Path | None, start: int, end: int) -> str:
+    if not path or end <= start:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            fh.seek(start)
+            return fh.read(end - start)
+    except OSError:
+        return ""
+
+
+def _drift_prompt(prompt: str) -> str:
+    """The prefix-drift shape: same tail, deliberately different head.
+
+    The head is what a cache hit depends on, so changing it *must* defeat the
+    restore. If it does not, the hit signal is over-crediting and the run fails
+    its guard (AC3).
+    """
+    head, sep, tail = prompt.partition("\n")
+    return f"DRIFTED-HEAD {head}{sep}{tail}"
+
+
+def _extension_prompt(prompt: str) -> str:
+    """The one-turn extension: the same prompt plus a short follow-up turn."""
+    return prompt + "\n\nFollow-up: reply with the single word OK."
+
+
+def run_invalidation(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    second_slot_id: int | None = None,
+    model: str = "Qwen",
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    run_label: str | None = None,
+    llama_log: Path | None = None,
+    hit_threshold: float = 0.9,
+) -> dict[str, Any]:
+    """Drive the five restore shapes and attribute llama.cpp markers (AC1/AC4).
+
+    Shapes: exact replay, one-turn extension, prefix drift, cold control, and a
+    cross-slot restore. Where a second slot cannot be driven the cross-slot shape
+    is **recorded** as ``skipped:no_second_slot`` rather than silently dropped
+    (AC1). Every attempt records the slot id it used and the llama-server log
+    byte span it covers.
+    """
+    from proxy.benchmarks import invalidation as invalidation_module
+
+    attempts: list[dict[str, Any]] = []
+    spans: list[dict[str, Any]] = []
+
+    def _attempt(
+        shape: str,
+        relation: str,
+        fixture: Fixture,
+        prompt: str,
+        use_slot: int,
+        *,
+        save_first: bool,
+    ) -> None:
+        common = {
+            "band": fixture.band.name,
+            "target_tokens": fixture.band.target_tokens,
+            "fixture_tokens": fixture.native_tokens,
+        }
+        timeout_s = timeout_model.timeout_for(fixture.band.target_tokens)
+        filename = snapshot_filename(fixture, slot_id, run_label)
+        index = len(attempts)
+        span_start = _log_size(llama_log)
+        save = restore = None
+        if save_first:
+            save = slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="save",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
+            )
+            slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="erase",
+                filename=filename, timeout_s=timeout_s, sequence=index, **common
+            )
+            restore = slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="restore",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
+            )
+        else:
+            slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="erase",
+                filename=filename, timeout_s=timeout_s, sequence=index, **common
+            )
+        replay = completion_row(
+            client, base_url=base_url, prompt=prompt, model=model,
+            timeout_s=completion_timeout, id_slot=use_slot,
+            prompt_total_hint=fixture.native_tokens, filename=filename,
+            sequence=index, **common
+        )
+        span_end = _log_size(llama_log)
+        attempts.append(
+            {
+                "shape": shape,
+                "slot_relation": relation,
+                "slot_id": use_slot,
+                "cold": None,
+                "save": save,
+                "restore": restore,
+                "restored": replay,
+                "log_span": {"start": span_start, "end": span_end},
+                **common,
+            }
+        )
+        spans.append({"attempt": index, "start": span_start, "end": span_end})
+
+    for fixture in fixtures:
+        prompt = render_prompt(
+            fixture.band.target_tokens, fixture.salt, len(fixture.text)
+        )
+        _attempt("exact_replay", invalidation_module.SAME_SLOT, fixture, prompt,
+                 slot_id, save_first=True)
+        _attempt("one_turn_extension", invalidation_module.SAME_SLOT, fixture,
+                 _extension_prompt(prompt), slot_id, save_first=True)
+        _attempt("prefix_drift", invalidation_module.SAME_SLOT, fixture,
+                 _drift_prompt(prompt), slot_id, save_first=True)
+        _attempt("cold_control", invalidation_module.SAME_SLOT, fixture, prompt,
+                 slot_id, save_first=False)
+        if second_slot_id is None:
+            attempts.append(
+                {
+                    "shape": "cross_slot",
+                    "slot_relation": invalidation_module.SKIPPED_NO_SECOND_SLOT,
+                    "slot_id": None,
+                    **{
+                        "band": fixture.band.name,
+                        "target_tokens": fixture.band.target_tokens,
+                        "fixture_tokens": fixture.native_tokens,
+                    },
+                }
+            )
+        else:
+            _attempt("cross_slot", invalidation_module.CROSS_SLOT, fixture,
+                     _extension_prompt(prompt), second_slot_id, save_first=True)
+
+    # Marker attribution over the whole log, then bucket per attempt.
+    text = _read_span(llama_log, 0, _log_size(llama_log))
+    markers = invalidation_module.parse_markers(text) if text else []
+    attributed = invalidation_module.attribute(markers, spans)
+    for index, found in attributed["by_attempt"].items():
+        attempts[index]["markers"] = found
+
+    return invalidation_module.summarise(
+        attempts,
+        hit_threshold=hit_threshold,
+        unattributed_markers=len(attributed["unattributed"]),
+        attempted_shapes=[a["shape"] for a in attempts],
+    ) | {"attempts_detail": attempts}
+
+
 def run_restore_pairs(
     *,
     fixtures: Sequence[Fixture],
@@ -1417,11 +1589,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--completion-timeout", type=float, default=600.0, help="Verification timeout, seconds")
     parser.add_argument(
         "--mode",
-        choices=("save", "restore", "restore-verify"),
+        choices=("save", "restore", "invalidation", "restore-verify"),
         default="restore-verify",
         help="save = size/cost table only (LP-0MVKU2ID0005FOJN); "
         "restore = paired cold-vs-restored hit-rate (LP-0MVKU2IOR000T1OD); "
+        "invalidation = the five restore shapes + marker attribution "
+        "(LP-0MVKU2J0T0023RRW); "
         "restore-verify = the save/restore/verify run (default)",
+    )
+    parser.add_argument(
+        "--second-slot-id",
+        type=int,
+        default=None,
+        help="invalidation mode: slot used for the cross-slot shape "
+        "(omitted => recorded as skipped:no_second_slot)",
+    )
+    parser.add_argument(
+        "--llama-log",
+        default=None,
+        help="invalidation mode: llama-server log to attribute markers from "
+        "(e.g. /var/log/llama-proxy/llama-server.log)",
     )
     parser.add_argument(
         "--hit-threshold",
@@ -1518,6 +1705,51 @@ def main(argv: list[str] | None = None) -> int:
 
     run_label = args.run_label or f"slot_save_restore_{salt}"
     snapshot_dir = args.snapshot_dir or resolve_snapshot_dir(args.config)
+    if args.mode == "invalidation":
+        from proxy.benchmarks import invalidation as invalidation_module
+
+        with httpx.Client() as client:
+            result = run_invalidation(
+                fixtures=fixtures,
+                client=client,
+                base_url=args.base_url,
+                slot_id=args.slot_id,
+                second_slot_id=args.second_slot_id,
+                model=args.model,
+                timeout_model=timeout_model,
+                snapshot_dir=snapshot_dir,
+                completion_timeout=args.completion_timeout,
+                run_label=run_label,
+                llama_log=Path(args.llama_log) if args.llama_log else None,
+                hit_threshold=args.hit_threshold,
+            )
+        result.update(
+            {
+                "run_label": run_label,
+                "generated_at": _now(),
+                "base_url": args.base_url,
+                "model": args.model,
+                "salt": salt,
+                "llama_log": args.llama_log,
+            }
+        )
+        directory = invalidation_module.write_artifact(
+            result, args.output_dir, run_label
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(invalidation_module.render_markdown(result))
+            print(f"raw results: {directory / 'invalidation.json'}")
+        if not (result.get("drift_guard") or {}).get("ok", True):
+            print(
+                "error: prefix-drift credited a hit — the restore signal is "
+                "over-crediting, so the run is not trustworthy",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
     if args.mode == "restore":
         from proxy.benchmarks import restore_hit as restore_module
 
