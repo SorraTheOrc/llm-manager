@@ -1154,6 +1154,98 @@ def render_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def run_save_cost(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    model: str = "Qwen",
+    reps: int = 1,
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    salt: str | None = None,
+    sequence_start: int = 0,
+) -> list[dict[str, Any]]:
+    """Drive ``reps`` save attempts per fixture (LP-0MVKU2ID0005FOJN).
+
+    Per repetition: a **unique** salted prompt is completed into the slot to
+    force a real prefill, then saved. The prompt must differ per rep, or the
+    second completion is a cache hit and the slot holds less than the fixture
+    intends — the save would then measure the wrong state.
+
+    Failures are recorded in their outcome class and **never retried**: the
+    intermittent save ReadTimeout is a result this measurement exists to
+    capture.
+    """
+    rows: list[dict[str, Any]] = []
+    for fixture in fixtures:
+        for rep in range(max(1, int(reps))):
+            rep_salt = f"{fixture.salt}-rep{rep}"
+            # ``fixture.text`` is the sized prompt; re-render only to inject
+            # the per-rep salt so no two reps share a prefix.
+            prompt = render_prompt(
+                fixture.band.target_tokens, rep_salt, len(fixture.text)
+            )
+            completion = completion_row(
+                client,
+                base_url=base_url,
+                prompt=prompt,
+                model=model,
+                timeout_s=completion_timeout,
+                id_slot=slot_id,
+                prompt_total_hint=fixture.native_tokens,
+                sequence=sequence_start + len(rows),
+                band=fixture.band.name,
+                target_tokens=fixture.band.target_tokens,
+                fixture_tokens=fixture.native_tokens,
+            )
+            rows.append(completion)
+            if completion.get("outcome") != OUTCOME_OK:
+                # No prefill, no state to save: recording a save here would
+                # time a save of an empty slot.
+                continue
+            filename = snapshot_filename(fixture, slot_id)
+            save = slot_action_row(
+                client,
+                base_url=base_url,
+                slot_id=slot_id,
+                action="save",
+                filename=filename,
+                timeout_s=timeout_model.timeout_for(fixture.band.target_tokens),
+                model=model,
+                sequence=sequence_start + len(rows),
+                band=fixture.band.name,
+                target_tokens=fixture.band.target_tokens,
+                fixture_tokens=fixture.native_tokens,
+            )
+            # On-disk size is part of the cost; it is measured after the save
+            # and only when the save reported success.
+            save["prompt_total"] = completion.get("prompt_total")
+            if save.get("outcome") == OUTCOME_OK:
+                save["snapshot_bytes"] = _snapshot_bytes(
+                    snapshot_dir, save.get("filename")
+                )
+            rows.append(save)
+    return rows
+
+
+def _snapshot_bytes(snapshot_dir: Path | None, filename: Any) -> int | None:
+    """On-disk snapshot size, or ``None`` when it cannot be read.
+
+    llama-server joins the basename onto its own cache directory, so the size
+    is looked up there; a missing file is reported as unknown rather than 0,
+    which would silently understate the cost.
+    """
+    if not snapshot_dir or not filename:
+        return None
+    try:
+        return Path(snapshot_dir, Path(str(filename)).name).stat().st_size
+    except OSError:
+        return None
+
+
 def write_results(
     result: dict[str, Any],
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
@@ -1208,6 +1300,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-label", default=None, help="Result directory name (default: timestamp)")
     parser.add_argument("--salt", default=None, help="Fixture salt (default: timestamp)")
     parser.add_argument("--completion-timeout", type=float, default=600.0, help="Verification timeout, seconds")
+    parser.add_argument(
+        "--mode",
+        choices=("save", "restore-verify"),
+        default="restore-verify",
+        help="save = size/cost table only (LP-0MVKU2ID0005FOJN); "
+        "restore-verify = the save/restore/verify run (default)",
+    )
+    parser.add_argument(
+        "--reps",
+        type=int,
+        default=1,
+        help="save mode: attempts per size band (default: 1)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate fixture sizes; no HTTP, no GPU")
     parser.add_argument("--json", action="store_true", help="Emit JSON (dry-run plan or run result)")
     return parser
@@ -1291,6 +1396,44 @@ def main(argv: list[str] | None = None) -> int:
 
     run_label = args.run_label or f"slot_save_restore_{salt}"
     snapshot_dir = args.snapshot_dir or resolve_snapshot_dir(args.config)
+    if args.mode == "save":
+        from proxy.benchmarks import save_cost as save_cost_module
+
+        with httpx.Client() as client:
+            rows = run_save_cost(
+                fixtures=fixtures,
+                client=client,
+                base_url=args.base_url,
+                slot_id=args.slot_id,
+                model=args.model,
+                reps=args.reps,
+                timeout_model=timeout_model,
+                snapshot_dir=snapshot_dir,
+                completion_timeout=args.completion_timeout,
+                salt=salt,
+            )
+        result = {
+            **save_cost_module.summarise_saves(rows),
+            "run_label": run_label,
+            "generated_at": _now(),
+            "base_url": args.base_url,
+            "model": args.model,
+            "slot_id": int(args.slot_id),
+            "reps": args.reps,
+            "salt": salt,
+            "rows": rows,
+        }
+        directory = save_cost_module.write_artifact(result, args.output_dir, run_label)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(save_cost_module.render_markdown(result))
+            print(f"raw results: {directory / 'save.json'}")
+        if not result["ok"]:
+            print("error: no save completed — nothing was measured", file=sys.stderr)
+            return 1
+        return 0
+
     with httpx.Client() as client:
         result = run_benchmark(
             fixtures=fixtures,
