@@ -1172,7 +1172,10 @@ def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
 
 def _meminfo() -> dict[str, int]:
     """Current ``/proc/meminfo`` as KiB integers (empty when unreadable)."""
-    from proxy.benchmarks import memory_pressure
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import memory_pressure
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import memory_pressure
 
     try:
         return memory_pressure.parse_meminfo(Path("/proc/meminfo").read_text())
@@ -1361,7 +1364,10 @@ def run_invalidation(
     (AC1). Every attempt records the slot id it used and the llama-server log
     byte span it covers.
     """
-    from proxy.benchmarks import invalidation as invalidation_module
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import invalidation as invalidation_module
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import invalidation as invalidation_module
 
     attempts: list[dict[str, Any]] = []
     spans: list[dict[str, Any]] = []
@@ -1930,7 +1936,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "restore":
-        from proxy.benchmarks import restore_hit as restore_module
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import restore_hit as restore_module
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import restore_hit as restore_module
 
         with httpx.Client() as client:
             pairs = run_restore_pairs(
@@ -1966,7 +1975,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "save":
-        from proxy.benchmarks import save_cost as save_cost_module
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import save_cost as save_cost_module
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import save_cost as save_cost_module
 
         with httpx.Client() as client:
             rows = run_save_cost(

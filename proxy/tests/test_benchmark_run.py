@@ -857,3 +857,24 @@ class TestStreamingTTFT:
         ])
         data = json.loads(out.read_text())
         assert data["config"]["stream_ttft"] is True
+
+
+def test_every_mode_resolves_its_module_in_both_import_shapes(tmp_path):
+    """The four measurement modes must import under `-m benchmarks.…` too.
+
+    LP-0MXJB0FI8004E9N8: each mode imported its sibling as
+    `from proxy.benchmarks import …`, which raises ModuleNotFoundError when the
+    harness is run the documented way (`python3 -m benchmarks.slot_save_restore_benchmark`
+    from `proxy/`, where the package root is `benchmarks`). `--dry-run` never
+    reaches those imports, so all four modes were broken end to end while their
+    own suites were green.
+
+    This test asserts the fallback exists, so a future tidy-up cannot silently
+    re-hardcode one spelling.
+    """
+    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "slot_save_restore_benchmark.py"
+    source = benchmark_path.read_text()
+
+    for module in ("save_cost", "restore_hit", "invalidation", "memory_pressure"):
+        assert f"from benchmarks import {module}" in source, module
+        assert f"from proxy.benchmarks import {module}" in source, module
