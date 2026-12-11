@@ -1156,8 +1156,15 @@ def render_markdown(result: dict[str, Any]) -> str:
 
 def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
                 filename: str, timeout_s: float, sequence: int,
-                **common) -> dict[str, Any]:
-    """Erase a slot so a later restore cannot be a no-op (AC: clear, and prove it)."""
+                model: str | None = None, **common) -> dict[str, Any]:
+    """Erase a slot so a later restore cannot be a no-op (AC: clear, and prove it).
+
+    *model* is **required** by llama-server's slot endpoints: an erase without it
+    is refused with ``400 model name is missing from the request``. That refusal
+    is what made every pair in the first real run report ``clear_proven: 0`` while
+    looking like a 100 % hit-rate — the hit was measured, the clearance was not
+    proven, and the guard is what caught it.
+    """
     return slot_action_row(
         client,
         base_url=base_url,
@@ -1165,6 +1172,7 @@ def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
         action="erase",
         filename=filename,
         timeout_s=timeout_s,
+        model=model,
         sequence=sequence,
         **common,
     )
@@ -1516,7 +1524,7 @@ def run_restore_pairs(
 
             erase_cold = _slot_erase(
                 client, base_url=base_url, slot_id=slot_id, filename=filename,
-                timeout_s=timeout_s, sequence=len(pairs) * 5, **common
+                timeout_s=timeout_s, sequence=len(pairs) * 5, model=model, **common
             )
             cold = completion_row(
                 client,
@@ -1537,7 +1545,7 @@ def run_restore_pairs(
             )
             erase_mid = _slot_erase(
                 client, base_url=base_url, slot_id=slot_id, filename=filename,
-                timeout_s=timeout_s, sequence=len(pairs) * 5 + 3, **common
+                timeout_s=timeout_s, sequence=len(pairs) * 5 + 3, model=model, **common
             )
             restore = slot_action_row(
                 client, base_url=base_url, slot_id=slot_id, action="restore",

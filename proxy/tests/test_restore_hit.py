@@ -134,3 +134,31 @@ def test_artifact_written(tmp_path):
 
     assert (directory / "restore.json").is_file()
     assert (directory / "restore-report.md").is_file()
+
+
+def test_a_pair_whose_clear_failed_is_flagged_and_never_counted_as_evidence():
+    """The first real run: 100 % hit-rate, clear_proven 0/2.
+
+    `action=erase` without `model` is refused with 400, so the slot still held
+    the prefix at replay time. The hit-rate is then unproven — the verdict must
+    say so rather than reporting a 392x speed-up as if it were a restore.
+    """
+    pairs = [
+        {"target_tokens": 38_000,
+         "cold": _run(seconds=44.8, prompt_n=38_000),
+         "restored": _run(seconds=0.114, prompt_n=4),
+         "clear_proven": False},
+    ]
+    result = restore_hit.pair_summary(pairs)
+
+    assert result["clear_unproven_attempts"] == 1
+
+
+def test_clear_proven_requires_both_erases():
+    """Both erases must report ok; either failing voids the pair."""
+    row = {"target_tokens": 38_000, "cold": _run(), "restored": _run(prompt_n=4),
+           "clear_proven": False, "erase_before_cold": "http_error",
+           "erase_before_restore": "ok"}
+    result = restore_hit.pair_summary([row])
+
+    assert result["by_size"]["38000"]["clear_proven"] == 0
