@@ -1154,6 +1154,121 @@ def render_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _slot_erase(client: httpx.Client, *, base_url: str, slot_id: int,
+                filename: str, timeout_s: float, sequence: int,
+                **common) -> dict[str, Any]:
+    """Erase a slot so a later restore cannot be a no-op (AC: clear, and prove it)."""
+    return slot_action_row(
+        client,
+        base_url=base_url,
+        slot_id=slot_id,
+        action="erase",
+        filename=filename,
+        timeout_s=timeout_s,
+        sequence=sequence,
+        **common,
+    )
+
+
+def run_restore_pairs(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    model: str = "Qwen",
+    reps: int = 1,
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    run_label: str | None = None,
+) -> list[dict[str, Any]]:
+    """Run the paired cold / save-erase-restore / replay measurement.
+
+    Order per repetition — the clearing steps are the measurement (LP-0MVKU2IOR000T1OD
+    constraint): a restore issued into a slot that still holds the same prefix
+    proves nothing, so the slot is erased **before** the cold run and again
+    between save and restore, and ``clear_proven`` records whether both erases
+    succeeded. A pair whose clearance could not be proven is reported, never
+    silently kept as evidence.
+    """
+    pairs: list[dict[str, Any]] = []
+    for fixture in fixtures:
+        for rep in range(max(1, int(reps))):
+            rep_salt = f"{fixture.salt}-rep{rep}"
+            prompt = render_prompt(
+                fixture.band.target_tokens, rep_salt, len(fixture.text)
+            )
+            common = {
+                "band": fixture.band.name,
+                "target_tokens": fixture.band.target_tokens,
+                "fixture_tokens": fixture.native_tokens,
+            }
+            timeout_s = timeout_model.timeout_for(fixture.band.target_tokens)
+            filename = snapshot_filename(fixture, slot_id, run_label)
+
+            erase_cold = _slot_erase(
+                client, base_url=base_url, slot_id=slot_id, filename=filename,
+                timeout_s=timeout_s, sequence=len(pairs) * 5, **common
+            )
+            cold = completion_row(
+                client,
+                base_url=base_url,
+                prompt=prompt,
+                model=model,
+                timeout_s=completion_timeout,
+                id_slot=slot_id,
+                prompt_total_hint=fixture.native_tokens,
+                filename=filename,
+                sequence=len(pairs) * 5 + 1,
+                **common,
+            )
+            save = slot_action_row(
+                client, base_url=base_url, slot_id=slot_id, action="save",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=len(pairs) * 5 + 2, **common
+            )
+            erase_mid = _slot_erase(
+                client, base_url=base_url, slot_id=slot_id, filename=filename,
+                timeout_s=timeout_s, sequence=len(pairs) * 5 + 3, **common
+            )
+            restore = slot_action_row(
+                client, base_url=base_url, slot_id=slot_id, action="restore",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=len(pairs) * 5 + 4, **common
+            )
+            replay = completion_row(
+                client,
+                base_url=base_url,
+                prompt=prompt,
+                model=model,
+                timeout_s=completion_timeout,
+                id_slot=slot_id,
+                prompt_total_hint=fixture.native_tokens,
+                filename=filename,
+                sequence=len(pairs) * 5 + 5,
+                **common,
+            )
+            replay["restore_outcome"] = restore.get("outcome")
+            replay["restore_status_code"] = restore.get("status_code")
+            pairs.append(
+                {
+                    **common,
+                    "cold": cold,
+                    "save": save,
+                    "erase_before_cold": erase_cold.get("outcome"),
+                    "erase_before_restore": erase_mid.get("outcome"),
+                    "restore": restore,
+                    "restored": replay,
+                    "clear_proven": (
+                        erase_cold.get("outcome") == OUTCOME_OK
+                        and erase_mid.get("outcome") == OUTCOME_OK
+                    ),
+                }
+            )
+    return pairs
+
+
 def run_save_cost(
     *,
     fixtures: Sequence[Fixture],
@@ -1302,10 +1417,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--completion-timeout", type=float, default=600.0, help="Verification timeout, seconds")
     parser.add_argument(
         "--mode",
-        choices=("save", "restore-verify"),
+        choices=("save", "restore", "restore-verify"),
         default="restore-verify",
         help="save = size/cost table only (LP-0MVKU2ID0005FOJN); "
+        "restore = paired cold-vs-restored hit-rate (LP-0MVKU2IOR000T1OD); "
         "restore-verify = the save/restore/verify run (default)",
+    )
+    parser.add_argument(
+        "--hit-threshold",
+        type=float,
+        default=0.9,
+        help="restore mode: cached_ratio at or above this is a hit (default: 0.9)",
     )
     parser.add_argument(
         "--reps",
@@ -1396,6 +1518,42 @@ def main(argv: list[str] | None = None) -> int:
 
     run_label = args.run_label or f"slot_save_restore_{salt}"
     snapshot_dir = args.snapshot_dir or resolve_snapshot_dir(args.config)
+    if args.mode == "restore":
+        from proxy.benchmarks import restore_hit as restore_module
+
+        with httpx.Client() as client:
+            pairs = run_restore_pairs(
+                fixtures=fixtures,
+                client=client,
+                base_url=args.base_url,
+                slot_id=args.slot_id,
+                model=args.model,
+                reps=args.reps,
+                timeout_model=timeout_model,
+                snapshot_dir=snapshot_dir,
+                completion_timeout=args.completion_timeout,
+                run_label=run_label,
+            )
+        result = {
+            **restore_module.pair_summary(pairs, hit_threshold=args.hit_threshold),
+            "run_label": run_label,
+            "generated_at": _now(),
+            "base_url": args.base_url,
+            "model": args.model,
+            "slot_id": int(args.slot_id),
+            "reps": args.reps,
+            "salt": salt,
+            "pairs": pairs,
+        }
+        result["verdict"] = restore_module.verdict_line(result)
+        directory = restore_module.write_artifact(result, args.output_dir, run_label)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(restore_module.render_markdown(result))
+            print(f"raw results: {directory / 'restore.json'}")
+        return 0
+
     if args.mode == "save":
         from proxy.benchmarks import save_cost as save_cost_module
 
