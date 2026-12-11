@@ -49,6 +49,25 @@ Two conclusions, both actionable:
    `reason_inert=insufficient_samples` on 115 of them. Enforcement is therefore
    the first lever, and its sample threshold the second.
 
+## A confound this tool exists to prevent
+
+On 2026-12-11 an ad-hoc **session-to-session** join (evictions grouped by
+session, then matched to any admit for that session) reported that 6 of 10
+`recorded_prefix`-admitted sessions were evicted at the prefill-ETA deadline —
+and that finding was **false**. The evictions had happened *before* those
+sessions were ever admitted; joining without time order attributed them forward.
+
+The time-ordered join used here reports **0 of 165 evictions following a
+residency admit**. The lesson is in the join, not in the data: an attribution
+that ignores ordering will always manufacture a correlation between "admitted"
+and "evicted" for any sufficiently active session, because both events recur.
+
+Regression tests pin it: an eviction before the admit is `unattributed`, an
+eviction after the admit names the admit **source**
+(`residency_admit:recorded_prefix` vs `residency_admit:routing_credit`, so the
+two credited rungs are judged separately), and an admit older than the 600 s
+lookback does not claim the eviction.
+
 The residency ladder is *not* responsible: on the same day, 68 of 72 evictions
 involved sessions whose residency decision was a refusal or unmeasured, not an
 admit (recorded on LP-0MXI6I52V0027124).

@@ -205,3 +205,74 @@ def test_markdown_reports_a_row_per_rule(module, tmp_path):
     assert "admitting rule" in text
     assert "admission_guard:inert_admit" in text
     assert "| 2 |" in text
+
+
+# ---------------------------------------------------------------------------
+# The time-ordering guard (LP-0MXJ28XA6005N055)
+#
+# A session-to-session join without time ordering attributes an eviction that
+# happened BEFORE a session was ever admitted to that later admission. That
+# mistake produced a false "60 % of recorded_prefix admits are evicted" finding
+# on 2026-12-11; the time-ordered join shows 0 of 164 evictions follow a
+# residency admit at all. These tests make the confound impossible to
+# reintroduce silently.
+# ---------------------------------------------------------------------------
+
+
+def _residency_admit(minute: int, second: int, session: str, source: str) -> str:
+    return _line(
+        minute,
+        second,
+        f"routing_resident_prefix decision=admit residency_source={source} "
+        f"n_past_actual=39685 session={session}",
+    )
+
+
+def test_an_eviction_before_the_admit_is_not_attributed_to_it(module, tmp_path):
+    """The exact bug: eviction at :05, admit at :20 → unattributed, not admitted."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _eviction(5, 0, "s1", 30.0),
+            _residency_admit(20, 0, "s1", "recorded_prefix"),
+        ],
+    )
+
+    assert result["detail"][0]["admission_rule"] is None
+    assert result["by_classification"]["unattributed"] == 1
+
+
+def test_an_eviction_after_the_admit_names_the_admit_source(module, tmp_path):
+    """AC2: rung 2b and rung 2c must be separable in the report."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _residency_admit(5, 0, "s1", "recorded_prefix"),
+            _eviction(6, 0, "s1", 30.0),
+            _residency_admit(10, 0, "s2", "routing_credit"),
+            _eviction(11, 0, "s2", 40.0),
+        ],
+    )
+
+    rules = {d["admission_rule"] for d in result["detail"]}
+    assert rules == {"residency_admit:recorded_prefix", "residency_admit:routing_credit"}
+
+
+def test_a_stale_admit_beyond_the_lookback_does_not_claim_the_eviction(module, tmp_path):
+    """Eleven minutes later is a different dispatch, even for the same session.
+
+    The lookback is 600 s, so 600 s would still be attributed — the boundary is
+    deliberate and this test pins the far side of it.
+    """
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _residency_admit(1, 0, "s1", "recorded_prefix"),
+            _eviction(12, 0, "s1", 30.0),
+        ],
+    )
+
+    assert result["detail"][0]["admission_rule"] is None

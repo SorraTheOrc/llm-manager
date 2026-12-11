@@ -15,9 +15,16 @@ completely different in kind:
 * **eta_error** — the prediction said it would finish in time and the prefill
   overran. The admission was reasonable; the fix is ETA calibration.
 
-The join is per session, nearest preceding admission decision within a bounded
-lookback, so an attribution is always traceable to one line and an unattributable
-eviction is reported as ``unattributed`` rather than guessed.
+The join is per session, **time-ordered**, nearest preceding admission decision
+within a bounded lookback, so an attribution is always traceable to one line and
+an unattributable eviction is reported as ``unattributed`` rather than guessed.
+
+The time ordering is load-bearing, not incidental: joining *session to session*
+without it attributes an eviction that happened **before** a session was ever
+admitted to that later admission. Doing exactly that produced a false "60 % of
+``recorded_prefix`` admits are evicted" finding on 2026-12-11
+(LP-0MXJ28XA6005N055); the time-ordered join shows 0 of 164 evictions follow a
+residency admit at all.
 
 Usage:
   ./scripts/prefill_eta_eviction_attribution.py                 # since last restart
@@ -111,7 +118,10 @@ def _rule_of(line: str) -> str | None:
     kv = _kv(line)
     if "routing_resident_prefix" in line:
         if kv.get("decision") == "admit":
-            return "residency_admit"
+            # Carry the admit SOURCE: rung 2b (``recorded_prefix``) and rung 2c
+            # (``routing_credit``) draw their credit from different stores and
+            # must be judged separately (LP-0MXJ28XA6005N055 AC2).
+            return f"residency_admit:{kv.get('residency_source') or 'unknown'}"
         return f"refused:{kv.get('residency_cause') or 'resident_prefix'}"
     if "local_admission_guard" in line:
         if kv.get("decision") == "admit":
