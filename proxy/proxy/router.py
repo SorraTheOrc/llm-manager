@@ -1588,6 +1588,19 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             if _measured_prefill.capture_enabled(server_config):
                 _prompt_progress_capture_enabled = True
                 _injected_body = _measured_prefill.inject_return_progress(body_json)
+                # Why a measured ratio is or is not available for this dispatch
+                # (LP-0MXKIYBXN005VV1B): 94 of 123 local dispatches captured no
+                # ``prompt_progress`` and there was no way to tell whether the
+                # proxy never asked, asked and was refused, or asked and the
+                # events never came. One attributable line per dispatch closes
+                # that gap; it is metadata only and never changes routing.
+                srv.logger.info(
+                    "prompt_progress_injection session=%s injected=%s"
+                    " already_present=%s",
+                    session_id or "unknown",
+                    "true" if _injected_body is not None else "false",
+                    "true" if _measured_prefill.RETURN_PROGRESS_KEY in body_json else "false",
+                )
                 if _injected_body is not None:
                     body = _injected_body
                     # The proxy asked for progress on its own behalf: the
@@ -1608,6 +1621,22 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             _prompt_progress_capture_enabled = False
             _suppress_progress_events = False
             _measured_abort_settings = None
+
+    if not _prompt_progress_capture_enabled:
+        # The other half of the vocabulary: capture off for this dispatch, and
+        # which of the two reasons applied. ``not_streaming`` is legitimate (a
+        # non-streaming body cannot carry SSE progress); ``capture_disabled`` is
+        # a configuration state, not a per-request defect.
+        _why = (
+            "not_streaming"
+            if not (isinstance(body_json, dict) and body_json.get("stream"))
+            else "capture_disabled"
+        )
+        srv.logger.info(
+            "prompt_progress_capture_skipped session=%s reason=%s",
+            session_id or "unknown",
+            _why,
+        )
 
     # ── Slot affinity: serve the slot this session owns (LP-0MXHNBJYD008YTRO) ──
     # Candidate-first admission already assigned and *measured* a slot, but
