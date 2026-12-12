@@ -1942,6 +1942,17 @@ server:
   #   a dead backend. Setting this to 0 disables the watchdog and therefore
   #   the fail-closed extension too (a stale expired active record is then
   #   orphan-cleaned).
+  #   NOTE (LP-0MXKAD9MS0001MOM): the same window bounds a *served* dispatch's
+  #   DECODE clock. Once a record carries ``first_byte_seen`` it is decoding and
+  #   the prefill cuts (``prefill_eta_exceeded`` / ``prefill_stalled`` /
+  #   ``prefill_max_exceeded``) no longer describe it — measured 2026-12-12, the
+  #   runaway-ETA cut released 6 of 6 abortable dispatches *after* their first
+  #   byte at 2x a prefill ETA they could never meet. A served dispatch is
+  #   released only for silence past this timeout, with the distinct reason
+  #   ``decode_stalled``, and the release is normal churn: no ``local_eviction``
+  #   event and no abandoned-slot entry, so the session is not deferred by
+  #   ``abandoned_slot_drain``. ``0`` disables the decode bound as it disables
+  #   the prefill one.
   # local_dispatch_max_prefill_seconds: Hard ceiling on a single local dispatch
   #   record's lifetime (default 900s; 0 disables). A record active for longer than
   #   this is released regardless of observed progress or in-flight liveness —

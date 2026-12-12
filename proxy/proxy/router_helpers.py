@@ -1935,6 +1935,15 @@ LOCAL_GATE_REASON_PREFILL_THRASH_COOLDOWN = "prefill_thrash_cooldown"
 #: would burn its lease with zero ``prefill_progress_measured``. The refusal
 #: carries the remaining recorded drain window as its retry-after so the wait
 #: is bounded by the observed drain, never a fixed sleep.
+#: Distinct release reason for a **served** dispatch that stopped producing
+#: (LP-0MXKAD9MS0001MOM AC4). Deliberately outside the ``prefill_*`` family:
+#: the prefill cuts describe a dispatch that never produced a first byte, so
+#: reusing their token for a decode wedge would relabel the class the parent
+#: epic (LP-0MWM0B7IQ008W2FP) is closing. Defined with the other release/policy
+#: reason tokens so every consumer (the served-release bookkeeping below
+#: included) can reference it at import time.
+DECODE_STALLED_REASON = "decode_stalled"
+
 LOCAL_GATE_REASON_ABANDONED_DRAIN = "abandoned_slot_drain"
 
 
@@ -4971,6 +4980,77 @@ def _record_local_eviction(
     return plan is not None
 
 
+def _record_served_dispatch_release(
+    srv,
+    session_key: str | None,
+    *,
+    endpoint: str | None = None,
+    reason: str = DECODE_STALLED_REASON,
+) -> bool:
+    """Release a **served** dispatch as normal churn (LP-0MXKAD9MS0001MOM AC3).
+
+    ``mark_local_first_byte`` states the contract: once a client-visible chunk
+    has been forwarded the dispatch is no longer "accepted and unserved", so a
+    later release is normal churn and must not be reported as an eviction
+    error (LP-0MVN4LCED00661MX AC3). Until this change the sweep still called
+    :func:`_record_local_eviction` and :func:`_record_abandoned_identity` for
+    such records, which is what converted a 14 s mid-decode cut into a 900 s
+    ``abandoned_slot_drain`` deferral for the whole session (2026-12-12,
+    ``herdr-1797070043-479323-23850``).
+
+    Kept from the eviction chokepoint because they are still correct for a
+    served release: the ``llama_slot_steal_total{reason}`` counter, the stale
+    measured-prefill clearing, and the KV snapshot save (so the next turn
+    restores warm). Deliberately dropped: the ERROR ``local_eviction`` event
+    and the abandoned-slot registry entry. Returns whether a snapshot save was
+    planned. Never raises.
+    """
+    plan = None
+    try:
+        from proxy import session as session_mod
+
+        plan = session_mod.plan_eviction_snapshot(
+            session_key, _server_config_of(srv), endpoint=endpoint
+        )
+    except Exception:
+        plan = None
+
+    try:
+        from proxy.metrics import record_slot_steal
+
+        record_slot_steal(reason)
+    except Exception:
+        pass
+
+    try:
+        from proxy.measured_prefill import clear_measured_prefill
+
+        clear_measured_prefill(None, session_key)
+    except Exception:
+        pass
+
+    try:
+        srv.logger.info(
+            "served_dispatch_released session=%s reason=%s endpoint=%s "
+            "snapshot_planned=%s → served dispatch released as normal churn "
+            "(no eviction event, no abandoned-slot drain)",
+            session_key if session_key else "unknown",
+            reason,
+            endpoint or "default",
+            plan is not None,
+        )
+    except Exception:
+        pass
+
+    if plan is not None:
+        _spawn_detached_release(
+            _save_evicted_snapshot(
+                srv, session_key, endpoint=endpoint, plan=plan, reason=reason
+            )
+        )
+    return plan is not None
+
+
 def _queue_wait_seconds_from_request(request) -> float | None:
     """Return the contention-queue wait stamped on *request*, if any.
 
@@ -7741,6 +7821,44 @@ def _queue_wait_gate(srv, record: dict, now: float | None = None) -> str | None:
     return "expired" if elapsed > budget else "hold"
 
 
+def _served_dispatch_release_reason(
+    srv, record: dict, *, now: float | None = None
+) -> str | None:
+    """Return the release reason for a *served* dispatch, or ``None``.
+
+    A dispatch whose ``first_byte_seen`` flag is set is on the decode clock:
+    ``router.py`` refreshes ``last_progress_ts`` on every forwarded data chunk
+    (the incident's record had ``stalled_for_s=0.0`` precisely because of
+    that), so silence since that stamp is the only evidence that serving has
+    stopped. The bound reuses
+    ``local_dispatch_no_progress_timeout_seconds`` (180 s) rather than
+    inventing a second knob: one window, one meaning -- "no forward progress
+    for this long", applied to whichever clock the dispatch is on. ``0``
+    disables it, matching every other kill switch in this family.
+
+    Returns ``decode_stalled`` on silence past the window and ``None``
+    otherwise. Never raises: the watchdog must not break a routing decision on
+    a malformed record.
+    """
+    try:
+        bound = _get_no_progress_timeout_seconds(srv)
+    except Exception:
+        return None
+    if bound <= 0:
+        return None
+    reference = record.get("last_progress_ts") or record.get("started_at")
+    if reference is None:
+        return None
+    current = time.monotonic() if now is None else float(now)
+    try:
+        silence = current - float(reference)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(silence):
+        return None
+    return DECODE_STALLED_REASON if silence > bound else None
+
+
 def _watchdog_release_reason(srv, record: dict) -> str | None:
     """Return the distinct reason a watchdog release applies, or ``None``.
 
@@ -7768,6 +7886,11 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
       unexpired the prefill attrition cuts below are suppressed entirely; only
       a finished queue wait releases it.
 
+    LP-0MXKAD9MS0001MOM: a record whose ``first_byte_seen`` flag is set has
+    left the prefill clock entirely, so none of the prefill cuts above can
+    describe it. It is bounded by :func:`_served_dispatch_release_reason`
+    instead (decode clock, distinct ``decode_stalled`` reason).
+
     Returns ``None`` for a record without a ``last_progress_ts`` baseline
     (legacy records) — the pre-existing expiry/orphan path owns those.
     """
@@ -7781,6 +7904,19 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
         return None
 
     started_at = record.get("started_at")
+
+    # LP-0MXKAD9MS0001MOM AC1: a dispatch that has served a client-visible
+    # byte is decoding, not prefilling. Every cut below prices a *prefill*
+    # (``eta_prefill_s x factor``, the prefill stall window, the prefill
+    # lifetime ceiling), and this branch's exemptions cannot rescue a served
+    # record: ``_projected_prefill_completion_s`` needs numeric
+    # ``last_progress`` (a ``/slots`` prefill count that is never set during
+    # decode), so the conservative elapsed bound -- measured 2026-12-12
+    # cutting 6 of 6 abortable dispatches *after* their first byte -- would
+    # fire. The decode clock below is the only bound a served record answers
+    # to.
+    if record.get("first_byte_seen"):
+        return _served_dispatch_release_reason(srv, record, now=now)
 
     # Backend-start gate (LP-0MX91FB4U003EV5J): queue time is not prefill time.
     # While the backend has not started this task, the prefill attrition cuts
@@ -8372,6 +8508,29 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
             # tenancy that expired without observed activity — record it and
             # plan the KV snapshot before the assignment is freed, so a client
             # that comes back restores warm instead of pre-filling cold.
+            # LP-0MXKAD9MS0001MOM AC3: a record that has already served a
+            # client-visible byte is excluded — its release is normal churn,
+            # so it keeps the snapshot and the steal counter but emits no
+            # eviction event and arms no abandoned-slot drain.
+            _served_release = bool(released_record.get("first_byte_seen"))
+            if _served_release:
+                _record_served_dispatch_release(
+                    srv,
+                    session_key,
+                    endpoint=endpoint_from_record,
+                    reason=watchdog_reason,
+                )
+                try:
+                    from proxy.session import _free_slot_assignment
+
+                    _free_slot_assignment(
+                        session_key,
+                        endpoint=endpoint_from_record,
+                    )
+                except Exception:
+                    pass
+                _pop_prefill_marker(srv, session_key)
+                continue
             _record_local_eviction(
                 srv,
                 session_key,

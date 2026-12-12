@@ -87,6 +87,28 @@ skipped, the sweep verifies liveness before freeing a lease:
   (`server.local_dispatch_max_prefill_seconds`, default 900 s) still release
   a genuinely wedged record — fail-closed only protects a *fresh* progress
   clock.
+- **Served dispatches leave the prefill clock (LP-0MXKAD9MS0001MOM).** Once a
+  record's `first_byte_seen` flag is set — stamped in `router.py` on the first
+  forwarded data chunk, the same moment `mark_local_first_byte` runs — the
+  dispatch is *decoding*, so every prefill cut above is inapplicable:
+  `prefill_eta_exceeded` prices a prefill that already finished,
+  `prefill_stalled`/`prefill_max_exceeded` bound a prefill that no longer runs,
+  and the projected-completion exemption cannot rescue the record either (it
+  needs numeric `last_progress`, a `/slots` prefill count that is never set
+  during decode). `_served_dispatch_release_reason` therefore owns the verdict:
+  silence past `local_dispatch_no_progress_timeout_seconds` (the same window,
+  on the decode clock `last_progress_ts` that `router.py` refreshes per chunk)
+  releases it as `decode_stalled`; otherwise it is held. The reason lives
+  outside the `prefill_*` family so the two classes stay attributable.
+  A served release is **normal churn**, not an eviction
+  (`mark_local_first_byte`'s contract, LP-0MVN4LCED00661MX AC3):
+  `_record_served_dispatch_release` keeps the KV snapshot and the
+  `llama_slot_steal_total{reason}` counter but emits no `local_eviction` event
+  and records no abandoned-slot entry, so no `abandoned_slot_drain` deferral is
+  armed. Measured before the fix (2026-12-12, 6.5 h): every one of six
+  `prefill_eta_exceeded` releases was post-first-byte, and one of them cost its
+  session 898 s of local routing. `proxy/scripts/report_served_dispatch_releases.py`
+  re-derives that split from the logs.
 - **Genuine orphans cancel upstream.** When a record really is orphaned, the
   sweep cancels the captured upstream stream context (`stream_cm.__aexit__`)
   before freeing the lease, so the llama-server slot is actually released —

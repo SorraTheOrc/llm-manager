@@ -1,0 +1,192 @@
+"""Contract tests for the served-vs-prefill release split (LP-0MXKAD9MS0001MOM AC5).
+
+The work item needs a *committed, re-runnable* way to re-derive the claim that
+started it: on 2026-12-12 every abortable local dispatch in the window was
+released **after** it had served its first byte, i.e. the runaway-ETA cut was
+pricing a prefill that had already finished. The eviction line cannot show
+that, so ``proxy/scripts/report_served_dispatch_releases.py`` joins
+``lease_released`` to the session's current local turn and its first byte.
+
+The fixture below is a hand-built slice of the incident plus the two shapes a
+naive join gets wrong:
+
+* **turn rollover** — a first byte belongs to the turn it was served for, so a
+  fresh ``Stream started`` must clear it (otherwise every later release in the
+  session looks served);
+* **unserved control** — a release with no first byte in the current turn must
+  stay in the prefill class, so the report cannot report 100 % served by
+  construction.
+"""
+
+from __future__ import annotations
+
+import gzip
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@pytest.fixture(scope="module")
+def report_mod():
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    return importlib.import_module("report_served_dispatch_releases")
+
+
+_SERVED_TURN = [
+    # The incident: admitted warm, first byte at 480 ms, released 14.4 s later
+    # while decoding (stalled_for_s=0.0 — progress was fresh).
+    "2026-12-12 10:08:13,682 - INFO - Stream started: provider=local model=Qwen "
+    "session=sess-served request=[...] turn=a3c8eb08",
+    "2026-12-12 10:08:13,683 - INFO - dispatch_first_byte_ms=480.8 "
+    "dispatch_to_first_byte_ms=480.3 queue_wait_ms=0.5 session=sess-served "
+    "model=Qwen turn=a3c8eb08",
+    "2026-12-12 10:08:27,574 - WARNING - lease_released session=sess-served "
+    "reason=prefill_eta_exceeded endpoint=http://localhost:8080 elapsed_s=14.4 "
+    "stalled_for_s=0.0",
+    "2026-12-12 10:08:27,576 - WARNING - Stream error: session=sess-served "
+    "provider=local model=Qwen error=ReadError turn=a3c8eb08",
+]
+
+_ROLLOVER_TURN = [
+    # Turn 1 is served, then the session starts turn 2 and is released having
+    # served nothing: the stale first byte must not leak across the boundary.
+    "2026-12-12 10:09:00,000 - INFO - Stream started: provider=local model=Qwen "
+    "session=sess-roll request=[...] turn=turn1",
+    "2026-12-12 10:09:01,000 - INFO - dispatch_first_byte_ms=900.0 session=sess-roll "
+    "model=Qwen turn=turn1",
+    "2026-12-12 10:09:30,000 - INFO - Stream started: provider=local model=Qwen "
+    "session=sess-roll request=[...] turn=turn2",
+    "2026-12-12 10:09:41,000 - WARNING - lease_released session=sess-roll "
+    "reason=prefill_eta_exceeded endpoint=default elapsed_s=11.0 stalled_for_s=0.0",
+]
+
+_DECODE_STALL_TURN = [
+    # Post-fix shape: a served dispatch released by the decode clock. Served,
+    # but outside the prefill family, so it must not be counted as a defect.
+    "2026-12-12 10:10:00,000 - INFO - Stream started: provider=local model=Qwen "
+    "session=sess-stall request=[...] turn=deadb33f",
+    "2026-12-12 10:10:00,400 - INFO - dispatch_first_byte_ms=400.0 session=sess-stall "
+    "model=Qwen turn=deadb33f",
+    "2026-12-12 10:13:00,400 - WARNING - lease_released session=sess-stall "
+    "reason=decode_stalled endpoint=default elapsed_s=180.4 stalled_for_s=180.0",
+    "2026-12-12 10:13:00,500 - WARNING - Stream error: session=sess-stall "
+    "provider=local model=Qwen error=ReadError turn=deadb33f",
+]
+
+#: An audit-tier lease event shares the ``lease_released`` suffix but is a
+#: different lease entirely (``audit_lease_released``); it must never be
+#: counted as a dispatch release.
+_AUDIT_LEASE = [
+    "2026-12-12 10:14:27,912 - INFO - audit_lease_released "
+    "lease_id=abc123 session=audit-AH-0MXCHFD8W008IS7A-lease-a5e89f48 "
+    "audit_tier=True client_ip=192.168.0.191 live=0",
+]
+
+_LOG = "\n".join(
+    _SERVED_TURN + _ROLLOVER_TURN + _DECODE_STALL_TURN + _AUDIT_LEASE
+) + "\n"
+
+
+def _write(tmp_path: Path, text: str = _LOG) -> Path:
+    path = tmp_path / "proxy.log"
+    path.write_text(text)
+    return path
+
+
+def test_served_release_is_split_from_the_prefill_class(report_mod, tmp_path):
+    report = report_mod.analyse([str(_write(tmp_path))])
+
+    releases = report["lease_releases"]
+    assert releases["total"] == 3
+    assert releases["by_reason"] == {
+        "prefill_eta_exceeded": 2,
+        "decode_stalled": 1,
+    }
+
+    served = releases["served"]
+    assert served["total"] == 2, "the incident turn and the decode stall were served"
+    assert served["by_reason"] == {"prefill_eta_exceeded": 1, "decode_stalled": 1}
+    assert served["prefill_family"] == 1, (
+        "exactly one served release sits in the prefill family — the defect"
+    )
+
+    event = next(
+        e for e in releases["events"] if e["session"] == "sess-served"
+    )
+    assert event["turn"] == "a3c8eb08"
+    assert event["first_byte_before_release_s"] == pytest.approx(13.891, abs=0.01)
+    assert event["elapsed_s"] == pytest.approx(14.4)
+    assert event["stalled_for_s"] == pytest.approx(0.0)
+
+
+def test_turn_rollover_does_not_inherit_a_stale_first_byte(report_mod, tmp_path):
+    report = report_mod.analyse([str(_write(tmp_path))])
+
+    served_sessions = {e["session"] for e in report["lease_releases"]["events"]}
+    assert "sess-roll" not in served_sessions, (
+        "a release after a new Stream started has not served that turn"
+    )
+    # ...and the unserved release is still counted, so the split is not
+    # "served by construction".
+    assert report["lease_releases"]["served"]["total"] < report["lease_releases"]["total"]
+
+
+def test_audit_tier_lease_events_are_not_dispatch_releases(report_mod, tmp_path):
+    """``audit_lease_released`` shares a suffix but is a different lease."""
+    report = report_mod.analyse([str(_write(tmp_path))])
+
+    assert report["lease_releases"]["total"] == 3, (
+        "the audit-tier lease event inflated the dispatch-release count"
+    )
+    assert "unknown" not in report["lease_releases"]["by_reason"]
+
+
+def test_read_errors_split_by_served_and_unserved(report_mod, tmp_path):
+    report = report_mod.analyse([str(_write(tmp_path))])
+
+    read_errors = report["read_errors"]
+    assert read_errors["total"] == 2
+    assert read_errors["served"] == 2  # the incident turn and the decode stall
+    assert read_errors["unserved"] == 0
+
+
+def test_gz_siblings_are_read_transparently(report_mod, tmp_path):
+    path = tmp_path / "proxy.log.2026-12-12_04.gz"
+    with gzip.open(path, "wt") as handle:
+        handle.write(_LOG)
+
+    report = report_mod.analyse([str(path)])
+
+    assert report["lease_releases"]["total"] == 3
+
+
+def test_window_filter_is_applied_per_line(report_mod, tmp_path):
+    """A rotated file holds data past its rotation time: filter lines, not files."""
+    path = _write(tmp_path)
+    since = report_mod._parse_stamp("2026-12-12 10:09:30")
+
+    report = report_mod.analyse([str(path)], since=since)
+
+    # Only the rollover release and the decode stall fall inside the window.
+    assert report["lease_releases"]["total"] == 2
+    assert "sess-served" not in {
+        e["session"] for e in report["lease_releases"]["events"]
+    }
+
+
+def test_cli_renders_the_split(report_mod, tmp_path, capsys):
+    path = _write(tmp_path)
+
+    assert report_mod.main([str(path)]) == 0
+    printed = capsys.readouterr().out
+    assert "post-first-byte releases: 2" in printed
+    assert "prefill-family: 1" in printed
+    assert "sess-served" in printed
+
+    assert report_mod.main([str(path), "--json"]) == 0
+    assert '"prefill_family": 1' in capsys.readouterr().out
