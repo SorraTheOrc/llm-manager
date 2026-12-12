@@ -43,6 +43,13 @@ SHAPES: tuple[str, ...] = (
     "cross_slot",
 )
 
+#: Shapes that exist to FAIL. They are reported and they drive the drift guard,
+#: but they must never enter the cross-slot vs same-slot comparison: including
+#: them drags the same-slot mean toward zero and can invert the conclusion
+#: ("cross-slot is better than same-slot, 100 % vs 50 %" on a run where both
+#: scored 100 % — LP-0MXKCXNRV001U271).
+CONTROL_SHAPES: tuple[str, ...] = ("prefix_drift", "cold_control")
+
 SAME_SLOT = "same_slot"
 CROSS_SLOT = "cross_slot"
 SKIPPED_NO_SECOND_SLOT = "skipped:no_second_slot"
@@ -244,7 +251,7 @@ def slot_relation_verdict(result: dict[str, Any]) -> str:
     if same is None or cross is None:
         return (
             "Cannot state a cross-slot vs same-slot delta: one relation has no "
-            "measured attempt (see shapes_skipped)."
+            "measured attempt outside the control shapes (see shapes_skipped)."
         )
     delta = cross - same
     # A LOWER cross-slot hit-rate is WORSE: fewer of the prompt's tokens were
@@ -253,24 +260,65 @@ def slot_relation_verdict(result: dict[str, Any]) -> str:
     direction = (
         "worse" if delta < -0.02 else ("better" if delta > 0.02 else "no different")
     )
+    contributing = contributing_shapes(result, SAME_SLOT)
+    if direction == "worse":
+        implication = (
+            "so the per-restore re-prefill cost is dominated by slot churn, not by "
+            "the hybrid architecture"
+        )
+    elif cross >= 0.5 and same >= 0.5:
+        implication = (
+            "so restored prefixes are fully reusable either way and neither slot "
+            "affinity nor the hybrid architecture limits reuse"
+        )
+    elif direction == "better":
+        implication = (
+            "so slot affinity is not what limits reuse; look at prompt shape or the "
+            "admission path instead"
+        )
+    else:
+        implication = (
+            "so the per-restore re-prefill cost is attributable to the hybrid "
+            "architecture rather than to slot affinity"
+        )
     return (
         f"Cross-slot invalidation is {direction} than same-slot "
-        f"(hit-rate {cross:.0%} vs {same:.0%}, delta {delta:+.0%}), so the "
-        f"per-restore re-prefill cost is {'dominated by slot churn, not by the '
-        'hybrid architecture' if direction == 'worse' else 'attributable to the '
-        'hybrid architecture rather than to slot affinity'}."
+        f"(hit-rate {cross:.0%} vs {same:.0%}, delta {delta:+.0%}; "
+        f"same-slot from {', '.join(contributing) or 'no shapes'}), {implication}."
     )
 
 
 def _mean_rate(result: dict[str, Any], relation: str) -> float | None:
+    """Mean hit-rate for *relation*, **excluding** the control shapes.
+
+    The comparison is about restores that are supposed to work. A deliberately
+    broken shape (prefix drift) or a no-snapshot baseline (cold control) scores
+    zero by design, so including it compares an effect against its own absence
+    and can reverse the answer.
+    """
     rates = [
         c["hit_rate"]
         for c in (result.get("cells") or {}).values()
-        if c.get("slot_relation") == relation and c.get("hit_rate") is not None
+        if c.get("slot_relation") == relation
+        and c.get("hit_rate") is not None
+        and c.get("shape") not in CONTROL_SHAPES
     ]
     if not rates:
         return None
     return sum(rates) / len(rates)
+
+
+def contributing_shapes(result: dict[str, Any], relation: str) -> list[str]:
+    """The shapes that fed the verdict for *relation* (so the figure is auditable)."""
+    return sorted(
+        {
+            c["shape"]
+            for c in (result.get("cells") or {}).values()
+            if c.get("slot_relation") == relation
+            and c.get("hit_rate") is not None
+            and c.get("shape") not in CONTROL_SHAPES
+        }
+    )
 
 
 def render_markdown(result: dict[str, Any]) -> str:

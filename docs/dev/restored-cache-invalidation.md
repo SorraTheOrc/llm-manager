@@ -82,3 +82,20 @@ The measured run. It needs the GPU, writes ~0.5–0.7 GiB per snapshot, and woul
 contend with the traffic the residency window is measuring
 (LP-0MXHNC12Y0028IQ7). Shapes, attribution, guards and artefact are implemented
 and tested (13 tests); the run is a short sweep when the machine is quiet.
+
+## Comparing like with like
+
+`slot_relation_verdict` compares **only the shapes that are supposed to work**
+(`exact_replay`, `one_turn_extension`, `cross_slot`). The controls
+(`prefix_drift`, `cold_control`) stay in the table and keep driving the drift
+guard, but they are excluded from the comparison.
+
+Why: on the first valid run the sentence read *"cross-slot is better than
+same-slot (hit-rate 100 % vs 50 %)"* — and the 50 % was the mean of four same-slot
+cells, two of which fail by design. The corrected sentence for that same run is
+*"no different (100 % vs 100 %), so restored prefixes are fully reusable either
+way"* (LP-0MXKCXNRV001U271). A verdict that can be reversed by its own controls is
+worse than no verdict.
+
+The sentence also names the shapes that fed it, so the figure can be audited
+without re-deriving the mix.

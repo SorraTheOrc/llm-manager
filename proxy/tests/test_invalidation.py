@@ -229,3 +229,61 @@ def test_a_cold_control_must_show_a_full_re_prefill():
     # 1 018 / 38 000 is a 97 % "hit" with no snapshot: the signature of a
     # prompt the server had already seen.
     assert contaminated["cells"]["cold_control|38000|same_slot"]["hit_rate"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# The verdict must compare like with like (LP-0MXKCXNRV001U271)
+#
+# On the first valid run the sentence read "cross-slot is better than same-slot
+# (100 % vs 50 %)" because the 50 % was the mean of four same-slot cells, two of
+# which are controls that fail by design.
+# ---------------------------------------------------------------------------
+
+
+def _cell(shape, relation, prompt_n):
+    return _attempt(shape=shape, relation=relation, prompt_n=prompt_n,
+                    slot_id=1 if relation == "cross_slot" else 0)
+
+
+def test_controls_do_not_enter_the_comparison():
+    """The invalidation-4 mix: both relations 100 % once controls are excluded."""
+    attempts = [
+        _cell("exact_replay", "same_slot", 4),
+        _cell("one_turn_extension", "same_slot", 4),
+        _cell("prefix_drift", "same_slot", 38_000),
+        _cell("cold_control", "same_slot", 38_000),
+        _cell("cross_slot", "cross_slot", 4),
+    ]
+    result = invalidation.summarise(attempts)
+    sentence = invalidation.slot_relation_verdict(result)
+
+    assert "100% vs 100%" in sentence
+    assert "no different" in sentence
+    assert "better" not in sentence
+
+
+def test_the_verdict_names_the_shapes_it_used():
+    attempts = [
+        _cell("exact_replay", "same_slot", 4),
+        _cell("prefix_drift", "same_slot", 38_000),
+        _cell("cross_slot", "cross_slot", 4),
+    ]
+    sentence = invalidation.slot_relation_verdict(invalidation.summarise(attempts))
+
+    assert "same-slot from exact_replay" in sentence
+    assert "prefix_drift" not in sentence.split("same-slot from")[1]
+
+
+def test_a_both_full_reuse_run_states_that_no_limit_was_found():
+    attempts = [_cell("exact_replay", "same_slot", 4), _cell("cross_slot", "cross_slot", 4)]
+    sentence = invalidation.slot_relation_verdict(invalidation.summarise(attempts))
+
+    assert "fully reusable either way" in sentence
+
+
+def test_controls_only_yields_no_delta_rather_than_a_number():
+    """With controls excluded there is nothing left to compare."""
+    attempts = [_cell("prefix_drift", "same_slot", 38_000)]
+    sentence = invalidation.slot_relation_verdict(invalidation.summarise(attempts))
+
+    assert "Cannot state" in sentence
