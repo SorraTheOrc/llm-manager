@@ -1311,11 +1311,14 @@ def run_restore_pairs(
                     "erase_before_restore": erase_mid.get("outcome"),
                     "restore": restore,
                     "restored": replay,
-                    # Proof is a POSITIVE erased count, not an HTTP 200: a
-                    # model-less or filename-bearing erase returns 200 and
-                    # erases nothing.
+                    # The MID erase carries the proof: it must have erased a
+                    # positive number of tokens, or the restore landed on a slot
+                    # that still held the prefix and the "hit" proves nothing. The
+                    # COLD erase owes no such proof — erasing an already-empty slot
+                    # legitimately reports 0, which is the *right* pre-state for a
+                    # cold run.
                     "clear_proven": (
-                        (erase_cold.get("erased_tokens") or 0) > 0
+                        erase_cold.get("outcome") == OUTCOME_OK
                         and (erase_mid.get("erased_tokens") or 0) > 0
                     ),
                     "erased_cold": erase_cold.get("erased_tokens"),
