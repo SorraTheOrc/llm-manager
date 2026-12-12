@@ -3023,6 +3023,35 @@ server:
   local_prefill_thrash_recovery_fraction: 0.9
 
   # -----------------------------------------------------------------------
+  # Session-level abandoned-slot drain bound
+  # (LP-0MXAZW7JM009NOX2, parent LP-0MWNEUJOH000KMG9 AC3)
+  # -----------------------------------------------------------------------
+  # When the proxy gives up on a local dispatch it keeps that session's next
+  # local retry off local for a **bounded** wait
+  # (``routing_skip_local … reason=abandoned_slot_drain
+  # cooldown_remaining=Ns``) so the retry is not admitted behind work the proxy
+  # itself abandoned. The wait is the measured ``cancel → stop processing``
+  # drain: p90 **6.585 s**, one ``ubatch`` at the measured 155.51 tok/s prefill
+  # rate (``docs/dev/abandoned-prefill-release-cancel.md`` §3) — this knob,
+  # default **6.6 s**. ``DEFAULT_ABANDONED_SLOT_TTL_SECONDS`` (900 s) keeps
+  # governing only how long the abandonment stays attributable as a slot
+  # annotation; it never bounds the deferral.
+  #
+  # Only a **genuine** abandonment defers: an eviction with measured prefill
+  # progress or a resolved llama-server task id, i.e. work that may still be
+  # draining upstream. A **starved** eviction (zero measured progress and no
+  # task id — the victim's work never started because another session held the
+  # only prefill slot) is still recorded for the annotation, but never defers
+  # the session (LP-0MXAZW503008YHN2 / LP-0MXAZW7JM009NOX2). A ``/slots``
+  # observation that proves the slot free still clears the deferral earlier
+  # than the bound.
+  #
+  # ROLLBACK: ``0`` disables the session deferral entirely (the annotation is
+  # unchanged). A missing or malformed value falls back to 6.6 s, so a typo
+  # cannot silently switch the protection off.
+  local_abandoned_drain_bound_seconds: 6.6
+
+  # -----------------------------------------------------------------------
   # Local-route starvation detector (LP-0MVWFKIVO007EGDU, parent AC11)
   # -----------------------------------------------------------------------
   # One bounded WARNING (``local_route_starved``) when the local route is armed

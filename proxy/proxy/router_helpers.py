@@ -1946,9 +1946,43 @@ DECODE_STALLED_REASON = "decode_stalled"
 
 LOCAL_GATE_REASON_ABANDONED_DRAIN = "abandoned_slot_drain"
 
+#: The measured bound on the ``abandoned_slot_drain`` session deferral
+#: (LP-0MXAZW7JM009NOX2, parent AC3). The bound is the recorded
+#: ``cancel → stop processing`` latency: p90 **6.585 s**, one ``ubatch`` at
+#: the measured 155.51 tok/s prefill rate
+#: (``docs/dev/abandoned-prefill-release-cancel.md`` §3). It caps the
+#: *deferral* only; :data:`DEFAULT_ABANDONED_SLOT_TTL_SECONDS` still governs
+#: the annotation lifetime. Overridable through
+#: ``server.local_abandoned_drain_bound_seconds`` (``0`` disables the
+#: deferral).
+DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS = 6.6
+
+
+def _get_abandoned_drain_bound_seconds(config) -> float:
+    """Return the ``abandoned_slot_drain`` deferral bound in seconds.
+
+    ``server.local_abandoned_drain_bound_seconds`` is the rollback knob:
+    ``0`` disables the session deferral entirely (the abandonment annotation is
+    unchanged). A missing or malformed value falls back to
+    :data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS` so a config typo cannot
+    silently switch the protection off (mirrors
+    :func:`_get_prefill_thrash_cooldown_seconds`).
+    """
+    section = _prefill_thrash_config_section(config)
+    raw = section.get(
+        "local_abandoned_drain_bound_seconds",
+        DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS,
+    )
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS
+    return max(0.0, seconds)
+
 
 def _abandoned_drain_remaining_for_session(
     session_key: str | None,
+    config=None,
 ) -> float:
     """Seconds until the session's own abandoned drain window is expected to clear.
 
@@ -1956,19 +1990,37 @@ def _abandoned_drain_remaining_for_session(
     identity annotation LP-0MVUVHAQP001IRKK): when *session_key* has a live
     abandoned entry — recorded when the proxy gave up on a dispatch for this
     session — the proxy itself abandoned work there, and this session's
-    immediate retry would land behind that drain. Returns 0 when no own
+    immediate retry could land behind that drain. Returns 0 when no own
     abandoned entry is live (warm path — the gate then behaves exactly as
     before, LP-0MVD8S8DH008E4W4 AC4).
 
-    The returned value is the **remaining recorded drain window** (entry
-    ``abandoned_at + ttl - now``): a bounded wait (mechanism (c)), never a
-    fixed sleep. Expired entries are pruned lazily exactly as by every other
+    Only a **genuine** abandonment defers (LP-0MXAZW7JM009NOX2, parent AC1/AC2):
+    an entry classified :data:`ABANDONMENT_CLASS_STARVED` — zero measured
+    prefill progress and no resolved llama-server task id at eviction, so the
+    victim's work never started upstream and nothing can be draining — is
+    skipped. A missing/unknown class keeps the conservative ``genuine``
+    behaviour. The status-annotation readers are untouched: a starved entry is
+    still live for them.
+
+    The returned value is a **measured, bounded** wait (mechanism (c)), never a
+    fixed sleep: ``min(remaining registry lifetime, remaining measured drain
+    bound)``, where the bound is
+    :data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS` (the measured
+    ``cancel → stop processing`` p90 6.585 s, one ``ubatch`` at 155.51 tok/s)
+    measured from ``abandoned_at`` — never the 900 s registry TTL, which keeps
+    governing only the annotation lifetime. The knob is
+    ``server.local_abandoned_drain_bound_seconds`` (``0`` disables the
+    deferral). Expired entries are pruned lazily exactly as by every other
     registry reader, so a drain that has already cleared (or a fresh
-    ``/slots`` poll that cleared it — observability clears with
-    :func:`_clear_abandoned_slot`) unblocks the next gate call. Read-only with
-    respect to capacity; never assigns a slot.
+    ``/slots`` poll that cleared it earlier than the bound — observability
+    clears with :func:`_clear_abandoned_slot`) unblocks the next gate call.
+    Read-only with respect to capacity; never assigns a slot.
     """
     if not session_key:
+        return 0.0
+    bound = _get_abandoned_drain_bound_seconds(config)
+    if bound <= 0.0:
+        # ``0`` disables the deferral; the annotation is untouched.
         return 0.0
     now = time.monotonic()
     _prune_abandoned_slots(now=now)
@@ -1985,6 +2037,12 @@ def _abandoned_drain_remaining_for_session(
         # session's ghost on the same slot is that session's drain, not this
         # retry's (capacity, not starvation — the AC1 record's H5 verdict).
         if entry.get("session_id") != session_key:
+            continue
+        # A starved eviction (no measured progress, no resolved task id) never
+        # defers: nothing is draining, so the victim must be retried straight
+        # away (LP-0MXAZW7JM009NOX2 AC1). A missing/unknown class is the
+        # conservative ``genuine`` — it keeps deferring exactly as before.
+        if entry.get("class") == ABANDONMENT_CLASS_STARVED:
             continue
         # Only a **real-slot** entry can defer: an endpoint-wide ghost (no
         # resolvable slot identity) cannot name the slot this retry would land
@@ -2007,7 +2065,14 @@ def _abandoned_drain_remaining_for_session(
             started = float(entry.get("abandoned_at", 0.0))
         except (TypeError, ValueError):
             started = 0.0
-        remainder = max(0.0, (started + ttl) - now)
+        registry_remaining = max(0.0, (started + ttl) - now)
+        # The deferral is the *measured* drain, bounded from ``abandoned_at``:
+        # min(remaining registry lifetime, remaining measured bound). Measuring
+        # the bound from abandonment (not ``min(ttl_remaining, bound)`` at read
+        # time) is what lets the deferral END at the bound instead of lingering
+        # until the 900 s annotation TTL (parent AC3).
+        drain_remaining = max(0.0, (started + bound) - now)
+        remainder = min(registry_remaining, drain_remaining)
         best = max(best, remainder)
     return best
 
@@ -2104,9 +2169,10 @@ def _local_dispatch_gate(
             entry,
         )
         return (True, LOCAL_GATE_REASON_POST_DEADLINE_TERMINAL, 0.0)
+    resolved_config = config if config is not None else _server_config_of(srv)
     remaining = _prefill_thrash_cooldown_remaining(
         session_key,
-        config if config is not None else _server_config_of(srv),
+        resolved_config,
         fingerprint=fingerprint,
     )
     if remaining > 0:
@@ -2121,10 +2187,17 @@ def _local_dispatch_gate(
     # Own-drain deferral (LP-0MVW8S8DH008E4W4 / parent AC3, mechanism (c) from
     # the AC1 record): a retry must never be admitted into a slot that is still
     # draining work the proxy abandoned for this session. The refusal is a
-    # bounded wait (cap = one batch tail, measured at p90 6.6 s) — it expends
-    # no lease and never expires a dispatch with zero measured progress. Warm
-    # path untouched: no own abandoned entry ⇒ 0 ⇒ admitted exactly as before.
-    drain_remaining = _abandoned_drain_remaining_for_session(session_key)
+    # bounded wait — capped at DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS (one
+    # measured batch tail, p90 6.6 s; see
+    # docs/dev/abandoned-prefill-release-cancel.md §3) — it expends no lease
+    # and never expires a dispatch with zero measured progress. Only a genuine
+    # abandonment defers: a starved one (no progress, no resolved task id) is
+    # annotated but never defers the victim (LP-0MXAZW7JM009NOX2). Warm path
+    # untouched: no own abandoned entry (or a starved one) ⇒ 0 ⇒ admitted
+    # exactly as before.
+    drain_remaining = _abandoned_drain_remaining_for_session(
+        session_key, resolved_config
+    )
     if drain_remaining > 0:
         _log_local_dispatch_gate_skip(
             srv,
@@ -2362,6 +2435,13 @@ def _record_abandoned_slot(
     entry to ``starved`` (a slot abandoned twice, once with observed progress,
     stays ``genuine``), while the window, ``abandoned_at`` and attribution
     refresh exactly as before.
+
+    *ttl* bounds the **annotation** lifetime only
+    (:data:`DEFAULT_ABANDONED_SLOT_TTL_SECONDS`, 900 s). It never bounds the
+    session's ``abandoned_slot_drain`` deferral: that wait is capped by the
+    measured drain bound (:data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS`, p90
+    6.6 s), and a ``starved`` entry creates no session deferral at all
+    (LP-0MXAZW7JM009NOX2 / parent AC1-AC3).
 
     **Never drops an abandonment** (LP-0MVUVHAQP001IRKK AC1): when *slot_id* is
     not a usable slot identity the entry is stored endpoint-wide under the

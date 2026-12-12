@@ -27,16 +27,18 @@ The fixed contract (parent ACs):
 - no slot assignment, prefill-serialisation default or admission-guard verdict
   moves.
 
-Red-first shape: the fix-pinning assertions are marked ``xfail(strict=True)``
-until the implementation children land and remove the markers:
+Red-first provenance: the fix-pinning assertions were marked
+``xfail(strict=True)`` until the implementation children landed and removed
+them:
 
 - ``LP-0MXAZW503008YHN2`` — classify the abandonment as starved/genuine and
   carry ``progress_observed`` / ``class`` onto the registry entry;
-- ``LP-0MXAZW7JM009NOX2`` — skip ``starved`` entries in the gate and cap the
-  ``genuine`` deferral by ``local_abandoned_drain_bound_seconds``.
+- ``LP-0MXAZW7JM009NOX2`` — skip ``starved`` entries in the gate, cap the
+  ``genuine`` deferral by ``local_abandoned_drain_bound_seconds`` and remove
+  the remaining markers.
 
-The genuine-abandonment regression guard and the AC7 invariant rows are **not**
-xfail: they hold on the current tree and must keep holding after the fix.
+The genuine-abandonment regression guard and the AC7 invariant rows were never
+xfail: they held before the fix and must keep holding after it.
 
 Hermetic: injected monotonic clock, stub server, patched observability snapshot,
 no live ``llama-server``, no network and no wall-clock sleeps.
@@ -274,15 +276,6 @@ def _isolate_abandoned_state(monkeypatch, clock: _InjectedClock):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red-first: dev arms the drain for zero-progress evictions and "
-        f"returns the 900 s registry TTL; {IMPL_CLASSIFY_ITEM} classifies the "
-        f"entry and {IMPL_GATE_ITEM} skips the starved class, removing this "
-        "marker"
-    ),
-)
 def test_starved_eviction_records_abandonment_but_does_not_defer(clock):
     """AC1: the incident sequence — admit, zero-progress dispatch, watchdog
     eviction, next dispatch — must not refuse the victim.
@@ -386,14 +379,6 @@ def test_genuine_abandonment_still_defers_with_attributable_reason(clock):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red-first: dev returns the entry's remaining registry TTL (900 s); "
-        f"{IMPL_GATE_ITEM} caps the genuine deferral by "
-        f"``{DRAIN_BOUND_CONFIG_KEY}`` and removes this marker"
-    ),
-)
 def test_deferral_is_capped_by_the_configured_measured_drain_bound(clock):
     """AC3: an entry with ``ttl_seconds=900`` yields a ``cooldown_remaining``
     no greater than the configured measured bound.
@@ -613,3 +598,120 @@ async def test_admission_guard_verdicts_are_unchanged_by_the_starved_class(
         "the admission-guard verdicts must be unchanged by the starved class: "
         f"{verdicts!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# AC3 — the configured knob, the disabled rollback and the prose/constant tie
+# ---------------------------------------------------------------------------
+
+
+def test_configured_drain_bound_reader_falls_back_on_missing_or_malformed():
+    """AC3: a missing/malformed/non-numeric knob keeps the 6.6 s default, a
+    negative value clamps to 0 (deferral disabled), and an explicit value is
+    honoured — a config typo cannot silently disable the protection."""
+    from proxy.router_helpers import (
+        DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS,
+        _get_abandoned_drain_bound_seconds,
+    )
+
+    assert DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS == DEFAULT_MEASURED_DRAIN_BOUND_S
+    for config in (
+        {},
+        {"server": {}},
+        _config(**{DRAIN_BOUND_CONFIG_KEY: "not-a-number"}),
+        _config(**{DRAIN_BOUND_CONFIG_KEY: None}),
+    ):
+        assert (
+            _get_abandoned_drain_bound_seconds(config)
+            == DEFAULT_MEASURED_DRAIN_BOUND_S
+        ), f"a missing/malformed knob must fall back to the default: {config!r}"
+    assert _get_abandoned_drain_bound_seconds(
+        _config(**{DRAIN_BOUND_CONFIG_KEY: -1})
+    ) == 0.0
+    assert _get_abandoned_drain_bound_seconds(
+        _config(**{DRAIN_BOUND_CONFIG_KEY: 3.25})
+    ) == 3.25
+
+
+def test_zero_bound_disables_the_deferral(clock):
+    """AC3 rollback: ``local_abandoned_drain_bound_seconds: 0`` admits a
+    genuinely-abandoned session while the annotation stays live."""
+    from proxy.router_helpers import _abandoned_slot_for
+
+    record = _dispatch_record(
+        "sess-genuine", 1, last_progress=2461, llama_task_id=4242
+    )
+    srv = _server_stub(
+        records={"sess-genuine": record},
+        config=_config(**{DRAIN_BOUND_CONFIG_KEY: 0}),
+    )
+    entry = _evict_via_production_watchdog(srv, clock, "sess-genuine")
+    assert entry.get("ttl_seconds") == 900.0, (
+        "the 900 s annotation TTL must be untouched by the deferral rollback"
+    )
+
+    refused, reason, remaining = _gate_refuses(srv, "sess-genuine")
+    assert (refused, reason, remaining) == (False, "", 0.0)
+    assert _abandoned_slot_for(1, now=clock.now) is not None, (
+        "disabling the deferral must not drop the annotation"
+    )
+
+
+def test_legacy_entry_without_a_class_keeps_deferring(clock):
+    """AC2 conservative default: an entry written without a ``class`` (a
+    legacy/evidence-absent caller) is treated as ``genuine`` and still defers."""
+    from proxy import router_helpers as helpers
+
+    _record_drain(0, "sess-legacy", "no_progress_watchdog", clock)
+    for entry in helpers._abandoned_slots.values():
+        entry.pop("class", None)
+    srv = _server_stub()
+    refused, reason, remaining = _gate_refuses(srv, "sess-legacy")
+    assert refused is True
+    assert reason == DRAIN_REASON
+    assert 0.0 < remaining <= DEFAULT_MEASURED_DRAIN_BOUND_S
+
+
+def test_documented_bound_agrees_with_the_implemented_constant():
+    """AC3: the prose cannot silently drift from the constant again.
+
+    The docstring/comment have always claimed one measured batch tail (p90
+    6.6 s) while the code returned the 900 s registry TTL. This parses the
+    documented ``p90 <n> s`` figure out of the gate's docstrings/source and
+    asserts it agrees with :data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS` — which
+    must not be the registry TTL.
+    """
+    import inspect
+    import re
+
+    from proxy import router_helpers as helpers
+
+    bound = helpers.DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS
+    assert bound == DEFAULT_MEASURED_DRAIN_BOUND_S
+    assert bound != helpers.DEFAULT_ABANDONED_SLOT_TTL_SECONDS, (
+        "the deferral bound must not be the registry annotation TTL"
+    )
+
+    for label, source in (
+        (
+            "_abandoned_drain_remaining_for_session",
+            inspect.getdoc(helpers._abandoned_drain_remaining_for_session) or "",
+        ),
+        (
+            "_record_abandoned_slot",
+            inspect.getdoc(helpers._record_abandoned_slot) or "",
+        ),
+        ("_local_dispatch_gate", inspect.getsource(helpers._local_dispatch_gate)),
+    ):
+        numbers = {
+            float(match)
+            for match in re.findall(r"p90\s+([0-9]+(?:\.[0-9]+)?)\s*s", source)
+        }
+        assert numbers, (
+            f"{label} must document the measured p90 drain bound: {source!r}"
+        )
+        for number in numbers:
+            assert abs(number - bound) <= 0.05, (
+                f"{label} documents p90 {number} s but the implemented bound is "
+                f"{bound} s — the prose and the constant must agree"
+            )

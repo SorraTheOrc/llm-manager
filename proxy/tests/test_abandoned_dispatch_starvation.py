@@ -12,9 +12,11 @@ measured rate), so the refusal carries the remaining drain as its retry-after.
 
 This module pins the **fixed** contract. It was red-first (every contract
 assertion carried ``xfail(strict=True)`` until the sibling implementation
-LP-0MVW8S8DH008E4W4 landed); the implementation item removed the markers so the
-assertions now run for real. Tests that must hold with or without the fix (the
-harness/state contract and the warm-path guard) are not and never were xfail.
+LP-0MVW8S8DH008E4W4 landed; the bound row stayed red until
+LP-0MXAZW7JM009NOX2 capped the deferral), and both implementation items
+removed their markers so the assertions now run for real. Tests that must hold
+with or without the fix (the harness/state contract and the warm-path guard)
+are not and never were xfail.
 
 No live ``llama-server``, no network, no wall-clock sleeps longer than an
 injected fake second: the abandoned-slot registry runs under the injected
@@ -237,14 +239,6 @@ def test_retry_is_not_admitted_into_own_draining_slot_measured_deficit_variant(
     assert remaining > 0.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red-first: dev reports the entry's remaining registry TTL (900 s); "
-        f"{IMPL_DRAIN_BOUND_ITEM} caps the deferral by the measured drain "
-        "bound and removes this marker"
-    ),
-)
 def test_drain_refusal_bounds_the_wait_to_the_drain_ttl(clock):
     """AC2b: the refusal is a bound, not a quarantine — the retry-after is the
     **measured** drain bound (one batch tail, p90 6.6 s), never the registry's
