@@ -436,6 +436,50 @@ latency plus paid tokens rather than a local wait; it must be bounded by the
 budget; it must be a no-op when no drain is recorded (the warm path must be
 byte-identical).
 
+### 6.1 Measuring the change: the by-class refusal surface
+
+The fix is measured through the existing analysis surface, not a new script:
+`proxy/scripts/analyse_prefill_deadline_residual.py` emits
+`report["abandoned_drain"]` for any window, with `--drain-bound-seconds`
+(default `6.6`, the shipped `server.local_abandoned_drain_bound_seconds`)
+defining "a refusal longer than the bound". The item that owns the measurement
+is `LP-0MXAZWCP80004FJN`; the pre-change effective-bound baseline is
+`LP-0MX1TLC9D007C6VQ`.
+
+The surface counts `routing_skip_local reason=abandoned_slot_drain` **refusals**
+— a `deferral=no` line is a starved entry being *skipped* so the retry is
+admitted, and is counted under `deferral_skips`, never as a refusal — and
+reports, per class:
+
+- the refusal count (`refusals.by_class`), the distinct sessions and the basis
+  each class was established from (`refusals.class_basis`);
+- the `cooldown_remaining` distribution — count, p50, p90, max
+  (`cooldown_remaining_seconds`);
+- how many refusals exceeded the drain bound
+  (`bound_check.by_class[].over_bound`), plus the explicit headline zeros
+  `starved_refusals` and `starved_refusals_over_bound`, and `observed_bound_s`
+  (the `bound_s=` the deployed lines carry).
+
+The three classes are `genuine`, `starved` and `unclassified`. A post-change
+line states its class (`class=` on the refusal and on the
+`abandoned_slot_recorded` entry). A pre-change window has no such field, so the
+class is derived, strongest evidence first: the entry's paired
+`local_eviction_after_acceptance` (`progress_observed=no` **and** an unresolved
+`llama_task_id` ⇒ `starved`), then a positive `prefill_progress_measured`, then
+the last `lease_extended_during_prefill progress=` observation. Evidence-absent
+entries are reported as `unclassified`: the runtime gate treats absence as
+`genuine` (the conservative deferral), but a measurement must not claim a class
+the log cannot support.
+
+Reconciliation is part of the surface (`reconciliation`): every refusal is
+attributed to at most one live `abandoned_slot_recorded` entry (same session,
+within its `ttl_s`), so nothing is double counted; refusals with no live entry
+and entries that never deferred a retry are listed row by row as the unmatched
+remainder. Both classes — including a zero `starved` row — are always emitted,
+so a post-change window states "no starved refusals" as a number rather than
+omitting the key. This record deliberately carries no window figures; the
+measured windows are recorded on the parent item.
+
 ### Batch-size (`-ub`) decision
 
 **No `--batch-size` / `--ubatch-size` change is warranted.** The measured tail

@@ -1,0 +1,28 @@
+# Hermetic proxy-log slice for the by-class abandoned-drain split
+# (LP-0MXAZWCP80004FJN AC1/AC2/AC4/AC5) — POST-change window.
+#
+# Window: 2026-05-01 00:00:00 -> 01:00:00 (synthetic).
+#
+# After the gate change (LP-0MXAZW7JM009NOX2) a starved entry is *skipped*:
+# the retry is admitted and the line says ``class=starved deferral=no``. That
+# line is NOT a refusal — counting it as one would report the fix's admitted
+# retries as its failures. A genuine deferral carries ``class=genuine
+# bound_s=<s>`` and a bounded ``cooldown_remaining``.
+#
+# Ground truth:
+#
+#   post-a  genuine entry, 3 refusals (6 s, 2 s, 7 s)
+#           -> 1 refusal over the 6.6 s bound (the 7 s one)
+#   post-b  starved entry, 0 refusals, 2 admitted retries (deferral=no)
+#           -> the starved row is an EXPLICIT ZERO, never an omitted key
+#
+# No /var/log, network, GPU or llama-server access: the analyser reads only
+# this file.
+
+2026-05-01 00:00:00,000 - INFO - abandoned_slot_recorded session=post-a endpoint=http://localhost:8080 slot=0 slot_source=assignment reason=no_progress_watchdog ttl_s=900 progress_observed=yes class=genuine
+2026-05-01 00:00:01,000 - INFO - abandoned_slot_recorded session=post-b endpoint=http://localhost:8080 slot=1 slot_source=assignment reason=no_progress_watchdog ttl_s=900 progress_observed=no class=starved
+2026-05-01 00:00:10,000 - INFO - routing_skip_local session=post-a reason=abandoned_slot_drain cooldown_remaining=6s entry=router_dispatch class=genuine bound_s=6.6 → refusing local dispatch, chain falls to next provider
+2026-05-01 00:00:12,000 - INFO - routing_skip_local session=post-a reason=abandoned_slot_drain cooldown_remaining=2s entry=router_dispatch class=genuine bound_s=6.6 → refusing local dispatch, chain falls to next provider
+2026-05-01 00:00:14,000 - INFO - routing_skip_local session=post-b reason=abandoned_slot_drain cooldown_remaining=0s entry=router_dispatch class=starved deferral=no → not deferring local dispatch, admitting the retry
+2026-05-01 00:00:16,000 - INFO - routing_skip_local session=post-b reason=abandoned_slot_drain cooldown_remaining=0s entry=router_dispatch class=starved deferral=no → not deferring local dispatch, admitting the retry
+2026-05-01 00:00:20,000 - INFO - routing_skip_local session=post-a reason=abandoned_slot_drain cooldown_remaining=7s entry=router_dispatch class=genuine bound_s=6.6 → refusing local dispatch, chain falls to next provider

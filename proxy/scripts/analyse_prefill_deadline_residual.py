@@ -28,7 +28,21 @@ closure verdict needs:
   share of aborts that were sub-second (LP-0MW7V30AZ007JB5Z). A count of
   events cannot price a defect: a 0.4 s ``measured_cache_deficit`` detour and a
   180 s ``prefill_deadline`` stall are the same +1 to the (b2) event rate and
-  wildly different to the user.
+  wildly different to the user;
+- a **by-class split of ``abandoned_slot_drain`` refusals**
+  (LP-0MXAZWCP80004FJN, parent AC6): every
+  ``routing_skip_local reason=abandoned_slot_drain`` refusal is attributed to
+  the live ``abandoned_slot_recorded`` entry that caused it and classified
+  ``genuine`` / ``starved`` / ``unclassified``, with the
+  ``cooldown_remaining`` distribution (count, p50, p90, max) per class, the
+  check against the deployed drain bound, and the reconciliation of every
+  refusal to a recorded entry. ``class=`` is read from the line and the entry
+  when the window carries it (LP-0MXAZWA50007O7SI); a pre-change window is
+  classified from the entry's paired eviction (zero observed progress **and**
+  no resolved ``llama_task_id`` ⇒ ``starved``) and any evidence-absent entry
+  stays ``unclassified`` so the remainder is reported, never hidden. Every
+  class — and therefore an explicit **zero** ``starved`` row — is always
+  emitted, so "no refusals at all" is a stated number, not an omitted key.
 
 Profile of the evidence, and why it is proxy-log-only
 -----------------------------------------------------
@@ -98,6 +112,12 @@ Usage::
         --start ... --end ... \\
         --llama-log /var/log/llama-proxy/llama-server.log-2026-10-30
 
+    # the abandoned-drain class split is emitted in every report; pass the
+    # deployed ``server.local_abandoned_drain_bound_seconds`` when it differs
+    # from the 6.6 s default so "refusals longer than the bound" stays honest
+    python3 proxy/scripts/analyse_prefill_deadline_residual.py \\
+        --start ... --end ... --drain-bound-seconds 6.6 --json
+
 The JSON payload is the recorded dataset; the prose report is written from it
 (``docs/dev/prefill-deadline-residual.md``) so the ACs stay reproducible after
 the log files rotate away.
@@ -114,6 +134,7 @@ import gzip
 import json
 import re
 import sys
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -324,6 +345,54 @@ DRAIN_EXPIRY_TOLERANCE_SECONDS = 1.0
 #: How far back a same-prompt measurement is borrowed as cluster evidence.
 CLUSTER_HORIZON_SECONDS = 900.0
 
+#: ``routing_skip_local`` reason emitted by the abandoned-drain session gate
+#: (``proxy/proxy/router_helpers.py``). The refusal is a *deferral*; the same
+#: reason is also logged when a ``starved`` entry is skipped and the retry is
+#: admitted (``deferral=no``), which is **not** a refusal
+#: (LP-0MXAZWA50007O7SI AC2).
+REASON_ABANDONED_SLOT_DRAIN = "abandoned_slot_drain"
+
+#: Abandonment classes (LP-0MXAZW503008YHN2 AC1). ``starved`` is the victim of
+#: another session's prefill occupancy — zero measured prefill progress and no
+#: resolved ``llama_task_id`` — so nothing can be draining. ``unclassified`` is
+#: a *report-only* value: an entry/window with no evidence either way is
+#: reported as an unmatched remainder instead of being folded into a class the
+#: runtime gate would have to guess (the gate itself stays conservative and
+#: treats absence as ``genuine``).
+ABANDONMENT_CLASS_GENUINE = "genuine"
+ABANDONMENT_CLASS_STARVED = "starved"
+ABANDONMENT_CLASS_UNCLASSIFIED = "unclassified"
+
+#: Every class the report always emits, in a stable order.
+ABANDONMENT_CLASSES: tuple[str, ...] = (
+    ABANDONMENT_CLASS_GENUINE,
+    ABANDONMENT_CLASS_STARVED,
+    ABANDONMENT_CLASS_UNCLASSIFIED,
+)
+
+#: The shipped ``server.local_abandoned_drain_bound_seconds``
+#: (``DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS`` in ``router_helpers``): the
+#: measured ``cancel → stop processing`` p90 6.585 s, one ``ubatch`` at
+#: 155.51 tok/s. Used only to define "a refusal longer than the bound" in the
+#: report, so it is an explicit argument (``--drain-bound-seconds``) rather
+#: than a value silently read from proxy configuration — this analyser is
+#: deliberately log-only.
+DEFAULT_ABANDONED_DRAIN_BOUND_S = 6.6
+
+#: How close before an ``abandoned_slot_recorded`` line its producing
+#: ``local_eviction_after_acceptance`` line may sit. The proxy emits them in
+#: the same millisecond; the slack absorbs a clock tick without pairing an
+#: unrelated earlier eviction.
+ABANDONED_RECORD_EVICTION_PAIR_S = 2.0
+
+#: How far back a *weaker* legacy signal may sit when the window carries no
+#: ``local_eviction_after_acceptance`` line for an abandonment (most tenancy
+#: evictions log ``local_eviction`` instead). Longer than the 180 s prefill
+#: deadline so a full-deadline dispatch's last progress observation is still
+#: in scope, shorter than the 900 s registry TTL so a previous dispatch's
+#: evidence is not borrowed.
+ABANDONED_RECORD_EVIDENCE_HORIZON_S = 300.0
+
 LINE_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3})")
 FIELD = re.compile(r"([A-Za-z_]+)=(\S+)")
 
@@ -493,6 +562,62 @@ class EvictionEvent:
         if self.estimated_tokens <= 0:
             return 0.0
         return max(0.0, 1.0 - (self.new_tokens / self.estimated_tokens))
+
+
+@dataclass(frozen=True)
+class AbandonedSlotRecord:
+    """One ``abandoned_slot_recorded`` line (the registry entry's provenance).
+
+    ``explicit_class`` is the ``class=`` token the observability change
+    (LP-0MXAZWA50007O7SI) appended; ``None`` on a pre-change line, where the
+    class has to be derived from the paired eviction. ``ttl_s`` is the entry's
+    registry lifetime — the *legacy* deferral bound, which is exactly what the
+    by-class cooldown distribution has to expose.
+    """
+
+    ts: datetime
+    session: str
+    slot: int | None = None
+    slot_source: str | None = None
+    reason: str | None = None
+    ttl_s: float | None = None
+    progress_observed: bool | None = None
+    explicit_class: str | None = None
+
+    def is_live(self, ts: datetime) -> bool:
+        """Whether the entry may still defer a dispatch at *ts*.
+
+        An unknown lifetime is treated as live: the report must never drop a
+        refusal's attribution because the entry's TTL was not printed.
+        """
+        if ts < self.ts:
+            return False
+        if self.ttl_s is None:
+            return True
+        return (ts - self.ts).total_seconds() < self.ttl_s
+
+
+@dataclass(frozen=True)
+class AbandonedDrainEvent:
+    """One ``routing_skip_local reason=abandoned_slot_drain`` line.
+
+    The gate emits the same reason for a **deferral** (a refusal) and for a
+    ``starved`` entry that is *skipped* so the retry is admitted
+    (``deferral=no``). Only the deferral is a refusal; conflating the two would
+    count the fix's admitted retries as its refusals.
+    """
+
+    ts: datetime
+    session: str
+    cooldown_remaining_s: float | None = None
+    entry: str | None = None
+    explicit_class: str | None = None
+    bound_s: float | None = None
+    deferral: str | None = None
+
+    @property
+    def is_refusal(self) -> bool:
+        return self.deferral != "no"
 
 
 @dataclass(frozen=True)
@@ -680,6 +805,16 @@ class WindowLog:
     #: LP-0MWM0CPQN009SHJR: the retry-outcome join's raw material.
     dispatch_outcomes: list[DispatchOutcome] = field(default_factory=list)
     first_bytes: list[FirstByte] = field(default_factory=list)
+    #: LP-0MXAZWCP80004FJN: abandoned-drain refusals and the recorded entries
+    #: they must reconcile against.
+    abandoned_drain_events: list[AbandonedDrainEvent] = field(default_factory=list)
+    abandoned_records: list[AbandonedSlotRecord] = field(default_factory=list)
+    #: LP-0MXAZWCP80004FJN: ``(ts, session, progress)`` from
+    #: ``lease_extended_during_prefill``. ``progress`` is the numeric prefill
+    #: progress last measured for the session, or ``None`` when the line
+    #: reported none (``progress=None``). This is the fallback evidence for a
+    #: pre-change abandonment whose exact eviction line is absent.
+    lease_progress: list[tuple[datetime, str, int | None]] = field(default_factory=list)
     lines_in_window: int = 0
     duplicate_lines_dropped: int = 0
     files_read: int = 0
@@ -839,6 +974,42 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
             )
         )
         return
+    if "abandoned_slot_recorded " in line:
+        fields = parse_fields(line)
+        session = fields.get("session")
+        if session and session != "unknown":
+            log.abandoned_records.append(
+                AbandonedSlotRecord(
+                    ts=ts,
+                    session=session,
+                    slot=_maybe_int(fields.get("slot")),
+                    slot_source=fields.get("slot_source"),
+                    reason=fields.get("reason"),
+                    ttl_s=_float(fields.get("ttl_s")),
+                    progress_observed=_tri_state(fields.get("progress_observed")),
+                    explicit_class=_abandonment_class(fields.get("class")),
+                )
+            )
+        return
+    if "routing_skip_local " in line:
+        fields = parse_fields(line)
+        if fields.get("reason") == REASON_ABANDONED_SLOT_DRAIN:
+            session = fields.get("session")
+            if session:
+                log.abandoned_drain_events.append(
+                    AbandonedDrainEvent(
+                        ts=ts,
+                        session=session,
+                        cooldown_remaining_s=_float(
+                            (fields.get("cooldown_remaining") or "").rstrip("s") or None
+                        ),
+                        entry=fields.get("entry"),
+                        explicit_class=_abandonment_class(fields.get("class")),
+                        bound_s=_float(fields.get("bound_s")),
+                        deferral=fields.get("deferral"),
+                    )
+                )
+        return
     if "prefill_progress_measured " in line:
         fields = parse_fields(line)
         log.measurements.append(
@@ -857,6 +1028,9 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
         session = fields.get("session")
         if session:
             log.lease_extensions.append((ts, session))
+            log.lease_progress.append(
+                (ts, session, _maybe_int(fields.get("progress")))
+            )
             log.progress_signatures.append(
                 ProgressSignature(ts, session, "lease_extended_during_prefill", fields.get("progress") or "unknown")
             )
@@ -2605,6 +2779,445 @@ def backend_prefill_accounting(log: WindowLog, llama_log: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Abandoned-drain refusals split by abandonment class
+# ---------------------------------------------------------------------------
+
+
+def _by_session(items) -> dict[str, list]:
+    """Group session-bearing rows, each group sorted by timestamp."""
+    grouped: dict[str, list] = defaultdict(list)
+    for item in items:
+        grouped[item.session].append(item)
+    for rows in grouped.values():
+        rows.sort(key=lambda row: row.ts)
+    return grouped
+
+
+def _abandonment_class(value: str | None) -> str | None:
+    """Return a *known* abandonment class token, or ``None`` when absent.
+
+    Absence is meaningful: a pre-``LP-0MXAZWA50007O7SI`` line carries no
+    ``class=`` field, and inventing one would publish a fabricated split.
+    """
+    if value in (ABANDONMENT_CLASS_GENUINE, ABANDONMENT_CLASS_STARVED):
+        return value
+    return None
+
+
+def _paired_eviction(record: AbandonedSlotRecord, evictions) -> EvictionEvent | None:
+    """The eviction that produced *record* (same session, at/just before it)."""
+    best: EvictionEvent | None = None
+    for eviction in evictions:
+        if eviction.ts > record.ts:
+            continue
+        if (record.ts - eviction.ts).total_seconds() > ABANDONED_RECORD_EVICTION_PAIR_S:
+            continue
+        if (
+            record.slot is not None
+            and eviction.slot_id is not None
+            and eviction.slot_id != record.slot
+        ):
+            continue
+        if best is None or eviction.ts >= best.ts:
+            best = eviction
+    return best
+
+
+def _record_class(
+    record: AbandonedSlotRecord,
+    *,
+    evictions,
+    measurements,
+    lease_progress,
+) -> tuple[str, str]:
+    """Classify one recorded abandonment as ``(class, basis)``.
+
+    The parent's definition (assumption 1) is ``starved`` = **no measured
+    numeric progress and no resolved ``llama_task_id``**. The runtime gate
+    treats an evidence-absent path as ``genuine`` (conservative deferral); this
+    report deliberately does not — it returns ``unclassified`` so the
+    remainder is visible instead of being counted into a class the evidence
+    cannot support.
+
+    Evidence ladder, strongest first:
+
+    1. ``class=`` printed on the entry (post-change);
+    2. the paired ``local_eviction_after_acceptance`` — the exact runtime
+       inputs (``progress_observed`` **and** ``llama_task_id``);
+    3. a measured prefill progress for the session in the dispatch horizon
+       (positive progress ⇒ ``genuine``);
+    4. the last ``lease_extended_during_prefill progress=`` observation — ``None``
+       means the proxy measured no progress; weaker, because it cannot see
+       whether a ``llama_task_id`` resolved;
+    5. otherwise ``unclassified``.
+    """
+    if record.explicit_class is not None:
+        return record.explicit_class, "explicit_record"
+    eviction = _paired_eviction(record, evictions)
+    if eviction is not None:
+        if eviction.progress_observed is None:
+            return ABANDONMENT_CLASS_UNCLASSIFIED, "eviction_without_progress_field"
+        if eviction.progress_observed is False and eviction.llama_task_id is None:
+            return ABANDONMENT_CLASS_STARVED, "legacy_eviction_evidence"
+        return ABANDONMENT_CLASS_GENUINE, "legacy_eviction_evidence"
+    if _measured_progress_in_horizon(record, measurements):
+        return ABANDONMENT_CLASS_GENUINE, "legacy_measured_progress"
+    progress, observed = _last_lease_progress(record, lease_progress)
+    if observed:
+        if progress is not None and progress > 0:
+            return ABANDONMENT_CLASS_GENUINE, "legacy_lease_evidence"
+        return ABANDONMENT_CLASS_STARVED, "legacy_lease_evidence"
+    return ABANDONMENT_CLASS_UNCLASSIFIED, "no_progress_evidence"
+
+
+def _measured_progress_in_horizon(record: AbandonedSlotRecord, measurements) -> bool:
+    """Whether a positive ``prefill_progress_measured`` sits in the horizon."""
+    for measurement in measurements:
+        if measurement.ts > record.ts:
+            break
+        if (record.ts - measurement.ts).total_seconds() > ABANDONED_RECORD_EVIDENCE_HORIZON_S:
+            continue
+        if measurement.measured_new_tokens > 0:
+            return True
+    return False
+
+
+def _last_lease_progress(
+    record: AbandonedSlotRecord,
+    lease_progress,
+) -> tuple[int | None, bool]:
+    """``(progress, observed)`` for the session's last lease extension.
+
+    ``observed`` is ``False`` when the window carries no extension line for the
+    session in the horizon — absence of evidence, **not** evidence of no
+    progress. When observed, ``progress is None`` means the proxy reported no
+    measured progress (``progress=None``).
+    """
+    for ts, session, progress in reversed(lease_progress):
+        if session != record.session or ts > record.ts:
+            continue
+        if (record.ts - ts).total_seconds() > ABANDONED_RECORD_EVIDENCE_HORIZON_S:
+            return None, False
+        return progress, True
+    return None, False
+
+
+def _live_record_for(
+    event: AbandonedDrainEvent,
+    records_by_session: dict[str, list[AbandonedSlotRecord]],
+) -> AbandonedSlotRecord | None:
+    """The recorded entry backing *event*: the newest one for the session that
+    is still within its registry lifetime at the refusal instant.
+
+    A newer entry is always the effective one, and an earlier entry expires no
+    later than it, so a single lookup is sufficient — a refusal whose only
+    entry has expired is genuinely unattributable and reported as such.
+    """
+    rows = records_by_session.get(event.session) or []
+    if not rows:
+        return None
+    position = bisect_right(rows, event.ts, key=lambda row: row.ts) - 1
+    if position < 0:
+        return None
+    record = rows[position]
+    return record if record.is_live(event.ts) else None
+
+
+def _isoformat(ts: datetime) -> str:
+    return ts.isoformat(sep=" ", timespec="seconds")
+
+
+def abandoned_drain_split(
+    log: WindowLog,
+    *,
+    drain_bound_seconds: float = DEFAULT_ABANDONED_DRAIN_BOUND_S,
+) -> dict:
+    """Count ``abandoned_slot_drain`` refusals by abandonment class (AC1/AC2).
+
+    Every refusal is attributed to **at most one** live ``abandoned_slot_recorded``
+    entry for its session, so a deferral is never double counted; refusals with
+    no live entry and entries that never deferred a retry are both reported as
+    the unmatched remainder. The ``cooldown_remaining`` distribution and the
+    over-bound count are emitted for every class, including the ones with zero
+    observations, so "no ``starved`` refusals" is an explicit zero row.
+    """
+    evictions_by_session = _by_session(log.evictions)
+    records_by_session = _by_session(log.abandoned_records)
+    measurements_by_session = _by_session(log.measurements)
+    lease_progress_by_session: dict[str, list] = defaultdict(list)
+    for ts, session, progress in log.lease_progress:
+        lease_progress_by_session[session].append((ts, session, progress))
+    for rows in lease_progress_by_session.values():
+        rows.sort(key=lambda row: row[0])
+    record_class = {
+        id(record): _record_class(
+            record,
+            evictions=evictions_by_session.get(record.session, []),
+            measurements=measurements_by_session.get(record.session, []),
+            lease_progress=lease_progress_by_session.get(record.session, []),
+        )
+        for record in log.abandoned_records
+    }
+
+    refusals = sorted(
+        (event for event in log.abandoned_drain_events if event.is_refusal),
+        key=lambda event: (event.ts, event.session),
+    )
+    skips = sorted(
+        (event for event in log.abandoned_drain_events if not event.is_refusal),
+        key=lambda event: (event.ts, event.session),
+    )
+
+    class_counts: Counter = Counter()
+    attributed_class_counts: Counter = Counter()
+    unmatched_class_counts: Counter = Counter()
+    basis_counts: Counter = Counter()
+    cooldowns: dict[str, list[float]] = defaultdict(list)
+    over_bound: Counter = Counter()
+    sessions_by_class: dict[str, set[str]] = defaultdict(set)
+    per_record_refusals: Counter = Counter()
+    unmatched: list[dict] = []
+    class_mismatches: list[dict] = []
+    refusal_rows: list[dict] = []
+    entry_slot_source_counts: Counter = Counter()
+    observed_bound_s: set[float] = set()
+
+    for event in refusals:
+        record = _live_record_for(event, records_by_session)
+        if event.explicit_class is not None:
+            cls, basis = event.explicit_class, "explicit_refusal"
+        elif record is not None:
+            cls, basis = record_class[id(record)]
+        else:
+            cls, basis = ABANDONMENT_CLASS_UNCLASSIFIED, "no_live_record"
+
+        class_counts[cls] += 1
+        basis_counts[basis] += 1
+        sessions_by_class[cls].add(event.session)
+        if event.cooldown_remaining_s is not None:
+            cooldowns[cls].append(event.cooldown_remaining_s)
+            if event.cooldown_remaining_s > drain_bound_seconds:
+                over_bound[cls] += 1
+        if event.bound_s is not None:
+            observed_bound_s.add(event.bound_s)
+
+        if record is not None:
+            per_record_refusals[id(record)] += 1
+            attributed_class_counts[cls] += 1
+            entry_slot_source_counts[record.slot_source or "unknown"] += 1
+            if event.explicit_class is not None:
+                record_cls = record_class[id(record)][0]
+                if record_cls != event.explicit_class:
+                    class_mismatches.append(
+                        {
+                            "ts": _isoformat(event.ts),
+                            "session": event.session,
+                            "refusal_class": event.explicit_class,
+                            "entry_class": record_cls,
+                            "entry_ts": _isoformat(record.ts),
+                        }
+                    )
+        else:
+            unmatched_class_counts[cls] += 1
+            entry_slot_source_counts["unmatched"] += 1
+            unmatched.append(
+                {
+                    "ts": _isoformat(event.ts),
+                    "session": event.session,
+                    "cooldown_remaining_s": event.cooldown_remaining_s,
+                    "class": cls,
+                }
+            )
+
+        refusal_rows.append(
+            {
+                "ts": _isoformat(event.ts),
+                "session": event.session,
+                "class": cls,
+                "class_basis": basis,
+                "cooldown_remaining_s": event.cooldown_remaining_s,
+                "entry": event.entry,
+                "entry_ts": _isoformat(record.ts) if record is not None else None,
+            }
+        )
+
+    record_class_counts = Counter(cls for cls, _ in record_class.values())
+    record_basis_counts = Counter(basis for _, basis in record_class.values())
+    entries_without_refusals = [
+        {
+            "ts": _isoformat(record.ts),
+            "session": record.session,
+            "slot": record.slot,
+            "slot_source": record.slot_source,
+            "class": record_class[id(record)][0],
+        }
+        for record in log.abandoned_records
+        if per_record_refusals[id(record)] == 0
+    ]
+
+    skip_class_counts = Counter(
+        event.explicit_class or ABANDONMENT_CLASS_UNCLASSIFIED for event in skips
+    )
+
+    attributed_total = sum(attributed_class_counts.values())
+    double_counted = len(refusals) - attributed_total - len(unmatched)
+
+    by_class = {cls: class_counts.get(cls, 0) for cls in ABANDONMENT_CLASSES}
+    return {
+        "definition": {
+            "refusal": (
+                "routing_skip_local reason=abandoned_slot_drain without "
+                "deferral=no (a deferral; a starved skip is an admitted retry)"
+            ),
+            "skip": (
+                "routing_skip_local reason=abandoned_slot_drain deferral=no "
+                "(class=starved entry skipped; not a refusal)"
+            ),
+            "classes": list(ABANDONMENT_CLASSES),
+            "class_derivation": [
+                "explicit class= on the refusal line (post-change)",
+                "explicit class= on the live abandoned_slot_recorded entry (post-change)",
+                (
+                    "legacy: the entry's paired local_eviction_after_acceptance — "
+                    "starved iff progress_observed=no AND llama_task_id is unresolved"
+                ),
+                (
+                    "legacy fallback: a positive prefill_progress_measured in the "
+                    "dispatch horizon ⇒ genuine; the last "
+                    "lease_extended_during_prefill progress= observation — "
+                    "progress=None ⇒ starved (weaker: it cannot see the task id)"
+                ),
+                (
+                    "otherwise unclassified: an evidence-absent path is reported as "
+                    "an unmatched remainder, never folded into genuine/starved"
+                ),
+            ],
+            "reconciliation": (
+                "each refusal is attributed to at most one live recorded entry "
+                "(same session, within ttl_s); unmatched refusals and "
+                "never-deferred entries are both reported"
+            ),
+            "drain_bound_seconds": drain_bound_seconds,
+        },
+        "refusals": {
+            "total": len(refusals),
+            "by_class": by_class,
+            "by_class_share": {
+                cls: _share(by_class[cls], len(refusals)) for cls in ABANDONMENT_CLASSES
+            },
+            "distinct_sessions": {
+                cls: len(sessions_by_class.get(cls, ())) for cls in ABANDONMENT_CLASSES
+            },
+            # The entry provenance an operator also reads directly: on a
+            # pre-change window ``assignment`` vs ``endpoint_wide`` is the
+            # observable "deferrable" split the 2026-11-28 baseline quoted.
+            "by_entry_slot_source": dict(sorted(entry_slot_source_counts.items())),
+            "class_basis": dict(sorted(basis_counts.items())),
+            "events": refusal_rows,
+        },
+        "cooldown_remaining_seconds": {
+            cls: _percentiles(cooldowns.get(cls, ())) for cls in ABANDONMENT_CLASSES
+        },
+        "bound_check": {
+            "bound_seconds": drain_bound_seconds,
+            "source": (
+                "--drain-bound-seconds (default: the shipped "
+                "server.local_abandoned_drain_bound_seconds 6.6 s)"
+            ),
+            # The bound the deployed line itself reports (post-change), so an
+            # operator can confirm the configured value without reading config.
+            "observed_bound_s": sorted(observed_bound_s),
+            "by_class": {
+                cls: {
+                    "count": by_class[cls],
+                    "over_bound": over_bound.get(cls, 0),
+                    "without_cooldown": by_class[cls]
+                    - len(cooldowns.get(cls, ())),
+                }
+                for cls in ABANDONMENT_CLASSES
+            },
+            # AC4: the headline zero stated explicitly, not implied by a
+            # missing row.
+            "starved_refusals": by_class[ABANDONMENT_CLASS_STARVED],
+            "starved_refusals_over_bound": over_bound.get(
+                ABANDONMENT_CLASS_STARVED, 0
+            ),
+        },
+        "deferral_skips": {
+            "total": len(skips),
+            "by_class": {
+                cls: skip_class_counts.get(cls, 0) for cls in ABANDONMENT_CLASSES
+            },
+        },
+        "recorded_entries": {
+            "total": len(log.abandoned_records),
+            "by_class": {
+                cls: record_class_counts.get(cls, 0) for cls in ABANDONMENT_CLASSES
+            },
+            "class_basis": dict(sorted(record_basis_counts.items())),
+            "by_slot_source": dict(
+                sorted(
+                    Counter(
+                        record.slot_source or "unknown"
+                        for record in log.abandoned_records
+                    ).items()
+                )
+            ),
+            "by_reason": dict(
+                sorted(
+                    Counter(
+                        record.reason or "unknown" for record in log.abandoned_records
+                    ).items()
+                )
+            ),
+            "ttl_seconds": sorted(
+                {
+                    record.ttl_s
+                    for record in log.abandoned_records
+                    if record.ttl_s is not None
+                }
+            ),
+        },
+        "reconciliation": {
+            "refusals_total": len(refusals),
+            "refusals_attributed_to_recorded_entry": attributed_total,
+            "refusals_attributed_by_class": {
+                cls: attributed_class_counts.get(cls, 0)
+                for cls in ABANDONMENT_CLASSES
+            },
+            "refusals_unmatched": len(unmatched),
+            "refusals_unmatched_by_class": {
+                cls: unmatched_class_counts.get(cls, 0)
+                for cls in ABANDONMENT_CLASSES
+            },
+            "unmatched_refusals": unmatched,
+            "entries_total": len(log.abandoned_records),
+            "entries_with_refusals": len(per_record_refusals),
+            "entries_without_refusals": len(entries_without_refusals),
+            "entries_without_refusals_detail": entries_without_refusals,
+            "refusals_per_entry": _percentiles(per_record_refusals.values()),
+            "class_mismatches": class_mismatches,
+            "double_counted": double_counted,
+            "checks": {
+                "refusals_attributed_at_most_once": double_counted == 0,
+                "total_equals_attributed_plus_unmatched": (
+                    len(refusals) == attributed_total + len(unmatched)
+                ),
+                "by_class_equals_attributed_plus_unmatched": all(
+                    by_class[cls]
+                    == attributed_class_counts.get(cls, 0)
+                    + unmatched_class_counts.get(cls, 0)
+                    for cls in ABANDONMENT_CLASSES
+                ),
+                "entries_by_class_equals_classified_entries": (
+                    sum(record_class_counts.values()) == len(log.abandoned_records)
+                ),
+            },
+        },
+    }
+
+
 def build_report(
     log: WindowLog,
     start: datetime,
@@ -2613,6 +3226,7 @@ def build_report(
     log_dir: str | None = None,
     llama_log: str | None = None,
     deadline_seconds: float = DEFAULT_PREFILL_DEADLINE_S,
+    drain_bound_seconds: float = DEFAULT_ABANDONED_DRAIN_BOUND_S,
 ) -> dict:
     hours = max((end - start).total_seconds() / 3600.0, 0.0)
     llama, llama_spec = _load_llama_lifecycle(llama_log)
@@ -2697,6 +3311,13 @@ def build_report(
                 log, window_rows, verdict_basis
             ),
         ),
+        # AC1/AC2 (LP-0MXAZWCP80004FJN): the abandoned-drain refusals split by
+        # class, with the cooldown distribution and the reconciliation to the
+        # recorded entries that caused them. Always present: a window with no
+        # drain refusals reports explicit zeros rather than a missing key.
+        "abandoned_drain": abandoned_drain_split(
+            log, drain_bound_seconds=drain_bound_seconds
+        ),
         "events": rows,
     }
     if llama_log:
@@ -2738,7 +3359,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="analyse_prefill_deadline_residual.py",
         description=(
             "Count, split and attribute local_eviction_after_acceptance "
-            "reason=prefill_deadline events in a proxy log window."
+            "events and abandoned_slot_drain refusals in a proxy log window."
         ),
     )
     parser.add_argument("--log-dir", default=DEFAULT_LOG_DIR, help=f"proxy log directory (default {DEFAULT_LOG_DIR})")
@@ -2762,6 +3383,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "prefill-deadline backstop in seconds, used only to define the "
             "'at or near deadline' stall bucket (default: %(default)s, the "
             "shipped local_prefill_deadline_seconds); log-only analysis cannot "
+            "read proxy config, so pass the deployed value if it differs"
+        ),
+    )
+    parser.add_argument(
+        "--drain-bound-seconds",
+        type=float,
+        default=DEFAULT_ABANDONED_DRAIN_BOUND_S,
+        help=(
+            "the deployed server.local_abandoned_drain_bound_seconds, used only "
+            "to define 'a refusal longer than the drain bound' in the "
+            "by-class split (default: %(default)s); log-only analysis cannot "
             "read proxy config, so pass the deployed value if it differs"
         ),
     )
@@ -2792,6 +3424,7 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=args.log_dir,
         llama_log=args.llama_log,
         deadline_seconds=args.deadline_seconds,
+        drain_bound_seconds=args.drain_bound_seconds,
     )
     if failures:
         report["source"]["unreadable_files"] = failures
@@ -2950,6 +3583,34 @@ def _text_summary(report: dict) -> str:
             f"any-session dispatch-start: "
             f"{resting.get('any_session_dispatch_start_count', resting['count'])}"
             f"/{resting['total']})"
+        )
+    drain = report.get("abandoned_drain")
+    if drain:
+        refusals = drain["refusals"]
+        bound = drain["bound_check"]
+        lines.append(
+            "abandoned_slot_drain refusals: "
+            + ", ".join(
+                f"{cls}={refusals['by_class'][cls]}" for cls in ABANDONMENT_CLASSES
+            )
+            + f" (total {refusals['total']})"
+        )
+        for cls in ABANDONMENT_CLASSES:
+            dist = drain["cooldown_remaining_seconds"][cls]
+            row = bound["by_class"][cls]
+            lines.append(
+                f"  {cls}: cooldown_remaining_s n={dist['count']} "
+                f"p50={dist['p50']} p90={dist['p90']} max={dist['max']}; "
+                f"{row['over_bound']} over the {bound['bound_seconds']:g} s bound"
+            )
+        reconciliation = drain["reconciliation"]
+        lines.append(
+            "  reconcile: "
+            f"{reconciliation['refusals_attributed_to_recorded_entry']}"
+            f"/{reconciliation['refusals_total']} refusals attributed to a "
+            f"recorded entry, {reconciliation['refusals_unmatched']} unmatched, "
+            f"{reconciliation['entries_without_refusals']} entries never deferred, "
+            f"{reconciliation['double_counted']} double counted"
         )
     restarts = report["source"].get("restarts_in_window") or []
     if restarts:
