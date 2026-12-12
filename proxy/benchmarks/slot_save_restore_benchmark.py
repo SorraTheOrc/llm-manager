@@ -1398,7 +1398,16 @@ def run_invalidation(
         use_slot: int,
         *,
         save_first: bool,
+        replay_prompt: str | None = None,
     ) -> None:
+        """One shape. *prompt* is what gets prefilled and saved (when saving);
+        *replay_prompt* is what is sent afterwards, defaulting to *prompt*.
+
+        The split is load-bearing for ``prefix_drift``: the snapshot must be of
+        the ORIGINAL head, and the replay must carry a DIFFERENT head. Saving the
+        drifted prompt and replaying it measures a shape against itself and always
+        reports a hit (measured 2026-12-11, LP-0MXKBKR8V003QL3H).
+        """
         common = {
             "band": fixture.band.name,
             "target_tokens": fixture.band.target_tokens,
@@ -1443,7 +1452,7 @@ def run_invalidation(
                 timeout_s=timeout_s, model=model, sequence=index, **common
             )
         replay = completion_row(
-            client, base_url=base_url, prompt=prompt, model=model,
+            client, base_url=base_url, prompt=replay_prompt or prompt, model=model,
             timeout_s=completion_timeout, id_slot=use_slot,
             prompt_total_hint=fixture.native_tokens, filename=filename,
             sequence=index, **common
@@ -1472,9 +1481,17 @@ def run_invalidation(
                  slot_id, save_first=True)
         _attempt("one_turn_extension", invalidation_module.SAME_SLOT, fixture,
                  _extension_prompt(prompt), slot_id, save_first=True)
-        _attempt("prefix_drift", invalidation_module.SAME_SLOT, fixture,
-                 _drift_prompt(prompt), slot_id, save_first=True)
-        _attempt("cold_control", invalidation_module.SAME_SLOT, fixture, prompt,
+        # Drift: save the ORIGINAL head, then replay a prompt whose head differs,
+        # so a hit is impossible unless the credit is wrong (AC3).
+        _attempt("prefix_drift", invalidation_module.SAME_SLOT, fixture, prompt,
+                 slot_id, save_first=True, replay_prompt=_drift_prompt(prompt))
+        # Cold control: a prompt never sent earlier in this run. Erasing the slot
+        # is not enough — llama-server's prompt cache still serves a prompt the
+        # run already prefilled, which made the old control report 97 % "cached"
+        # (LP-0MXKBKR8V003QL3H AC5).
+        _attempt("cold_control", invalidation_module.SAME_SLOT, fixture,
+                 render_prompt(fixture.band.target_tokens,
+                               f"{fixture.salt}-cold-unseen", len(fixture.text)),
                  slot_id, save_first=False)
         if second_slot_id is None:
             attempts.append(

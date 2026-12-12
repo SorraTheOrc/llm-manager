@@ -189,3 +189,43 @@ def test_save_before_prefill_shows_up_as_a_cold_replay():
     assert cell["restore_ok_rate"] == 1.0
     assert cell["hit_rate"] == 0.0
     assert cell["tokens_reprocessed_median"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Shape construction (LP-0MXKBKR8V003QL3H)
+#
+# Two controls were measuring themselves: prefix_drift saved the drifted prompt
+# it then replayed (no mismatch to defeat), and cold_control re-sent a prompt the
+# run had already prefilled, so llama-server's prompt cache served it and the
+# "cold" row read 97 % cached.
+# ---------------------------------------------------------------------------
+
+
+def test_a_drifted_replay_of_an_original_snapshot_is_a_miss():
+    """The corrected drift shape: original saved, different head replayed."""
+    attempt = _attempt(shape="prefix_drift", prompt_n=38_000)  # full re-prefill
+    result = invalidation.summarise([attempt])
+
+    cell = result["cells"]["prefix_drift|38000|same_slot"]
+    assert cell["hit_rate"] == 0.0
+    assert result["drift_guard"]["ok"] is True
+
+
+def test_the_old_construction_is_what_the_guard_catches():
+    """Saving the drifted prompt and replaying it always hits — the defect."""
+    self_measuring = _attempt(shape="prefix_drift", prompt_n=4)
+    result = invalidation.summarise([self_measuring])
+
+    assert result["drift_guard"]["ok"] is False
+    assert "over-crediting" in result["drift_guard"]["why"]
+
+
+def test_a_cold_control_must_show_a_full_re_prefill():
+    """An unseen prompt with no snapshot cannot be cached."""
+    cold = invalidation.summarise([_attempt(shape="cold_control", prompt_n=38_000)])
+    contaminated = invalidation.summarise([_attempt(shape="cold_control", prompt_n=1_018)])
+
+    assert cold["cells"]["cold_control|38000|same_slot"]["hit_rate"] == 0.0
+    # 1 018 / 38 000 is a 97 % "hit" with no snapshot: the signature of a
+    # prompt the server had already seen.
+    assert contaminated["cells"]["cold_control|38000|same_slot"]["hit_rate"] == 1.0

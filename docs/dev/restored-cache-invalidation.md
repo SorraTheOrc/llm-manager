@@ -25,8 +25,8 @@ Omitting `--second-slot-id` records the cross-slot shape as
 |---|---|---|
 | `exact_replay` | same prompt, no extension | the best case: upper bound on reuse |
 | `one_turn_extension` | same prompt + a short follow-up | the real session pattern |
-| `prefix_drift` | same tail, **different prompt head** | must always miss — the over-crediting guard |
-| `cold_control` | no snapshot at all | the full-prefill baseline |
+| `prefix_drift` | snapshot of the **original** head, replay of a **different** head | must always miss — the over-crediting guard |
+| `cold_control` | **an unseen prompt**, no snapshot | the full-prefill baseline |
 | `cross_slot` | save on slot A, restore into slot B | the no-affinity production path |
 
 `cross_slot` is not a nicety. This build's native checkpoints are per-slot, so a
@@ -43,6 +43,21 @@ cell actually used, so a cell can be checked against what happened.
 Per cell: hit / partial / miss counts, restore-OK rate, full-reprocessing rate
 (from markers), median cached ratio, and the median fraction re-processed
 (`1 - cached_ratio` — exactly the share the model had to evaluate again).
+
+## Construction rules (learned by running it wrong)
+
+Both controls were, in the first implementation, measuring themselves:
+
+- `prefix_drift` prefilled and saved the *drifted* prompt, then replayed it — a
+  shape compared against its own snapshot, which always hits. The snapshot must be
+  of the original head and the replay must carry the different one.
+- `cold_control` re-sent the prompt the run had already prefilled. **`action=erase`
+  clears the slot's KV but not llama-server's prompt cache**, so the control read
+  97 % cached with no snapshot at all. "Cold" therefore means an **unseen prompt**,
+  not merely a cleared slot.
+
+The drift guard is what caught the first; the second was visible only in the
+per-attempt `prompt_n` (1 018 of 38 127).
 
 ## Two guards
 
