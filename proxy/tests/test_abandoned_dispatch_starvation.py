@@ -39,6 +39,16 @@ IMPL_ITEM = "LP-0MVW8S8DH008E4W4"
 #: pre-existing gate reasons.
 DRAIN_REASON = "abandoned_slot_drain"
 
+#: The **measured** drain bound (parent LP-0MWNEUJOH000KMG9 AC3): one batch
+#: tail at the measured rate (p90 6.6 s), never the 900 s registry memory TTL.
+#: The deferral must end at this bound and the entry must stay live for its
+#: annotation lifetime afterwards.
+MEASURED_DRAIN_BOUND_S = 6.6
+
+#: The child that caps the genuine deferral by the measured bound and removes
+#: this module's bound-test ``xfail(strict=True)`` marker.
+IMPL_DRAIN_BOUND_ITEM = "LP-0MXAZW7JM009NOX2"
+
 
 class _InjectedClock:
     """Monotonic clock that only advances when the test drives it."""
@@ -227,11 +237,21 @@ def test_retry_is_not_admitted_into_own_draining_slot_measured_deficit_variant(
     assert remaining > 0.0
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red-first: dev reports the entry's remaining registry TTL (900 s); "
+        f"{IMPL_DRAIN_BOUND_ITEM} caps the deferral by the measured drain "
+        "bound and removes this marker"
+    ),
+)
 def test_drain_refusal_bounds_the_wait_to_the_drain_ttl(clock):
-    """AC2b: the refusal is a bound, not a quarantine — once the drain ends
-    (the recorded window expires) the same session is admitted again with the
-    ordinary warm-path outcome. Measuring the wait as the remaining drain keeps
-    the bound honest instead of a fixed sleep."""
+    """AC2b: the refusal is a bound, not a quarantine — the retry-after is the
+    **measured** drain bound (one batch tail, p90 6.6 s), never the registry's
+    900 s memory TTL, and once that bound elapses the same session is admitted
+    again even though the entry is still live for its annotation lifetime.
+    Measuring the wait as the remaining measured drain keeps the bound honest
+    instead of a fixed sleep."""
     from proxy.session import _slot_registry_key
 
     srv = _server_stub()
@@ -240,13 +260,22 @@ def test_drain_refusal_bounds_the_wait_to_the_drain_ttl(clock):
         {_slot_registry_key(None, 0): "sess-S"},
         clear=True,
     ):
-        _record_drain(0, "sess-S", "prefill_deadline", clock)
+        # The registry entry keeps its 900 s TTL; only the deferral is capped.
+        entry = _record_drain(0, "sess-S", "prefill_deadline", clock)
+        assert entry["ttl_seconds"] == 900.0
         refused, _reason, remaining = _gate_refuses(srv, "sess-S")
         assert refused is True
-        assert remaining > 0.0
+        assert 0.0 < remaining <= MEASURED_DRAIN_BOUND_S, (
+            "the deferral must be the measured drain bound (<= 6.6 s), not the "
+            f"900 s registry TTL: remaining={remaining!r}"
+        )
 
-        # Drain ends: the recorded window expires (bounded TTL)...
+        # The measured bound — not the registry TTL — ends the deferral; the
+        # entry stays live as an annotation past this point.
         clock.advance(remaining + 1.0)
+        from proxy.router_helpers import _abandoned_slot_for
+
+        assert _abandoned_slot_for(0, now=clock.now) is not None
 
         # ... and the retry is admitted exactly as if no drain had occurred.
         from proxy.router_helpers import _try_acquire_local_dispatch
