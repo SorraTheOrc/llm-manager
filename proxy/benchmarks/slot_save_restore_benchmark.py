@@ -1221,6 +1221,293 @@ def _erase_slot(
     return row
 
 
+def run_memory_mode(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    model: str = "Qwen",
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    max_write_mib: float | None = None,
+    n_target: int = 8,
+    run_label: str | None = None,
+    vram_mib: float | None = None,
+) -> dict[str, Any]:
+    """Save up to *n_target* distinct snapshots under a page-cache budget.
+
+    The budget is applied **before** the first save (LP-0MVKU49K1002FJ2X
+    constraint): a measurement that fills the page cache and harms live inference
+    is not a measurement. Snapshots that do not fit are recorded as truncation.
+    """
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import memory_pressure
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import memory_pressure
+
+    before = _meminfo()
+    budget = memory_pressure.budget_bytes(
+        before.get("MemAvailable", 0), max_write_mib
+    )
+    entries: list[dict[str, Any]] = []
+    spent = 0
+    truncated_at: int | None = None
+
+    for index, fixture in enumerate(fixtures):
+        if index >= n_target:
+            break
+        prompt = render_prompt(
+            fixture.band.target_tokens, f"{fixture.salt}-mem{index}", len(fixture.text)
+        )
+        completion = completion_row(
+            client, base_url=base_url, prompt=prompt, model=model,
+            timeout_s=completion_timeout, id_slot=slot_id,
+            prompt_total_hint=fixture.native_tokens, sequence=index,
+            band=fixture.band.name, target_tokens=fixture.band.target_tokens,
+            fixture_tokens=fixture.native_tokens,
+        )
+        if completion.get("outcome") != OUTCOME_OK:
+            entries.append({"size_bytes": None, "prompt_tokens": None,
+                            "error": f"completion_{completion.get('outcome')}"})
+            continue
+        filename = snapshot_filename(fixture, slot_id, run_label)
+        save = slot_action_row(
+            client, base_url=base_url, slot_id=slot_id, action="save",
+            filename=filename, timeout_s=timeout_model.timeout_for(
+                fixture.band.target_tokens
+            ), model=model, sequence=index, band=fixture.band.name,
+            target_tokens=fixture.band.target_tokens,
+            fixture_tokens=fixture.native_tokens,
+        )
+        path = Path(snapshot_dir, Path(filename).name) if snapshot_dir else None
+        size = None
+        try:
+            size = path.stat().st_size if path else None
+        except OSError:
+            size = None
+        if size is not None and spent + size > budget["bytes"]:
+            # Budget reached: stop and record it. Deleting the just-written
+            # snapshot would hide that the run stopped early.
+            truncated_at = index
+            break
+        spent += size or 0
+        read_bytes, read_elapsed = _read_bandwidth(path)
+        entries.append(
+            {
+                "size_bytes": size if size is not None else read_bytes,
+                "prompt_tokens": completion.get("prompt_total"),
+                "read_elapsed_s": read_elapsed,
+                "save_outcome": save.get("outcome"),
+                "slot_id": slot_id,
+            }
+        )
+
+    after = _meminfo()
+    result = memory_pressure.summarise(
+        entries,
+        before=before,
+        after=after,
+        budget=budget,
+        n_target=n_target,
+        vram_mib=vram_mib,
+    )
+    if truncated_at is not None:
+        result["budget"]["truncated"] = True
+        result["budget"]["truncated_at"] = truncated_at
+        result["budget"]["planned_bytes"] = spent
+    return result
+
+
+def _log_size(path: Path | None) -> int:
+    """Byte size of the llama-server log, or 0 when it is not readable.
+
+    llama.cpp lines carry no timestamps, so byte offsets are the only way to tie
+    a marker to an attempt (LP-0MVKU2J0T0023RRW AC4).
+    """
+    try:
+        return path.stat().st_size if path else 0
+    except OSError:
+        return 0
+
+
+def _read_span(path: Path | None, start: int, end: int) -> str:
+    if not path or end <= start:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            fh.seek(start)
+            return fh.read(end - start)
+    except OSError:
+        return ""
+
+
+def _drift_prompt(prompt: str) -> str:
+    """The prefix-drift shape: same tail, deliberately different head.
+
+    The head is what a cache hit depends on, so changing it *must* defeat the
+    restore. If it does not, the hit signal is over-crediting and the run fails
+    its guard (AC3).
+    """
+    head, sep, tail = prompt.partition("\n")
+    return f"DRIFTED-HEAD {head}{sep}{tail}"
+
+
+def _extension_prompt(prompt: str) -> str:
+    """The one-turn extension: the same prompt plus a short follow-up turn."""
+    return prompt + "\n\nFollow-up: reply with the single word OK."
+
+
+def run_invalidation(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    second_slot_id: int | None = None,
+    model: str = "Qwen",
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    snapshot_dir: Path | None = None,
+    completion_timeout: float = 600.0,
+    run_label: str | None = None,
+    llama_log: Path | None = None,
+    hit_threshold: float = 0.9,
+) -> dict[str, Any]:
+    """Drive the five restore shapes and attribute llama.cpp markers (AC1/AC4).
+
+    Shapes: exact replay, one-turn extension, prefix drift, cold control, and a
+    cross-slot restore. Where a second slot cannot be driven the cross-slot shape
+    is **recorded** as ``skipped:no_second_slot`` rather than silently dropped
+    (AC1). Every attempt records the slot id it used and the llama-server log
+    byte span it covers.
+    """
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import invalidation as invalidation_module
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import invalidation as invalidation_module
+
+    attempts: list[dict[str, Any]] = []
+    spans: list[dict[str, Any]] = []
+
+    def _attempt(
+        shape: str,
+        relation: str,
+        fixture: Fixture,
+        prompt: str,
+        use_slot: int,
+        *,
+        save_first: bool,
+    ) -> None:
+        common = {
+            "band": fixture.band.name,
+            "target_tokens": fixture.band.target_tokens,
+            "fixture_tokens": fixture.native_tokens,
+        }
+        timeout_s = timeout_model.timeout_for(fixture.band.target_tokens)
+        filename = snapshot_filename(fixture, slot_id, run_label)
+        index = len(attempts)
+        span_start = _log_size(llama_log)
+        save = restore = None
+        if save_first:
+            # A save snapshots whatever the slot currently holds, so the slot must
+            # hold this session's prefix BEFORE the save. Without this prefill the
+            # snapshot is empty and every shape measures a cold replay while
+            # looking like a restore measurement (first real run, 2026-12-11).
+            completion_row(
+                client, base_url=base_url, prompt=prompt, model=model,
+                timeout_s=completion_timeout, id_slot=use_slot,
+                prompt_total_hint=fixture.native_tokens, filename=filename,
+                sequence=index, **common
+            )
+            save = slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="save",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
+            )
+            # Erase must carry ``model``: llama-server refuses a model-less slot
+            # action with 400, which silently left the prefix in place and made
+            # ``cold_control`` report a 100 % hit-rate.
+            _erase_slot(
+                client, base_url=base_url, slot_id=use_slot,
+                timeout_s=timeout_s, model=model, sequence=index, **common
+            )
+            restore = slot_action_row(
+                client, base_url=base_url, slot_id=use_slot, action="restore",
+                filename=filename, timeout_s=timeout_s, model=model,
+                sequence=index, **common
+            )
+        else:
+            _erase_slot(
+                client, base_url=base_url, slot_id=use_slot,
+                timeout_s=timeout_s, model=model, sequence=index, **common
+            )
+        replay = completion_row(
+            client, base_url=base_url, prompt=prompt, model=model,
+            timeout_s=completion_timeout, id_slot=use_slot,
+            prompt_total_hint=fixture.native_tokens, filename=filename,
+            sequence=index, **common
+        )
+        span_end = _log_size(llama_log)
+        attempts.append(
+            {
+                "shape": shape,
+                "slot_relation": relation,
+                "slot_id": use_slot,
+                "cold": None,
+                "save": save,
+                "restore": restore,
+                "restored": replay,
+                "log_span": {"start": span_start, "end": span_end},
+                **common,
+            }
+        )
+        spans.append({"attempt": index, "start": span_start, "end": span_end})
+
+    for fixture in fixtures:
+        prompt = render_prompt(
+            fixture.band.target_tokens, fixture.salt, len(fixture.text)
+        )
+        _attempt("exact_replay", invalidation_module.SAME_SLOT, fixture, prompt,
+                 slot_id, save_first=True)
+        _attempt("one_turn_extension", invalidation_module.SAME_SLOT, fixture,
+                 _extension_prompt(prompt), slot_id, save_first=True)
+        _attempt("prefix_drift", invalidation_module.SAME_SLOT, fixture,
+                 _drift_prompt(prompt), slot_id, save_first=True)
+        _attempt("cold_control", invalidation_module.SAME_SLOT, fixture, prompt,
+                 slot_id, save_first=False)
+        if second_slot_id is None:
+            attempts.append(
+                {
+                    "shape": "cross_slot",
+                    "slot_relation": invalidation_module.SKIPPED_NO_SECOND_SLOT,
+                    "slot_id": None,
+                    **{
+                        "band": fixture.band.name,
+                        "target_tokens": fixture.band.target_tokens,
+                        "fixture_tokens": fixture.native_tokens,
+                    },
+                }
+            )
+        else:
+            _attempt("cross_slot", invalidation_module.CROSS_SLOT, fixture,
+                     _extension_prompt(prompt), second_slot_id, save_first=True)
+
+    # Marker attribution over the whole log, then bucket per attempt.
+    text = _read_span(llama_log, 0, _log_size(llama_log))
+    markers = invalidation_module.parse_markers(text) if text else []
+    attributed = invalidation_module.attribute(markers, spans)
+    for index, found in attributed["by_attempt"].items():
+        attempts[index]["markers"] = found
+
+    return invalidation_module.summarise(
+        attempts,
+        hit_threshold=hit_threshold,
+        unattributed_markers=len(attributed["unattributed"]),
+        attempted_shapes=[a["shape"] for a in attempts],
+    ) | {"attempts_detail": attempts}
+
+
 def run_restore_pairs(
     *,
     fixtures: Sequence[Fixture],

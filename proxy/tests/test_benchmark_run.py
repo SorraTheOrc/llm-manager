@@ -878,3 +878,19 @@ def test_every_mode_resolves_its_module_in_both_import_shapes(tmp_path):
     for module in ("save_cost", "restore_hit", "invalidation", "memory_pressure"):
         assert f"from benchmarks import {module}" in source, module
         assert f"from proxy.benchmarks import {module}" in source, module
+
+
+def test_every_run_driver_still_exists():
+    """A wholesale body replacement once deleted two drivers silently.
+
+    LP-0MXJB0FI8004E9N8: recovering a function by slicing the file between two
+    `def` markers removed `run_memory_mode` and `run_invalidation` without any
+    test noticing — the suites import the *helper modules*, and `--dry-run`
+    returns before the CLI reaches a driver. The failure only appeared when the
+    mode was invoked: `NameError: name 'run_invalidation' is not defined`.
+    """
+    import benchmarks.slot_save_restore_benchmark as harness
+
+    for driver in ("run_save_cost", "run_restore_pairs", "run_invalidation",
+                   "run_memory_mode"):
+        assert callable(getattr(harness, driver, None)), driver
