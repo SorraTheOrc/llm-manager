@@ -162,3 +162,25 @@ def test_clear_proven_requires_both_erases():
     result = restore_hit.pair_summary([row])
 
     assert result["by_size"]["38000"]["clear_proven"] == 0
+
+
+def test_clear_proof_requires_a_positive_erased_count():
+    """An HTTP 200 with `n_erased: 0` is a successful request that cleared nothing.
+
+    Measured on this host: `{"model": ...}` erases 72 127 tokens, but adding
+    `filename` returns 200 with `n_erased: 0`. Because every slot action in the
+    driver carried a filename, the first two runs never cleared the slot — and the
+    invalidation run's prefix-drift guard is what exposed it.
+    """
+    pairs = [
+        {"target_tokens": 38_000, "cold": _run(seconds=44.0),
+         "restored": _run(seconds=0.1, prompt_n=4), "clear_proven": True,
+         "erased_cold": 38_130, "erased_mid": 38_130},
+        {"target_tokens": 38_000, "cold": _run(seconds=44.0),
+         "restored": _run(seconds=0.1, prompt_n=4), "clear_proven": False,
+         "erased_cold": 0, "erased_mid": 0},
+    ]
+    result = restore_hit.pair_summary(pairs)
+
+    assert result["clear_unproven_attempts"] == 1
+    assert result["by_size"]["38000"]["clear_proven"] == 1
