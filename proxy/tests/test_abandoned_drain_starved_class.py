@@ -68,6 +68,11 @@ DRAIN_REASON = "abandoned_slot_drain"
 #: retry-after is capped by it instead of the 900 s registry memory TTL.
 DRAIN_BOUND_CONFIG_KEY = "local_abandoned_drain_bound_seconds"
 
+#: The starved class label (the registry's own constant, restated here so the
+#: rendering assertions cannot drift from the value the code writes).
+ABANDONMENT_CLASS_STARVED = "starved"
+ABANDONMENT_CLASS_GENUINE = "genuine"
+
 #: The documented measured bound: one batch tail at the measured rate, p90
 #: 6.6 s (the figure the ``_abandoned_drain_remaining_for_session`` docstring
 #: has always claimed). The default must be this, not ``ttl_seconds``.
@@ -331,11 +336,20 @@ def test_starved_eviction_records_abandonment_but_does_not_defer(clock):
             "the next dispatch for the starved victim must be admitted locally"
         )
 
-    drain_lines = _rendered_log_calls(srv.logger.info, DRAIN_REASON)
-    assert not drain_lines, (
+    drain_lines = _rendered_drain_lines(srv)
+    refusals = [line for line in drain_lines if "refusing local dispatch" in line]
+    assert not refusals, (
         "a starved eviction must emit no abandoned_slot_drain refusal: "
-        f"{drain_lines}"
+        f"{refusals}"
     )
+    # Observed at the gate: the starved skip is admitted, and the skip itself
+    # is logged so it stays countable (LP-0MXAZWA50007O7SI AC2).
+    skips = [
+        line
+        for line in drain_lines
+        if f"class={ABANDONMENT_CLASS_STARVED}" in line and "deferral=no" in line
+    ]
+    assert skips, f"the starved skip must be observable: {drain_lines}"
 
 
 # ---------------------------------------------------------------------------
@@ -715,3 +729,229 @@ def test_documented_bound_agrees_with_the_implemented_constant():
                 f"{label} documents p90 {number} s but the implemented bound is "
                 f"{bound} s — the prose and the constant must agree"
             )
+
+
+# ---------------------------------------------------------------------------
+# Observability — the class and the deferral decision are readable from one
+# line of the log (LP-0MXAZWA50007O7SI, parent AC5)
+#
+# Append-only by construction: both lines below keep every pre-existing key in
+# its existing position and only *append* the new evidence, so a deployed
+# positional parser is unaffected (item AC1, AC2, AC6).
+# ---------------------------------------------------------------------------
+
+def _rendered_drain_lines(srv) -> list[str]:
+    """Render the ``reason=abandoned_slot_drain`` gate lines a stub emitted.
+
+    The reason is a *positional* argument to the logger, so the format string
+    never contains the token: match the rendered line, not the template.
+    """
+    return [
+        line
+        for line in _rendered_log_calls(srv.logger.info, "routing_skip_local")
+        if f"reason={DRAIN_REASON}" in line
+    ]
+
+
+#: Keys every ``abandoned_slot_recorded`` line carried before this item.
+RECORDED_LEGACY_KEYS = (
+    "session",
+    "endpoint",
+    "slot",
+    "slot_source",
+    "reason",
+    "ttl_s",
+)
+
+#: The evidence this item appends — strictly after ``ttl_s``.
+RECORDED_APPENDED_KEYS = ("progress_observed", "class")
+
+#: Keys every ``routing_skip_local`` line carried before this item.
+SKIP_LEGACY_KEYS = ("session", "reason", "cooldown_remaining", "entry")
+
+
+def _field_keys(rendered: str) -> list[str]:
+    """Return the ``key=value`` field names of a rendered line, in order.
+
+    Only the key block is read (the text after ``→`` is prose), so the
+    assertion is about field order, which is what a positional parser sees.
+    """
+    head = rendered.split("→", 1)[0]
+    return [token.split("=", 1)[0] for token in head.split() if "=" in token]
+
+
+def _field_value(rendered: str, key: str) -> str | None:
+    """Return the rendered value of *key* on a field-ordered line."""
+    head = rendered.split("→", 1)[0]
+    for token in head.split():
+        name, _, value = token.partition("=")
+        if name == key and _:
+            return value
+    return None
+
+
+@pytest.mark.parametrize(
+    ("session_id", "slot_id", "progress", "task_id", "observed", "klass"),
+    (
+        ("sess-starved", 0, 0, None, "no", ABANDONMENT_CLASS_STARVED),
+        ("sess-genuine", 1, 2461, 4242, "yes", ABANDONMENT_CLASS_GENUINE),
+    ),
+)
+def test_abandoned_slot_recorded_appends_progress_and_class_after_ttl_s(
+    clock, session_id, slot_id, progress, task_id, observed, klass
+):
+    """AC1: ``progress_observed=`` and ``class=`` are appended **after** every
+    pre-existing key, so ``ttl_s=`` keeps its position and a deployed
+    positional parser is unaffected; the class label is pinned per case."""
+    srv = _server_stub(
+        records={
+            session_id: _dispatch_record(
+                session_id,
+                slot_id,
+                last_progress=progress,
+                llama_task_id=task_id,
+            )
+        }
+    )
+    _evict_via_production_watchdog(srv, clock, session_id)
+
+    lines = _rendered_log_calls(srv.logger.info, "abandoned_slot_recorded")
+    assert len(lines) == 1, lines
+    line = lines[0]
+
+    assert _field_keys(line) == list(RECORDED_LEGACY_KEYS) + list(
+        RECORDED_APPENDED_KEYS
+    ), f"the new evidence must be appended after ttl_s: {line!r}"
+    assert _field_value(line, "progress_observed") == observed, line
+    assert _field_value(line, "class") == klass, line
+
+    # Byte-for-byte: the new line starts with exactly the pre-change line, so
+    # no pre-existing key was renamed, removed or reordered (AC6).
+    assert line.split(" progress_observed=")[0] == (
+        f"abandoned_slot_recorded session={session_id} endpoint=default "
+        f"slot={slot_id} slot_source=assignment "
+        f"reason=no_progress_watchdog ttl_s=900"
+    ), line
+
+
+@pytest.mark.parametrize(
+    (
+        "session_id",
+        "progress",
+        "task_id",
+        "expected_keys",
+        "expected_class",
+        "refused",
+    ),
+    (
+        (
+            "sess-genuine",
+            2461,
+            4242,
+            list(SKIP_LEGACY_KEYS) + ["class", "bound_s"],
+            ABANDONMENT_CLASS_GENUINE,
+            True,
+        ),
+        (
+            "sess-starved",
+            0,
+            None,
+            list(SKIP_LEGACY_KEYS) + ["class", "deferral"],
+            ABANDONMENT_CLASS_STARVED,
+            False,
+        ),
+    ),
+)
+def test_drain_gate_line_appends_the_class_and_the_applied_bound(
+    clock,
+    session_id,
+    progress,
+    task_id,
+    expected_keys,
+    expected_class,
+    refused,
+):
+    """AC2: the ``routing_skip_local reason=abandoned_slot_drain`` line carries
+    the decision — ``class=`` + ``bound_s=`` for a genuine deferral capped by
+    the measured bound, ``class=starved deferral=no`` for a skipped starved
+    entry — appended after ``entry=`` and nothing reordered."""
+    bound = 4.2
+    srv = _server_stub(
+        records={
+            session_id: _dispatch_record(
+                session_id, 1, last_progress=progress, llama_task_id=task_id
+            )
+        },
+        config=_config(**{DRAIN_BOUND_CONFIG_KEY: bound}),
+    )
+    _evict_via_production_watchdog(srv, clock, session_id)
+
+    verdict, reason, remaining = _gate_refuses(srv, session_id)
+    assert verdict is refused, (verdict, reason, remaining)
+
+    lines = _rendered_drain_lines(srv)
+    assert len(lines) == 1, lines
+    line = lines[0]
+
+    assert _field_keys(line) == expected_keys, line
+    assert _field_value(line, "class") == expected_class, line
+    # The decision is appended after every pre-existing key.
+    assert line.split("entry=")[1].startswith("lease_acquire class="), line
+
+    if refused:
+        assert _field_value(line, "bound_s") == f"{bound:.1f}", (
+            f"a genuine deferral must name the bound it was capped by: {line!r}"
+        )
+        assert "refusing local dispatch" in line, line
+        assert "deferral=no" not in line, line
+    else:
+        assert _field_value(line, "deferral") == "no", line
+        # A skip is not a refusal: the retry is admitted locally, so the line
+        # must not claim the chain fell through.
+        assert "refusing local dispatch" not in line, line
+
+
+def test_warm_path_without_an_own_entry_logs_no_drain_line(clock):
+    """AC2: the no-entry warm path stays silent, so every logged
+    ``abandoned_slot_drain`` line is a countable decision (a capped genuine
+    deferral or a skipped starved entry) and never a warm-path artefact."""
+    srv = _server_stub()
+    refused, reason, remaining = _gate_refuses(srv, "sess-warm")
+    assert (refused, reason, remaining) == (False, "", 0.0)
+    assert _rendered_drain_lines(srv) == []
+
+
+def test_non_drain_gate_refusals_render_the_legacy_line_unchanged():
+    """AC6: the appended decision belongs to the drain reason only — the other
+    gate refusals render byte-identically to before this item."""
+    from proxy.router_helpers import _log_local_dispatch_gate_skip
+
+    srv = _server_stub()
+    _log_local_dispatch_gate_skip(
+        srv, "sess-x", "prefill_thrash_cooldown", 42.4, "router_dispatch"
+    )
+    assert _rendered_log_calls(srv.logger.info, "routing_skip_local") == [
+        "routing_skip_local session=sess-x "
+        "reason=prefill_thrash_cooldown cooldown_remaining=42s "
+        "entry=router_dispatch "
+        "→ refusing local dispatch, chain falls to next provider"
+    ]
+
+
+def test_recorded_line_defaults_an_evidence_absent_entry_to_genuine():
+    """AC1: a hand-built (evidence-absent) entry still renders both fields with
+    the conservative defaults, so the appended keys never render as ``None``."""
+    from proxy.router_helpers import _log_abandoned_slot_recorded
+
+    srv = _server_stub()
+    _log_abandoned_slot_recorded(
+        srv.logger,
+        {"slot_id": 2, "reason": "orphan_cleanup", "ttl_seconds": 900.0},
+        "assignment",
+        "sess-x",
+        None,
+    )
+    line = _rendered_log_calls(srv.logger.info, "abandoned_slot_recorded")[0]
+    assert line.endswith(
+        f"ttl_s=900 progress_observed=no class={ABANDONMENT_CLASS_GENUINE}"
+    ), line

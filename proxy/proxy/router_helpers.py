@@ -2016,15 +2016,37 @@ def _abandoned_drain_remaining_for_session(
     clears with :func:`_clear_abandoned_slot`) unblocks the next gate call.
     Read-only with respect to capacity; never assigns a slot.
     """
+    return _abandoned_drain_state_for_session(session_key, config)[0]
+
+
+def _abandoned_drain_state_for_session(
+    session_key: str | None,
+    config=None,
+) -> tuple[float, str | None]:
+    """Return ``(remaining_seconds, skipped_class)`` for the session's own drain.
+
+    ``remaining_seconds`` is exactly what
+    :func:`_abandoned_drain_remaining_for_session` returns — the bounded wait
+    for a **genuine** abandonment. ``skipped_class`` names the class of an own,
+    otherwise-deferrable entry the read *skipped* instead of deferring
+    (:data:`ABANDONMENT_CLASS_STARVED`), or ``None`` when the read only saw
+    deferrable entries or none at all. It exists solely so the gate can log a
+    starved skip distinctly from the no-entry warm path, which logs nothing
+    and must stay byte-identical (LP-0MXAZWA50007O7SI AC2).
+
+    Read-only with respect to capacity; never assigns a slot.
+    """
     if not session_key:
-        return 0.0
+        return (0.0, None)
     bound = _get_abandoned_drain_bound_seconds(config)
     if bound <= 0.0:
-        # ``0`` disables the deferral; the annotation is untouched.
-        return 0.0
+        # ``0`` disables the deferral entirely: nothing is deferred and no
+        # entry is skipped *for its class*, so there is no skip to report.
+        return (0.0, None)
     now = time.monotonic()
     _prune_abandoned_slots(now=now)
     best = 0.0
+    starved_skipped = False
     own_slot = None
     try:
         from proxy.session import _assigned_slot_for_session
@@ -2038,12 +2060,6 @@ def _abandoned_drain_remaining_for_session(
         # retry's (capacity, not starvation — the AC1 record's H5 verdict).
         if entry.get("session_id") != session_key:
             continue
-        # A starved eviction (no measured progress, no resolved task id) never
-        # defers: nothing is draining, so the victim must be retried straight
-        # away (LP-0MXAZW7JM009NOX2 AC1). A missing/unknown class is the
-        # conservative ``genuine`` — it keeps deferring exactly as before.
-        if entry.get("class") == ABANDONMENT_CLASS_STARVED:
-            continue
         # Only a **real-slot** entry can defer: an endpoint-wide ghost (no
         # resolvable slot identity) cannot name the slot this retry would land
         # on, and refusing a dispatch on an unidentifiable ghost would be a
@@ -2052,6 +2068,15 @@ def _abandoned_drain_remaining_for_session(
         # for sessions whose identity was never pinned, and those sessions must
         # stay admissible). The parent AC3's drain is a slot, not an endpoint.
         if not _abandoned_slot_is_real_id(entry.get("slot_id")):
+            continue
+        # A starved eviction (no measured progress, no resolved task id) never
+        # defers: nothing is draining, so the victim must be retried straight
+        # away (LP-0MXAZW7JM009NOX2 AC1). A missing/unknown class is the
+        # conservative ``genuine`` — it keeps deferring exactly as before.
+        # Checked after the identity guard so a skip is only reported for an
+        # entry that would otherwise have deferred.
+        if entry.get("class") == ABANDONMENT_CLASS_STARVED:
+            starved_skipped = True
             continue
         # Prefer the entry on the session's own pinned slot when one exists.
         entry_slot = entry.get("slot_id")
@@ -2074,7 +2099,12 @@ def _abandoned_drain_remaining_for_session(
         drain_remaining = max(0.0, (started + bound) - now)
         remainder = min(registry_remaining, drain_remaining)
         best = max(best, remainder)
-    return best
+    skipped = (
+        ABANDONMENT_CLASS_STARVED
+        if starved_skipped and best <= 0.0
+        else None
+    )
+    return (best, skipped)
 
 
 def _mark_local_dispatch_terminal(request, now=None) -> float | None:
@@ -2144,7 +2174,12 @@ def _local_dispatch_gate(
     attributable in ``proxy.log`` from the dispatch side (provider.py logs the
     same event from the chain side; ``entry=`` names the site). The existing
     log vocabulary is kept — ``routing_skip_local``,
-    ``prefill_thrash_cooldown_started``, ``lease_released``.
+    ``prefill_thrash_cooldown_started``, ``lease_released``. The
+    ``abandoned_slot_drain`` decision is appended after the existing keys
+    (``class=genuine bound_s=<s>`` when deferred, ``class=starved deferral=no``
+    when a starved entry is skipped instead), so one line answers "deferred or
+    skipped, and by what bound" without a join
+    (LP-0MXAZWA50007O7SI AC2).
 
     The free-GPU release (:func:`_release_prefill_thrash_cooldown_on_free_gpu`)
     is deliberately **not** attempted here. It belongs to provider.py's chain
@@ -2195,33 +2230,75 @@ def _local_dispatch_gate(
     # annotated but never defers the victim (LP-0MXAZW7JM009NOX2). Warm path
     # untouched: no own abandoned entry (or a starved one) ⇒ 0 ⇒ admitted
     # exactly as before.
-    drain_remaining = _abandoned_drain_remaining_for_session(
+    drain_remaining, drain_skipped_class = _abandoned_drain_state_for_session(
         session_key, resolved_config
     )
     if drain_remaining > 0:
+        # The applied decision is appended after ``entry=``: the class and the
+        # bound that capped the wait, so a capped genuine deferral is readable
+        # from the line alone (LP-0MXAZWA50007O7SI AC2).
+        bound = _get_abandoned_drain_bound_seconds(resolved_config)
         _log_local_dispatch_gate_skip(
             srv,
             session_key,
             LOCAL_GATE_REASON_ABANDONED_DRAIN,
             drain_remaining,
             entry,
+            decision=(
+                f" class={ABANDONMENT_CLASS_GENUINE} bound_s={bound:.1f}"
+            ),
         )
         return (True, LOCAL_GATE_REASON_ABANDONED_DRAIN, drain_remaining)
+    if drain_skipped_class == ABANDONMENT_CLASS_STARVED:
+        # A starved entry is skipped, not deferred: the retry is admitted. The
+        # skip is still logged — distinctly from the no-entry warm path, which
+        # logs nothing — so "how often was a deferral skipped by class" is
+        # countable from the log (LP-0MXAZWA50007O7SI AC2).
+        _log_local_dispatch_gate_skip(
+            srv,
+            session_key,
+            LOCAL_GATE_REASON_ABANDONED_DRAIN,
+            0.0,
+            entry,
+            decision=f" class={ABANDONMENT_CLASS_STARVED} deferral=no",
+            tail="→ not deferring local dispatch, admitting the retry",
+        )
     return (False, "", 0.0)
 
 
 def _log_local_dispatch_gate_skip(
-    srv, session_key, reason: str, remaining: float, entry: str
+    srv,
+    session_key,
+    reason: str,
+    remaining: float,
+    entry: str,
+    *,
+    decision: str = "",
+    tail: str = "→ refusing local dispatch, chain falls to next provider",
 ) -> None:
-    """Log a dispatch-side gate refusal (never raises; logging is optional)."""
+    """Log a dispatch-side gate refusal (never raises; logging is optional).
+
+    *decision* is appended **after** every pre-existing key
+    (``entry=`` last of them) and before the prose tail, so the line stays
+    append-only: a deployed positional parser sees the same fields in the same
+    order. It carries ``class=genuine bound_s=<s>`` on a capped abandoned-drain
+    deferral and ``class=starved deferral=no`` when a starved entry is skipped
+    (LP-0MXAZWA50007O7SI AC2). Empty by default, so every non-drain reason
+    renders byte-identically to before.
+
+    *tail* is the prose suffix; a starved skip is **not** a refusal, so it uses
+    a tail that says the retry was admitted.
+    """
     try:
         srv.logger.info(
             "routing_skip_local session=%s reason=%s cooldown_remaining=%.0fs "
-            "entry=%s → refusing local dispatch, chain falls to next provider",
+            "entry=%s%s %s",
             session_key if session_key else "unknown",
             reason,
             remaining,
             entry,
+            decision,
+            tail,
         )
     except Exception:
         pass
@@ -2914,7 +2991,16 @@ def _log_abandoned_slot_recorded(
     session_id: str | None,
     endpoint: str | None,
 ) -> None:
-    """Emit one ``abandoned_slot_recorded`` line carrying the provenance."""
+    """Emit one ``abandoned_slot_recorded`` line carrying the provenance.
+
+    ``progress_observed=`` and ``class=`` are appended **after** every
+    pre-existing key (``ttl_s=`` last of them), matching the append-only
+    evidence convention the accepted-eviction line established
+    (LP-0MWKQJHSM000CI6W), so a deployed positional parser is unaffected and a
+    reader can tell a starved abandonment from a genuine one without joining
+    the eviction line (LP-0MXAZWA50007O7SI AC1). An entry that carries no
+    evidence renders the conservative ``progress_observed=no class=genuine``.
+    """
     if entry is None:
         return
     try:
@@ -2922,13 +3008,16 @@ def _log_abandoned_slot_recorded(
             return
         logger.info(
             "abandoned_slot_recorded session=%s endpoint=%s slot=%s "
-            "slot_source=%s reason=%s ttl_s=%.0f",
+            "slot_source=%s reason=%s ttl_s=%.0f "
+            "progress_observed=%s class=%s",
             session_id if session_id else "unknown",
             endpoint or "default",
             entry.get("slot_id"),
             slot_source,
             entry.get("reason"),
             entry.get("ttl_seconds", 0.0),
+            "yes" if entry.get("progress_observed") else "no",
+            entry.get("class") or ABANDONMENT_CLASS_GENUINE,
         )
     except Exception:
         pass

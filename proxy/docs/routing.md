@@ -4679,7 +4679,9 @@ untouched, and `abandoned_busy` is a **non-idle** hint — a consumer that admit
 only on `idle` (herdr's downtime worker, for instance) does not dispatch behind
 a ghost. Folding abandoned work into `idle` was rejected for exactly that
 reason: it would start a second prefill behind a draining one and lengthen the
-tail.
+tail. The one thing that *is* shaped by the annotation is the session's own
+dispatch-side deferral — starved-aware and capped by the measured drain bound,
+see [the session drain deferral](#the-session-drain-deferral-is-starved-aware-and-capped-by-the-measured-bound-lp-0mxazwa50007o7si).
 
 **Measurement.** `scripts/capacity_signal_verification.py` attributes a
 violating poll to a preceding `lease_released` event, and its
@@ -4696,6 +4698,46 @@ Interaction with the cooldown above: the annotation is what makes the *skip*
 decision honest (a ghost no longer reads as live work), while the ghost itself
 keeps the *free-GPU release* from firing — the GPU really is busy until
 llama-server finishes the cancelled task.
+
+#### The session drain deferral is starved-aware and capped by the measured bound (LP-0MXAZWA50007O7SI)
+
+While a session's own abandoned entry is live, the dispatch-side gate refuses
+its next local dispatch and the chain falls to the next provider
+(`routing_skip_local … reason=abandoned_slot_drain`). Two rules decide it:
+
+| Eviction evidence | Class | Gate |
+|---|---|---|
+| zero **measured** prefill progress **and** no resolved llama-server task id | `starved` | **no deferral** — the victim's work never started upstream, so nothing is draining behind it |
+| any measured progress **or** a resolved task id (also the conservative default when the caller carries no evidence at all) | `genuine` | deferred, capped by the measured bound |
+
+The deferral is `min(remaining registry lifetime, remaining measured drain
+bound)` measured from `abandoned_at`, where the bound is
+`server.local_abandoned_drain_bound_seconds` (default **6.6 s**: the measured
+`cancel → stop processing` p90 6.585 s, one `ubatch` at 155.51 tok/s —
+`docs/dev/abandoned-prefill-release-cancel.md` §3). The 900 s
+`DEFAULT_ABANDONED_SLOT_TTL_SECONDS` is the **annotation** lifetime only and
+never bounds the wait; before `LP-0MXAZW7JM009NOX2` it silently did, which is
+how a starved victim lost local routing for ~14 minutes
+(`cooldown_remaining=843s`, parent `LP-0MWNEUJOH000KMG9`). `0` disables the
+deferral (the rollback), leaving the annotation untouched. Only a **real-slot**
+entry can defer: an endpoint-wide ghost names no slot this retry could land on,
+so it never defers any session.
+
+Both decisions are readable from the log alone, and both lines are
+**append-only** — every pre-existing key keeps its name and position, so a
+deployed positional parser is unaffected:
+
+```
+abandoned_slot_recorded session=… endpoint=… slot=… slot_source=… reason=… ttl_s=900 progress_observed=yes|no class=starved|genuine
+routing_skip_local session=… reason=abandoned_slot_drain cooldown_remaining=…s entry=… class=genuine bound_s=6.6 → refusing local dispatch, chain falls to next provider
+routing_skip_local session=… reason=abandoned_slot_drain cooldown_remaining=0s entry=… class=starved deferral=no → not deferring local dispatch, admitting the retry
+```
+
+The skip line is emitted **only** when an entry was present and skipped by
+class: a warm dispatch with no own entry logs nothing, so every
+`reason=abandoned_slot_drain` line in a day of logs is a countable decision
+(capped deferral or classified skip) rather than a warm-path artefact. Pinned
+by `proxy/tests/test_abandoned_drain_starved_class.py`.
 
 #### Release, not a short TTL, for the deficit reason (LP-0MVWFKF4M009AEJ9)
 

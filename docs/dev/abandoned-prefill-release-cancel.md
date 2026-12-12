@@ -360,7 +360,8 @@ missing task id (227 unjoined), not by the code path.
 ## 6. Chosen fix mechanism (AC6)
 
 **Decision: mechanism (c) — defer the retry against the session's own drain,
-bounded by the abandoned-slot registry entry rather than a fixed sleep.**
+bounded by the measured drain, not by the abandoned-slot registry entry and not
+by a fixed sleep.**
 
 What was implemented (child `LP-0MVW8S8DH008E4W4`,
 `_local_dispatch_gate` in `proxy/proxy/router_helpers.py`): when the session
@@ -369,28 +370,41 @@ the gate refuses the local dispatch — `routing_skip_local …
 reason=abandoned_slot_drain` with the remaining seconds — and the provider chain
 falls through to the next provider. The retry therefore consumes **no local
 lease**, so the AC3 shape ("accepted, then expires with zero
-`prefill_progress_measured` while its own slot drains") cannot occur. The bound
-is the remaining registry lifetime (the entry clears earlier when a `/slots`
-observation proves the slot free), and a warm dispatch with no own abandoned
-entry is byte-identical to before (0 remaining ⇒ admitted as before).
+`prefill_progress_measured` while its own slot drains") cannot occur. Only a
+**genuine** abandonment defers: an entry whose eviction showed no measured
+prefill progress *and* no resolved llama-server task id is `starved`, nothing
+was draining behind it, and the retry is admitted immediately
+(`LP-0MXAZW7JM009NOX2`, parent `LP-0MWNEUJOH000KMG9`). A warm dispatch with no
+own abandoned entry is byte-identical to before (0 remaining ⇒ admitted as
+before).
+
+The bound is the **measured drain**, not the entry lifetime:
+`min(remaining registry lifetime, remaining measured drain bound)` measured
+from `abandoned_at`, capped by `server.local_abandoned_drain_bound_seconds`
+(default **6.6 s**, the H2 p90 stop above; `0` disables the deferral). The
+900 s `DEFAULT_ABANDONED_SLOT_TTL_SECONDS` governs the status annotation only.
 
 Two honest limits, both visible in a day of production logs
 (`2026-11-28`, 129 `routing_skip_local reason=abandoned_slot_drain` deferrals,
 274 `abandoned_slot_recorded` lines):
 
-1. **The deferral is a refusal, not a wait.** A deferred retry is served by the
-   next provider (paid) instead of waiting ≤ 6.6 s for a local slot; the
-   registry ceiling is `ttl_s=900`, so the bound the code actually applies is
-   the entry's lifetime, not the measured stop. That is a deliberate trade for
-   a 1-in-200 event, but it is not the "bounded wait" the earlier draft of this
-   section described.
+1. **The deferral is a refusal, not a wait — and its bound is now the measured
+   stop.** A deferred retry is served by the next provider (paid) instead of
+   waiting ≤ 6.6 s for a local slot. The earlier draft of this section reported
+   the registry ceiling (`ttl_s=900`) as the bound the code actually applied;
+   **that no longer holds**: since `LP-0MXAZW7JM009NOX2` the deferral is capped
+   at the measured 6.6 s bound and the 900 s TTL bounds only the annotation, so
+   the worst-case refusal cost per genuine abandonment is 6.6 s rather than
+   fifteen minutes.
 2. **It only acts on entries with a resolvable slot identity.** Of that day's
    274 records, **84 are `slot_source=assignment`** (deferrable) and **187 are
    `slot_source=endpoint_wide`** (not deferrable: an endpoint-wide ghost cannot
    name the slot this retry would land on, and refusing on it was rejected as a
    worse over-refusal by `LP-0MVW8S8DH008E4W4`). A retry can therefore still be
    admitted behind an endpoint-wide ghost — which is the residual §5 triages,
-   not a gap in the metric.
+   not a gap in the metric. **This still holds after the starved/genuine split:**
+   the split narrows which real-slot entries defer; it does not widen the
+   identity rule.
 
 Justification from the evidence:
 
@@ -464,6 +478,8 @@ These are recorded so the contradiction cannot survive without a pointer; the
 | **H5** the residual is capacity, not starvation | **SUPPORTED** | p90 17 033 tokens to evaluate = 109.5 s at 155.5 tok/s vs a 120 s deadline; capacity 30 / occupancy 26 / predicted-warmth 49 attribution; 0 own-zero-progress signatures |
 
 **Chosen mechanism:** (c) defer the retry while its session's own abandoned
-drain is recorded — a dispatch-side refusal bounded by the registry entry, not a
-fixed sleep. No batch-size change. Capacity/deadline tuning is linked, not
-re-scoped.
+drain is recorded — a dispatch-side refusal bounded by the **measured** drain
+bound (6.6 s, `server.local_abandoned_drain_bound_seconds`), not by the
+registry annotation TTL and not a fixed sleep; a `starved` (zero-progress)
+eviction never defers. No batch-size change. Capacity/deadline tuning is
+linked, not re-scoped.
