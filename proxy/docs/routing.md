@@ -1083,8 +1083,15 @@ snapshot therefore emits one INFO line (behaviour-neutral — no credit decision
 changed):
 
 ```
-slot_ratio_seed outcome=<outcome> session=<8> model=<model> stored_messages=<n> incoming_messages=<n> age_s=<n> cached_ratio=<x.xx>
+slot_ratio_seed outcome=<outcome> session=<8> model=<model> stored_messages=<n> incoming_messages=<n> age_s=<n> cached_ratio=<x.xx> slot=<basename>
 ```
+
+`slot=` is the **basename** of the snapshot the seed path resolved (never an
+absolute path), appended **last** so every existing field order and parser keeps
+matching (LP-0MVTFITHI00948Y5). For `missing_snapshot` it names the candidate whose
+sidecar survived the snapshot (the orphan-sidecar shape). It is absent when no
+candidate could be resolved at all, which is itself the answer to "which file did
+this lookup look for?" — the question that previously required reading the code.
 
 | `outcome` | Meaning |
 |-----------|---------|

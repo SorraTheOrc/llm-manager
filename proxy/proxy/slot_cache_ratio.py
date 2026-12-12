@@ -469,6 +469,7 @@ def log_seed_outcome(
     incoming_messages: int = 0,
     age_s: int = 0,
     cached_ratio: float = 0.0,
+    slot: str | None = None,
 ) -> None:
     """Emit one INFO ``slot_ratio_seed outcome=…`` line for a seed decision.
 
@@ -476,9 +477,12 @@ def log_seed_outcome(
     documented in ``proxy/docs/routing.md`` so reporting tools can sum outcomes
     with a single ``grep -c`` per outcome.
     """
+    # ``slot=`` is the basename of the resolved snapshot, appended LAST so every
+    # existing field order and parser keeps matching (LP-0MVTFITHI00948Y5).
+    suffix = f" slot={_slot_basename(slot)}" if slot else ""
     logger.info(
         "slot_ratio_seed outcome=%s session=%s model=%s stored_messages=%d "
-        "incoming_messages=%d age_s=%d cached_ratio=%.2f",
+        "incoming_messages=%d age_s=%d cached_ratio=%.2f%s",
         outcome,
         _short_session(session_id),
         model_name,
@@ -486,7 +490,16 @@ def log_seed_outcome(
         int(incoming_messages),
         int(age_s),
         float(cached_ratio),
+        suffix,
     )
+
+
+def _slot_basename(slot: Any) -> str:
+    """Basename of a snapshot path, for logging. Never raises."""
+    try:
+        return Path(str(slot)).name
+    except Exception:
+        return str(slot)
 
 
 def _message_count(messages: Any) -> int:
@@ -524,6 +537,9 @@ def _log_orphan_sidecar(
             incoming_messages=incoming_messages,
             age_s=_age_seconds(meta.get("saved_at"), now) if meta else 0,
             cached_ratio=0.0,
+            # The snapshot is gone but its sidecar remains: name that candidate,
+            # which is the "orphan sidecar" shape (LP-0MX6995CP004YE7G).
+            slot=candidate,
         )
         return
 
@@ -633,6 +649,7 @@ def seed_cached_ratio(
             session_id=session_id,
             model_name=model_name,
             incoming_messages=incoming_messages,
+            slot=slot_filename,
         )
         return None
 
@@ -647,6 +664,7 @@ def seed_cached_ratio(
             stored_messages=stored_messages,
             incoming_messages=incoming_messages,
             age_s=age_s,
+            slot=slot_filename,
         )
         return None
     if _is_expired(meta.get("saved_at"), ttl_seconds(server_config), now):
@@ -657,6 +675,7 @@ def seed_cached_ratio(
             stored_messages=stored_messages,
             incoming_messages=incoming_messages,
             age_s=age_s,
+            slot=slot_filename,
         )
         return None
 
@@ -668,6 +687,7 @@ def seed_cached_ratio(
             stored_messages=stored_messages,
             incoming_messages=incoming_messages,
             age_s=age_s,
+            slot=slot_filename,
         )
         return None
 
@@ -680,6 +700,7 @@ def seed_cached_ratio(
             stored_messages=stored_messages,
             incoming_messages=incoming_messages,
             age_s=age_s,
+            slot=slot_filename,
         )
         return None
 
@@ -703,6 +724,7 @@ def seed_cached_ratio(
         incoming_messages=incoming_messages,
         age_s=age_s,
         cached_ratio=ratio,
+        slot=slot_filename,
     )
     logger.info(
         "slot_ratio_restored session=%s model=%s cached_tokens=%d "
