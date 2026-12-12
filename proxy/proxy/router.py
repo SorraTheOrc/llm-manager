@@ -826,6 +826,22 @@ async def _update_session_and_slot(
                 # router's own prompt estimate, and returns 0 only when there
                 # is no trustworthy count at all — then we write nothing rather
                 # than invent a measurement.
+                if not (session_id and srv.current_model):
+                    # Block-level skip (LP-0MXKS3P0G005MDYM). Before this line the
+                    # whole pairing block was guarded but had no ``else``, so a
+                    # save with no session identity or no current model wrote an
+                    # unseedable snapshot and logged *nothing at all* — neither a
+                    # sidecar nor a skip. That is the one branch the per-write
+                    # attribution could not reach, and it is why an unpaired
+                    # snapshot used to be indistinguishable from a failed write.
+                    srv.logger.info(
+                        "slot_sidecar_write_skipped reason=%s source=router "
+                        "session=%s slot=%s model=%s",
+                        "no_session_id" if not session_id else "no_current_model",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                        srv.current_model or "unknown",
+                    )
                 if session_id and srv.current_model:
                     try:
                         from proxy.provider import sidecar_cached_tokens
