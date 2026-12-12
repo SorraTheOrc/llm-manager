@@ -152,6 +152,13 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         ratios = reuse.get(source, [])
         per_source[source] = {
             "admits": count,
+            # Event-weighted count and the sessions behind it: one long session
+            # produces dozens of admit decisions, so ``admits`` alone overstates
+            # how many sessions were admitted (LP-0MXKQ4L3K008FM9I).
+            "admit_sessions": len(
+                {sess for sess, rows in admits.items()
+                 if any(src == source for _, src in rows)}
+            ),
             "measured_dispatches": len(ratios),
             "reuse_p50": _median(ratios),
             "reuse_share_gt_0_5": _pct(
@@ -164,6 +171,7 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
             ratios = reuse.get(source, [])
             per_source[source] = {
                 "admits": 0,
+                "admit_sessions": 0,
                 "measured_dispatches": len(ratios),
                 "reuse_p50": _median(ratios),
                 "reuse_share_gt_0_5": _pct(
@@ -274,12 +282,16 @@ def render_markdown(result: dict) -> str:
         f"dispatches, {result['evictions']} prefill-ETA evictions "
         f"({result['window_start']} → {result['window_end']}).",
         "",
-        "| rung | admits | measured dispatches | reuse p50 | share > 0.5 | evictions |",
-        "|---|---|---|---|---|---|",
+        "Rates below are **event-weighted**; the session column beside each is the "
+        "honest denominator (LP-0MXKQ4L3K008FM9I).",
+        "",
+        "| rung | admits (events) | admit sessions | measured dispatches | reuse p50 | share > 0.5 | evictions |",
+        "|---|---|---|---|---|---|---|",
     ]
     for source, row in (result.get("per_source") or {}).items():
         lines.append(
-            f"| {source} | {row['admits']} | {row['measured_dispatches']} | "
+            f"| {source} | {row['admits']} | {row.get('admit_sessions', 0)} | "
+            f"{row['measured_dispatches']} | "
             f"{_fmt(row['reuse_p50'])} | {_fmt(row['reuse_share_gt_0_5'])} | "
             f"{row['evictions']} |"
         )

@@ -143,6 +143,12 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         "sessions_with_any_measured": sum(
             1 for c in per_session.values() if c.get("measured")
         ),
+        # Sessions behind each basis: a dispatch count is load, a session count
+        # is how many sessions have (or lack) evidence (LP-0MXKQ4L3K008FM9I).
+        "sessions_by_basis": {
+            basis: sum(1 for c in per_session.values() if c.get(basis))
+            for basis in BASES
+        },
         "hourly": {
             hour: {
                 "n": sum(c.values()),
@@ -213,12 +219,16 @@ def render_markdown(result: dict) -> str:
         f"{result['dispatches']} dispatches over {result['sessions']} sessions "
         f"({result['window_start']} → {result['window_end']}).",
         "",
-        "| basis | dispatches | share |",
-        "|---|---|---|",
+        "| basis | dispatches (events) | event share | sessions |",
+        "|---|---|---|---|",
     ]
     total = result["dispatches"] or 1
+    sessions_by_basis = result.get("sessions_by_basis") or {}
+    lines[6:6] = []  # header adjustment is done below via the table header
     for basis, n in (result["by_basis"] or {}).items():
-        lines.append(f"| {basis} | {n} | {n / total:.1%} |")
+        lines.append(
+            f"| {basis} | {n} | {n / total:.1%} | {sessions_by_basis.get(basis, 0)} |"
+        )
     lines += [
         "",
         "| hour | dispatches | measured % |",
