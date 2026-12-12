@@ -254,6 +254,10 @@ async def _release_lease_on_session_eviction(session_id: str) -> None:
                         record=_record,
                     ),
                     record_endpoint,
+                    # The released record still carries the eviction's
+                    # progress evidence, so the registry entry can describe
+                    # why it is deferrable (LP-0MXAZW503008YHN2).
+                    _record,
                 )
             )
         # ``_release_local_dispatch`` holds no upstream handle (it pops the
@@ -291,13 +295,14 @@ async def _release_lease_on_session_eviction(session_id: str) -> None:
         # annotated "busy, not ours" instead of reading as live work.
         for stream_cm in upstream_streams:
             _spawn_detached_release(_close_stream_cm(stream_cm))
-        for identity, record_endpoint in abandoned_slots:
+        for identity, record_endpoint, record in abandoned_slots:
             _record_abandoned_identity(
                 _srv,
                 identity,
                 session_id=session_id,
                 endpoint=record_endpoint,
                 reason="session_evicted",
+                record=record,
             )
         logger.info(
             "lease_released session=%s reason=session_evicted",

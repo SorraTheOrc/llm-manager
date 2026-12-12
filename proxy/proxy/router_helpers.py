@@ -2203,6 +2203,17 @@ ABANDONED_SLOT_REASONS = frozenset(
 #: processing (the deadline is 90 s; a stuck prefill is capped far below this).
 DEFAULT_ABANDONED_SLOT_TTL_SECONDS = 900.0
 
+#: Why an abandonment is deferrable (LP-0MXAZW503008YHN2). ``starved``: the
+#: dispatch never produced a byte of measured prefill progress **and** never
+#: resolved a backend task id, so its work never started upstream — nothing is
+#: draining and a session retry must not be deferred for it. ``genuine``: some
+#: evidence of started work (measured progress or a resolved task id), so work
+#: may still be draining upstream; this is also the conservative default for
+#: evidence-absent paths, which keep deferring exactly as before.
+ABANDONMENT_CLASS_STARVED = "starved"
+ABANDONMENT_CLASS_GENUINE = "genuine"
+ABANDONMENT_CLASSES = (ABANDONMENT_CLASS_STARVED, ABANDONMENT_CLASS_GENUINE)
+
 ABANDONED_SLOT_ENDPOINT_WIDE: int = -1
 """Registry key for an abandonment whose **slot identity is unknown**.
 
@@ -2276,6 +2287,50 @@ def _abandoned_slot_is_real_id(slot_id: Any) -> bool:
     )
 
 
+def _abandonment_progress_observed(record: Mapping[str, Any] | None) -> bool:
+    """Return True when *record* carries measured numeric prefill progress.
+
+    The same evidence the eviction line publishes as ``progress_observed=``
+    (``last_progress > 0``): a liveness-only lease extension is deliberately
+    not counted as progress, and an absent/unparseable value is not progress.
+    """
+    try:
+        return float((record or {}).get("last_progress") or 0.0) > 0.0
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _abandonment_is_starved(
+    record: Mapping[str, Any] | None,
+    llama_task_id: int | None = None,
+) -> bool:
+    """Return True when *record* proves the dispatch never started upstream.
+
+    ``starved`` = no measured numeric progress (``last_progress <= 0``) **and**
+    no resolved llama-server task id. Any single piece of evidence (progress or
+    a task id) means work started upstream and may still be draining, so the
+    abandonment is ``genuine``.
+
+    Evidence-absent paths stay ``genuine`` — the conservative side that keeps
+    the session deferral exactly as before: no record at hand (the orphan
+    sweep, a legacy caller) is never starved, and neither is a record that does
+    not carry the guarded path's ``llama_task_id`` marker (a record created
+    outside the guarded routing path, which never claims an association).
+    """
+    if not isinstance(record, Mapping):
+        return False
+    if llama_task_id is None:
+        llama_task_id = record.get("llama_task_id")
+    if llama_task_id is not None:
+        return False
+    if "llama_task_id" not in record:
+        # The guarded routing path always stamps this key (``None`` when the
+        # task id is unavailable); its absence is an unguarded/legacy record,
+        # which must keep deferring exactly as today.
+        return False
+    return not _abandonment_progress_observed(record)
+
+
 def _record_abandoned_slot(
     slot_id: int | None,
     *,
@@ -2284,6 +2339,8 @@ def _record_abandoned_slot(
     reason: str,
     now: float | None = None,
     ttl: float | None = None,
+    progress_observed: bool = False,
+    abandonment_class: str = ABANDONMENT_CLASS_GENUINE,
 ) -> dict:
     """Record that the proxy gave up on *slot_id* for *reason*.
 
@@ -2294,6 +2351,17 @@ def _record_abandoned_slot(
     proxy-owned work (LP-0MVRMI5HK00558TB AC1). Re-recording the same slot
     refreshes the window (a slot abandoned twice must not expire from the
     first event).
+
+    *abandonment_class* / *progress_observed* carry the eviction's progress
+    evidence onto the entry (LP-0MXAZW503008YHN2): callers own the decision
+    (derived once, from the dispatch record, by
+    :func:`_abandonment_is_starved`) so this function never guesses. The
+    defaults are the conservative ``genuine`` / no-measured-progress pair, so
+    a caller that does not own the decision keeps today's deferral. The class
+    is **sticky-max**: re-recording a slot never downgrades a ``genuine``
+    entry to ``starved`` (a slot abandoned twice, once with observed progress,
+    stays ``genuine``), while the window, ``abandoned_at`` and attribution
+    refresh exactly as before.
 
     **Never drops an abandonment** (LP-0MVUVHAQP001IRKK AC1): when *slot_id* is
     not a usable slot identity the entry is stored endpoint-wide under the
@@ -2310,6 +2378,9 @@ def _record_abandoned_slot(
         _ttl = DEFAULT_ABANDONED_SLOT_TTL_SECONDS
     if _ttl <= 0:
         _ttl = DEFAULT_ABANDONED_SLOT_TTL_SECONDS
+    if abandonment_class not in ABANDONMENT_CLASSES:
+        # Never guess: an unknown class is the conservative ``genuine``.
+        abandonment_class = ABANDONMENT_CLASS_GENUINE
     resolved_slot_id = int(slot_id) if _abandoned_slot_is_real_id(slot_id) else None
     scope = "slot" if resolved_slot_id is not None else "endpoint"
     key_id = (
@@ -2317,6 +2388,15 @@ def _record_abandoned_slot(
         if resolved_slot_id is not None
         else ABANDONED_SLOT_ENDPOINT_WIDE
     )
+    key = _abandoned_slot_key(endpoint, key_id)
+    existing = _abandoned_slots.get(key)
+    if existing is not None:
+        # Strongest class seen wins; a later starved-shaped event must not
+        # disarm a live genuine deferral for the same slot.
+        if bool(existing.get("progress_observed")):
+            progress_observed = True
+        if existing.get("class") == ABANDONMENT_CLASS_GENUINE:
+            abandonment_class = ABANDONMENT_CLASS_GENUINE
     entry = {
         "slot_id": resolved_slot_id,
         "endpoint": endpoint or "",
@@ -2325,8 +2405,10 @@ def _record_abandoned_slot(
         "abandoned_at": _now,
         "ttl_seconds": _ttl,
         "scope": scope,
+        "progress_observed": bool(progress_observed),
+        "class": abandonment_class,
     }
-    _abandoned_slots[_abandoned_slot_key(endpoint, key_id)] = entry
+    _abandoned_slots[key] = entry
     return entry
 
 
@@ -2590,6 +2672,8 @@ def _record_abandoned_identity(
     session_id: str | None,
     endpoint: str | None = None,
     reason: str,
+    record: Mapping[str, Any] | None = None,
+    llama_task_id: int | None = None,
 ) -> dict:
     """Record *identity* and publish the ``slot_source`` provenance on the log.
 
@@ -2604,9 +2688,25 @@ def _record_abandoned_identity(
     intake OPEN QUESTION (why attributable polls showed
     ``local_abandoned_slots=0``) is answerable from the logs alone. Never
     raises: an abandonment log line must never break the release path.
+
+    *record* is the released dispatch record when the caller still has it, and
+    *llama_task_id* is the backend task id resolved for it (the record's own
+    field normally carries it; the emitter re-resolves it from the cached
+    ``/slots`` snapshot first). Both feed :func:`_abandonment_is_starved` here,
+    at the recording site, so the class comes from the eviction's progress
+    evidence rather than from the ``reason`` string (LP-0MXAZW503008YHN2).
+    Evidence-absent callers (the orphan sweep, endpoint-wide records, records
+    created outside the guarded routing path) pass no record and record the
+    conservative ``genuine`` class, deferring exactly as before.
+
     Returns the entry that represents the abandonment (endpoint-wide when the
     identity was unresolvable or mismatched, else the exact entry).
     """
+    starved = _abandonment_is_starved(record, llama_task_id)
+    abandonment_class = (
+        ABANDONMENT_CLASS_STARVED if starved else ABANDONMENT_CLASS_GENUINE
+    )
+    progress_observed = _abandonment_progress_observed(record)
     logger = getattr(srv, "logger", None)
     recorded = identity.slot_id
     observed = identity.observed_slot_id
@@ -2634,6 +2734,8 @@ def _record_abandoned_identity(
             session_id=session_id,
             endpoint=endpoint,
             reason=reason,
+            progress_observed=progress_observed,
+            abandonment_class=abandonment_class,
         )
         _log_abandoned_slot_recorded(
             logger, exact_entry, identity.source, session_id, endpoint
@@ -2645,6 +2747,8 @@ def _record_abandoned_identity(
             session_id=session_id,
             endpoint=endpoint,
             reason=reason,
+            progress_observed=progress_observed,
+            abandonment_class=abandonment_class,
         )
         _log_abandoned_slot_recorded(
             logger, wide_entry, SLOT_SOURCE_ENDPOINT_WIDE, session_id, endpoint
@@ -6602,6 +6706,7 @@ async def _release_unserved_dispatch(
                 session_id=session_key,
                 endpoint=endpoint,
                 reason=release_reason,
+                record=released_record,
             )
         except Exception:
             pass
@@ -7376,6 +7481,7 @@ def _release_client_disconnect_dispatch(
             session_id=session_key,
             endpoint=endpoint,
             reason="client_disconnect",
+            record=released_record,
         )
 
     if removed or marker_popped:
@@ -8576,6 +8682,7 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                 session_id=session_key,
                 endpoint=endpoint_from_record,
                 reason="no_progress_watchdog",
+                record=released_record,
             )
             # Pop from preflight tracking (AC LP-0MWL5KLN1003E990: every
             # record deletion pops the marker).
