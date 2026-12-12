@@ -15,15 +15,58 @@ Covers the Aug-3 error-analysis recommendations (proxy/docs/error-analysis-
   unspecified error.
 - After-content failures (LP-0MS9FR9LG002AJ4C) still terminate with the error
   event; they never re-route (re-sending would duplicate output).
+
+Local prefill-ETA watchdog abort (LP-0MXBBYFEC0054KZH)
+-----------------------------------------------------
+
+The measured defect: the prefill-ETA watchdog releases an accepted local
+dispatch and closes its upstream stream, llama-server drops the connection and
+the router synthesised a terminal ``stream_exception`` — 329 of 3,051 local
+turns in one 24 h window received no answer at all. The two rows at the end of
+this module pin the provider-chain half of the required behaviour:
+
+- ``test_local_prefill_eta_abort_before_content_is_served_remotely`` — a
+  pre-content abort must detour through the existing chain (no
+  ``stream_exception`` reaches the client, and the *same request* is answered by
+  the next remote provider);
+- ``test_local_prefill_eta_abort_after_content_never_redispatches`` — once
+  client-visible content was delivered the abort must never re-dispatch the
+  turn (that would duplicate output); the turn still terminates.
+
+The abort is driven from the deterministic watchdog seam, never from wall-clock
+timing: the fake upstream raises the transport error when the release closes
+its pinned stream context manager, so both land in the same tick.
+
+The pre-content row carries ``xfail(strict=True)`` until the paired
+implementation child (:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) lands — the
+repository's red-first encoding (see ``test_abandoned_local_dispatch.py``).
+The post-content row is a *control*: it already holds on today's code (a
+committed stream is never pre-flighted), so it runs unmarked and guards that
+the fix does not introduce a duplicate-output re-dispatch.
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
 import proxy.provider as provider
+import proxy.router as router
+import proxy.router_helpers as helpers
+import proxy.server as server
 import pytest
 from fastapi import Response
 from fastapi.responses import StreamingResponse
+from test_local_dispatch_stream_finished_marking import (
+    _CONTENT_CHUNK,
+    _DONE,
+    _FINISH_CHUNK,
+    PREFILL_ETA_IMPLEMENTATION_ITEM,
+    PREFILL_ETA_SESSION,
+    _assert_credit_released_exactly_once,
+    _install_prefill_eta_abort_scenario,
+    _release_prefill_eta,
+    _StreamRequest,
+)
 
 
 class _DummyRequest:
@@ -435,3 +478,192 @@ async def test_handle_remote_streaming_stall_exhaustion_emits_enriched_error():
     assert err["model"] == "test-model"
     assert err["entry"] == "opencode-go-2-deepseek"
     assert err["type"] in {"stall_exhausted", "stream_error"}
+
+
+# ===================================================================
+# Local prefill-ETA watchdog abort (LP-0MXBBYFEC0054KZH)
+# ===================================================================
+
+LOCAL_PROVIDER = "local-llama"
+REMOTE_PROVIDER = "remote-fallback"
+MODEL = "Qwen3"
+_REMOTE_ANSWER = (
+    b'data: {"choices":[{"delta":{"content":"Remote answer"},"index":0}]}\n\n'
+)
+
+
+def _mixed_chain_config() -> dict:
+    """The shipped local→remote shape: local first, one remote entry behind it."""
+    return {
+        "name": MODEL,
+        "providers": [
+            {"name": LOCAL_PROVIDER, "type": "local", "llama_model": MODEL},
+            {
+                "name": REMOTE_PROVIDER,
+                "type": "remote",
+                "endpoint": "https://api.openai.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+            },
+        ],
+    }
+
+
+class _ChainCalls:
+    """Records both dispatches of one chain turn (local first, then remote)."""
+
+    def __init__(self) -> None:
+        self.local: list[str] = []
+        self.remote: list[str] = []
+        self.remote_bodies: list[dict] = []
+        self.remote_answer = b""
+
+    def install(self, monkeypatch) -> None:
+        async def _local(request, path):
+            self.local.append(path)
+            return await router.proxy_to_local(request, path)
+
+        async def _remote(request, path, provider_cfg):
+            self.remote.append(provider_cfg.get("name"))
+            self.remote_bodies.append(json.loads(await request.body()))
+
+            async def _body():
+                for chunk in (_REMOTE_ANSWER, _FINISH_CHUNK, _DONE):
+                    yield chunk
+
+            return StreamingResponse(
+                _body(), status_code=200, media_type="text/event-stream"
+            )
+
+        monkeypatch.setattr(provider, "_get_proxy_to_local", lambda: _local)
+        monkeypatch.setattr(provider, "_get_proxy_to_remote", lambda: _remote)
+
+
+async def _drive_chain(calls: _ChainCalls) -> bytes:
+    """Run one chain turn and drain whatever the client receives."""
+    result = await provider.proxy_with_fallback(
+        _StreamRequest(PREFILL_ETA_SESSION, PREFILL_ETA_SESSION),
+        "v1/chat/completions",
+        _mixed_chain_config(),
+        server.config,
+    )
+    received = b""
+    if isinstance(result, StreamingResponse):
+        async for chunk in result.body_iterator:
+            received += chunk
+    return received
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "red-first: a pre-content prefill-ETA abort is still a terminal local "
+        f"stream error instead of a remote detour until "
+        f"{PREFILL_ETA_IMPLEMENTATION_ITEM} lands"
+    ),
+)
+@pytest.mark.asyncio
+async def test_local_prefill_eta_abort_before_content_is_served_remotely(
+    monkeypatch,
+):
+    """AC2: a pre-content local abort is answered by the next remote provider.
+
+    The local dispatch is accepted, then the prefill-ETA watchdog releases it
+    before anything client-visible was served. The chain must detour: no
+    ``stream_exception`` reaches the client and the *same request* (same body,
+    same session) is served by ``remote-fallback``.
+    """
+    upstream = _install_prefill_eta_abort_scenario(monkeypatch)
+    calls = _ChainCalls()
+    calls.install(monkeypatch)
+
+    async def _release_after_the_prefill_parks() -> None:
+        await asyncio.wait_for(upstream.parked.wait(), timeout=10)
+        await _release_prefill_eta(server, PREFILL_ETA_SESSION)
+
+    releaser = asyncio.create_task(_release_after_the_prefill_parks())
+    try:
+        received = await _drive_chain(calls)
+        await asyncio.wait_for(releaser, timeout=10)
+    finally:
+        if not releaser.done():
+            releaser.cancel()
+
+    assert calls.local == ["v1/chat/completions"], "local must be attempted first"
+    assert calls.remote == [REMOTE_PROVIDER], (
+        "the pre-content abort must fall through to the remote provider; got "
+        f"local={calls.local} remote={calls.remote}"
+    )
+    assert b"stream_exception" not in received, (
+        "the client must not receive a stream error for a turn another "
+        f"provider answered: {received[:400]!r}"
+    )
+    assert _REMOTE_ANSWER in received, (
+        "the client must receive the remote provider's answer: "
+        f"{received[:400]!r}"
+    )
+    assert calls.remote_bodies and calls.remote_bodies[0]["messages"][0][
+        "content"
+    ] == PREFILL_ETA_SESSION, (
+        "the detour must forward the same request: "
+        f"{calls.remote_bodies[:1]}"
+    )
+
+    _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)
+
+
+@pytest.mark.asyncio
+async def test_local_prefill_eta_abort_after_content_never_redispatches(
+    monkeypatch,
+):
+    """AC3: a post-content abort never re-dispatches (no duplicated tokens).
+
+    Control row (unmarked — it holds on today's code): once the first content
+    chunk has been forwarded the turn is committed, so the abort must keep the
+    local stream, deliver the content exactly once and still terminate the
+    turn. Nothing may be sent to a remote provider.
+    """
+    upstream = _install_prefill_eta_abort_scenario(monkeypatch)
+    upstream.push(_CONTENT_CHUNK)
+    # A served record is on the decode clock; the incident's release was decided
+    # in the same tick the content was forwarded, so pin that verdict at the
+    # watchdog seam the parent names.
+    monkeypatch.setattr(
+        helpers,
+        "_watchdog_release_reason",
+        lambda _srv, _record: "prefill_eta_exceeded",
+    )
+    calls = _ChainCalls()
+    calls.install(monkeypatch)
+
+    result = await provider.proxy_with_fallback(
+        _StreamRequest(PREFILL_ETA_SESSION, PREFILL_ETA_SESSION),
+        "v1/chat/completions",
+        _mixed_chain_config(),
+        server.config,
+    )
+    assert isinstance(result, StreamingResponse), (
+        "a committed local stream must reach the client unchanged (got "
+        f"{type(result).__name__})"
+    )
+
+    iterator = result.body_iterator
+    received = await iterator.__anext__()  # the commit point: content
+    assert b'"hi"' in received, received[:200]
+
+    await helpers._cleanup_stale_local_dispatch(server)
+    async for chunk in iterator:
+        received += chunk
+
+    assert calls.local == ["v1/chat/completions"]
+    assert calls.remote == [], (
+        "an abort after client-visible content must never re-dispatch the "
+        f"turn: remote={calls.remote}"
+    )
+    assert received.count(b'"hi"') == 1, (
+        "the served content must reach the client exactly once: "
+        f"{received[:400]!r}"
+    )
+    assert b"Remote answer" not in received
+    assert b"data: [DONE]" in received, "the turn must still terminate"
+
+    _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)

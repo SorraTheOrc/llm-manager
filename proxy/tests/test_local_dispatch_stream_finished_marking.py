@@ -55,6 +55,44 @@ Blocks LP-0MWNHBG7D002NH5S (the own-record predicate that reads the marker):
 the read side is exercised by ``test_local_concurrency_finished_own_record.py``
 and is deliberately not changed here.
 
+Prefill-ETA watchdog abort (LP-0MXBBYFEC0054KZH, parent LP-0MX5CN15F003KJUR)
+-----------------------------------------------------------------------------
+
+The measured defect this section pins: the prefill-ETA watchdog releases an
+accepted local dispatch and closes its upstream stream, llama-server drops the
+connection, the next read raises ``ReadError`` (measured gap: 1 ms) and the
+router synthesised a terminal ``stream_exception`` — so the caller received no
+answer at all (329 of 3,051 local turns in one 24 h window).
+
+The required behaviour is *position*-dependent, and these rows pin both sides of
+the commit point:
+
+- ``test_prefill_eta_abort_before_content_detours_before_the_stream_commits``
+  — nothing client-visible had been served, so the abort must return the
+  retryable 503 detour (the ``measured_cache_deficit`` shape) instead of
+  committing a stream that ends in ``stream_exception``;
+- ``test_prefill_eta_abort_after_content_never_detours_and_names_the_abort``
+  — content already reached the client, so the dispatch must finish with an
+  accurate error naming the prefill-ETA abort (never a re-dispatch, never the
+  "llama-server may be unhealthy" blame).
+
+Both rows assert the dispatch credit is released **exactly once** (one release
+record, ``local_active_queries`` back to zero, no surviving record).
+
+Red-first encoding (the repository convention, see
+``test_abandoned_local_dispatch.py``): the behaviour assertions carry
+``xfail(strict=True)`` until the paired implementation child
+(:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) lands and removes the markers.
+``strict`` means an unexpectedly passing row fails the suite, so the marker
+cannot be forgotten.
+
+The abort is driven from a **deterministic seam** — the production watchdog
+sweep (``_cleanup_stale_local_dispatch``) with the record's clocks aged so the
+real ``_watchdog_release_reason`` resolves ``prefill_eta_exceeded`` — never from
+wall-clock timing: the release and the read error land in the same tick because
+the fake upstream raises the transport error *when its stream context manager
+is closed* (exactly the incident's causal order).
+
 Harness idioms are reused from ``test_local_active_queries_own_record_guards``
 (the real lease/credit helpers) and ``test_local_active_queries_invariant``
 (the in-process ``proxy_to_local`` streaming harness).
@@ -63,6 +101,7 @@ Harness idioms are reused from ``test_local_active_queries_own_record_guards``
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -93,6 +132,21 @@ ENDPOINT = "http://localhost:8080"
 POOL = 2
 ME = "session-me"
 MODEL = "Qwen3"
+
+#: The implementation child that turns the pinned prefill-ETA rows green.
+PREFILL_ETA_IMPLEMENTATION_ITEM = "LP-0MXBBYHQJ004P07H"
+#: Session key of the aborted local dispatch in the prefill-ETA rows.
+PREFILL_ETA_SESSION = "sess-prefill-eta-abort"
+
+
+def _red_first(reason: str):
+    """Pin a pre-fix-red assertion (the repository's red-first encoding)."""
+    return pytest.mark.xfail(
+        strict=True,
+        reason=(
+            f"red-first: {reason} until {PREFILL_ETA_IMPLEMENTATION_ITEM} lands"
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -866,3 +920,259 @@ async def test_stream_error_finished_window_admits_the_next_turn(monkeypatch):
     assert other["active"] is True
     assert other["dispatch_credits"] == [other["dispatch_token"]]
     assert server.local_active_queries == 1
+
+
+# ---------------------------------------------------------------------------
+# Prefill-ETA watchdog abort must not drop the turn (LP-0MXBBYFEC0054KZH)
+# ---------------------------------------------------------------------------
+
+
+class _ReleasingCM:
+    """``stream_cm`` stand-in: closing it is what drops the upstream stream.
+
+    The watchdog releases a wedged dispatch by closing the context manager it
+    pinned on the record (``stream_cm.__aexit__``). Modelling the transport
+    error as the *consequence* of that close keeps the release and the read
+    error in the same tick — the incident's measured 1 ms gap — and removes any
+    dependence on wall-clock timing from the rows below.
+    """
+
+    def __init__(self, upstream: _WatchdogAbortingUpstream) -> None:
+        self._upstream = upstream
+
+    async def __aenter__(self):
+        return self._upstream
+
+    async def __aexit__(self, *_exc):
+        # The aborted connection makes the parked read raise (``end`` pushes
+        # the sentinel the iterator turns into the transport error).
+        self._upstream.end()
+        return False
+
+
+class _WatchdogAbortingUpstream(_ErroringUpstream):
+    """An ``_ErroringUpstream`` whose read error follows the watchdog release."""
+
+    def cm(self):
+        return _ReleasingCM(self)
+
+
+def _release_history(srv) -> list[dict]:
+    """The bounded release-record list the watchdog appends one entry to."""
+    return list(
+        getattr(srv, helpers.LOCAL_DISPATCH_RELEASE_HISTORY_ATTR, []) or []
+    )
+
+
+def _install_prefill_eta_abort_scenario(monkeypatch) -> _WatchdogAbortingUpstream:
+    """Install an accepted local dispatch the prefill-ETA watchdog aborts.
+
+    The queue-wait gate is disabled so this dispatch (a *running* prefill, not
+    one queued behind another session) can only be released by the prefill
+    clocks, and the release-record list is isolated per row so the
+    exactly-once assertion cannot see another row's releases.
+    """
+    helpers._reset_prefill_thrash_cooldowns()
+    helpers._reset_abandoned_slots()
+    _install_server(monkeypatch)
+    server.config["server"]["session_slot_pool_size"] = POOL
+    server.config["server"]["local_max_concurrent_prefills"] = POOL
+    server.config["server"]["local_dispatch_queue_wait_budget_seconds"] = 0
+    monkeypatch.setattr(
+        server, helpers.LOCAL_DISPATCH_RELEASE_HISTORY_ATTR, [], raising=False
+    )
+    upstream = _WatchdogAbortingUpstream(
+        _ReadError("llama-server dropped the aborted dispatch")
+    )
+    _patch_router(monkeypatch, {PREFILL_ETA_SESSION: upstream}, [])
+    return upstream
+
+
+async def _release_prefill_eta(srv, session: str) -> list[dict]:
+    """Release the parked dispatch through the production watchdog sweep.
+
+    The record's clocks are aged so the *real* ``_watchdog_release_reason``
+    resolves ``prefill_eta_exceeded`` — no monkeypatched verdict: the dispatch
+    started 40 s ago against a 5 s admission ETA bound by the shipped 2x factor,
+    with liveness proven 1 s ago (so the backend-start gate holds) and no
+    measured token progress (so the conservative ETA bound is the cut).
+    """
+    record = srv.local_dispatch_records[_record_key(session)]
+    now = time.monotonic()
+    record["started_at"] = now - 40.0
+    record["last_progress_ts"] = now - 1.0
+    record["eta_prefill_s"] = 5.0
+    await helpers._cleanup_stale_local_dispatch(srv)
+    return _release_history(srv)
+
+
+def _assert_credit_released_exactly_once(srv, session: str) -> None:
+    """AC1: the aborted dispatch releases its credit exactly once.
+
+    One release record (no leak, no double release), the counter back to zero
+    and no surviving record: the watchdog owns the release, so teardown must
+    find nothing left to claim.
+    """
+    assert srv.local_dispatch_records == {}, (
+        "the aborted dispatch record must be gone: "
+        f"{srv.local_dispatch_records}"
+    )
+    assert srv.local_active_queries == 0, (
+        "the dispatch credit must be released exactly once; "
+        f"local_active_queries={srv.local_active_queries}"
+    )
+    releases = [entry for entry in _release_history(srv) if entry.get("session") == session]
+    assert len(releases) == 1, (
+        f"expected exactly one release record for {session}, got {releases}"
+    )
+    assert releases[0]["reason"] == "prefill_eta_exceeded", (
+        f"the release must name the watchdog verdict, got {releases[0]}"
+    )
+
+
+def _terminal_error_choices(received: bytes) -> list[dict]:
+    """Every ``finish_reason: error`` choice in a drained SSE body."""
+    choices: list[dict] = []
+    for line in received.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:") or '"finish_reason"' not in line:
+            continue
+        try:
+            payload = json.loads(line[5:].strip())
+        except Exception:
+            continue
+        for choice in payload.get("choices") or []:
+            if isinstance(choice, dict) and choice.get("finish_reason") == "error":
+                choices.append(choice)
+    return choices
+
+
+async def _drain(response) -> bytes:
+    received = b""
+    if isinstance(response, StreamingResponse):
+        async for chunk in response.body_iterator:
+            received += chunk
+    return received
+
+
+@_red_first(
+    "a pre-content prefill-ETA abort still commits a stream ending in "
+    "stream_exception instead of the retryable detour"
+)
+@pytest.mark.asyncio
+async def test_prefill_eta_abort_before_content_detours_before_the_stream_commits(
+    monkeypatch,
+):
+    """AC1/AC2: a pre-content abort must detour, not drop the turn.
+
+    Nothing client-visible had been served when the watchdog released the
+    dispatch, so the response is not committed yet: the router must return the
+    retryable 503 the provider chain turns into a remote detour (the
+    ``measured_cache_deficit`` shape) rather than a stream whose only terminal
+    event is ``stream_exception``.
+    """
+    upstream = _install_prefill_eta_abort_scenario(monkeypatch)
+    request = _StreamRequest(PREFILL_ETA_SESSION, PREFILL_ETA_SESSION)
+
+    task = asyncio.create_task(
+        router.proxy_to_local(request, "v1/chat/completions")
+    )
+    try:
+        await _wait(upstream.parked, "pre-content park")
+        assert task.done() is False, "the dispatch must still be prefilling"
+        assert server.local_dispatch_records[_record_key(PREFILL_ETA_SESSION)][
+            "first_byte_seen"
+        ] is not True, "the abort must land before any client-visible chunk"
+
+        await _release_prefill_eta(server, PREFILL_ETA_SESSION)
+        result = await asyncio.wait_for(task, timeout=10)
+    finally:
+        if not task.done():
+            task.cancel()
+
+    received = await _drain(result)
+
+    assert b"stream_exception" not in received, (
+        "a watchdog abort before content must not surface as a stream error: "
+        f"{received[:400]!r}"
+    )
+    assert not isinstance(result, StreamingResponse), (
+        "a pre-content abort must stay uncommitted so the provider chain can "
+        f"detour to a remote provider (got {type(result).__name__})"
+    )
+    assert result.status_code == 503, (
+        "the detour must reuse the retryable 503 the measured-deficit and "
+        f"deadline detours return (got {result.status_code})"
+    )
+
+    _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)
+
+
+@_red_first(
+    "a post-content prefill-ETA abort still blames llama-server health "
+    "instead of naming the prefill-ETA abort"
+)
+@pytest.mark.asyncio
+async def test_prefill_eta_abort_after_content_never_detours_and_names_the_abort(
+    monkeypatch,
+):
+    """AC3: content already served ⇒ no detour, but an accurate error.
+
+    Once a client-visible chunk has been forwarded the turn can no longer be
+    re-dispatched (that would duplicate output), so the dispatch keeps its
+    committed stream. The terminal error must then name the abort that caused
+    it — the incident's message pointed the operator at ``llama-server``
+    health for a proxy policy decision.
+    """
+    upstream = _install_prefill_eta_abort_scenario(monkeypatch)
+    upstream.push(_CONTENT_CHUNK)
+    # A served record is on the decode clock, so a prefill-ETA verdict can only
+    # be the race the incident logged (decided in the same tick as the
+    # forwarded content). Pin that verdict at the watchdog seam the parent
+    # names rather than ageing a prefill clock that no longer decides for a
+    # served record (LP-0MXKAD9MS0001MOM).
+    monkeypatch.setattr(
+        helpers,
+        "_watchdog_release_reason",
+        lambda _srv, _record: "prefill_eta_exceeded",
+    )
+    request = _StreamRequest(PREFILL_ETA_SESSION, PREFILL_ETA_SESSION)
+
+    result = await router.proxy_to_local(request, "v1/chat/completions")
+    assert isinstance(result, StreamingResponse), (
+        "content was already served when the abort fired, so the dispatch must "
+        f"not detour (got {type(result).__name__})"
+    )
+
+    iterator = result.body_iterator
+    received = await iterator.__anext__()  # the commit point: content
+    assert b'"hi"' in received, received[:200]
+    record = server.local_dispatch_records[_record_key(PREFILL_ETA_SESSION)]
+    assert record["first_byte_seen"] is True, (
+        "the client-visible chunk must have marked the dispatch served"
+    )
+
+    await helpers._cleanup_stale_local_dispatch(server)
+    async for chunk in iterator:
+        received += chunk
+
+    assert received.count(b'"hi"') == 1, (
+        "the served content must be forwarded exactly once: "
+        f"{received[:400]!r}"
+    )
+    errors = _terminal_error_choices(received)
+    assert len(errors) == 1, (
+        f"expected one terminal error event, got {errors}: {received[-400:]!r}"
+    )
+    message = str((errors[0].get("error") or {}).get("message") or "")
+    assert "prefill" in message.lower() and "eta" in message.lower(), (
+        "the terminal error must name the prefill-ETA abort: "
+        f"{message!r}"
+    )
+    assert "unhealthy" not in message.lower(), (
+        "the error must not blame llama-server health for a proxy policy "
+        f"decision: {message!r}"
+    )
+    assert b"data: [DONE]" in received, "the turn must still terminate"
+
+    _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)
