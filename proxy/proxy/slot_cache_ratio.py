@@ -502,6 +502,99 @@ def _slot_basename(slot: Any) -> str:
         return str(slot)
 
 
+def _adopt_engine_snapshot(
+    slot_filename: str | Path,
+    *,
+    model_name: str | None,
+    session_id: str | None,
+    messages: Any,
+    server_config: dict | None,
+    now: float | None = None,
+) -> dict | None:
+    """Write (and return) a sidecar for an engine-written snapshot, or ``None``.
+
+    LP-0MXKZGJVS00182TC. llama-server writes ``slot_<session>.bin`` itself when
+    ``--slot-save-path`` is configured, so those files never got a sidecar and
+    could never be seeded. This pairs one **at seed time**, using a count the
+    proxy already trusts:
+
+    1. the session's recorded prompt prefix (``provider.get_recorded_prompt_prefix``),
+       accepted only when its message fingerprints still prefix-match the
+       incoming conversation — the same rule the sidecar writer uses;
+    2. otherwise nothing.
+
+    Hard constraints, because this runs on the routing path:
+
+    - **never invent a token count** — no trustworthy record means no sidecar;
+    - **bounded** — one attempt per seed, no retry;
+    - **fail-open** — any error returns ``None`` and the caller behaves exactly
+      as before;
+    - **idempotent** — a sidecar that already exists is never rewritten.
+
+    Every skip is logged as ``slot_sidecar_adopt_skipped`` with its reason, so an
+    unpaired snapshot stays attributable.
+    """
+
+    def _skip(reason: str) -> None:
+        logger.info(
+            "slot_sidecar_adopt_skipped reason=%s session=%s model=%s slot=%s",
+            reason,
+            _short_session(session_id),
+            model_name or "unknown",
+            _slot_basename(slot_filename),
+        )
+
+    if not session_id or not model_name:
+        _skip("no_session_identity")
+        return None
+    try:
+        if sidecar_path(slot_filename).exists():
+            # Already paired (another seed won the race, or the proxy saved it):
+            # never rewrite, just read it.
+            return read_slot_ratio_sidecar(slot_filename)
+        from proxy.provider import get_recorded_prompt_prefix
+
+        recorded = get_recorded_prompt_prefix(model_name, session_id)
+        if not recorded:
+            _skip("no_trustworthy_count")
+            return None
+        tokens, fingerprints = recorded
+        try:
+            tokens = int(tokens or 0)
+        except (TypeError, ValueError):
+            _skip("no_trustworthy_count")
+            return None
+        if tokens <= 0:
+            _skip("no_trustworthy_count")
+            return None
+        if not prefix_matches(fingerprints, message_fingerprints(messages)):
+            _skip("prefix_mismatch")
+            return None
+        written = write_slot_ratio_sidecar(
+            slot_filename,
+            session_id=session_id,
+            model=model_name,
+            cached_tokens=tokens,
+            prompt_tokens=tokens,
+            fingerprints=fingerprints,
+            saved_at=None if now is None else datetime.fromtimestamp(now, UTC),
+        )
+        if not written:
+            _skip("write_failed")
+            return None
+        logger.info(
+            "slot_sidecar_adopted session=%s model=%s cached_tokens=%d slot=%s",
+            _short_session(session_id),
+            model_name,
+            tokens,
+            _slot_basename(slot_filename),
+        )
+        return read_slot_ratio_sidecar(slot_filename)
+    except Exception:
+        _skip("exception")
+        return None
+
+
 def _message_count(messages: Any) -> int:
     """Return the number of messages in *messages* (``0`` when not a list)."""
     if isinstance(messages, (list, tuple)):
@@ -644,14 +737,37 @@ def seed_cached_ratio(
 
     meta = read_slot_ratio_sidecar(slot_filename)
     if meta is None:
-        log_seed_outcome(
-            OUTCOME_MISSING_SIDECAR,
-            session_id=session_id,
+        # ADOPTION (LP-0MXKZGJVS00182TC). A snapshot with no sidecar was written
+        # by llama-server's own checkpoint machinery (`save_slot_ch` with
+        # `--slot-save-path`), not by the proxy's save call, so nothing ever
+        # paired it. Measured 2026-12-12: 7 of 7 proxy-written snapshots had a
+        # sidecar and 0 of 5 engine-written ones did — the loss is exactly the
+        # files the proxy never wrote.
+        #
+        # Pair it now **only** from a trustworthy count the proxy already holds
+        # for this session, prefix-matched against the incoming conversation. Any
+        # failure, mismatch or absent record leaves today's behaviour untouched
+        # and records why, so the unpaired file stays attributable.
+        adopted = _adopt_engine_snapshot(
+            slot_filename,
             model_name=model_name,
-            incoming_messages=incoming_messages,
-            slot=slot_filename,
+            session_id=session_id,
+            messages=messages,
+            server_config=server_config,
+            now=now,
         )
-        return None
+        if adopted is None:
+            log_seed_outcome(
+                OUTCOME_MISSING_SIDECAR,
+                session_id=session_id,
+                model_name=model_name,
+                incoming_messages=incoming_messages,
+                slot=slot_filename,
+            )
+            return None
+        meta = adopted
+
+    stored_messages = _message_count(meta.get("messages"))
 
     stored_messages = _message_count(meta.get("messages"))
     age_s = _age_seconds(meta.get("saved_at"), now)

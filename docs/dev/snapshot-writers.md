@@ -40,6 +40,27 @@ The adoption rule, when implemented, must keep the project's hard constraint:
 - bound the work (one attempt per seed, no retry storm) and fail open, because it
   runs on the routing path.
 
+## Adoption is now active (LP-0MXKZGJVS00182TC)
+
+On a seed attempt whose `.bin` has **no sidecar**, the proxy now pairs it from a
+count it already trusts, before reporting `missing_sidecar`:
+
+1. `provider.get_recorded_prompt_prefix(model, session)` — accepted only when its
+   message fingerprints still prefix-match the incoming conversation;
+2. otherwise nothing.
+
+Guards, because this runs on the routing path:
+
+| guard | behaviour |
+|---|---|
+| never invent a count | no trustworthy record ⇒ no sidecar, `slot_sidecar_adopt_skipped reason=no_trustworthy_count` |
+| prefix match | a drifted head ⇒ no sidecar, `reason=prefix_mismatch` |
+| bounded | exactly **one** attempt per seed, no retry |
+| fail-open | any error ⇒ `None`, the seed behaves exactly as before |
+| idempotent | an existing sidecar is read, never rewritten |
+
+Success is logged as `slot_sidecar_adopted session=… cached_tokens=<n> slot=<basename>`.
+
 ## What this item delivers
 
 The measurement and the decision record, not the adoption itself: the numbers
