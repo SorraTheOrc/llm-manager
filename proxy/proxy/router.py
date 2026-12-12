@@ -16,6 +16,7 @@ import base64
 import json
 import logging
 import time
+from pathlib import Path
 
 import httpx
 from fastapi import HTTPException, Request, Response
@@ -785,6 +786,35 @@ async def _update_session_and_slot(
                 endpoint=endpoint,
                 session_id=session_id,
             )
+            if not saved and slot_filename and _save_failed_with_timeout(slot_id):
+                # A client-side ReadTimeout on the save call does not mean the
+                # write failed: llama-server usually finishes it and the proxy
+                # never sees the 200 (LP-0MX69A1OG008IOLF). The `.bin` then sat
+                # on disk unseedable until the session saved again — which is
+                # the residual the sidecar reconciliation kept finding.
+                #
+                # Reconcile against the disk instead of trusting the timeout:
+                # if the snapshot exists and its size is stable, the write
+                # completed, so treat it as saved and pair the sidecar from a
+                # trustworthy count as usual. The stability check is bounded and
+                # prevents pairing a file still being written.
+                reconciled = _reconcile_timed_out_save(slot_filename)
+                if reconciled:
+                    srv.logger.info(
+                        "slot_save reconciled session=%s slot=%s "
+                        "reason=read_timeout_but_snapshot_present size=%s",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                        reconciled,
+                    )
+                    saved = True
+                else:
+                    srv.logger.info(
+                        "slot_save abandoned session=%s slot=%s "
+                        "reason=read_timeout_and_no_stable_snapshot",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                    )
             if saved:
                 srv.logger.info(
                     "slot_save success session=%s slot=%s",
@@ -906,6 +936,54 @@ async def _update_session_and_slot(
 
         except Exception:
             srv.logger.debug("slot_save failed", exc_info=True)
+
+
+def _save_failed_with_timeout(slot_id: int | None) -> bool:
+    """True when this save's failure class was a client-side timeout."""
+    if slot_id is None:
+        return False
+    try:
+        from proxy.session import slot_call_failed_with_timeout
+
+        return slot_call_failed_with_timeout("save", slot_id)
+    except Exception:
+        return False
+
+
+#: How long the reconciliation waits for a timed-out save's file to stop
+#: growing before deciding it is incomplete. Bounded on purpose: a save path
+#: must never block the request pipeline (LP-0MX69A1OG008IOLF constraint).
+_RECONCILE_STABILITY_SECONDS = 0.25
+
+
+def _reconcile_timed_out_save(filename: str | None) -> int | None:
+    """Bytes on disk when a timed-out save demonstrably completed, else ``None``.
+
+    llama-server joins the basename onto its own cache directory, and the proxy's
+    save call is the only thing that writes it, so a present, non-empty and
+    **size-stable** file means the write finished even though the HTTP response
+    never arrived. Anything else (absent, empty, still growing, unreadable)
+    returns ``None`` so the caller leaves today's behaviour untouched and records
+    the abandonment instead.
+    """
+    if not filename:
+        return None
+    path = Path(filename)
+    if not path.is_absolute():
+        # A basename is resolved by llama-server; without the configured save
+        # directory there is nothing to check, so do not guess.
+        return None
+    try:
+        first = path.stat().st_size
+        if first <= 0:
+            return None
+        time.sleep(_RECONCILE_STABILITY_SECONDS)
+        second = path.stat().st_size
+    except OSError:
+        return None
+    if second != first or second <= 0:
+        return None
+    return second
 
 
 async def _cleanup_after_request(

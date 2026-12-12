@@ -705,6 +705,28 @@ def _slot_persistence_skip_when_busy(
     return busy["active_sessions"] > 0
 
 
+#: Last failure class per ``(action, slot_id)`` for the immediately preceding
+#: call. Deliberately tiny and single-entry-per-slot: it exists so a caller can
+#: ask "did that save fail *because of a timeout*" without changing the widely
+#: used boolean signature of :func:`_call_slot_endpoint`.
+_last_slot_call_failure: dict[tuple[str, int], str] = {}
+
+
+def _set_last_slot_call_failure(action: str, slot_id: int, exc_type: str | None) -> None:
+    """Record (or clear) the failure class of the last slot call."""
+    key = (str(action), int(slot_id))
+    if exc_type is None:
+        _last_slot_call_failure.pop(key, None)
+    else:
+        _last_slot_call_failure[key] = exc_type
+
+
+def slot_call_failed_with_timeout(action: str, slot_id: int) -> bool:
+    """True when the last *action* on *slot_id* failed with a timeout class."""
+    exc_type = _last_slot_call_failure.get((str(action), int(slot_id)))
+    return bool(exc_type) and "timeout" in exc_type.lower()
+
+
 async def _call_slot_endpoint(
     llama_port: int,
     slot_id: int,
@@ -824,6 +846,7 @@ async def _call_slot_endpoint(
             timeout,
             source,
         )
+        _set_last_slot_call_failure(action, slot_id, None)
         return True
     except Exception as exc:
         elapsed = time.monotonic() - start
@@ -861,6 +884,11 @@ async def _call_slot_endpoint(
             slot_id,
             exc_info=True,
         )
+        # Expose the failure CLASS (LP-0MX69A1OG008IOLF): a client-side timeout
+        # is the one failure where llama-server may still have written the file,
+        # so the caller needs to tell it apart from a genuine failure before
+        # deciding whether to reconcile against the disk.
+        _set_last_slot_call_failure(action, slot_id, exc_type)
         return False
     finally:
         if not srv._http_client:
