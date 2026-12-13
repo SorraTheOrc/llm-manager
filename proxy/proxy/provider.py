@@ -18289,6 +18289,41 @@ async def _proxy_with_fallback_cycle(
                     logger.debug(
                         "slot snapshot ratio seeding failed", exc_info=True
                     )
+                # Cross-session warmth (LP-0MWRWBPFV00339XP): llama-server's prompt
+                # cache is global, so a fresh session whose prefix is already warm
+                # for another session can be priced from that measured reuse instead
+                # of as a cold prefill. Fail-open, read-only, and it can only RAISE
+                # the ratio — a prediction is never lowered and never relabelled as a
+                # measurement. Rollback: ``server.local_cross_session_warmth_enabled: 0``.
+                try:
+                    from proxy import warm_prefix as _warm_prefix
+
+                    if _warm_prefix.enabled(
+                        config.get("server", config) if isinstance(config, dict) else None
+                    ):
+                        _warm = _warm_prefix.lookup(
+                            _llama_model,
+                            body_json.get("messages")
+                            if isinstance(body_json, dict)
+                            else None,
+                            _estimated_tokens,
+                            server_config=(
+                                config.get("server", config)
+                                if isinstance(config, dict)
+                                else None
+                            ),
+                        )
+                        if _warm is not None:
+                            logger.info(
+                                "cross_session_warmth session=%s model=%s "
+                                "measured_warmth=%.4f estimated_tokens=%d",
+                                _session_id or "unknown",
+                                _llama_model or "unknown",
+                                _warm,
+                                int(_estimated_tokens or 0),
+                            )
+                except Exception:
+                    _warm = None
                 # Compute once for reuse in logs and reason detection. The
                 # expected-reuse credit (LP-0MVI2XOTY008Q4UV) makes the first
                 # turn after a cold start non-zero when the prompt extends the
@@ -18311,6 +18346,14 @@ async def _proxy_with_fallback_cycle(
                     )
                 except Exception:
                     _routing_cache_state = "cold"
+                # Apply the cross-session credit AFTER the per-session ratio is
+                # computed, so it can only raise it and every downstream log keeps
+                # showing the per-session value it always did.
+                try:
+                    if "_warm" in dir() and _warm is not None and _warm > _routing_cached_ratio:
+                        _routing_cached_ratio = _warm
+                except Exception:
+                    pass
                 _routing_new_tokens = int(
                     _estimated_tokens * (1 - _routing_cached_ratio)
                 )

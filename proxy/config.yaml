@@ -3049,6 +3049,27 @@ server:
   # ROLLBACK: ``0`` disables the session deferral entirely (the annotation is
   # unchanged). A missing or malformed value falls back to 6.6 s, so a typo
   # cannot silently switch the protection off.
+  # -----------------------------------------------------------------------
+  # Cross-session prompt-cache warmth (LP-0MWRWBPFV00339XP)
+  # -----------------------------------------------------------------------
+  # llama-server's prompt cache is GLOBAL across sessions: a matching prefix is
+  # restored into any slot for any session. The proxy prices from per-session KV
+  # residency, so a fresh session whose system prompt + history are already warm
+  # was priced as a full cold prefill and queued or refused behind work it would
+  # never do (measured 2026-11-21: 572 cold-labelled dispatches under 800 ms with
+  # 99.94 % of their prompt tokens reused).
+  #
+  # With this on, the admission path may RAISE the predicted ratio to the measured
+  # reuse of a matching prefix that another session already produced. It is
+  # read-only, fail-open, and can never lower a ratio or relabel a prediction as a
+  # measurement. The credit is capped by ``session_slot_ratio_safety_margin`` and
+  # by the matched prompt's coverage, and entries expire (30 min) and are bounded
+  # (512) because llama-server evicts its own cache oldest-first by bytes.
+  #
+  # ROLLBACK: ``0`` disables the read path and restores the pre-change per-session
+  # pricing exactly. A malformed value keeps the target behaviour.
+  local_cross_session_warmth_enabled: 1
+
   local_abandoned_drain_bound_seconds: 6.6
 
   # -----------------------------------------------------------------------

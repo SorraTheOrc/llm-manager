@@ -3253,6 +3253,24 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                 if isinstance(body_json, dict)
                                                 else None,
                                             )
+                                            # Cross-session warmth index
+                                            # (LP-0MWRWBPFV00339XP): llama-server's
+                                            # prompt cache is global, so this
+                                            # measurement describes warmth ANY later
+                                            # session can be given. Written here —
+                                            # off the admission path — and read at
+                                            # admission only.
+                                            from proxy import warm_prefix
+
+                                            warm_prefix.record(
+                                                getattr(srv, "current_model", None)
+                                                or model_name,
+                                                body_json.get("messages")
+                                                if isinstance(body_json, dict)
+                                                else None,
+                                                _progress.total,
+                                                _progress.cache,
+                                            )
                                     except Exception:
                                         pass
                             except Exception:
