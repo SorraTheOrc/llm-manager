@@ -1743,13 +1743,43 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
     # never carries the internal key; with no ownership the body is forwarded
     # byte-for-byte unchanged (AC1). Best-effort: see ``_slot_pin.body()`` and
     # the rejection fallback on both send paths (AC4).
+    # The pin rebuilds the outbound body from ``body_json`` (the client-visible
+    # payload), which is deliberate for the *pin* key — but it therefore also
+    # discards any upstream-only rewrite that happened in between. That silently
+    # dropped the injected ``return_progress`` on every pinned dispatch, so the
+    # engine never emitted progress and measured cache capture fell to zero
+    # (LP-0MXL3FSED004775W). Carry the injected key into the pinned base.
+    _pin_body_json = body_json
+    try:
+        if _suppress_progress_events and isinstance(body_json, dict):
+            _pin_body_json = {
+                **body_json,
+                _measured_prefill.RETURN_PROGRESS_KEY: True,
+            }
+    except Exception:
+        _pin_body_json = body_json
     _dispatch_slot_pin = _slot_pin.plan_pin(
         session_id,
-        body_json,
+        _pin_body_json,
         body,
         endpoint=endpoint,
         server_config=server_config,
     )
+    # One attributable line per dispatch: what the outbound body actually asks
+    # for. Without it, "the engine emitted nothing" and "we never asked" are
+    # indistinguishable from the logs (LP-0MXL3FSED004775W AC1).
+    try:
+        _outbound = _dispatch_slot_pin.body() if _dispatch_slot_pin is not None else body
+        _outbound_text = _outbound.decode("utf-8", "replace") if isinstance(_outbound, (bytes, bytearray)) else ""
+        srv.logger.info(
+            "prompt_progress_outbound session=%s pinned=%s return_progress=%s stream=%s",
+            session_id or "unknown",
+            "true" if _dispatch_slot_pin is not None else "false",
+            "true" if _measured_prefill.RETURN_PROGRESS_KEY in _outbound_text else "false",
+            "true" if '"stream": true' in _outbound_text or '"stream":true' in _outbound_text else "false",
+        )
+    except Exception:
+        pass
 
     def _upstream_body() -> bytes:
         """The body the next upstream attempt sends (pinned, unless degraded)."""
