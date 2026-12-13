@@ -78,6 +78,30 @@ The comparison is the safety property: the rung can only **improve** an outcome,
 never worsen one, and it never fires on a credit equal to or below the session's
 own measurement.
 
+## What a refusal considered (LP-0MXM4UGM6004UVXZ)
+
+A credit that does not decide the verdict now says why, with an append-only tail:
+
+```
+… pricing_basis=full warmth_credit=0.7200 warmth_own_ratio=0.2000 warmth_decline=credit_not_better
+```
+
+| `warmth_decline` | meaning |
+|---|---|
+| `own_ratio_sufficient` | the session's own measurement already cleared `min_ratio` |
+| `credit_not_better` | a credit existed but did not beat the own measurement |
+| `below_min_ratio` | the credit beat the own ratio but is below `min_ratio` |
+| `not_reached` | a credit existed and the ladder was never consulted |
+
+A decision with no credit carries **no** new fields — byte-identical to the
+deployed grammar — and the three fields are appended after every existing key, so
+positional parsers and the frozen analyser keys keep matching.
+
+This exists because two very different worlds produced identical evidence on
+2026-12-13: **70 credits computed, 0 `cross_session` admits, 178 requests remote.**
+Either the guard declined each credit by design, or the ladder was never reached —
+and those call for opposite fixes.
+
 ## Observability
 
 One line, only when the credit actually raises the price:

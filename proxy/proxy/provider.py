@@ -3390,6 +3390,21 @@ RESIDENCY_SOURCE_ROUTING_CREDIT = "routing_credit"
 #: so this warmth is real even when this session's own slot is empty — which is
 #: exactly when the per-session rungs above cannot help.
 RESIDENCY_SOURCE_CROSS_SESSION = "cross_session"
+
+#: Why a cross-session warmth credit did not decide the verdict
+#: (LP-0MXM4UGM6004UVXZ). Closed on purpose: a free-text reason would recreate the
+#: ambiguity these fields remove.
+WARMTH_DECLINE_OWN_SUFFICIENT = "own_ratio_sufficient"
+WARMTH_DECLINE_NOT_BETTER = "credit_not_better"
+WARMTH_DECLINE_BELOW_MIN = "below_min_ratio"
+WARMTH_DECLINE_NOT_REACHED = "not_reached"
+
+WARMTH_DECLINE_REASONS = (
+    WARMTH_DECLINE_OWN_SUFFICIENT,
+    WARMTH_DECLINE_NOT_BETTER,
+    WARMTH_DECLINE_BELOW_MIN,
+    WARMTH_DECLINE_NOT_REACHED,
+)
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
@@ -4634,6 +4649,9 @@ def _log_residency_decision(
     server_config: dict | None = None,
     pricing_tokens: int | None = None,
     pricing_basis: str | None = None,
+    warmth_credit: float | None = None,
+    warmth_own_ratio: float | None = None,
+    warmth_decline: str | None = None,
 ) -> None:
     """Emit the residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5).
 
@@ -4817,6 +4835,19 @@ def _log_residency_decision(
             if pricing_tokens is not None and pricing_basis is not None
             else ""
         )
+        # Cross-session warmth attribution (LP-0MXM4UGM6004UVXZ): what a refusal
+        # CONSIDERED, so "the guard declined it" and "the ladder was never
+        # consulted" stop looking identical in the log. Emitted only when a credit
+        # existed AND the verdict did not use it; a credit-free line is
+        # byte-identical to the deployed grammar.
+        warmth_suffix = (
+            f" warmth_credit={float(warmth_credit):.4f}"
+            f" warmth_own_ratio="
+            f"{'none' if warmth_own_ratio is None else f'{float(warmth_own_ratio):.4f}'}"
+            f" warmth_decline={warmth_decline}"
+            if warmth_credit is not None and warmth_decline is not None
+            else ""
+        )
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
@@ -4824,7 +4855,8 @@ def _log_residency_decision(
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
             "slot_candidate=%s new_tokens=%s"
-            + cause_suffix + no_slot_suffix + pin_suffix + pricing_suffix,
+            + cause_suffix + no_slot_suffix + pin_suffix + pricing_suffix
+            + warmth_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",
@@ -5178,6 +5210,34 @@ def _should_skip_local_verdict(
     # a cold-priced admission, a measured-resident (warm) admission and an
     # unmeasured-cold denial are distinguishable from the line alone. One
     # helper here means a future rung cannot forget to pass them.
+    def _warmth_decline(decision: str, facts) -> tuple[str | None, float | None]:
+        """Why the cross-session credit did not decide this verdict (or None).
+
+        Returns ``(reason, own_ratio)``. Only reported when a credit actually
+        existed, so a credit-free decision keeps the deployed grammar exactly.
+        """
+        if cross_session_ratio is None:
+            return None, None
+        try:
+            credit = float(cross_session_ratio)
+        except (TypeError, ValueError):
+            return None, None
+        own = getattr(facts, "reuse_ratio", None)
+        if getattr(facts, "source", None) == RESIDENCY_SOURCE_CROSS_SESSION:
+            # The credit DID decide it — nothing declined.
+            return None, own
+        if decision == SKIP_REASON_RESIDENT_PREFIX and own is not None:
+            try:
+                own_f = float(own)
+            except (TypeError, ValueError):
+                return WARMTH_DECLINE_NOT_REACHED, None
+            if own_f >= resident_prefix_min_ratio:
+                return WARMTH_DECLINE_OWN_SUFFICIENT, own_f
+            if credit <= own_f:
+                return WARMTH_DECLINE_NOT_BETTER, own_f
+            return WARMTH_DECLINE_BELOW_MIN, own_f
+        return WARMTH_DECLINE_NOT_REACHED, own
+
     def _log_decision(decision: str, facts, min_ratio, tenancy=None) -> None:
         _log_residency_decision(
             session_id=session_id,
@@ -5208,6 +5268,9 @@ def _should_skip_local_verdict(
             # priced instead of leaving it to be reconstructed.
             pricing_tokens=pricing_tokens,
             pricing_basis=pricing_basis,
+            warmth_credit=cross_session_ratio,
+            warmth_own_ratio=_warmth_decline(decision, facts)[1],
+            warmth_decline=_warmth_decline(decision, facts)[0],
         )
 
     if resident_prefix_min_ratio > 0.0:
