@@ -39,6 +39,24 @@ task, no new upstream call.
 - **backstop stays armed**: the measured-cache early release still terminates a
   mis-credited dispatch (measured p50 3.8 s).
 
+## The gate can now act on it (LP-0MXLSILDX006NBWU)
+
+Pricing the warmth was only half: the residency ladder still refused on
+`n_past_actual=0`, because the warmth lives in llama-server's **global** prompt
+cache, not in this session's slot. Measured 2026-12-13: **13 credits at 0.70–0.81
+fired and none converted into an admit.**
+
+Rung **2d** (`residency_source=cross_session`) now prices the verdict from the same
+credit the pricing path uses, so the two cannot disagree:
+
+| guard | behaviour |
+|---|---|
+| no credit | the rung does not fire — the verdict stays `resident_prefix_insufficient` |
+| weak credit | `min_ratio` still refuses; a refusal keeps its existing reason |
+| credit source | the *same* `_cross_session_ratio` value the price used |
+| live measurement | still outranks the credit (rung 1 first) |
+| rollback | `local_cross_session_warmth_enabled: 0` disables pricing **and** admission |
+
 ## Observability
 
 One line, only when the credit actually raises the price:

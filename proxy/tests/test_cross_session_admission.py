@@ -1,0 +1,105 @@
+"""Admission must be able to act on cross-session warmth (LP-0MXLSILDX006NBWU).
+
+The pricing fix credited warmth another session measured, but the gate kept
+refusing on `n_past_actual=0`: the warmth lives in llama-server's **global**
+prompt cache, not in this session's slot. Measured 2026-13-12: 13 credits at
+0.70–0.81 fired and none converted into an admit.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from proxy import provider
+
+MODEL = "Qwen"
+SESSION = "herdr-cross-session-test"
+CONVERSATION = [
+    {"role": "system", "content": "You are a careful assistant."},
+    {"role": "user", "content": "a question"},
+]
+
+
+class _Slot:
+    def __init__(self, context_tokens):
+        self.context_tokens = context_tokens
+        self.owner_session = SESSION
+        self.is_processing = False
+
+
+class _View:
+    known = True
+
+    def __init__(self, slot):
+        self._slot = slot
+
+    def slot_for_session(self, session_id, endpoint=None):
+        return self._slot
+
+
+def _facts(**kw):
+    params = dict(
+        view=_View(_Slot(0)),
+        model_name=MODEL,
+        messages=CONVERSATION,
+    )
+    params.update(kw)
+    return provider.resolve_resident_prefix(SESSION, 20_000, **params)
+
+
+def test_a_cross_session_credit_admits_an_empty_slot():
+    facts = _facts(cross_session_ratio=0.75)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_CROSS_SESSION
+    assert facts.reuse_ratio == pytest.approx(0.75)
+    assert facts.n_past_actual == 15_000
+    assert facts.resident is True
+
+
+def test_no_credit_keeps_todays_refusal():
+    """AC3: never fabricate residency."""
+    for credit in (None, 0.0):
+        facts = _facts(cross_session_ratio=credit)
+
+        assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+        assert facts.n_past_actual == 0
+        assert facts.reuse_ratio == 0.0
+
+
+def test_the_credit_is_clamped():
+    assert _facts(cross_session_ratio=1.4).reuse_ratio == 1.0
+
+
+def test_min_ratio_still_applies():
+    """AC4: a weak credit does not admit — the ladder's threshold is unchanged."""
+    facts = _facts(cross_session_ratio=0.2)
+
+    assert facts.reuse_ratio == pytest.approx(0.2)
+    # The gate compares this against ``resident_prefix_min_ratio`` (default 0.5);
+    # the ladder is what enforces it, and the facts simply report the credit.
+    assert facts.reuse_ratio < 0.5
+
+
+def test_a_live_measurement_still_beats_the_cross_session_credit():
+    facts = _facts(view=_View(_Slot(10_000)), cross_session_ratio=0.75)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 10_000
+
+
+def test_the_source_is_in_the_resident_whitelist():
+    """The whitelist trap that shipped twice: a new rung must be a member."""
+    facts = provider.ResidentPrefixFacts(
+        n_past_actual=15_000, reuse_ratio=0.75, slot_owner_session=SESSION,
+        source=provider.RESIDENCY_SOURCE_CROSS_SESSION,
+    )
+    assert facts.resident is True
+
+
+def test_the_pricing_and_gate_credits_are_the_same_value():
+    """One measurement, handed to both paths — they must not disagree."""
+    source = (provider.__file__)
+    text = open(source).read()
+
+    assert "_cross_session_ratio = _warm" in text
+    assert text.count("cross_session_ratio=_cross_session_ratio") >= 2

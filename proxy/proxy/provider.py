@@ -3385,6 +3385,11 @@ RESIDENCY_SOURCE_RECORDED_PREFIX = "recorded_prefix"
 #: sidecar** by :func:`proxy.slot_cache_ratio.seed_cached_ratio`, which is how
 #: 82 % of restores are found (LP-0MXI6I52V0027124).
 RESIDENCY_SOURCE_ROUTING_CREDIT = "routing_credit"
+#: A prefix measured by *another* session whose message fingerprints still cover
+#: this conversation (LP-0MXLSILDX006NBWU). llama-server's prompt cache is global,
+#: so this warmth is real even when this session's own slot is empty — which is
+#: exactly when the per-session rungs above cannot help.
+RESIDENCY_SOURCE_CROSS_SESSION = "cross_session"
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
@@ -3521,6 +3526,7 @@ class ResidentPrefixFacts:
             # that one would be incoherent.
             RESIDENCY_SOURCE_RECORDED_PREFIX,
             RESIDENCY_SOURCE_ROUTING_CREDIT,
+            RESIDENCY_SOURCE_CROSS_SESSION,
             RESIDENCY_SOURCE_SESSION_SLOT,
         )
 
@@ -4111,6 +4117,7 @@ def resolve_resident_prefix(
     server_config: dict | None = None,
     messages: Sequence | None = None,
     routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> ResidentPrefixFacts:
     """Measure the session's reusable prefix and classify its residency.
 
@@ -4326,6 +4333,30 @@ def resolve_resident_prefix(
             view_known=known,
             measurement=MEASUREMENT_MEASURED,
         )
+
+    # Rung 2d — cross-session warmth (LP-0MXLSILDX006NBWU). llama-server's prompt
+    # cache is global: a prefix another session measured is still warm for this
+    # one, even when this session's own slot holds nothing. Without this rung the
+    # gate answers `resident_prefix_insufficient` on `n_past_actual=0` while the
+    # engine is about to reuse most of the prompt — measured 2026-12-13: 13 warmth
+    # credits at 0.70-0.81 fired and not one converted into an admit.
+    #
+    # The credit is the *same* one the pricing path uses, so the two cannot
+    # disagree; `min_ratio` is still applied below, so a weak credit still refuses.
+    if zero_measured_context and estimated_tokens > 0 and cross_session_ratio:
+        try:
+            credit = min(1.0, max(0.0, float(cross_session_ratio)))
+        except (TypeError, ValueError):
+            credit = 0.0
+        if credit > 0.0:
+            return ResidentPrefixFacts(
+                n_past_actual=int(round(credit * int(estimated_tokens))),
+                reuse_ratio=credit,
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_CROSS_SESSION,
+                view_known=known,
+                measurement=MEASUREMENT_MEASURED,
+            )
 
     # A live zero that no recorded rung could answer stays a measured zero:
     # the slot is genuinely empty and the session has no usable record, which
@@ -4788,6 +4819,7 @@ def _should_skip_local(
     overhead_start: float | None = None,
     dispatch_estimated_tokens: int | None = None,
     routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """The local admission ladder, owning its slot candidate's lifecycle.
 
@@ -4853,6 +4885,7 @@ def _should_skip_local(
             overhead_start=overhead_start,
             dispatch_estimated_tokens=dispatch_estimated_tokens,
             routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
     except BaseException:
         # An exception inside the decision never leaves the candidate behind
@@ -4884,6 +4917,7 @@ def _should_skip_local_verdict(
     overhead_start: float | None = None,
     dispatch_estimated_tokens: int | None = None,
     routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """Determine whether a local provider should be skipped due to large context.
 
@@ -5162,6 +5196,7 @@ def _should_skip_local_verdict(
             # (LP-0MXI6I52V0027124 rung 2c): a zero measurement is then priced
             # from the ratio the routing decision already trusts.
             routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
             # LP-0MXI6I52V0027124 D2: a live zero may be answered by the
             # session's recorded prefix, but only when its fingerprints still
             # cover this conversation's head.
@@ -18324,6 +18359,9 @@ async def _proxy_with_fallback_cycle(
                             )
                 except Exception:
                     _warm = None
+                # Hand the SAME credit to the gate (LP-0MXLSILDX006NBWU): pricing
+                # and admission must never disagree about the same measurement.
+                _cross_session_ratio = _warm if "_warm" in dir() else None
                 # Compute once for reuse in logs and reason detection. The
                 # expected-reuse credit (LP-0MVI2XOTY008Q4UV) makes the first
                 # turn after a cold start non-zero when the prompt extends the
@@ -18469,6 +18507,7 @@ async def _proxy_with_fallback_cycle(
                     overhead_start=_admission_overhead_clock,
                     dispatch_estimated_tokens=_dispatch_estimate,
                     routing_cached_ratio=_routing_cached_ratio,
+                    cross_session_ratio=_cross_session_ratio,
                 )
                 # LP-0MVODJ3P6000AIUM: initialised here so the admission-evidence
                 # stamp below can consult the idle-admit verdict even on the
@@ -18783,6 +18822,7 @@ async def _proxy_with_fallback_cycle(
                             ),
                             dispatch_estimated_tokens=_dispatch_estimate,
                             routing_cached_ratio=_routing_cached_ratio,
+                            cross_session_ratio=_cross_session_ratio,
                         )
                         if _skip_after:
                             logger.info(
