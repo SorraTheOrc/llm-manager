@@ -103,3 +103,30 @@ def test_the_pricing_and_gate_credits_are_the_same_value():
 
     assert "_cross_session_ratio = _warm" in text
     assert text.count("cross_session_ratio=_cross_session_ratio") >= 2
+
+
+def test_the_cross_session_rung_outranks_the_routing_credit():
+    """Attribution, not just admission.
+
+    The pricing path folds the cross-session credit into the routing ratio, so
+    rung 2c would otherwise claim it and `residency_source=cross_session` would
+    never appear — measured on the first deploy: 60 warmth credits, 0
+    cross_session admits.
+    """
+    facts = _facts(cross_session_ratio=0.75, routing_cached_ratio=0.75)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_CROSS_SESSION
+
+
+def test_the_routing_credit_still_fires_when_no_warmth_exists():
+    """The reordering must not disable rung 2c."""
+    facts = _facts(cross_session_ratio=None, routing_cached_ratio=0.6)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_ROUTING_CREDIT
+
+
+def test_rung_order_is_pinned_in_the_source():
+    """2d before 2c, so the specific source wins over the general one."""
+    text = open(provider.__file__).read()
+
+    assert text.index("Rung 2d") < text.index("Rung 2c")

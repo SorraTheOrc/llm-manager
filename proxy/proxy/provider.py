@@ -4304,6 +4304,30 @@ def resolve_resident_prefix(
                 measurement=MEASUREMENT_MEASURED,
             )
 
+    # Rung 2d — cross-session warmth (LP-0MXLSILDX006NBWU). llama-server's prompt
+    # cache is global: a prefix another session measured is still warm for this
+    # one, even when this session's own slot holds nothing. Without this rung the
+    # gate answers `resident_prefix_insufficient` on `n_past_actual=0` while the
+    # engine is about to reuse most of the prompt — measured 2026-12-13: 13 warmth
+    # credits at 0.70-0.81 fired and not one converted into an admit.
+    #
+    # The credit is the *same* one the pricing path uses, so the two cannot
+    # disagree; `min_ratio` is still applied below, so a weak credit still refuses.
+    if zero_measured_context and estimated_tokens > 0 and cross_session_ratio:
+        try:
+            credit = min(1.0, max(0.0, float(cross_session_ratio)))
+        except (TypeError, ValueError):
+            credit = 0.0
+        if credit > 0.0:
+            return ResidentPrefixFacts(
+                n_past_actual=int(round(credit * int(estimated_tokens))),
+                reuse_ratio=credit,
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_CROSS_SESSION,
+                view_known=known,
+                measurement=MEASUREMENT_MEASURED,
+            )
+
     # Rung 2c — the router's own routing credit (LP-0MXI6I52V0027124).
     # ``expected_cached_ratio`` is the ratio the routing decision already
     # trusts and logs as ``routing_check cached_ratio=``; when it is non-zero
@@ -4333,30 +4357,6 @@ def resolve_resident_prefix(
             view_known=known,
             measurement=MEASUREMENT_MEASURED,
         )
-
-    # Rung 2d — cross-session warmth (LP-0MXLSILDX006NBWU). llama-server's prompt
-    # cache is global: a prefix another session measured is still warm for this
-    # one, even when this session's own slot holds nothing. Without this rung the
-    # gate answers `resident_prefix_insufficient` on `n_past_actual=0` while the
-    # engine is about to reuse most of the prompt — measured 2026-12-13: 13 warmth
-    # credits at 0.70-0.81 fired and not one converted into an admit.
-    #
-    # The credit is the *same* one the pricing path uses, so the two cannot
-    # disagree; `min_ratio` is still applied below, so a weak credit still refuses.
-    if zero_measured_context and estimated_tokens > 0 and cross_session_ratio:
-        try:
-            credit = min(1.0, max(0.0, float(cross_session_ratio)))
-        except (TypeError, ValueError):
-            credit = 0.0
-        if credit > 0.0:
-            return ResidentPrefixFacts(
-                n_past_actual=int(round(credit * int(estimated_tokens))),
-                reuse_ratio=credit,
-                slot_owner_session=owner or session_id,
-                source=RESIDENCY_SOURCE_CROSS_SESSION,
-                view_known=known,
-                measurement=MEASUREMENT_MEASURED,
-            )
 
     # A live zero that no recorded rung could answer stays a measured zero:
     # the slot is genuinely empty and the session has no usable record, which
