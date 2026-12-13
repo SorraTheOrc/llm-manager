@@ -130,3 +130,59 @@ def test_rung_order_is_pinned_in_the_source():
     text = open(provider.__file__).read()
 
     assert text.index("Rung 2d") < text.index("Rung 2c")
+
+
+# ---------------------------------------------------------------------------
+# Widened trigger (LP-0MXM1R2C70041LXK)
+#
+# The rung used to require an exactly empty slot, so it missed the case that
+# dominates volume: a session holding *some* of the prompt, not enough of it.
+# Measured 2026-12-13: 453 credits computed, 2 decisions reached the rung, ~1,200
+# requests resolved remote on `resident_prefix_insufficient`.
+# ---------------------------------------------------------------------------
+
+
+def test_a_cross_session_credit_rescues_an_insufficient_own_measurement():
+    """Own slot holds 20 %; the shared cache offers 80 % — admit on the better one."""
+    facts = _facts(view=_View(_Slot(4_000)), cross_session_ratio=0.8)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_CROSS_SESSION
+    assert facts.reuse_ratio == pytest.approx(0.8)
+
+
+def test_a_credit_weaker_than_the_own_measurement_never_fires():
+    """It can only improve the outcome — never worsen it."""
+    facts = _facts(view=_View(_Slot(4_000)), cross_session_ratio=0.1)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 4_000
+
+
+def test_a_sufficient_own_measurement_still_wins():
+    """Own slot holds 60 % (above the 0.5 threshold): rung 1 answers."""
+    facts = _facts(view=_View(_Slot(12_000)), cross_session_ratio=0.9)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 12_000
+
+
+def test_the_trigger_threshold_comes_from_the_ladder():
+    """A raised ``min_ratio`` widens the trigger, as the ladder intends."""
+    facts = provider.resolve_resident_prefix(
+        SESSION,
+        20_000,
+        view=_View(_Slot(12_000)),  # own = 0.6
+        model_name=MODEL,
+        messages=CONVERSATION,
+        cross_session_ratio=0.9,
+        warmth_trigger_min_ratio=0.8,  # own 0.6 is now "insufficient"
+    )
+
+    assert facts.source == provider.RESIDENCY_SOURCE_CROSS_SESSION
+
+
+def test_no_credit_still_refuses_an_insufficient_own_measurement():
+    facts = _facts(view=_View(_Slot(4_000)), cross_session_ratio=None)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.reuse_ratio == pytest.approx(0.2)

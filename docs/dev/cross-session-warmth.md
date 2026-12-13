@@ -57,6 +57,27 @@ credit the pricing path uses, so the two cannot disagree:
 | live measurement | still outranks the credit (rung 1 first) |
 | rollback | `local_cross_session_warmth_enabled: 0` disables pricing **and** admission |
 
+## Widened to the insufficient case (LP-0MXM1R2C70041LXK)
+
+Rung 2d originally required an **exactly empty** slot, which is the rare case.
+Measured 2026-12-13 over 3.2 h: 453 credits computed, only **2** decisions reached
+the rung, while ~1,200 requests resolved remote with `resident_prefix_insufficient`
+as the dominant refusal.
+
+Rung 1 now **defers** to 2d when, and only when, all three hold:
+
+1. the session's own measured ratio is below the ladder's `min_ratio`
+   ("insufficient", not merely zero);
+2. a cross-session credit exists;
+3. that credit is **strictly greater** than the session's own ratio.
+
+Rung 2d then fires under `residency_source=cross_session`, and `min_ratio` is
+applied to the credit by the ladder as usual — so a weak credit still refuses.
+
+The comparison is the safety property: the rung can only **improve** an outcome,
+never worsen one, and it never fires on a credit equal to or below the session's
+own measurement.
+
 ## Observability
 
 One line, only when the credit actually raises the price:

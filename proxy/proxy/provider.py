@@ -4118,6 +4118,7 @@ def resolve_resident_prefix(
     messages: Sequence | None = None,
     routing_cached_ratio: float | None = None,
     cross_session_ratio: float | None = None,
+    warmth_trigger_min_ratio: float = 0.5,
 ) -> ResidentPrefixFacts:
     """Measure the session's reusable prefix and classify its residency.
 
@@ -4228,16 +4229,33 @@ def resolve_resident_prefix(
     # honest for a genuinely cold session.
     zero_measured_context = context_tokens is not None and int(context_tokens) == 0
 
+    _own_ratio_measured = None
     if context_tokens is not None and not zero_measured_context and estimated_tokens > 0:
         reusable = min(int(context_tokens), int(estimated_tokens))
-        return ResidentPrefixFacts(
-            n_past_actual=int(context_tokens),
-            reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
-            slot_owner_session=owner or session_id,
-            source=RESIDENCY_SOURCE_MEASURED,
-            view_known=known,
-            measurement=MEASUREMENT_MEASURED,
-        )
+        _own_ratio_measured = min(1.0, max(0.0, reusable / float(estimated_tokens)))
+        # Rung 1 normally answers immediately. It defers only when the shared
+        # prompt cache is measurably BETTER for this prompt than the session's own
+        # slot and the own measurement is below the ladder's threshold — the case
+        # rung 2d exists for (LP-0MXM1R2C70041LXK). Without this deferral rung 2d
+        # could never see an "insufficient" measurement, which is the volume.
+        _warm_better = False
+        try:
+            _warm_better = bool(
+                cross_session_ratio
+                and float(cross_session_ratio) > _own_ratio_measured
+                and _own_ratio_measured < float(warmth_trigger_min_ratio or 0.0)
+            )
+        except (TypeError, ValueError):
+            _warm_better = False
+        if not _warm_better:
+            return ResidentPrefixFacts(
+                n_past_actual=int(context_tokens),
+                reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_MEASURED,
+                view_known=known,
+                measurement=MEASUREMENT_MEASURED,
+            )
 
     owned_slot = _session_owns_slot(session_id, endpoint)
     # Read the capture rollback switch once, and only when a measurement could
@@ -4313,12 +4331,42 @@ def resolve_resident_prefix(
     #
     # The credit is the *same* one the pricing path uses, so the two cannot
     # disagree; `min_ratio` is still applied below, so a weak credit still refuses.
-    if zero_measured_context and estimated_tokens > 0 and cross_session_ratio:
+    #
+    # Widened trigger (LP-0MXM1R2C70041LXK): the rung used to require an *exactly
+    # empty* slot, but the volume that needs it is the **insufficient** case — a
+    # session holding some of the prompt, not none. Measured 2026-12-13 over 3.2 h:
+    # 453 cross-session credits computed, only **2** decisions reached this rung,
+    # while ~1,200 requests resolved remote with `resident_prefix_insufficient` as
+    # the dominant refusal. A slot that is strictly *better* served by the shared
+    # cache than by its own contents must be able to say so.
+    #
+    # The comparison below is what keeps this safe: the rung can only improve the
+    # outcome. It never admits on a credit weaker than the session's own
+    # measurement, and `min_ratio` is still applied by the ladder.
+    # The session's own measured ratio, computed here because this function *is*
+    # the ladder — there is no upstream `facts` to consult.
+    _warmth_trigger_ratio = float(warmth_trigger_min_ratio or 0.0)
+    _own_ratio_for_warmth = 0.0
+    if context_tokens is not None and estimated_tokens > 0:
+        try:
+            _own_ratio_for_warmth = min(
+                1.0, max(0.0, min(int(context_tokens), int(estimated_tokens))
+                         / float(estimated_tokens))
+            )
+        except (TypeError, ValueError):
+            _own_ratio_for_warmth = 0.0
+    if (
+        estimated_tokens > 0
+        and cross_session_ratio
+        and _own_ratio_for_warmth < _warmth_trigger_ratio
+    ):
         try:
             credit = min(1.0, max(0.0, float(cross_session_ratio)))
         except (TypeError, ValueError):
             credit = 0.0
-        if credit > 0.0:
+        # A credit weaker than (or equal to) the session's own measurement would
+        # make the outcome worse or identical: never fire on it.
+        if credit > 0.0 and credit > _own_ratio_for_warmth:
             return ResidentPrefixFacts(
                 n_past_actual=int(round(credit * int(estimated_tokens))),
                 reuse_ratio=credit,
@@ -5197,6 +5245,7 @@ def _should_skip_local_verdict(
             # from the ratio the routing decision already trusts.
             routing_cached_ratio=routing_cached_ratio,
             cross_session_ratio=cross_session_ratio,
+            warmth_trigger_min_ratio=resident_prefix_min_ratio,
             # LP-0MXI6I52V0027124 D2: a live zero may be answered by the
             # session's recorded prefix, but only when its fingerprints still
             # cover this conversation's head.
