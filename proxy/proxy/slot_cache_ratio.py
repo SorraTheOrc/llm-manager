@@ -329,13 +329,50 @@ def write_slot_ratio_sidecar(
             ),
             "saved_at": (saved_at or datetime.now(UTC)).isoformat(),
         }
+        # A sidecar must never outlive its snapshot (LP-0MX6995CP004YE7G). A
+        # retire can land between llama-server writing the ``.bin`` and this
+        # write (the sidecar is written after the save response, ~1 s later), and
+        # then the pair is half-removed. Checked twice: before writing, and again
+        # after the atomic replace, because the retire can land inside the write
+        # as well.
+        snapshot = Path(str(slot_filename))
+        if not _snapshot_present(snapshot):
+            logger.info(
+                "slot_sidecar_write_skipped reason=snapshot_absent source=writer "
+                "session=%s slot=%s",
+                _short_session(session_id),
+                _slot_basename(slot_filename),
+            )
+            return False
         path = sidecar_path(slot_filename)
         tmp_path = path.with_name(path.name + ".tmp")
         tmp_path.write_text(json.dumps(payload), encoding="utf-8")
         tmp_path.replace(path)
+        if not _snapshot_present(snapshot):
+            # Retired while we were writing: remove the orphan immediately rather
+            # than leaving it for the daily cleanup.
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            logger.info(
+                "slot_sidecar_orphaned_removed reason=snapshot_retired_during_write "
+                "session=%s slot=%s",
+                _short_session(session_id),
+                _slot_basename(slot_filename),
+            )
+            return False
         return True
     except Exception:
         logger.debug("slot ratio sidecar write failed", exc_info=True)
+        return False
+
+
+def _snapshot_present(snapshot: Path) -> bool:
+    """True when the snapshot file still exists (never raises)."""
+    try:
+        return snapshot.exists()
+    except Exception:
         return False
 
 
