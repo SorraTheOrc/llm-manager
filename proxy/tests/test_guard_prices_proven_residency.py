@@ -53,13 +53,24 @@ def _facts(source: str, n_past: int | None) -> ResidentPrefixFacts:
     [
         provider.RESIDENCY_SOURCE_MEASURED,
         provider.RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
-        provider.RESIDENCY_SOURCE_RECORDED_PREFIX,
         provider.RESIDENCY_SOURCE_ROUTING_CREDIT,
     ],
 )
 def test_a_proven_prefix_is_priced(source):
-    """The four proven sources yield their token count to the guard."""
+    """The three proven sources yield their token count to the guard."""
     assert provider._eta_measured_n_past(_facts(source, 30_000)) == 30_000
+
+
+def test_recorded_prefix_is_not_priced_by_the_guard():
+    """Reverted (LP-0MXNT9QQE009RLFE): 13 of 44 aborts still followed this rung.
+
+    The rung proves the session *recorded* a prefix, not that the snapshot is
+    restorable now; bounding it by coverage and restorability did not fix that,
+    so the guard no longer prices from it. The routing ladder keeps the rung.
+    """
+    assert provider._eta_measured_n_past(
+        _facts(provider.RESIDENCY_SOURCE_RECORDED_PREFIX, 30_000)
+    ) is None
 
 
 @pytest.mark.parametrize(
@@ -80,7 +91,6 @@ def test_the_evidence_set_is_exactly_the_proven_rungs():
     assert set(provider._ETA_MEASURED_SOURCES) == {
         "measured",
         "measured_last_dispatch",
-        "recorded_prefix",
         "routing_credit",
     }
 
@@ -115,7 +125,7 @@ def test_the_2026_11_07_incident_still_cannot_be_admitted():
 
 def test_a_proven_prefix_can_never_exceed_the_prompt():
     """The count is a prefix: pricing more than the prompt is impossible."""
-    facts = _facts(provider.RESIDENCY_SOURCE_RECORDED_PREFIX, 900_000)
+    facts = _facts(provider.RESIDENCY_SOURCE_ROUTING_CREDIT, 900_000)
 
     measured = provider._eta_measured_n_past(facts)
     assert measured == 900_000  # the count itself

@@ -4652,24 +4652,30 @@ def resolve_resident_prefix(
 #: ``measured`` is a live ``context_tokens`` reading; ``measured_last_dispatch``
 #: is the ``(model, session)`` store. Both observe what is resident.
 #:
-#: ``recorded_prefix`` is added because it is **not** a prediction: it is the
-#: fingerprint-proven prefix the dispatcher is about to restore, and the check
-#: fails closed when the incoming conversation's head no longer matches.
-#: ``routing_credit`` is added because it is the ratio the routing decision
+#: ``routing_credit`` is included because it is the ratio the routing decision
 #: already trusts — and, since LP-0MXN6C33G006WO59, one that can never exceed
 #: the snapshot's message coverage.
 #:
-#: Why this matters: measured 2026-12-14, **215 of 240** guard size-rejections
-#: (90 %) charged *zero* residency credit, and **58 of 58** rejections of prompts
-#: ≥ 128k did — so the guard priced a whole prompt cold while the ladder had
-#: already proven a prefix resident. The largest prompts were 0 % local.
+#: ``recorded_prefix`` is **excluded** (LP-0MXNT9QQE009RLFE, reverting the
+#: widening in LP-0MXHMXRI0009E2QK): it proves the session *recorded* a prefix,
+#: not that the snapshot is restorable now. Bounding it by coverage and
+#: restorability (LP-0MXNCZJF3004O8VE) did not fix it — `scripts/validate_residency_chain.py`
+#: found **13 of 44** `measured_cache_abort` events still following a
+#: `recorded_prefix` credit. A rung that needs repeated tightening is not
+#: evidence, so it is removed rather than tightened again; the routing ladder
+#: keeps the rung, only the guard stops pricing from it.
+#:
+#: Why the widening happened at all: measured 2026-12-14, **215 of 240** guard
+#: size-rejections (90 %) charged *zero* residency credit, and **58 of 58**
+#: rejections of prompts ≥ 128k did — so the guard priced a whole prompt cold
+#: while the ladder had already proven a prefix resident. `measured` and
+#: `routing_credit` remain to close that gap.
 #:
 #: ``session_slot`` stays excluded — the slot is owned but its size is unknown
 #: (``n_past_actual is None``), so there is nothing to price from.
 _ETA_MEASURED_SOURCES = (
     RESIDENCY_SOURCE_MEASURED,
     RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
-    RESIDENCY_SOURCE_RECORDED_PREFIX,
     RESIDENCY_SOURCE_ROUTING_CREDIT,
 )
 
@@ -4684,13 +4690,12 @@ def _eta_measured_n_past(facts) -> int | None:
     ``unknown``, a stale view) returns ``None`` so the guard keeps the predicted
     ratio: no measurement is inferred from absent data.
 
-    ``recorded_prefix`` and ``routing_credit`` joined that set in
-    LP-0MXHMXRI0009E2QK: both carry a token count derived from
-    fingerprint-proven or coverage-bounded evidence, and both are what the
-    routing gate already admitted on. Excluding them meant the guard priced the
-    whole prompt cold while the ladder priced a small delta — the two disagreed
-    by design, and the guard's side of that disagreement is what refused 90 % of
-    size rejections.
+    ``routing_credit`` joined that set in LP-0MXHMXRI0009E2QK: it carries a
+    token count derived from coverage-bounded evidence, and it is what the
+    routing gate already admitted on. ``recorded_prefix`` joined it there too and
+    was **removed** again by LP-0MXNT9QQE009RLFE: the chain validation found 13 of
+    44 `measured_cache_abort` events still following that rung after it was
+    bounded, so the guard no longer prices from it.
     """
     if facts is None:
         return None
