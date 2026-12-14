@@ -4558,26 +4558,51 @@ def resolve_resident_prefix(
     )
 
 
-#: Residency sources that carry a real reusable-prefix MEASUREMENT
-#: (LP-0MWRQ6LSV009DVP4 AC1). ``session_slot`` is deliberately excluded — the
-#: slot is owned but its size is unknown (``n_past_actual is None``), so there
-#: is no measurement to price from.
+#: Residency sources whose ``n_past_actual`` the ETA may price from
+#: (LP-0MWRQ6LSV009DVP4 AC1, widened by LP-0MXHMXRI0009E2QK).
+#:
+#: ``measured`` is a live ``context_tokens`` reading; ``measured_last_dispatch``
+#: is the ``(model, session)`` store. Both observe what is resident.
+#:
+#: ``recorded_prefix`` is added because it is **not** a prediction: it is the
+#: fingerprint-proven prefix the dispatcher is about to restore, and the check
+#: fails closed when the incoming conversation's head no longer matches.
+#: ``routing_credit`` is added because it is the ratio the routing decision
+#: already trusts — and, since LP-0MXN6C33G006WO59, one that can never exceed
+#: the snapshot's message coverage.
+#:
+#: Why this matters: measured 2026-12-14, **215 of 240** guard size-rejections
+#: (90 %) charged *zero* residency credit, and **58 of 58** rejections of prompts
+#: ≥ 128k did — so the guard priced a whole prompt cold while the ladder had
+#: already proven a prefix resident. The largest prompts were 0 % local.
+#:
+#: ``session_slot`` stays excluded — the slot is owned but its size is unknown
+#: (``n_past_actual is None``), so there is nothing to price from.
 _ETA_MEASURED_SOURCES = (
     RESIDENCY_SOURCE_MEASURED,
     RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
+    RESIDENCY_SOURCE_RECORDED_PREFIX,
+    RESIDENCY_SOURCE_ROUTING_CREDIT,
 )
 
 
 def _eta_measured_n_past(facts) -> int | None:
     """The measured ``n_past_actual`` the ETA may price from, or ``None``.
 
-    Parent AC1 (LP-0MWRQ6LSV009DVP4): when a *measured* resident prefix exists
-    (``source`` is ``measured`` — live ``context_tokens`` — or
-    ``measured_last_dispatch`` — the ``(model, session)`` measurement store),
-    the ETA is priced from ``min(n_past_actual, estimated_tokens)``. Every
-    other source (``session_slot`` with ``n_past_actual is None``,
-    ``non_resident``, ``unknown``, a stale view) returns ``None`` so the guard
-    keeps the predicted ratio: no measurement is inferred from absent data.
+    Parent AC1 (LP-0MWRQ6LSV009DVP4): when a resident prefix the ladder has
+    already proven exists — ``source`` in :data:`_ETA_MEASURED_SOURCES` — the
+    ETA is priced from ``min(n_past_actual, estimated_tokens)``. Every other
+    source (``session_slot`` with ``n_past_actual is None``, ``non_resident``,
+    ``unknown``, a stale view) returns ``None`` so the guard keeps the predicted
+    ratio: no measurement is inferred from absent data.
+
+    ``recorded_prefix`` and ``routing_credit`` joined that set in
+    LP-0MXHMXRI0009E2QK: both carry a token count derived from
+    fingerprint-proven or coverage-bounded evidence, and both are what the
+    routing gate already admitted on. Excluding them meant the guard priced the
+    whole prompt cold while the ladder priced a small delta — the two disagreed
+    by design, and the guard's side of that disagreement is what refused 90 % of
+    size rejections.
     """
     if facts is None:
         return None
@@ -4594,6 +4619,9 @@ def _resolve_eta_residency(
     endpoint: str | None = None,
     server_config: dict | None = None,
     view=None,
+    messages=None,
+    routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[int | None, "ResidentPrefixFacts | None"]:
     """Resolve the measured resident prefix for ETA pricing **once**.
 
@@ -4603,6 +4631,12 @@ def _resolve_eta_residency(
     processing a prompt batch, LP-0MUXTW4MD003TVIC). Fail-open: any error
     returns ``(None, None)``, so the guard keeps the predicted-ratio price and
     never breaks routing on an observability path (LP-0MWRQ6LSV009DVP4 AC1).
+
+    *messages*, *routing_cached_ratio* and *cross_session_ratio* are the same
+    inputs the routing gate passes (LP-0MXHMXRI0009E2QK AC-R1.1). Without them
+    the ladder's ``recorded_prefix`` rung cannot run and the ``routing_credit``
+    rung has no credit, so the guard fell back to pricing the whole prompt cold
+    while the gate had already proven a prefix resident.
     """
     try:
         facts = resolve_resident_prefix(
@@ -4612,6 +4646,13 @@ def _resolve_eta_residency(
             endpoint=endpoint,
             model_name=model_name,
             server_config=server_config,
+            # The same evidence the routing gate resolves from
+            # (LP-0MXHMXRI0009E2QK AC-R1.1). Passing it here is what lets the
+            # guard price a fingerprint-proven recorded prefix or a
+            # coverage-bounded restored credit instead of the whole prompt.
+            messages=messages,
+            routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
     except Exception:  # pragma: no cover - defensive
         return None, None
@@ -5757,6 +5798,7 @@ def _idle_admission_budget_verdict(
         measured_n_past, _eta_facts = _resolve_eta_residency(
             model_name, session_id, estimated_tokens,
             server_config=server_cfg,
+            routing_cached_ratio=cached_ratio,
         )
         decision = prefill_eta.evaluate_admission(
             config,
@@ -5764,7 +5806,17 @@ def _idle_admission_budget_verdict(
             estimated_tokens,
             cached_ratio,
             "medium",
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # A residency the ETA resolver could price is measured FOR THIS
+            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
+            # prefix from a live view, a dispatch measurement, a
+            # fingerprint-proven recorded prefix, or a coverage-bounded
+            # restored credit. Without this the guard priced the whole
+            # prompt cold whenever the proof was not a live reading — 90 %
+            # of size rejections, and 100 % of them above 128k.
+            residency_measured=(
+                measured_n_past is not None
+                or _residency_is_measured(model_name, session_id)
+            ),
             measured_n_past=measured_n_past,
         )
         # LP-0MVODJ3P6000AIUM AC1: return the decision for BOTH verdicts so
@@ -10580,6 +10632,8 @@ async def _promote_too_large_local_request(
         session_id,
         estimated,
         server_config=(config.get("server", config) if isinstance(config, dict) else None),
+        messages=(body_json or {}).get("messages") if isinstance(body_json, dict) else None,
+        routing_cached_ratio=cached_ratio,
     )
     try:
         decision = prefill_eta.evaluate_admission(
@@ -10588,7 +10642,17 @@ async def _promote_too_large_local_request(
             estimated,
             cached_ratio,
             priority,
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # A residency the ETA resolver could price is measured FOR THIS
+            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
+            # prefix from a live view, a dispatch measurement, a
+            # fingerprint-proven recorded prefix, or a coverage-bounded
+            # restored credit. Without this the guard priced the whole
+            # prompt cold whenever the proof was not a live reading — 90 %
+            # of size rejections, and 100 % of them above 128k.
+            residency_measured=(
+                measured_n_past is not None
+                or _residency_is_measured(model_name, session_id)
+            ),
             measured_n_past=measured_n_past,
         )
     except Exception:  # pragma: no cover - defensive, mirrors the guard
@@ -11768,6 +11832,10 @@ async def _prefill_admission_guard(
             estimated_tokens,
             endpoint=endpoint,
             server_config=server_cfg,
+            messages=messages,
+            # The ratio the routing decision already trusts: the gate prices
+            # from it, so the guard must see it too (AC-R1.1).
+            routing_cached_ratio=ratio,
         )
         # Occupancy-aware verdict (LP-0MVICD2YW004DJPV): the wait a newcomer
         # actually faces is its own prefill *plus* the occupied gate ahead of
@@ -11808,7 +11876,17 @@ async def _prefill_admission_guard(
             # (no measurement, a predicted/credited ratio) is priced as a cold
             # whole prompt, so a predicted-warm prompt can never slip past the
             # capacity on optimism.
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # A residency the ETA resolver could price is measured FOR THIS
+            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
+            # prefix from a live view, a dispatch measurement, a
+            # fingerprint-proven recorded prefix, or a coverage-bounded
+            # restored credit. Without this the guard priced the whole
+            # prompt cold whenever the proof was not a live reading — 90 %
+            # of size rejections, and 100 % of them above 128k.
+            residency_measured=(
+                measured_n_past is not None
+                or _residency_is_measured(model_name, session_id)
+            ),
             # Measured resident prefix for the ETA price (LP-0MWRQ6LSV009DVP4
             # AC1); ``None`` keeps the predicted ratio.
             measured_n_past=measured_n_past,
