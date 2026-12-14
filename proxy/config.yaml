@@ -3393,21 +3393,39 @@ server:
   # deficit_ratio=0.659``).
   #
   # When the content appended AFTER the session's recorded prompt prefix
-  # (``provider.record_prompt_prefix``) exceeds this many BYTES, the
-  # pre-dispatch price forces a full prefill (``cached_ratio = 0``), so the
-  # cold threshold is evaluated against the real prefill work. Only the append
-  # counts: a large *resident* prefix plus a small new turn keeps the measured
-  # ratio. With no recorded prefix (e.g. a ratio restored from the slot-snapshot
-  # sidecar) the append boundary is unknown and the measured ratio is used
-  # unchanged — the rule never treats a whole prompt as an append.
+  # (``provider.record_prompt_prefix``) exceeds this many BYTES, the append
+  # **bounds** the pre-dispatch price: ``cached_ratio`` is capped at
+  # ``1 - appended_tokens / estimated_tokens``, so the append itself is never
+  # credited as cached while a resident prefix llama-server will reuse is.
+  # A prompt that is entirely append still prices ``0``.
+  #
+  # Only the append counts: a large *resident* prefix plus a small new turn
+  # keeps the measured ratio. With no recorded prefix (e.g. a ratio restored
+  # from the slot-snapshot sidecar) the append boundary is unknown and the
+  # measured ratio is used unchanged — the rule never treats a whole prompt as
+  # an append.
   #
   # Default 32768 (32 KiB, ≈8k tokens). ``0`` is the disable sentinel: the rule
   # is off and the price is byte-for-byte the previous behaviour. A missing or
   # malformed value keeps the default (a typo must not disable the rule).
-  # Sizing: a lower value is more conservative (more prompts priced cold, more
-  # remote fallbacks above the cold threshold); a higher value trusts the
-  # measured ratio for larger appends.
+  # Sizing: a lower value caps more prompts (more of the prompt priced as new
+  # work); a higher value trusts the measured ratio for larger appends.
+  #
+  # HISTORY (LP-0MXMI4S79001IMJP): the rule originally zeroed the WHOLE price,
+  # which discarded a reusable resident prefix — measured 2026-12-13/14, 1 086
+  # force-colds on a median 111 486-byte append (~27.9k tokens) against this
+  # 32 KiB threshold, 886 of them within 10 s of a size refusal in the same
+  # session. Do NOT raise this threshold to compensate: the 2026-11-03 incident
+  # (priced 173 new tokens, prefilled 13 002, 53 s TTFT, deficit 0.659) is the
+  # documented under-pricing failure that the append bound now prevents by
+  # pricing the append honestly (12 986 predicted against 13 002 actual).
   local_large_append_bytes_threshold: 32768
+  # Bytes of message content per token, used to price the append above:
+  # appendix_tokens = ceil(appended_bytes / this). Default 4, which is the ratio
+  # the 32 KiB threshold already implied (≈8k tokens) and is calibrated against
+  # the recorded 2026-11-03 incident. Non-positive or malformed values fall back
+  # to 4, so a bad knob can only make the price more conservative.
+  local_large_append_bytes_per_token: 4
 
   # -----------------------------------------------------------------------
   # Divergence feedback into the session pricing model (LP-0MW81DS4W008DKDV)

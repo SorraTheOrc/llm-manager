@@ -223,8 +223,8 @@ class TestCitationsStillResolve:
         ("proxy/proxy/provider.py", 2577, "_LOCAL_ROUTING_OUTPUT_HEADROOM = 4096"),
         ("proxy/proxy/provider.py", 2586, "def effective_per_slot_threshold"),
         ("proxy/proxy/provider.py", 2698, "def _effective_large_context_thresholds"),
-        ("proxy/proxy/provider.py", 2592, "effective_per_slot_threshold"),
-        ("proxy/proxy/provider.py", 2758, "effective_per_slot_threshold"),
+        ("proxy/proxy/provider.py", 2847, "effective_per_slot_threshold"),
+        ("proxy/proxy/provider.py", 2811, "effective_per_slot_threshold"),
         # 4 — persistence cap derived from the same clamp
         ("proxy/proxy/provider.py", 2864, "def compute_hard_routing_cap"),
         ("proxy/proxy/session.py", 2120, "effective_per_slot_threshold"),

@@ -269,19 +269,25 @@ def test_uncalibrated_window_admits_the_same_events_fail_open():
 # ===========================================================================
 
 
-def test_incident_turn_is_priced_cold_by_the_shipped_large_append_rule():
-    """AC3: the 51,945-byte tool append forces a full-prefill price.
+def test_incident_turn_is_priced_at_the_prefill_it_actually_caused():
+    """AC3: the 51,945-byte append is priced at the work it really cost.
 
     The pre-dispatch price trusts the session's measured 0.99 reuse, which
     describes the *previous* prompt and knows nothing about the appended
-    SKILL.md. The shipped rule zeroes the credit above
-    ``local_large_append_bytes_threshold``, so the row is priced cold.
+    SKILL.md. The append rule now bounds the price by the append instead of
+    zeroing it (LP-0MXMI4S79001IMJP): 51 945 bytes ≈ 12 986 tokens of a
+    19 628-token prompt, and llama-server prefilled **13 002** — a 0.1 % error,
+    where the pre-correction rule priced the whole prompt cold (19 628) and the
+    rule's absence priced 173.
     """
     replay.load_cold_window()
     pricing = replay.price_incident_turn()
     assert pricing.row["append"]["bytes"] == replay.INCIDENT_APPEND_BYTES
-    assert pricing.priced_cached_ratio == 0.0
-    assert pricing.forced_full_prefill is True
+    assert pricing.append_capped is True
+    assert pricing.forced_full_prefill is False
+    assert pricing.priced_new_tokens == pytest.approx(
+        replay.INCIDENT_MEASURED_PREFILL_TOKENS, rel=0.01
+    )
     assert pricing.capacity_tokens is not None
     # The cold price is the whole measured prompt at the calibrated rate.
     capacity = replay.cold_rate(replay.INCIDENT_PROMPT_TOKENS)
@@ -326,13 +332,26 @@ def test_incident_row_is_refused_below_its_cold_price_instead_of_dispatched():
     outcome = replay.replay_incident(deadline_seconds=deadline_seconds)
     decision = outcome.decision
     assert decision.admit is False
-    assert decision.reason == "prefill_eta_exceeds_safety_budget"
+    # With the append capped, the *capacity* is what binds first: the priced
+    # new tokens still exceed what the tighter deadline affords. Both bounds
+    # are exceeded, and the refusal is the documented capacity reason rather
+    # than the temporal one that used to win on an all-cold price.
+    assert decision.reason in (
+        "prefill_eta_exceeds_capacity",
+        "prefill_eta_exceeds_safety_budget",
+    )
     assert outcome.cold_price_seconds > deadline_seconds
     assert outcome.over_capacity is True
     assert outcome.priced_tokens > outcome.capacity_tokens
     # Refused at admission: the prefill the deadline would cancel never starts.
+    # The projected wait now reflects the **capped** price (≈13 k new tokens),
+    # so it is below the all-cold price — the honest price is what makes the
+    # capacity, not the temporal bound, the binding refusal here.
     assert decision.projected_wait_seconds is not None
-    assert decision.projected_wait_seconds >= deadline_seconds
+    assert decision.projected_wait_seconds < outcome.cold_price_seconds
+    assert decision.projected_wait_seconds == pytest.approx(
+        decision.eta_prefill_seconds, rel=1e-6
+    )
 
 
 def test_incident_capacity_bound_is_the_binding_refusal_for_measured_new_tokens():

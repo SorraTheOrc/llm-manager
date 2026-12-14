@@ -94,6 +94,8 @@ INCIDENT_PROMPT_TOKENS = 19_628
 INCIDENT_APPEND_BYTES = 51_945
 #: The measured resident prefix the pre-dispatch price trusted.
 INCIDENT_RESIDENT_TOKENS = 6_622
+#: The tokens llama-server actually prefilled on the incident turn (AC3).
+INCIDENT_MEASURED_PREFILL_TOKENS = 13_002
 
 #: Record kinds the window fixture may carry.
 WINDOW_KINDS = ("measured_cold", "abandoned", "predicted_warm")
@@ -330,8 +332,23 @@ class IncidentPricing:
 
     @property
     def forced_full_prefill(self) -> bool:
-        """True when the shipped large-append rule zeroed the prefix credit."""
+        """True when nothing of the prompt could be credited (ratio exactly 0)."""
         return self.priced_cached_ratio == 0.0
+
+    @property
+    def append_capped(self) -> bool:
+        """True when the large-append rule bounded the price (LP-0MXMI4S79001IMJP).
+
+        The append is never credited, so the price can be at most the tokens the
+        append cannot occupy — which is the price of the work llama-server will
+        actually do. This is no longer the same thing as a full-prefill price.
+        """
+        return 0.0 < self.priced_cached_ratio < 1.0
+
+    @property
+    def priced_new_tokens(self) -> int:
+        """The new tokens the pre-dispatch price expects to be prefilled."""
+        return round(int(self.row["prompt_tokens"]) * (1.0 - self.priced_cached_ratio))
 
     @property
     def cold_price_seconds(self) -> float:

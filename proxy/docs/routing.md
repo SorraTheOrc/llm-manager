@@ -1996,17 +1996,39 @@ block of new work. On 2026-11-03 08:41:54 a **51,945-byte** tool-role message
 `cached_ratio=0.99 new_tokens=173`, and llama-server then prefilled 13,002
 tokens: 53.2 s to first byte, `measured_cache_abort deficit_ratio=0.659`. When
 the content appended after the session's recorded prompt prefix exceeds
-`local_large_append_bytes_threshold` **bytes**, the pre-dispatch price forces a
-full prefill (`cached_ratio = 0`), so the cold threshold is evaluated against
-the real prefill work instead of a ratio that was never about this content.
-Only the append counts (a large resident prefix plus a small turn keeps the
-measured ratio), and with no recorded prefix — a ratio restored from the
-slot-snapshot sidecar — the boundary is unknown and the measured ratio is used
-unchanged. `0` disables the rule and restores the previous price exactly; a
-missing or malformed value keeps the 32 KiB default. Every forced price logs
-`routing_large_append_full_prefill model=… session=… appended_bytes=…
-threshold=… estimated_tokens=…`, so a session that is suddenly priced cold is
-explainable from the log instead of looking like a measurement change.
+`local_large_append_bytes_threshold` **bytes**, the pre-dispatch price is
+**capped** at
+
+```
+cached_ratio = min(measured-or-credit, 1 − appended_tokens / estimated_tokens)
+appended_tokens = ceil(appended_bytes / local_large_append_bytes_per_token)   # default 4
+```
+
+so the append itself is never credited as cached, while a resident prefix
+llama-server will reuse still is. Only the append counts (a large resident
+prefix plus a small turn keeps the measured ratio), and with no recorded prefix
+— a ratio restored from the slot-snapshot sidecar — the boundary is unknown and
+the measured ratio is used unchanged. `0` disables the rule and restores the
+previous price exactly; a missing or malformed value keeps the 32 KiB default.
+
+**Why capped, not zeroed (`LP-0MXMI4S79001IMJP`).** The first form of the rule
+zeroed the whole price. Measured 2026-12-13/14: **1 086** force-colds on a
+**median 111 486-byte** append (~27.9 k tokens) against this 32 KiB threshold,
+and **886 of 3 225 size refusals (27.5 %)** were preceded within 10 s by a
+force-cold in the same session — so a warm conversation that pasted a large
+block was priced as a brand-new one and refused by a cap it never approached.
+Capping keeps the rule's protective direction and is calibrated against the
+2026-11-03 incident: 51 945 appended bytes → 12 986 predicted new tokens
+against **13 002 actually prefilled** (0.1 % error), where the uncorrected rule
+had priced 173 and the zeroing rule had priced 19 628. Do **not** raise the
+threshold instead: that is the under-pricing incident.
+
+Two event names, so the two outcomes never look alike:
+
+| line | meaning |
+|---|---|
+| `routing_large_append_capped … appended_tokens= append_cap= ratio_after= ratio_before=` | the append bounded the price; a resident prefix survived |
+| `routing_large_append_full_prefill …` | nothing was creditable — the append is the whole prompt |
 
 **Divergence feedback (`LP-0MW81DS4W008DKDV`).** A prediction is sometimes
 *disproved* by the dispatch it admitted: llama-server's measured

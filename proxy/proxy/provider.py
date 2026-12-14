@@ -1025,6 +1025,15 @@ _DEFAULT_PREFIX_CREDIT_MARGIN = 0.9
 #: price holds the prompt to the cold threshold on its real prefill work.
 LARGE_APPEND_BYTES_THRESHOLD_KEY: str = "local_large_append_bytes_threshold"
 
+#: ``local_large_append_bytes_per_token`` (default 4): bytes of message content
+#: per token, used to turn an append's byte size into the tokens it must
+#: prefill (LP-0MXMI4S79001IMJP). Four is the ratio the existing 32 KiB append
+#: threshold already implies (~8 k tokens) and it is calibrated against the
+#: recorded 2026-11-03 incident: 51 945 appended bytes predicted 12 986 new
+#: tokens against 13 002 actually prefilled (0.1 % error).
+LARGE_APPEND_BYTES_PER_TOKEN_KEY: str = "local_large_append_bytes_per_token"
+DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN: int = 4
+
 #: Shipped threshold for the large-append rule: 32 KiB (≈8k tokens) of
 #: appended content. Above it the append alone is a material prefill, so the
 #: measured ratio is not a safe basis for the price. The incident's 51,945-byte
@@ -1034,6 +1043,31 @@ DEFAULT_LARGE_APPEND_BYTES_THRESHOLD: int = 32768
 #: Sentinel that disables the large-append rule (``0``, matching the other
 #: threshold knobs in this module): the price is exactly today's.
 DISABLED_LARGE_APPEND_BYTES_THRESHOLD: int = 0
+
+
+def large_append_bytes_per_token(config: dict | None) -> int:
+    """Resolve ``local_large_append_bytes_per_token`` (default 4).
+
+    Values ``<= 0`` are rejected (they would price every token as cached) and
+    fall back to the default, so a malformed knob can only make the price more
+    conservative, never less.
+    """
+    candidates: list[Any] = []
+    if isinstance(config, dict):
+        server_cfg = config.get("server", config)
+        if isinstance(server_cfg, dict):
+            candidates.append(server_cfg.get(LARGE_APPEND_BYTES_PER_TOKEN_KEY))
+        candidates.append(config.get(LARGE_APPEND_BYTES_PER_TOKEN_KEY))
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN
 
 
 def large_append_bytes_threshold(config: dict | None) -> int:
@@ -1667,32 +1701,35 @@ def expected_cached_ratio(
     except Exception:
         logger.debug("prefix credit check failed", exc_info=True)
         return measured
-    # Large-append rule (LP-0MW81DLWY003XOZ2): a single message can append a
-    # large block of genuinely new work, which the previous response's measured
-    # ratio cannot see — it describes how much of the *previous* prompt was
-    # cached. Above the configured append size the price is forced to a full
-    # prefill (``cached_ratio = 0``), so the cold threshold is evaluated on the
-    # real prefill work instead of a ratio that was never about this content.
-    # ``0`` disables the rule (sentinel) and restores the previous price.
+    # Large-append rule (LP-0MW81DLWY003XOZ2, corrected by LP-0MXMI4S79001IMJP):
+    # a single message can append a large block of genuinely new work, which the
+    # previous response's measured ratio cannot see — it describes how much of
+    # the *previous* prompt was cached. The rule's purpose is that **the append
+    # is never credited as cached**; it is not that the whole conversation is
+    # priced cold. Pricing the whole prompt cold throws away a resident prefix
+    # llama-server will reuse: measured 2026-12-13/14, 1 086 force-colds on a
+    # median 111 486-byte append (~27.9 k tokens) against a 32 768-byte
+    # threshold, 886 of them within 10 s of a size refusal in the same session.
+    #
+    # So the append bounds the price instead of replacing it: at most
+    # ``estimate - appended_tokens`` tokens can be served from the resident
+    # prefix, which caps the ratio at ``1 - appended_tokens / estimate``. The
+    # append itself still earns zero credit, and a prompt that is *entirely*
+    # append still prices 0.0 exactly as before. ``0`` (threshold) disables the
+    # rule (sentinel) and restores the previous price.
+    append_cap: float | None = None
+    appended_bytes = 0
+    appended_tokens = 0
     try:
         from proxy.slot_cache_ratio import appended_content_bytes
 
         threshold = large_append_bytes_threshold(server_config)
         if threshold > 0:
-            appended = appended_content_bytes(messages, fingerprints)
-            if appended > threshold:
-                # One stable line so a session that is suddenly priced cold is
-                # explainable (the price, not the measurement, changed).
-                logger.info(
-                    "routing_large_append_full_prefill model=%s session=%s "
-                    "appended_bytes=%d threshold=%d estimated_tokens=%d",
-                    model_name,
-                    session_id or "unknown",
-                    appended,
-                    threshold,
-                    estimate,
-                )
-                return 0.0
+            appended_bytes = appended_content_bytes(messages, fingerprints)
+            if appended_bytes > threshold:
+                per_token = large_append_bytes_per_token(server_config)
+                appended_tokens = -(-appended_bytes // per_token)  # ceil
+                append_cap = max(0.0, 1.0 - appended_tokens / float(estimate))
     except Exception:
         logger.debug("large-append check failed", exc_info=True)
     credit_tokens = min(prev_tokens, estimate)
@@ -1703,7 +1740,46 @@ def expected_cached_ratio(
         model_name, session_id, credit_tokens
     )
     credit = min(1.0, margin * credit_tokens / estimate)
-    return max(measured, credit)
+    price = max(measured, credit)
+    if append_cap is None:
+        return price
+    capped = min(price, append_cap)
+    # Two stable lines, so a session that is suddenly priced cold stays
+    # explainable and the two cases never share a name: ``full_prefill`` keeps
+    # its deployed meaning (nothing can be credited — the append is the whole
+    # prompt, or the resident prefix earns no credit), while ``capped`` says the
+    # append, not the measurement, bounded the price.
+    if capped <= 0.0:
+        logger.info(
+            "routing_large_append_full_prefill model=%s session=%s "
+            "appended_bytes=%d threshold=%d estimated_tokens=%d "
+            "appended_tokens=%d append_cap=%.4f ratio_after=%.4f",
+            model_name,
+            session_id or "unknown",
+            appended_bytes,
+            threshold,
+            estimate,
+            appended_tokens,
+            append_cap,
+            capped,
+        )
+    else:
+        logger.info(
+            "routing_large_append_capped model=%s session=%s "
+            "appended_bytes=%d threshold=%d estimated_tokens=%d "
+            "appended_tokens=%d append_cap=%.4f ratio_after=%.4f "
+            "ratio_before=%.4f",
+            model_name,
+            session_id or "unknown",
+            appended_bytes,
+            threshold,
+            estimate,
+            appended_tokens,
+            append_cap,
+            capped,
+            price,
+        )
+    return capped
 
 
 def clear_cached_ratio_for_session(session_id: str | None) -> None:
