@@ -1132,33 +1132,44 @@ async def _cleanup_after_request(
     # request that succeeded. Released here, at completion, it is never seen by
     # the tenancy-expiry / no-progress sweep at all.
     if decrement_local and session_id:
+        # Refresh the session's KV snapshot now the turn is served
+        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
+        # the prompt, which caps every residency credit at a third.
+        #
+        # The PLAN is computed HERE, before the release: once the dispatch is
+        # released the session owns no slot and `plan_eviction_snapshot` returns
+        # None, so planning inside the task gated every save (measured
+        # 2026-12-14: 14 of 14 skipped `reason=gated`). Detached and fail-soft:
+        # a save must never delay or fail a completed response, and the helper
+        # rate-limits per session.
+        try:
+            from proxy import session as _session_mod
+
+            _completion_cfg = (
+                srv.config.get("server", srv.config)
+                if isinstance(getattr(srv, "config", None), dict)
+                else {}
+            )
+            _completion_plan = _session_mod.plan_eviction_snapshot(
+                session_id, _completion_cfg, endpoint=backend
+            )
+            if _completion_plan is not None:
+                asyncio.create_task(
+                    _session_mod.save_slot_on_turn_completion(
+                        session_id,
+                        _completion_cfg,
+                        endpoint=backend,
+                        plan=_completion_plan,
+                    )
+                )
+        except Exception:
+            pass
         try:
             await _release_completed_dispatch(
                 srv,
                 session_id,
                 served_endpoint=backend,
                 request=request,
-            )
-        except Exception:
-            pass
-        # Refresh the session's KV snapshot now the turn is served
-        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
-        # the prompt, which caps every residency credit at a third. Detached and
-        # fail-soft: a save must never delay or fail a completed response, and it
-        # is rate-limited per session inside the helper.
-        try:
-            from proxy import session as _session_mod
-
-            asyncio.create_task(
-                _session_mod.save_slot_on_turn_completion(
-                    session_id,
-                    (
-                        srv.config.get("server", srv.config)
-                        if isinstance(getattr(srv, "config", None), dict)
-                        else {}
-                    ),
-                    endpoint=backend,
-                )
             )
         except Exception:
             pass

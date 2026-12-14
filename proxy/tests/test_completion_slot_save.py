@@ -237,3 +237,40 @@ def test_no_session_is_a_no_op(tmp_path):
 
     assert report["saved"] is False
     assert report["reason"] == "not_attempted"
+
+
+# ---------------------------------------------------------------------------
+# The plan must be computed while the session still owns its slot
+# ---------------------------------------------------------------------------
+
+
+def test_a_supplied_plan_is_used_and_the_planner_is_not_consulted(tmp_path, monkeypatch):
+    """Planning inside the task gated every save: the caller plans first."""
+    calls = []
+    _stub(monkeypatch, calls=calls)
+
+    def _planner(*a, **k):
+        raise AssertionError("the planner must not run when a plan is supplied")
+
+    monkeypatch.setattr(session_mod, "plan_eviction_snapshot", _planner)
+
+    report = _run(
+        session_mod.save_slot_on_turn_completion(
+            "sess-l", _config(tmp_path), plan=(1, "/tmp/y.bin", 3.0)
+        )
+    )
+
+    assert report["saved"] is True
+    assert calls == [(1, "completion", "sess-l")]
+
+
+def test_the_router_plans_before_it_releases_the_dispatch():
+    """A regression guard on the ordering that made every save gated."""
+    router_src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
+
+    plan_at = router_src.index("_completion_plan = _session_mod.plan_eviction_snapshot(")
+    release_at = router_src.index("await _release_completed_dispatch(", plan_at)
+    assert plan_at < release_at, (
+        "the completion plan must be built before the dispatch is released, "
+        "otherwise the session owns no slot and every save is gated"
+    )

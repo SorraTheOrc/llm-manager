@@ -1157,6 +1157,7 @@ async def save_slot_on_turn_completion(
     *,
     endpoint: str | None = None,
     now: float | None = None,
+    plan: tuple[int, str, float] | None = None,
 ) -> dict:
     """Refresh the session's KV snapshot after a served local turn.
 
@@ -1198,7 +1199,12 @@ async def save_slot_on_turn_completion(
                 stamp - previous,
             )
             return report
-        plan = plan_eviction_snapshot(session_id, server_config, endpoint=endpoint)
+        # *plan* is computed by the caller while the session still owns its slot:
+        # by the time this task runs the dispatch has been released and the
+        # assignment is gone, so planning here would gate every save (measured
+        # 2026-12-14: 14 of 14 completion saves skipped `reason=gated`).
+        if plan is None:
+            plan = plan_eviction_snapshot(session_id, server_config, endpoint=endpoint)
         if plan is None:
             # Gated (busy / too large / breaker) or the session owns no slot.
             report["reason"] = "gated"
