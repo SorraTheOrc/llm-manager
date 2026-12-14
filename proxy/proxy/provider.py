@@ -4141,19 +4141,42 @@ def _recorded_prompt_prefix_facts(
     session_id: str | None,
     messages: Sequence | None,
     estimated_tokens: int,
+    *,
+    server_config: dict | None = None,
+    endpoint: str | None = None,
 ) -> int | None:
-    """The recorded prefix token count, only when it still covers *messages*.
+    """The recorded prefix token count, only when it can still be delivered.
 
-    LP-0MXI6I52V0027124. The recorded prefix is what the slot snapshot holds
-    for this session; it can price a restored dispatch only while its message
-    fingerprints still prefix-match the incoming conversation. Any mismatch, a
-    missing record, or any exception reads as *no measurement* — never as a
-    fabricated prefix.
+    LP-0MXI6I52V0027124, bounded by LP-0MXNCZJF3004O8VE. The recorded prefix is
+    what the slot snapshot holds for this session; it can price a restored
+    dispatch only while its message fingerprints still prefix-match the incoming
+    conversation. Any mismatch, a missing record, or any exception reads as *no
+    measurement* — never as a fabricated prefix.
+
+    Two further bounds make the credit evidence about the **present** rather than
+    the past, because a record alone proved insufficient: measured 2026-12-14,
+    6 of 18 `measured_cache_abort` events followed a `recorded_prefix` credit,
+    with deficits 0.40–0.86 — the engine reused far less than the record
+    promised.
+
+    1. **Message coverage.** The record describes ``len(fingerprints)`` messages;
+       a snapshot holding 9 of 66 can serve at most 9/66 of the prompt, so the
+       credit is capped at ``coverage × estimated_tokens``. This is the same
+       bound the sidecar credit uses (LP-0MXN6C33G006WO59).
+    2. **Restorability.** When the slot path is configured, a record whose
+       snapshot file is absent earns nothing (the dispatcher would restore
+       nothing), and one older than ``session_slot_ratio_ttl_seconds`` earns
+       nothing. When the path is *not* configured the check is skipped (fail
+       open) — the bound is never invented from absent data.
     """
     if not model_name or not session_id or not messages:
         return None
     try:
-        from proxy.slot_cache_ratio import message_fingerprints, prefix_matches
+        from proxy.slot_cache_ratio import (
+            message_fingerprints,
+            prefix_matches,
+            ttl_seconds,
+        )
 
         recorded = get_recorded_prompt_prefix(model_name, session_id)
         if not recorded:
@@ -4161,11 +4184,70 @@ def _recorded_prompt_prefix_facts(
         tokens, fingerprints = recorded
         if int(tokens) <= 0:
             return None
-        if not prefix_matches(fingerprints, message_fingerprints(list(messages))):
+        incoming = list(messages)
+        if not prefix_matches(fingerprints, message_fingerprints(incoming)):
             return None
-        return int(tokens)
+
+        # (1) Message coverage — the record's promise cannot exceed its reach.
+        stored_messages = len(fingerprints) if isinstance(fingerprints, (list, tuple)) else 0
+        credit = int(tokens)
+        coverage = None
+        if stored_messages > 0 and incoming:
+            coverage = min(1.0, stored_messages / float(len(incoming)))
+            credit = int(min(credit, round(coverage * float(estimated_tokens))))
+        if credit <= 0:
+            return None
+
+        # (2) Restorability — a record with no snapshot restores nothing.
+        if not _recorded_snapshot_is_restorable(
+            session_id, server_config=server_config, endpoint=endpoint, ttl=ttl_seconds
+        ):
+            return None
+        return credit
     except Exception:
         return None
+
+
+def _recorded_snapshot_is_restorable(
+    session_id: str | None,
+    *,
+    server_config: dict | None = None,
+    endpoint: str | None = None,
+    ttl=None,
+) -> bool:
+    """Whether the session's snapshot still exists and is not past its TTL.
+
+    Fail **open** when the slot path is unconfigured or the check errors: this is
+    a bound on an existing credit, not a new gate, so an environment without
+    persistence keeps today's behaviour (the record is then the only evidence
+    available). Fail **closed** only on a determined absence — a snapshot that is
+    not there cannot be restored.
+    """
+    try:
+        if not isinstance(server_config, dict):
+            return True
+        slot_path = server_config.get("session_slot_save_path")
+        if not slot_path or not session_id:
+            return True
+        import time as _time
+        from pathlib import Path as _Path
+
+        from proxy.session import _slot_filename_for_session
+        from proxy.slot_cache_ratio import ttl_seconds as _ttl_seconds
+
+        path = _Path(_slot_filename_for_session(session_id, _Path(str(slot_path))))
+        if not path.exists():
+            return False
+        resolved_ttl = (
+            ttl(server_config) if ttl is not None else _ttl_seconds(server_config)
+        )
+        if resolved_ttl and resolved_ttl > 0:
+            age = _time.time() - path.stat().st_mtime
+            if age > float(resolved_ttl):
+                return False
+        return True
+    except Exception:
+        return True
 
 
 def _measured_last_dispatch_total(
@@ -4399,7 +4481,12 @@ def resolve_resident_prefix(
         and isinstance(messages, (list, tuple))
     ):
         recorded = _recorded_prompt_prefix_facts(
-            model_name, session_id, messages, estimated_tokens
+            model_name,
+            session_id,
+            messages,
+            estimated_tokens,
+            server_config=server_config,
+            endpoint=endpoint,
         )
         if recorded is not None:
             recorded_tokens = recorded
