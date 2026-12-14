@@ -2797,6 +2797,17 @@ server:
   # local_prefill_deadline_seconds, so a band-slow prompt cannot slip past the
   # flat token cap.
   local_cold_prefill_budget_tokens: 25000
+  # Free-pool deadline price (LP-0MXMI4WQ7006KYS4). The flat 25 000-token cap is
+  # ~1.8x tighter than the deadline it protects (the logged
+  # deadline capacity is 46 153 tokens), and 68 % of size refusals happen with a
+  # FREE pool — a prefill started there blocks nothing. When the prefill gate is
+  # free and the caller is non-interactive, price up to the deadline-derived
+  # capacity instead of the flat cap. ``high`` priority keeps the flat cap in
+  # every pool state, and the derived number is the CALIBRATED cold rate (at the
+  # p10 rate the ceiling collapses back to ~25k, which is why a global cap raise
+  # would be wrong). Code default is off; ``false`` restores the flat cap
+  # everywhere byte-for-byte.
+  local_free_pool_deadline_price: true
   # DEADLINE TOKEN CAPACITY (LP-0MW957RB3000ER79, AC5): the flat cap above is
   # the tighter bound for an ordinary cold prompt (a request over 25000 NEW
   # tokens is refused as ``prefill_budget_exceeded`` first). The capacity

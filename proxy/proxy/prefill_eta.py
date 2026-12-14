@@ -1922,6 +1922,10 @@ class AdmissionDecision:
     #: rollback is configured). Additive — every pre-change line reports
     #: ``predicted``, which is exactly what those decisions used.
     eta_pricing_basis: str = ETA_PRICING_BASIS_PREDICTED
+    #: True when a free prefill gate priced this request up to the
+    #: deadline-derived capacity instead of the flat cold cap
+    #: (LP-0MXMI4WQ7006KYS4 AC4: which bound was used is on the decision).
+    free_pool_deadline_price: bool = False
     #: The cache ratio this decision actually priced ``new_tokens`` with
     #: (LP-0MWRQ6LSV009DVP4 AC2): the measured reuse ratio when
     #: ``eta_pricing_basis == measured``, else the predicted ratio. The stamp
@@ -2024,6 +2028,40 @@ def admission_budget_seconds(config: dict | None) -> float:
         return _admission_bound_seconds(resolve_config(config))
     except Exception:  # pragma: no cover - defensive
         return 0.0
+
+
+#: Rollback key for the free-pool deadline price (LP-0MXMI4WQ7006KYS4). Default
+#: **off** in code so the legacy flat cap is byte-identical unless a deployment
+#: opts in; the shipped ``proxy/config.yaml`` sets it true.
+FREE_POOL_DEADLINE_PRICE_KEY = "local_free_pool_deadline_price"
+
+
+def _free_pool_deadline_price_enabled(config: dict | None) -> bool:
+    """Whether a free prefill gate may price up to the deadline capacity."""
+    try:
+        server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+        if isinstance(server_cfg, dict) and FREE_POOL_DEADLINE_PRICE_KEY in server_cfg:
+            return bool(server_cfg[FREE_POOL_DEADLINE_PRICE_KEY])
+        if isinstance(config, dict) and FREE_POOL_DEADLINE_PRICE_KEY in config:
+            return bool(config[FREE_POOL_DEADLINE_PRICE_KEY])
+    except Exception:  # pragma: no cover - defensive
+        return False
+    return False
+
+
+def _is_interactive_priority(priority: str | None) -> bool:
+    """True for the priority class that must keep the flat cold cap.
+
+    ``high`` never queues and is the latency-sensitive class the flat cap exists
+    to protect, so raising its ceiling would buy local share with exactly the
+    interactive wait the cap was sized to avoid.
+    """
+    try:
+        from proxy.priority import PRIORITY_HIGH, parse_priority
+
+        return parse_priority(priority) == PRIORITY_HIGH
+    except Exception:
+        return str(priority or "").strip().lower() == "high"
 
 
 def evaluate_admission(
@@ -2319,9 +2357,43 @@ def evaluate_admission(
     # be skipped — not by an uncalibrated bucket, not by a zero wait budget
     # (``high`` priority), not by the idle/economic bypass. It prices GPU
     # compute, not queue patience, so it is calibration-independent.
+    #
+    # Free-pool deadline price (LP-0MXMI4WQ7006KYS4 AC1/AC2/AC4): the flat cap is
+    # ~1.8x tighter than the deadline it protects (25 000 tokens vs 46 153 from
+    # 171 s at the logged cold rate), and measured 2026-12-14 every remaining
+    # lost-local promotion was `too_large` while 68 % of size refusals happened
+    # with `busy_slots=0` — a prefill started there blocks nothing. When the
+    # prefill gate is FREE and the caller is NON-INTERACTIVE, the deadline-derived
+    # price is the honest bound: it is what the deadline actually affords.
+    #
+    # Three guards keep it from becoming a general cap raise:
+    #  * only a free gate (``occupancy``, ``in_flight`` and ``gate_occupancy`` all
+    #    zero) — a contended request keeps the flat cap, so nothing is queued
+    #    behind a bigger prefill;
+    #  * only a non-interactive priority — ``high`` keeps the flat cap whatever
+    #    the pool state;
+    #  * only a CALIBRATED cold bucket, and the derived number is what is used,
+    #    never a constant (at the p10 rate the ceiling collapses to ~25 k, which
+    #    is exactly why a global cap raise would be wrong).
+    # ``local_free_pool_deadline_price: false`` restores the flat cap everywhere.
+    budget_cap_tokens = guard_cfg.cold_prefill_budget_tokens
+    free_pool_deadline_price = False
     if (
-        guard_cfg.cold_prefill_budget_tokens > 0
-        and new_tokens > guard_cfg.cold_prefill_budget_tokens
+        budget_cap_tokens > 0
+        and _free_pool_deadline_price_enabled(config)
+        and occupancy == 0
+        and in_flight == 0
+        and gate_occupancy == 0
+        and not _is_interactive_priority(priority)
+    ):
+        _capacity = deadline_capacity(model, prompt_tokens, config)
+        if _capacity.calibrated and _capacity.tokens:
+            if int(_capacity.tokens) > budget_cap_tokens:
+                budget_cap_tokens = int(_capacity.tokens)
+                free_pool_deadline_price = True
+    if (
+        budget_cap_tokens > 0
+        and new_tokens > budget_cap_tokens
         and not capacity_admitted
     ):
         return AdmissionDecision(
@@ -2339,10 +2411,11 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            budget_tokens=budget_cap_tokens,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            free_pool_deadline_price=free_pool_deadline_price,
         )
     # Deadline token capacity (LP-0MW957RB3000ER79). The bound is expressed in
     # cold tokens (``local_prefill_deadline_seconds * 1000 / cold_ms_per_token``)
@@ -2494,7 +2567,8 @@ def evaluate_admission(
         gate_occupancy=gate_occupancy,
         prefill_deadline_seconds=deadline,
         new_tokens=new_tokens,
-        budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+        budget_tokens=budget_cap_tokens,
+        free_pool_deadline_price=free_pool_deadline_price,
         deadline_budget_seconds=deadline_budget,
         rate_bucket=coeffs.rate_bucket,
         contended_samples=coeffs.contended_samples,
