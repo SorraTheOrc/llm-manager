@@ -3602,6 +3602,19 @@ server:
   # is abandoned with `reason=ttl` so an uncaptured snapshot is counted rather
   # than silently lost. ``0`` abandons immediately (a pure measurement mode).
   session_slot_deferred_save_ttl_seconds: 900
+  # Refresh the session's KV snapshot after each SERVED LOCAL TURN
+  # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of the
+  # prompt (observed 9/66, 5/205, 20/77), and a residency credit is capped at its
+  # coverage — so a third-size snapshot capped every credit at a third and the
+  # admission guard then priced the rest of the prompt cold. The save runs
+  # detached from the response path, through the same planner an eviction uses
+  # (pool size, busy gate, context cap, circuit breaker), and never fails a
+  # response. Set to false for the eviction-only behaviour byte-for-byte.
+  session_slot_completion_save_enabled: true
+  # Minimum seconds between completion saves for one session. A save costs
+  # 0.13-0.58 s p50 at 38-100k tokens (LP-0MVKU2ID0005FOJN), so a busy session
+  # must not turn every turn into a KV write. 0 disables the limit.
+  session_slot_completion_save_min_interval_seconds: 60
   # Circuit breaker: after this many consecutive save/restore failures for
   # a slot, stop issuing persistence calls for that slot until the cooldown
   # expires. Prevents piling doomed KV-cache copies onto a wedged GPU.

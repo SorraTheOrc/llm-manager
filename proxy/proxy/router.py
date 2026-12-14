@@ -1141,6 +1141,27 @@ async def _cleanup_after_request(
             )
         except Exception:
             pass
+        # Refresh the session's KV snapshot now the turn is served
+        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
+        # the prompt, which caps every residency credit at a third. Detached and
+        # fail-soft: a save must never delay or fail a completed response, and it
+        # is rate-limited per session inside the helper.
+        try:
+            from proxy import session as _session_mod
+
+            asyncio.create_task(
+                _session_mod.save_slot_on_turn_completion(
+                    session_id,
+                    (
+                        srv.config.get("server", srv.config)
+                        if isinstance(getattr(srv, "config", None), dict)
+                        else {}
+                    ),
+                    endpoint=backend,
+                )
+            )
+        except Exception:
+            pass
 
     # On client disconnect, immediately remove the dispatch lease record.
     # The ``disconnect`` reason is the stream-end path (a client that vanished

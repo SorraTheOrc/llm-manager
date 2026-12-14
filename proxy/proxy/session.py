@@ -1118,6 +1118,126 @@ def plan_eviction_snapshot(
     return int(slot_id), str(filename), float(timeout)
 
 
+#: Per-session bookkeeping for the completion save (LP-0MXNI4MCY000Q1NL): the
+#: monotonic time of the last completion save, so a busy session cannot turn every
+#: turn into a KV-cache write. A save costs 0.13-0.58 s p50 at 38-100k tokens
+#: (LP-0MVKU2ID0005FOJN), which is why the interval exists at all.
+_last_completion_save: dict[str, float] = {}
+
+
+def _completion_save_enabled(server_config: dict | None) -> bool:
+    """Whether a served local turn refreshes the session's snapshot (default on)."""
+    try:
+        return bool((server_config or {}).get("session_slot_completion_save_enabled", True))
+    except Exception:  # pragma: no cover - defensive
+        return True
+
+
+def _completion_save_interval(server_config: dict | None) -> float:
+    """Resolve ``session_slot_completion_save_min_interval_seconds`` (default 60)."""
+    try:
+        value = float(
+            (server_config or {}).get(
+                "session_slot_completion_save_min_interval_seconds", 60.0
+            )
+        )
+    except (TypeError, ValueError, AttributeError):
+        return 60.0
+    return max(0.0, value)
+
+
+def clear_completion_save_state() -> None:
+    """Forget the per-session interval bookkeeping (tests and process reset)."""
+    _last_completion_save.clear()
+
+
+async def save_slot_on_turn_completion(
+    session_id: str | None,
+    server_config: dict,
+    *,
+    endpoint: str | None = None,
+    now: float | None = None,
+) -> dict:
+    """Refresh the session's KV snapshot after a served local turn.
+
+    LP-0MXNI4MCY000Q1NL. Snapshots used to be written **only on eviction**, so by
+    the time one was taken the recorded prefix was old: measured 2026-12-14, seed
+    coverage (`stored_messages / incoming_messages`) had a **p50 of 0.335**, with
+    observed pairs of 9/66, 5/205, 20/77. A credit is capped at its coverage, so
+    a third-size snapshot caps every residency credit at a third — the guard then
+    prices the rest of the prompt cold.
+
+    Writing after each served turn keeps the snapshot close to the live
+    conversation, which raises coverage and therefore the credit that the existing
+    bounds (correctly) cap.
+
+    Every existing gate still applies, because the save goes through the same
+    planner an eviction uses: pool size, ``session_slot_skip_when_busy`` (the
+    session's own lease excluded), the context cap and the per-slot circuit
+    breaker. Rate-limited per session by
+    ``session_slot_completion_save_min_interval_seconds`` and disabled by
+    ``session_slot_completion_save_enabled: false``.
+
+    Never raises: this runs detached from the response path.
+    """
+    report = {"saved": False, "reason": "not_attempted"}
+    try:
+        if not session_id:
+            return report
+        if not _completion_save_enabled(server_config):
+            report["reason"] = "disabled"
+            return report
+        stamp = time.time() if now is None else float(now)
+        interval = _completion_save_interval(server_config)
+        previous = _last_completion_save.get(session_id)
+        if previous is not None and interval > 0 and (stamp - previous) < interval:
+            report["reason"] = "rate_limited"
+            logger.debug(
+                "slot_completion_save_skipped session=%s reason=rate_limited age_s=%.0f",
+                session_id[:8],
+                stamp - previous,
+            )
+            return report
+        plan = plan_eviction_snapshot(session_id, server_config, endpoint=endpoint)
+        if plan is None:
+            # Gated (busy / too large / breaker) or the session owns no slot.
+            report["reason"] = "gated"
+            logger.info(
+                "slot_completion_save_skipped session=%s reason=gated",
+                session_id[:8] if session_id else "unknown",
+            )
+            return report
+        slot_id, filename, timeout = plan
+        server_cfg = server_config or {}
+        llama_port = int(server_cfg.get("llama_server_port", 8080) or 8080)
+        model = getattr(_srv(), "current_model", None)
+        saved = await _save_slot_snapshot(
+            llama_port,
+            slot_id,
+            filename,
+            timeout,
+            model=model,
+            endpoint=endpoint,
+            source="completion",
+            session_id=session_id,
+        )
+        _last_completion_save[session_id] = stamp
+        report["saved"] = bool(saved)
+        report["slot_id"] = slot_id
+        report["reason"] = "completion" if saved else "completion_failed"
+        logger.info(
+            "slot_save session=%s slot=%s reason=turn_completion saved=%s "
+            "source=completion",
+            session_id[:8] if session_id else "unknown",
+            slot_id,
+            bool(saved),
+        )
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("completion slot save failed", exc_info=True)
+        report["reason"] = "error"
+    return report
+
+
 async def flush_deferred_slot_saves(
     server_config: dict,
     *,
