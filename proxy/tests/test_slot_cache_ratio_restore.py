@@ -1077,10 +1077,12 @@ class TestEvictionSnapshotPairing:
 
         assert source == "restored"
         assert _get_cached_ratio_source(MODEL, SESSION) == "restored"
-        # min(1.0, 90_000/100_000) * 0.9 — the unchanged cap arithmetic.
-        assert _get_cached_ratio(MODEL, SESSION) == pytest.approx(
-            0.9 * DEFAULT_SAFETY_MARGIN
-        )
+        # The token arithmetic alone gives min(1.0, 90_000/100_000) * 0.9 = 0.81,
+        # but the snapshot holds 4 of the resumed 6 messages, so the credit is
+        # bounded by its coverage (LP-0MXN6C33G006WO59): a restored KV that stops
+        # at message 4 cannot serve 81 % of a 6-message prompt.
+        assert _get_cached_ratio(MODEL, SESSION) == pytest.approx(4 / 6)
+        assert _get_cached_ratio(MODEL, SESSION) < 0.9 * DEFAULT_SAFETY_MARGIN
         seed_lines = [m for m in caplog.messages if m.startswith("slot_ratio_seed ")]
         assert len(seed_lines) == 1
         assert "outcome=found" in seed_lines[0]

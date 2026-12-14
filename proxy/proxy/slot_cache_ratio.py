@@ -420,16 +420,48 @@ def delete_slot_ratio_sidecar(slot_filename: str | Path | None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def message_coverage_cap(
+    meta: dict | None, incoming_messages: int | None
+) -> float | None:
+    """The most reuse this snapshot can support, from its **message coverage**.
+
+    ``stored_messages / incoming_messages`` — a snapshot holding 9 of 66 messages
+    cannot serve 90 % of the prompt, whatever ``cached_tokens`` claims, because
+    the KV it restores stops where the stored conversation stops
+    (LP-0MXN6C33G006WO59).
+
+    Returns ``None`` when the bound is unknowable (no usable count on either
+    side), which leaves the caller's ratio unchanged rather than inventing a cap.
+    """
+    if not isinstance(meta, dict):
+        return None
+    try:
+        stored = int(meta.get("stored_messages") or len(meta.get("messages") or []))
+        incoming = int(incoming_messages or 0)
+    except (TypeError, ValueError):
+        return None
+    if stored <= 0 or incoming <= 0:
+        return None
+    return min(1.0, stored / incoming)
+
+
 def ratio_from_sidecar(
     meta: dict | None,
     estimated_tokens: int | float | None,
     margin: float = DEFAULT_SAFETY_MARGIN,
+    incoming_messages: int | None = None,
 ) -> float:
     """Return the credited ratio for *meta*, capped by the measurement.
 
     ``ratio = min(1.0, cached_tokens / estimated_tokens) * margin`` — the
     measured fraction is the ceiling (AC3) and the margin can only reduce it.
     Returns ``0.0`` for missing/invalid measurements.
+
+    When *incoming_messages* is supplied the ratio is additionally capped by the
+    snapshot's **message coverage** (:func:`message_coverage_cap`), so a partial
+    snapshot cannot promise reuse it cannot deliver. Measured 2026-12-14: the
+    predicted ratio p50 was 0.76 on a coverage p50 of 0.62, with 62 % of seeds
+    over-predicting — the cap is what makes a restored-slot credit safe to trust.
     """
     if not isinstance(meta, dict):
         return 0.0
@@ -445,7 +477,11 @@ def ratio_from_sidecar(
         clamped_margin = min(1.0, max(0.0, float(margin)))
     except (TypeError, ValueError):
         clamped_margin = DEFAULT_SAFETY_MARGIN
-    return min(1.0, measured * clamped_margin)
+    ratio = min(1.0, measured * clamped_margin)
+    coverage = message_coverage_cap(meta, incoming_messages)
+    if coverage is not None:
+        ratio = min(ratio, coverage)
+    return ratio
 
 
 def _parse_saved_at(saved_at: Any) -> datetime | None:
@@ -844,7 +880,16 @@ def seed_cached_ratio(
         )
         return None
 
-    ratio = ratio_from_sidecar(meta, estimated_tokens, safety_margin(server_config))
+    # Coverage-bounded credit (LP-0MXN6C33G006WO59): the sidecar's token count is
+    # a measurement of *its* prompt, but the snapshot only holds the messages it
+    # stored — so the promise is capped at what the restored KV can actually
+    # serve. Measured 2026-12-14: ratio p50 0.76 against coverage p50 0.62, with
+    # 739 of 1 199 seeds (62 %) promising more than their coverage.
+    margin = safety_margin(server_config)
+    uncapped_ratio = ratio_from_sidecar(meta, estimated_tokens, margin)
+    ratio = ratio_from_sidecar(
+        meta, estimated_tokens, margin, incoming_messages=incoming_messages
+    )
     if ratio <= 0.0:
         log_seed_outcome(
             OUTCOME_EMPTY_RATIO,
@@ -879,6 +924,23 @@ def seed_cached_ratio(
         cached_ratio=ratio,
         slot=slot_filename,
     )
+    if uncapped_ratio > ratio + 1e-9:
+        # One countable line per corrected seed, so the size of the over-credit
+        # class is measured rather than inferred from the aggregate ratio.
+        coverage = message_coverage_cap(meta, incoming_messages)
+        logger.info(
+            "slot_ratio_seed_capped session=%s model=%s stored_messages=%d "
+            "incoming_messages=%d coverage=%.4f uncapped_ratio=%.4f "
+            "cached_ratio=%.4f slot=%s",
+            session_id[:8] if session_id else "unknown",
+            model_name,
+            stored_messages,
+            incoming_messages,
+            coverage if coverage is not None else 0.0,
+            uncapped_ratio,
+            ratio,
+            slot_filename,
+        )
     logger.info(
         "slot_ratio_restored session=%s model=%s cached_tokens=%d "
         "estimated_tokens=%s cached_ratio=%.3f",
