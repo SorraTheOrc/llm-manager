@@ -3533,6 +3533,7 @@ every other row is a temporal (deferrable) exit and therefore refuses.
 | The chain has no local entry at all | `local_only_no_local_route` | refusing | `local_only_refused reason=local_only_no_local_route preference=local-preferred verdict=deferrable` |
 | Any exit that left no reason on the request (e.g. a plain post-dispatch slot-exhaustion 503) | `local_route_unavailable` | refusing | `local_only_refused reason=local_route_unavailable preference=local-preferred verdict=deferrable` |
 | Bounded deferral — the session already spent `local_deferral_max_refusals` consecutive retryable local-capacity refusals, so the pin is declined instead of refused again | `deferral_refusals_exhausted` | promoting | `local_deferral_escalated session=… refusals=… threshold=… preference=local-preferred reason=deferral_refusals_exhausted` |
+| Prompt cannot fit the local entry (`too_large` capacity strip before the loop) | `too_large` | promoting | one `local_preference_resolved preference=local-preferred outcome=promoted reason=too_large` (`LP-0MXMHWQ77004W6LY`) |
 
 The table is pinned by `proxy/tests/test_local_only_refusal_matrix.py` (one row
 per exit: a pinned `local-preferred` request ⇒ `429` + token + **no upstream
@@ -3680,7 +3681,14 @@ session id, TTL one hour, store bounded) and escalates at the threshold
 
 `deferral_refusals_exhausted` is a *different* token from the `too_large`
 promotion, so a client (and an operator reading `proxy.log`) can always tell
-"we stopped waiting for you" from "your prompt cannot fit local".
+"we stopped waiting for you" from "your prompt cannot fit local". The
+`too_large` promotion reports `too_large` (`LP-0MXMHWQ77004W6LY`): it used to
+stamp the outcome with no reason at all, so the largest lost-local class read
+`outcome=promoted reason=none` and was unattributable.
+
+| Exit | Reason token | Effect | Log line |
+|---|---|---|---|
+| Prompt cannot fit the local entry (capacity strip, `too_large`) | `too_large` | promoting | one `local_preference_resolved preference=local-preferred outcome=promoted reason=too_large` |
 
 The counter resets when the session is served locally, when a non-retryable
 refusal (a prompt that must be compacted) or a `too_large` promotion happens,

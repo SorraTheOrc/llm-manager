@@ -74,6 +74,7 @@ from proxy.admission_reserve import (
     CAPACITY_TOO_LARGE,
     DEFAULT_PREFERENCE,
     LOCAL_FALLBACK_DEFERRAL_EXHAUSTED,
+    LOCAL_FALLBACK_TOO_LARGE,
     PREF_LOCAL_ONLY,
     PREF_LOCAL_PREFERRED,
     PREF_REMOTE_OK,
@@ -10776,6 +10777,12 @@ async def _promote_too_large_local_request(
         setattr(request, "_local_routing_outcome", LOCAL_ROUTING_OUTCOME_PROMOTED)
     except Exception:  # pragma: no cover - stamping is best-effort
         pass
+    # Name the reason (LP-0MXMHWQ77004W6LY): without it the per-request outcome
+    # line read `outcome=promoted reason=none` and this — the largest lost-local
+    # class — was unattributable from the log. The token is the canonical
+    # too_large value, so the header, the outcome line and the refusal body can
+    # never disagree (the deferral escalation below already does the same).
+    _note_local_fallback_reason(request, LOCAL_FALLBACK_TOO_LARGE)
     # No log line here: the single per-request outcome line
     # (LP-0MVSM06Z8003UQTM) reports the stamped outcome.
     return stripped

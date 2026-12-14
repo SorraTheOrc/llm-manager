@@ -242,6 +242,15 @@ LOCAL_DISPATCH_REASON_ATTR = "local_dispatch_reason"
 #: which means the prompt could never fit local.
 LOCAL_FALLBACK_DEFERRAL_EXHAUSTED = "deferral_refusals_exhausted"
 
+#: Reason token of a ``too_large`` promotion (LP-0MXMHWQ77004W6LY): the prompt
+#: cannot fit the local route, so the request is served remotely. The promotion
+#: stamp at ``provider.py`` used to set the outcome without recording any reason,
+#: so the per-request outcome line read ``outcome=promoted reason=none`` and the
+#: largest lost-local class was unattributable — measured 2026-12-14: 27-72
+#: promoted-with-no-reason events per half hour, the biggest bucket in the
+#: remote-routing breakdown.
+LOCAL_FALLBACK_TOO_LARGE = "too_large"
+
 LOCAL_FALLBACK_REASON_TOKENS: frozenset[str] = frozenset(
     {
         # Chain resolution (``_resolve_provider_with_exclusions``).
@@ -275,6 +284,11 @@ LOCAL_FALLBACK_REASON_TOKENS: frozenset[str] = frozenset(
         # from the ``too_large`` promotion, so client, header and log can all
         # tell "we stopped waiting for you" from "your prompt cannot fit".
         LOCAL_FALLBACK_DEFERRAL_EXHAUSTED,
+        # Prompt-too-large promotion (LP-0MXMHWQ77004W6LY): the prompt can never
+        # fit local, so the request is promoted rather than deferred. Distinct
+        # from the deferral token so the log tells "stop waiting" from "cannot
+        # fit".
+        LOCAL_FALLBACK_TOO_LARGE,
     }
 )
 

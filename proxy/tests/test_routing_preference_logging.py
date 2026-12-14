@@ -1465,7 +1465,9 @@ async def test_too_large_promotion_logs_the_promoted_outcome_once(
         caplog,
         outcome=provider.LOCAL_ROUTING_OUTCOME_PROMOTED,
         preference=LOCAL_PREFERRED,
-        reason="none",
+        # LP-0MXMHWQ77004W6LY: a too-large promotion names its reason instead of
+        # reporting ``none``.
+        reason="too_large",
     )
 
 
