@@ -1,0 +1,49 @@
+# A snapshot skipped for a busy pool is deferred, not dropped
+
+`LP-0MXMI4T8N006NR8B` AC2. Measured 2026-12-14: **276** `slot persistence skipped
+reason=slot_busy` events. Because snapshots were written only on eviction, the one
+that survived covered a median **12 %** of the prompt a returning session would
+send — which caps every residency credit the guard can grant.
+
+## The rule
+
+When the load-aware gate skips a save because another session is streaming:
+
+1. **record the intent** — `slot_persistence_deferred session=… slot=…
+   estimated_tokens=… ttl_s=…`;
+2. **retry on the next idle window** — `flush_deferred_slot_saves()` saves every
+   pending entry whose pool now reports no active session, through the *same*
+   save path an eviction uses (so the context cap, circuit breaker and filename
+   convention still apply), logging `slot_persistence_deferred_completed
+   session=… slot=… age_s=…`;
+3. **never lose it silently** — an entry past
+   `session_slot_deferred_save_ttl_seconds` (default 900) is dropped with
+   `slot_persistence_deferred_abandoned reason=ttl`, and a definite save failure
+   with `reason=save_failed`, so an uncaptured snapshot is counted.
+
+## Two properties that matter
+
+**One pending save per session.** The registry is keyed by
+`(session_id, slot_id)`, so a second skip replaces the first — an older snapshot
+of the same session is strictly less useful than a newer one.
+
+**A deferral belongs to the directory it was skipped in.** Each entry records its
+`slot_dir`; the flush abandons (with `reason=store_changed`) any entry for a
+different store rather than writing a snapshot into a directory that has changed
+underneath it. Without that, a pending save could be written into an unrelated
+deployment's slot path — and a test process would flush another test's tmp_path,
+which is exactly the isolation failure this rule removed.
+
+## Failure semantics
+
+A save that **raises** leaves the entry pending (it is logged and retried next
+window); a save that **returns False** abandons it. The distinction keeps a
+transient error retryable while a definite refusal is counted.
+
+## What this does not do
+
+It does not raise coverage by itself. Coverage is low because the snapshot is
+taken at eviction, by which time the recorded prefix is old. Writing on turn
+completion is the change that raises coverage, and it belongs to the same item —
+this deferral stops the *avoidable* losses (a skip while another session streams)
+from being permanent.

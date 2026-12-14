@@ -3594,6 +3594,14 @@ server:
   # Enabled explicitly here (the deployed config turns the gate on). Set to
   # false to disable it.
   session_slot_skip_when_busy: true
+  # A save skipped by the busy gate is DEFERRED, not dropped
+  # (LP-0MXMI4T8N006NR8B): the intent is recorded and retried on the next idle
+  # window, so a snapshot skipped while another session streams is not lost
+  # permanently. Measured 2026-12-14: 276 `slot_busy` skips, and eviction-only
+  # snapshots covered a median 12 % of the prompt. An entry older than this TTL
+  # is abandoned with `reason=ttl` so an uncaptured snapshot is counted rather
+  # than silently lost. ``0`` abandons immediately (a pure measurement mode).
+  session_slot_deferred_save_ttl_seconds: 900
   # Circuit breaker: after this many consecutive save/restore failures for
   # a slot, stop issuing persistence calls for that slot until the cooldown
   # expires. Prevents piling doomed KV-cache copies onto a wedged GPU.

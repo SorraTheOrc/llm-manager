@@ -677,6 +677,103 @@ def _slot_busy_state_snapshot(
     return state
 
 
+#: Deferred snapshots (LP-0MXMI4T8N006NR8B AC2). When the load-aware gate skips a
+#: save because another session is streaming, the KV cache it would have captured
+#: is dropped outright — measured 2026-12-14: **276** `slot_busy` skips, and the
+#: snapshot that survives is eviction-only, so a returning session's snapshot
+#: covers a median **12 %** of its prompt. A deferral keeps the intent instead of
+#: discarding it: the save is retried the next time the pool is idle, and dropped
+#: with a named reason if it never is.
+#:
+#: Keyed by ``(session_id, slot_id)`` so a session that is skipped twice collapses
+#: to one pending save (the latest wins — an older snapshot of the same session is
+#: strictly less useful). Bounded by ``session_slot_deferred_save_ttl_seconds``.
+_deferred_slot_saves: dict[tuple[str, int], dict] = {}
+
+#: Default lifetime of a deferred save. Long enough to cover a busy decode window
+#: (the observed `slot_busy` skips cluster inside minutes), short enough that a
+#: pending entry cannot pin memory or surprise a much later eviction.
+DEFAULT_DEFERRED_SAVE_TTL_SECONDS = 900.0
+
+
+def _deferred_save_ttl(server_config: dict | None) -> float:
+    """Resolve ``session_slot_deferred_save_ttl_seconds`` (default 900)."""
+    try:
+        raw = (server_config or {}).get(
+            "session_slot_deferred_save_ttl_seconds", DEFAULT_DEFERRED_SAVE_TTL_SECONDS
+        )
+        value = float(raw)
+    except (TypeError, ValueError, AttributeError):
+        return DEFAULT_DEFERRED_SAVE_TTL_SECONDS
+    return value if value >= 0 else DEFAULT_DEFERRED_SAVE_TTL_SECONDS
+
+
+def record_deferred_slot_save(
+    session_id: str | None,
+    slot_id: int | None,
+    *,
+    estimated_tokens: int | None = None,
+    server_config: dict | None = None,
+    endpoint: str | None = None,
+    now: float | None = None,
+) -> bool:
+    """Remember that *session_id*'s snapshot still needs saving.
+
+    Returns True when an entry was recorded (or refreshed). Never raises: a
+    bookkeeping failure must not turn a skipped save into a failed request.
+    """
+    if not session_id or slot_id is None:
+        return False
+    try:
+        stamp = time.time() if now is None else float(now)
+        ttl = _deferred_save_ttl(server_config)
+        _deferred_slot_saves[(session_id, int(slot_id))] = {
+            "session_id": session_id,
+            "slot_id": int(slot_id),
+            # The directory the snapshot belongs to. A deferral is only
+            # meaningful for the same store it was skipped in, so the flush never
+            # writes into a directory that has since changed (config reload,
+            # another deployment, or another test's tmp_path).
+            "slot_dir": str(_ensure_slot_dir((server_config or {}).get("session_slot_save_path")) or ""),
+            "estimated_tokens": estimated_tokens,
+            "endpoint": endpoint,
+            "recorded_at": stamp,
+            "deadline": stamp + ttl,
+        }
+        logger.info(
+            "slot_persistence_deferred session=%s slot=%s estimated_tokens=%s "
+            "ttl_s=%.0f reason=slot_busy",
+            session_id[:8] if session_id else "unknown",
+            slot_id,
+            estimated_tokens if estimated_tokens is not None else "unknown",
+            ttl,
+        )
+        return True
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+def pending_deferred_slot_saves() -> list[dict]:
+    """Snapshot of the deferral registry (diagnostics and tests)."""
+    return [dict(entry) for entry in _deferred_slot_saves.values()]
+
+
+def clear_deferred_slot_saves() -> None:
+    """Forget every deferral (tests and process reset)."""
+    _deferred_slot_saves.clear()
+
+
+def _expire_deferred_slot_saves(now: float | None = None) -> list[dict]:
+    """Drop expired deferrals, returning them so the caller can log them."""
+    stamp = time.time() if now is None else float(now)
+    expired = [
+        entry for entry in _deferred_slot_saves.values() if entry["deadline"] <= stamp
+    ]
+    for entry in expired:
+        _deferred_slot_saves.pop((entry["session_id"], entry["slot_id"]), None)
+    return expired
+
+
 def _slot_persistence_skip_when_busy(
     server_config: dict,
     slot_id: int | None,
@@ -1021,6 +1118,110 @@ def plan_eviction_snapshot(
     return int(slot_id), str(filename), float(timeout)
 
 
+async def flush_deferred_slot_saves(
+    server_config: dict,
+    *,
+    endpoint: str | None = None,
+    now: float | None = None,
+) -> dict:
+    """Complete deferred snapshots whose pool is now idle (LP-0MXMI4T8N006NR8B).
+
+    Each entry recorded by :func:`record_deferred_slot_save` is retried here:
+
+    - **pool idle** (no other session streaming) → save it now, log
+      ``slot_persistence_deferred_completed``;
+    - **still busy** → leave it pending;
+    - **past its TTL** → drop it and log
+      ``slot_persistence_deferred_abandoned reason=ttl``, so a snapshot that is
+      never captured is counted rather than silently lost.
+
+    Never raises: this runs on a request path and a deferral is an optimisation,
+    not a correctness requirement. Returns a small report for tests and callers.
+    """
+    report = {"completed": 0, "pending": 0, "abandoned": 0}
+    try:
+        for entry in _expire_deferred_slot_saves(now):
+            report["abandoned"] += 1
+            logger.info(
+                "slot_persistence_deferred_abandoned session=%s slot=%s "
+                "reason=ttl age_s=%.0f",
+                entry["session_id"][:8] if entry.get("session_id") else "unknown",
+                entry.get("slot_id"),
+                time.time() - float(entry.get("recorded_at") or time.time()),
+            )
+        current_dir = str(
+            _ensure_slot_dir((server_config or {}).get("session_slot_save_path")) or ""
+        )
+        for key, entry in list(_deferred_slot_saves.items()):
+            session_id = entry["session_id"]
+            slot_id = entry["slot_id"]
+            if entry.get("slot_dir", current_dir) != current_dir:
+                # A deferral for another store is not ours to write.
+                _deferred_slot_saves.pop(key, None)
+                report["abandoned"] += 1
+                logger.info(
+                    "slot_persistence_deferred_abandoned session=%s slot=%s "
+                    "reason=store_changed",
+                    session_id[:8] if session_id else "unknown",
+                    slot_id,
+                )
+                continue
+            busy = _slot_busy_state_snapshot(slot_id, exclude_session=session_id)
+            if busy["active_sessions"] > 0:
+                report["pending"] += 1
+                continue
+            # The pool is idle now: build the plan with the busy gate bypassed,
+            # then save through the same path an eviction uses so every other
+            # safeguard (context cap, circuit breaker, filename) still applies.
+            try:
+                slot_dir = _ensure_slot_dir(server_config.get("session_slot_save_path"))
+                if not slot_dir:
+                    report["pending"] += 1
+                    continue
+                timeout = float(
+                    server_config.get("session_slot_timeout_seconds", 3.0) or 3.0
+                )
+                filename = _slot_filename_for_session(session_id, slot_dir)
+                server_cfg = server_config or {}
+                llama_port = int(server_cfg.get("llama_server_port", 8080) or 8080)
+                model = getattr(_srv(), "current_model", None)
+                saved = await _save_slot_snapshot(
+                    llama_port,
+                    slot_id,
+                    filename,
+                    timeout,
+                    model=model,
+                    endpoint=entry.get("endpoint") or endpoint,
+                    source="deferred",
+                    session_id=session_id,
+                )
+            except Exception:
+                logger.debug("deferred slot save failed", exc_info=True)
+                report["pending"] += 1
+                continue
+            _deferred_slot_saves.pop(key, None)
+            if saved:
+                report["completed"] += 1
+                logger.info(
+                    "slot_persistence_deferred_completed session=%s slot=%s "
+                    "age_s=%.0f",
+                    session_id[:8] if session_id else "unknown",
+                    slot_id,
+                    time.time() - float(entry.get("recorded_at") or time.time()),
+                )
+            else:
+                report["abandoned"] += 1
+                logger.info(
+                    "slot_persistence_deferred_abandoned session=%s slot=%s "
+                    "reason=save_failed",
+                    session_id[:8] if session_id else "unknown",
+                    slot_id,
+                )
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("flush_deferred_slot_saves failed", exc_info=True)
+    return report
+
+
 async def save_evicted_session_snapshot(
     session_id: str | None,
     server_config: dict,
@@ -1045,6 +1246,14 @@ async def save_evicted_session_snapshot(
     "reason": str}`` for the caller's eviction record.
     """
     report: dict = {"saved": False, "slot_id": None, "reason": reason}
+    # Complete any snapshot the busy gate deferred earlier (LP-0MXMI4T8N006NR8B).
+    # An eviction is the natural idle window: the pool is being reclaimed, so a
+    # deferred save for another session can run here instead of being lost.
+    # Best-effort and never fatal — a deferral is an optimisation.
+    try:
+        await flush_deferred_slot_saves(server_config, endpoint=endpoint)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("deferred flush skipped", exc_info=True)
     if plan is None:
         plan = plan_eviction_snapshot(session_id, server_config, endpoint=endpoint)
     if plan is None:
@@ -2258,6 +2467,16 @@ def _build_slot_context(
             session_id[:8] if session_id else "unknown",
             slot_id,
             busy["active_sessions"],
+        )
+        # Defer instead of dropping (LP-0MXMI4T8N006NR8B AC2): the snapshot is
+        # still wanted, the pool is just busy. The retry happens on the next idle
+        # window (flush_deferred_slot_saves) or is abandoned with a named reason.
+        record_deferred_slot_save(
+            session_id,
+            slot_id,
+            estimated_tokens=estimated_tokens,
+            server_config=server_config,
+            endpoint=endpoint,
         )
         return None, None, slot_timeout
 
