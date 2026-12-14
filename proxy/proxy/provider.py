@@ -5835,6 +5835,12 @@ def _idle_admission_budget_verdict(
                 provider=(
                     provider_cfg.get("name") if isinstance(provider_cfg, dict) else None
                 ),
+                # The session this verdict priced (LP-0MXNBG3AW009QDM6). Without
+                # it the line says `session=unknown` and cannot be joined to the
+                # ladder verdict, the dispatch or the fallback for the same turn
+                # -- the refusal became unattributable even though the caller
+                # named a session.
+                session_id=session_id,
                 model=model_name,
                 priority="medium",
                 free_slot=False,
