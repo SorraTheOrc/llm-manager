@@ -129,6 +129,16 @@ def _log_local_stream_client_disconnect(srv, session_id, model_name):
         pass
 
 
+#: Connection-level failures raised while peeking the first chunk: the upstream
+#: socket died before any byte reached the client, so the request can safely be
+#: re-issued on another provider (LP-0MX5CN15F003KJUR AC2).
+_PEEK_CONNECTION_ERRORS = (
+    httpx.ReadError,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+)
+
+
 class MeasuredCacheAbortDetourError(Exception):
     """Raised when a dispatch is released early on a measured cache deficit.
 
@@ -2727,6 +2737,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 # consumed reads are replayed and the stream loop
                                 # applies its own heartbeat + termination path.
                                 _prefetch_error = None
+                            except _PEEK_CONNECTION_ERRORS as _peek_conn_exc:
+                                # A dead connection before the first byte is a
+                                # detour, not an unanswered turn
+                                # (LP-0MX5CN15F003KJUR AC2). The fail-open below
+                                # swallows the error and lets the stream loop hit
+                                # the same dead socket, which ends the response in
+                                # a terminal `finish_reason=error` with no tokens.
+                                # Re-raising hands it to the outer handler, which
+                                # releases the dispatch and returns the retryable
+                                # 503 the provider chain already knows how to
+                                # detour on (the same shape as the deadline path).
+                                # Nothing has been yielded to the client at this
+                                # point, so no duplicate output is possible.
+                                raise
                             except Exception:
                                 # Fail-open (AC5): keep every byte already read.
                                 _prefetch_error = None

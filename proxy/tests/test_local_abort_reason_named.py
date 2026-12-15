@@ -63,3 +63,32 @@ def test_the_stream_error_message_uses_it():
     assert "proxy-side" in src, (
         "the stream error message must name the proxy-side cause when known"
     )
+
+
+def test_a_dead_connection_before_the_first_byte_detours_not_errors():
+    """LP-0MX5CN15F003KJUR AC2: a pre-first-byte ReadError must be re-raised.
+
+    The peek's fail-open used to swallow it, so the stream loop hit the same dead
+    socket and the client got `finish_reason=error` with no tokens. Re-raising
+    hands it to the outer handler, which releases the dispatch and returns the
+    retryable 503 the provider chain detours on.
+    """
+    src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
+    assert "_PEEK_CONNECTION_ERRORS = (" in src
+    assert "except _PEEK_CONNECTION_ERRORS as _peek_conn_exc:" in src
+    # and the re-raise must come before the catch-all fail-open
+    conn_at = src.index("except _PEEK_CONNECTION_ERRORS as _peek_conn_exc:")
+    failopen_at = src.index("_prefetch_error = None", conn_at)
+    assert "raise" in src[conn_at:failopen_at]
+
+
+def test_the_connection_error_tuple_is_connection_level_only():
+    import httpx
+
+    from proxy import router as r
+
+    assert httpx.ReadError in r._PEEK_CONNECTION_ERRORS
+    assert httpx.ConnectError in r._PEEK_CONNECTION_ERRORS
+    # A programming error must still fail open, never become a client 503.
+    assert ValueError not in r._PEEK_CONNECTION_ERRORS
+    assert TimeoutError not in r._PEEK_CONNECTION_ERRORS
