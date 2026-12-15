@@ -1,0 +1,186 @@
+{
+  "work_item": "LP-0MXHNIIZD006EFWH",
+  "work_item_title": "[verification] 24h before/after ETA band on a window with live residency measurement and non-zero resident admissions",
+  "parent": "LP-0MWRQ6LSV009DVP4",
+  "parent_title": "[bug] Prefill-ETA prices from predicted cache ratio while a measured resident prefix is available and discarded",
+  "measurement_run_utc": "2026-12-15T13:51:02Z",
+  "window": {
+    "start": "2026-12-11 16:06:08",
+    "end": "2026-12-12 16:44:19",
+    "duration_hours": 24.6364,
+    "timezone": "UTC",
+    "anchor": {
+      "restart_line": "2026-12-11 16:06:07,056 - INFO - Proxy restart attribution: source=manual actor=unknown reason=LP-0MXIXXGIU001MEBY: sidecar pairing attribution (logging-only, 7d68e842a)",
+      "loaded_build": "7d68e842a",
+      "loaded_build_subject": "LP-0MXIXXGIU001MEBY: Implementation complete",
+      "loaded_build_committed_at": "2026-12-11T12:56:06Z",
+      "measured_basis_change_ancestor": true,
+      "measured_basis_change_commit": "af0e39273"
+    },
+    "next_restart": {
+      "restart_line": "2026-12-12 16:44:19,471 - INFO - Proxy restart attribution: source=manual actor=unknown reason=deploy dev through c99d18d33: drain-class gate (452dce169), abandonment classification (ef12d0342), served-dispatch decode clock (318e3d5b7), prompt_progress attribution (9881ff235)",
+      "loaded_build": "c99d18d33"
+    },
+    "only_24h_restart_free_window_in_retained_logs": true
+  },
+  "restart_integrity": {
+    "restart_free": true,
+    "proxy_restarts_in_window": 0,
+    "backend_restarts_in_window": 0,
+    "source_and_backend_restarts_checked_by": "proxy-usage-analysis wasted_compute.analyse_window",
+    "log_files_read": [
+      "proxy.log.2026-12-11_16.gz",
+      "proxy.log-2026-12-12_00.gz",
+      "proxy.log.2026-12-11_22.gz",
+      "proxy.log.2026-12-12_04.gz",
+      "proxy.log.2026-12-12_10.gz",
+      "proxy.log.2026-12-12_164413.gz"
+    ],
+    "max_log_quiet_gap_seconds": 749
+  },
+  "preconditions": {
+    "ac1_met": true,
+    "resident_admissions": 87,
+    "resident_admissions_definition": "routing_resident_prefix decision=admit with a measured reuse_ratio (the report's 'Resident admissions (ratio at/above threshold)'; also the 87 measured admits of 2430 total residency admit decisions)",
+    "all_guard_decisions_basis": {
+      "denominator": "all local_admission_guard decisions (admit + reject + inert admit)",
+      "total": 5809,
+      "measured": 2821,
+      "predicted": 2988,
+      "unknown": 0,
+      "measured_share_pct": 48.56
+    },
+    "adjudicated_guard_decisions_basis": {
+      "denominator": "local_admission_guard decisions excluding the 267 inert admits (not adjudicated)",
+      "total": 5542,
+      "measured": 2631,
+      "predicted": 2911,
+      "measured_share_pct": 47.47
+    },
+    "admitted_eta_priced_basis_split_report": {
+      "denominator": "admitted local_admission_guard records with positive eta_prefill_s (the report's basis_split; not matched pairs only)",
+      "total": 2419,
+      "measured": 2030,
+      "predicted": 389,
+      "unknown": 0,
+      "measured_share_pct": 83.9
+    },
+    "matched_pairs_basis_split": {
+      "denominator": "matched prefill-ETA pairs (admitted guard ETA joined to local dispatch first byte)",
+      "total": 2157,
+      "measured": 1919,
+      "predicted": 238,
+      "measured_share_pct": 88.97
+    },
+    "residency_decisions_measured_share": {
+      "denominator": "all routing_resident_prefix decisions",
+      "total": 4368,
+      "measured": 1578,
+      "measured_share_pct": 36.13,
+      "unmeasured": {
+        "total": 2790,
+        "share_pct": 63.87,
+        "reasons": {
+          "unavailable:no_prior_measurement": 2343,
+          "unavailable:stale_view": 406,
+          "unavailable:no_slot": 41
+        }
+      },
+      "measured_share_measurable_pct": 79.54,
+      "measurable_decisions": 1984,
+      "unmeasurable_decisions": 2384
+    }
+  },
+  "prefill_eta_accuracy": {
+    "matched_pairs": 2157,
+    "predicted_p50_s": 8.4,
+    "predicted_p90_s": 20.4,
+    "observed_p50_s": 0.12,
+    "observed_p90_s": 3.64,
+    "p50_pct": 7116.5,
+    "p90_pct": 8831.6,
+    "tolerance_pct": 25.0,
+    "verdict": "over_predicts",
+    "baseline_2026_11_21": {
+      "p50_pct": 863.4,
+      "p90_pct": null,
+      "predicted_p50_s": 34.95,
+      "observed_p50_s": 3.44,
+      "measured_share_pct": 2.3,
+      "measured_share_denominator": "4457 residency decisions (103 measured)"
+    },
+    "baseline_field_review_2026_12_08_to_09": {
+      "p50_pct": 172.1,
+      "p90_pct": null,
+      "measured_share_of_matched_pairs_pct": 65.1,
+      "predicted_p50_s": 19.1,
+      "observed_p50_s": 5.68
+    },
+    "delta_vs_2026_11_21_p50_pp": 6253.1,
+    "ratio_vs_2026_11_21_p50": 8.24,
+    "delta_vs_field_review_p50_pp": 6944.4
+  },
+  "admission_band_ac5": {
+    "baseline_window": "2026-11-21 (report generated 2026-11-22 05:00; 10572 requests, 310 sessions)",
+    "local_request_share": {
+      "local_requests": 2183,
+      "total_requests": 8849,
+      "value_pct": 24.67,
+      "threshold": ">= 18.3",
+      "baseline_pct": 20.3,
+      "met": true
+    },
+    "eta_guard_refusal_rate": {
+      "refused": 3390,
+      "admitted_adjudicated": 2152,
+      "inert_admits_excluded": 267,
+      "adjudicated": 5542,
+      "value_pct": 61.17,
+      "threshold": "<= 61.3",
+      "baseline_pct": 58.3,
+      "met": true
+    },
+    "local_eviction_after_acceptance": {
+      "events": 39,
+      "events_per_hour": 1.58,
+      "threshold": "<= 57",
+      "baseline_events": 57,
+      "met": true
+    },
+    "band_met": true
+  },
+  "refusal_path_interaction": {
+    "local_admission_reserve_admit_false": {
+      "total": 505,
+      "by_reason": {
+        "prefill_budget_exceeded": 484,
+        "eta_exceeds_budget": 20,
+        "prefill_eta_exceeds_deadline": 1
+      }
+    },
+    "local_admission_reserve_admit_true": 140,
+    "local_dispatch_outcome": {
+      "remote": 6668,
+      "local_accepted": 2239,
+      "local_refused": 306
+    },
+    "guard_reject_reasons": {
+      "prefill_budget_exceeded": 3351,
+      "eta_exceeds_budget_direct": 29,
+      "prefill_eta_exceeds_deadline": 8,
+      "eta_exceeds_budget": 2
+    },
+    "guard_admit_reasons": {
+      "eta_exceeds_budget_direct": 2123,
+      "inert_admit": 267,
+      "within_budget": 29
+    }
+  },
+  "verdict": {
+    "ac1_precondition": "met",
+    "ac2_band": "met",
+    "ac2_accuracy": "recorded: p50 7116.5 %, p90 8831.6 % vs pre-change baseline p50 863.4 % (worse, over-predicts); band in LP-0MWRQ6LSV009DVP4 AC5 met",
+    "ac3_refusal_path": "recorded",
+    "inconclusive": false
+  }
+}
