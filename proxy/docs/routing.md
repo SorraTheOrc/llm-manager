@@ -3309,6 +3309,19 @@ POST /llama/local/reserve
   preamble).
 - A stale, expired, cancelled or mismatched ticket is ignored: the request
   takes today's ordinary path (never a hard failure).
+- **Residency pricing** (LP-0MXN97TNG009A1KT): the probe resolves the same
+  residency facts the in-loop admission guard does (`_resolve_eta_residency`
+  with the request's `messages` and the routing ratio) and passes them to
+  `prefill_eta.evaluate_admission`, so a warm prompt refused cold by an earlier
+  probe is admitted. Fail-open: when no facts can be resolved the previous
+  live-only rule applies unchanged.
+- Every `429` refusal (and the `dry_run` / `admit` payloads) carries the
+  additive pricing fields `pricing_basis` (`measured` | `predicted` |
+  `cold_assumed`), `new_tokens` and `cold_budget_tokens` — the last is the
+  configured `local_cold_prefill_budget_tokens` (25 000), not the
+  free-pool-deadline-raised `budget_tokens`. A `pricing_basis=cold_assumed`
+  refusal means residency was unmeasured and the whole prompt was priced cold,
+  never that the prompt itself is too large.
 - Fail-open: an uncalibrated estimator admits (the endpoint never rejects on a
   guess), and a missing `estimated_tokens` is a `400`.
 

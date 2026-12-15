@@ -740,6 +740,8 @@ def reserve(
     in_flight_prefills: int = 0,
     occupant_prefill_seconds: float | None = None,
     total_slots: int = 0,
+    measured_n_past: int | None = None,
+    residency_measured: bool | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate and (unless refused / dry-run) claim a reservation ticket.
 
@@ -762,6 +764,15 @@ def reserve(
     and no ticket is claimed.
 
     Returns ``(status_code, payload)``.
+
+    *measured_n_past* and *residency_measured* (LP-0MXN97TNG009A1KT AC1) are
+    the residency facts the caller resolved the same way the in-loop admission
+    guard does (``provider._resolve_eta_residency`` with the request's messages
+    and the routing ratio). They are forwarded verbatim to
+    ``evaluate_admission`` so a warm prompt the guard would admit is not priced
+    cold by the probe. Absent them (``None``), the pre-existing rule is kept
+    byte-for-byte: only a live reading counts as measured, and the whole prompt
+    is priced cold otherwise.
     """
     _prune_expired()
     if not isinstance(body, dict):
@@ -839,9 +850,18 @@ def reserve(
         # Deadline token capacity (LP-0MW957RB3000ER79 AC3): a live residency
         # view (``source == "live"``) measured a reusable prefix, so the
         # measured new tokens are priced; a caller-supplied/predicted ratio is
-        # not evidence and is priced as a cold whole prompt.
-        residency_measured=(cached_ratio_source == "live"),
+        # not evidence and is priced as a cold whole prompt. An explicit
+        # residency view from the caller (LP-0MXN97TNG009A1KT AC1) wins — it is
+        # the same fact set the in-loop guard resolves — and absent it today's
+        # live-only rule is unchanged.
+        residency_measured=(
+            residency_measured
+            if residency_measured is not None
+            else (cached_ratio_source == "live")
+        ),
+        measured_n_past=measured_n_past,
     )
+    pricing_fields = _pricing_fields(decision)
 
     projected = (
         decision.projected_wait_seconds
@@ -866,13 +886,17 @@ def reserve(
         )
         logger.info(
             "local_admission_reserve admit=false reason=%s projected_wait_s=%.1f "
-            "budget_s=%.1f retry_after_s=%d busy_slots=%d session=%s",
+            "budget_s=%.1f retry_after_s=%d busy_slots=%d session=%s "
+            "pricing_basis=%s new_tokens=%d cold_budget_tokens=%d",
             decision.reason,
             projected,
             float(decision.budget_seconds or 0.0),
             retry_after,
             decision.busy_slots,
             session_id or "unknown",
+            pricing_fields["pricing_basis"],
+            pricing_fields["new_tokens"],
+            pricing_fields["cold_budget_tokens"],
         )
         return 429, {
             "admit": False,
@@ -882,6 +906,7 @@ def reserve(
             "retry_after_s": retry_after,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
 
@@ -901,13 +926,17 @@ def reserve(
         )
         logger.info(
             "local_admission_reserve admit=false reason=%s kind=%s "
-            "free_slots=%d min_free_slots=%d busy_slots=%d session=%s",
+            "free_slots=%d min_free_slots=%d busy_slots=%d session=%s "
+            "pricing_basis=%s new_tokens=%d cold_budget_tokens=%d",
             REASON_SLOT_FLOOR,
             kind_applied or "none",
             free_slots,
             min_free_slots_applied,
             decision.busy_slots,
             session_id or "unknown",
+            pricing_fields["pricing_basis"],
+            pricing_fields["new_tokens"],
+            pricing_fields["cold_budget_tokens"],
         )
         return 429, {
             "admit": False,
@@ -917,6 +946,7 @@ def reserve(
             "retry_after_s": retry_after,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
 
@@ -934,6 +964,7 @@ def reserve(
             "busy_slots": decision.busy_slots,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
 
@@ -969,7 +1000,28 @@ def reserve(
         "ttl_s": ttl,
         "cached_ratio": round(cached_ratio, 4),
         "cached_ratio_source": cached_ratio_source,
+        **pricing_fields,
         **class_fields,
+    }
+
+
+def _pricing_fields(decision: AdmissionDecision) -> dict[str, Any]:
+    """The pricing basis a reserve verdict reports (LP-0MXN97TNG009A1KT AC3).
+
+    Additive on every reserve line and payload so one grep of ``proxy.log``
+    tells whether a refusal compared a measured price or a cold assumption,
+    how many new tokens that price was, and against which configured cold
+    budget. Derived from the decision (``prefill_eta`` owns the vocabulary) —
+    never blank.
+    """
+    return {
+        "pricing_basis": (
+            getattr(decision, "pricing_basis", None) or "predicted"
+        ),
+        "new_tokens": int(getattr(decision, "new_tokens", 0) or 0),
+        "cold_budget_tokens": int(
+            getattr(decision, "cold_budget_tokens", 0) or 0
+        ),
     }
 
 

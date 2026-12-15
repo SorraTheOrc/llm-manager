@@ -236,6 +236,17 @@ VALID_ETA_PRICING_BASES = (ETA_PRICING_BASIS_MEASURED, ETA_PRICING_BASIS_PREDICT
 DEFAULT_ETA_PRICING_BASIS = ETA_PRICING_BASIS_MEASURED
 ETA_PRICING_BASIS_KEY = "local_eta_pricing_basis"
 
+#: Pricing-basis vocabulary stamped on every decision that priced a prompt
+#: (LP-0MXHNW6BQ009JO2B AC2/AC5, threaded through by LP-0MXN97TNG009A1KT AC3).
+#: ``measured`` — a measured resident prefix priced the new tokens;
+#: ``predicted`` — a predicted/caller ratio priced them with no cold
+#: assumption; ``cold_assumed`` — residency was unmeasured, so the whole
+#: prompt was priced as a cold stranger. Never blank, and never ``measured``
+#: without the evidence that produced it.
+PRICING_BASIS_MEASURED = "measured"
+PRICING_BASIS_PREDICTED = "predicted"
+PRICING_BASIS_COLD_ASSUMED = "cold_assumed"
+
 # ---------------------------------------------------------------------------
 # Defaults (evidence 2026-10-19/20 window: 254 new tok/s solitary ≈ 3.9 ms per
 # fresh token; a cache-served prefix costs a small fraction of that, 0.5 ms).
@@ -1914,6 +1925,15 @@ class AdmissionDecision:
     new_tokens: int = 0
     #: Configured cold-prefill budget in new tokens (0 = cap disabled).
     budget_tokens: int = 0
+    #: The *configured* ``local_cold_prefill_budget_tokens`` this decision was
+    #: evaluated against (LP-0MXHNW6BQ009JO2B AC2, stamped by
+    #: LP-0MXN97TNG009A1KT AC3). Distinct from ``budget_tokens``, which may be
+    #: raised by the free-pool deadline price.
+    cold_budget_tokens: int = 0
+    #: Which basis priced the prompt (LP-0MXHNW6BQ009JO2B AC2/AC5):
+    #: ``measured`` | ``predicted`` | ``cold_assumed`` — see the
+    #: ``PRICING_BASIS_*`` vocabulary. Never blank.
+    pricing_basis: str = ""
     #: ``budget_safety_fraction * prefill_deadline_seconds`` — the ETA a
     #: budgeted prompt must fit inside (0 = bound disabled).
     deadline_budget_seconds: float = 0.0
@@ -2268,6 +2288,18 @@ def evaluate_admission(
             )
         except (TypeError, ValueError):
             new_tokens = 0
+    # Pricing basis (LP-0MXHNW6BQ009JO2B AC2/AC5): derived from the existing
+    # ``eta_pricing_basis`` / ``capacity_basis`` machinery — no second pricing
+    # model. A measured prefix prices it; otherwise a residency the caller
+    # marked unmeasured (``capacity_basis == cold``) is a cold assumption, and
+    # every other predicted-ratio price reports ``predicted``.
+    if eta_basis == ETA_PRICING_BASIS_MEASURED:
+        pricing_basis = PRICING_BASIS_MEASURED
+    elif capacity_basis == "cold":
+        pricing_basis = PRICING_BASIS_COLD_ASSUMED
+    else:
+        pricing_basis = PRICING_BASIS_PREDICTED
+    cold_budget_tokens = int(guard_cfg.cold_prefill_budget_tokens)
     # The coded term the price is built from (LP-0MWLZGI7B0097D15): the exact
     # ``prompt_tokens * priced_ratio`` that :func:`estimate_prefill_seconds`
     # multiplies by ``coded_ms_per_token``, so the two per-token terms and the
@@ -2337,6 +2369,8 @@ def evaluate_admission(
                 if budget_cap_tokens is not None
                 else guard_cfg.cold_prefill_budget_tokens
             ),
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
             free_pool_deadline_price=free_pool_deadline_price,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             rate_bucket=adjudicated.rate_bucket if adjudicated else "solitary",
@@ -2398,6 +2432,8 @@ def evaluate_admission(
                 if budget_cap_tokens is not None
                 else guard_cfg.cold_prefill_budget_tokens
             ),
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
             free_pool_deadline_price=free_pool_deadline_price,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
@@ -2486,6 +2522,8 @@ def evaluate_admission(
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
             budget_tokens=budget_cap_tokens,
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
             # The capacity in scope — including the one the free-pool price just
             # used (LP-0MXOQYD96006WUYL): without it half the lines that prove
             # the rule fired reported `deadline_capacity_tokens=unknown`.
@@ -2648,6 +2686,8 @@ def evaluate_admission(
         prefill_deadline_seconds=deadline,
         new_tokens=new_tokens,
         budget_tokens=budget_cap_tokens,
+        cold_budget_tokens=cold_budget_tokens,
+        pricing_basis=pricing_basis,
         free_pool_deadline_price=free_pool_deadline_price,
         deadline_budget_seconds=deadline_budget,
         rate_bucket=coeffs.rate_bucket,

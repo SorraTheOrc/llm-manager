@@ -2311,6 +2311,12 @@ async def reserve_local_slot(request: Request):
     ``reason=min_free_slots_unmet`` (waiting can help). Combined with
     ``dry_run: true`` this is the pre-dispatch admission probe — no ticket is
     claimed.
+
+    The probe resolves the same residency facts the in-loop admission guard
+    prices from (``_resolve_eta_residency`` with the request's ``messages`` and
+    the routing ratio) and passes them to ``admission_reserve.reserve``
+    (LP-0MXN97TNG009A1KT AC2), so a probe cannot turn a warm prompt away that
+    the guard would admit. Fail-open: absent facts keep the live-only rule.
     """
     from proxy import admission_reserve
     from proxy import provider as provider_mod
@@ -2349,6 +2355,45 @@ async def reserve_local_slot(request: Request):
         busy_slots, in_flight_prefills = 0, 0
         occupant_prefill_seconds = 0.0
 
+    # Residency facts (LP-0MXN97TNG009A1KT AC2): resolve the same evidence the
+    # in-loop admission guard prices from — ``_resolve_eta_residency`` with the
+    # request's messages and the routing ratio — so a pre-dispatch probe cannot
+    # turn a warm prompt away that the guard would admit. Fail-open: any error
+    # leaves the facts absent and keeps today's live-only pricing rule.
+    session_id = body.get("session_id") or None
+    try:
+        estimated_tokens = int(body.get("estimated_tokens") or 0)
+    except (TypeError, ValueError):
+        estimated_tokens = 0
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        messages = None
+    measured_n_past = None
+    residency_measured = None
+    try:
+        model_name = cm or ""
+        routing_ratio = provider_mod.expected_cached_ratio(
+            model_name,
+            session_id,
+            estimated_tokens,
+            messages,
+            server_config=server_cfg,
+        )
+        measured_n_past, _eta_facts = provider_mod._resolve_eta_residency(
+            model_name,
+            session_id,
+            estimated_tokens,
+            server_config=server_cfg,
+            messages=messages,
+            routing_cached_ratio=routing_ratio,
+        )
+        residency_measured = (
+            measured_n_past is not None
+            or provider_mod._residency_is_measured(model_name, session_id)
+        )
+    except Exception:
+        measured_n_past, residency_measured = None, None
+
     status, payload = admission_reserve.reserve(
         body,
         config,
@@ -2360,6 +2405,8 @@ async def reserve_local_slot(request: Request):
         # probe can report free slots and apply its minimum floor
         # (LP-0MXAH58K7007QJD6). ``current_concurrency`` is ``(active, max)``.
         total_slots=current_concurrency[1],
+        measured_n_past=measured_n_past,
+        residency_measured=residency_measured,
     )
     headers: dict[str, str] = {
         "Cache-Control": "no-store",

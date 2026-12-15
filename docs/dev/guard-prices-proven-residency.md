@@ -71,14 +71,13 @@ Measured effect of the shape, pinned by test:
 - **The canary still watches.** `measured_cache_abort` is the revert trigger: a
   rise means the new credit over-reaches.
 
-## Out of scope, recorded rather than implied
+## Out of scope here, since fixed
 
-The pre-dispatch reservation endpoint (`POST /llama/local/reserve`,
-`admission_reserve.py`) has no access to residency facts and still prices
-`residency_measured=(cached_ratio_source == "live")`. An external dispatcher
-probing that endpoint therefore still receives a cold price for the same warm
-prompts. That is a separate plumbing change (facts must reach `handlers.py`) and
-is filed as a follow-up rather than smuggled into this one.
+The pre-dispatch reservation endpoint (`POST /llama/local/reserve`) was left
+pricing `residency_measured=(cached_ratio_source == "live")` by this item. It
+now resolves the same residency facts the guard does and reports the pricing
+basis on its refusals — see `docs/dev/reserve-prices-residency.md`
+(`LP-0MXN97TNG009A1KT`).
 
 ## How the fix is verified
 
