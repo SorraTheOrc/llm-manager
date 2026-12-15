@@ -1071,6 +1071,22 @@ so a request denied solely by the router's prefill-aware guard waits for the
 prefill to finish instead of re-dispatching immediately. Each wait logs
 `contention_queue_wait ... saturation=<generating|prefill|none>` so the two
 saturation kinds are distinguishable in observability.
+- **Lease fairness** (LP-0MVOJ6KAW004EBV0) — one session cannot monopolise
+  the local gate by chaining prefill-lease renewals while others queue.
+  `server.local_dispatch_no_first_byte_hold_seconds` (default
+  `local_prefill_deadline_seconds + local_dispatch_lease_prefill_buffer_seconds`,
+  210 s at shipped 180 + 30; `0` disables) caps the total first-byte-less hold:
+  at the bound `_extend_lease_during_prefill` refuses extension regardless of
+  signal, logs `lease_hold_cap_exceeded`, and releases the record + marker so a
+  queued session is admitted (`lease_released reason=no_first_byte_hold_cap`).
+  `server.local_dispatch_fairness_yield_holdoff_seconds` (default 2 s; `0`
+  disables) makes a session that already delivered a first byte yield at a
+  request boundary when another session is queued: its idle lease is released,
+  the waiter is woken, and the session logs `local_dispatch_yield` and waits
+  out the hold-off before re-acquiring. Producing streams are never killed and
+  retention priority (warm-slot affinity) is preserved. Details:
+  `proxy/docs/routing.md`; AC4 post-deploy measurement procedure:
+  `docs/dev/prefill-recovery-verification.md`.
 - **Idle admission does not preempt a lease** (LP-0MVK35UX20081BIB, measured
   2026-10-22 21:48 → 2026-10-23 21:48): an idle-admitted request is *not*
   granted a foreign session's lease, not even a verified-idle one. The window

@@ -119,6 +119,34 @@ skipped, the sweep verifies liveness before freeing a lease:
   `local_prefill_in_flight` are updated on the same paths as the lease, so
   admission and serialisation never see a slot the backend is still using.
 
+#### Lease fairness: bounded prefill hold and between-turn yield (LP-0MVOJ6KAW004EBV0)
+
+One session must not monopolise the local gate by chaining prefill-lease
+renewals while other sessions queue:
+
+- **No-first-byte hold cap** (`server.local_dispatch_no_first_byte_hold_seconds`,
+default `local_prefill_deadline_seconds +
+local_dispatch_lease_prefill_buffer_seconds` = 210 s at 180 + 30; `0` disables):
+each dispatch record tracks its first acquisition
+(`no_first_byte_hold_started_at`); while no first byte has been delivered,
+`_extend_lease_during_prefill` refuses extension for **every** signal (numeric
+progress, slot liveness, in-flight) once the bound is reached, logs
+`lease_hold_cap_exceeded`, and releases the record + `local_prefill_in_flight`
+marker (`lease_released reason=no_first_byte_hold_cap`,
+`local_eviction_after_acceptance reason=no_first_byte_hold_cap`) so a queued
+session is admitted. The bound sits above the prefill deadline, so it never
+fires before the deadline's own cancellation.
+- **Request-boundary fairness yield**
+(`server.local_dispatch_fairness_yield_holdoff_seconds`, default 2 s; `0`
+disables): a session that already delivered a first byte and returns for a new
+turn while another session is queued in the contention queue yields the gate
+(`local_dispatch_yield`): its idle lease is released, the queued waiter is
+woken, and the session may not re-acquire for the hold-off window. Only
+boundary re-acquisitions yield — an in-request re-dispatch (request carries a
+dispatch token) or an active streaming record is never pre-empted (no
+mid-stream kill). Retention priority is preserved, so warm-slot affinity for
+successful turns is unchanged when nobody queues.
+
 #### Client-dead mid-prefill release (LP-0MVLFVY6K003VYEL)
 
 A client that vanishes *during prefill* is released immediately instead of

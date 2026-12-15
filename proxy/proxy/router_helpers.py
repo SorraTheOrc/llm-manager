@@ -1362,6 +1362,85 @@ def _get_prefill_deadline_seconds(srv, request=None) -> float:
     return override if base <= 0 else max(base, override)
 
 
+#: Release/eviction reason for the no-first-byte hold cap
+#: (LP-0MVOJ6KAW004EBV0 AC1). Mirrors
+#: ``proxy.admission_events.EVICTION_NO_FIRST_BYTE_HOLD_CAP``.
+NO_FIRST_BYTE_HOLD_CAP_REASON = "no_first_byte_hold_cap"
+
+
+def _get_no_first_byte_hold_seconds(srv) -> float:
+    """Return the no-first-byte prefill hold cap in seconds (0 disables).
+
+    LP-0MVOJ6KAW004EBV0 AC1: bounds the *total* time a dispatch record may
+    hold the local gate before its first byte, regardless of which extension
+    signal (numeric progress, slot liveness, in-flight) would otherwise renew
+    it. The bound sits at or above ``local_prefill_deadline_seconds`` so it
+    cannot fire before the deadline's own cancellation.
+
+    Default (knob absent): ``local_prefill_deadline_seconds`` +
+    ``local_dispatch_lease_prefill_buffer_seconds`` (180 + 30 = 210 s at the
+    shipped config). A disabled prefill deadline (<= 0) disables the derived
+    bound too. An explicit positive value overrides the derivation; ``0``
+    (or any non-positive/non-finite value) disables the cap, restoring the
+    pre-change unbounded extension (rollback).
+    """
+    server_cfg = _server_config_of(srv)
+    raw = server_cfg.get("local_dispatch_no_first_byte_hold_seconds")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            if not math.isfinite(value) or value <= 0:
+                return 0.0
+            return value
+    try:
+        _, buffer_seconds = _get_prefill_lease_config(srv)
+        deadline = _get_prefill_deadline_seconds(srv)
+    except Exception:
+        return 0.0
+    if deadline <= 0:
+        return 0.0
+    return deadline + max(0.0, buffer_seconds)
+
+
+def _get_fairness_yield_holdoff_seconds(srv) -> float:
+    """Return the same-session fairness-yield hold-off in seconds (0 disables).
+
+    LP-0MVOJ6KAW004EBV0 AC2: when a session that already delivered a first
+    byte is re-acquiring the local gate between turns while other sessions
+    are queued in the contention queue, it yields the slot and may not
+    re-acquire for this hold-off window (so the waiter it woke wins the slot
+    first). ``0`` disables the fairness yield entirely, restoring the
+    pre-change unconditional same-session re-acquisition (rollback).
+    """
+    raw = _server_config_of(srv).get(
+        "local_dispatch_fairness_yield_holdoff_seconds", 2.0
+    )
+    try:
+        value = float(raw) if raw is not None else 2.0
+    except (TypeError, ValueError):
+        return 2.0
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return value
+
+
+def _get_contention_queue_lease_grace_seconds(srv) -> float:
+    """Return ``server.contention_queue_lease_grace_seconds`` (default 300)."""
+    raw = _server_config_of(srv).get(
+        "contention_queue_lease_grace_seconds", 300
+    )
+    try:
+        value = float(raw) if raw is not None else 300.0
+    except (TypeError, ValueError):
+        return 300.0
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return value
+
+
 # ===================================================================
 # Post-deadline prefill-thrash cooldown (LP-0MVKUKFHH005UDWL)
 # ===================================================================
@@ -3386,6 +3465,14 @@ async def _extend_lease_during_prefill(
     left untouched — it keeps the adaptive token-estimate value applied at
     acquisition rather than being dropped (fallback). When disabled
     (``local_dispatch_lease_prefill_poll_seconds: 0``) this is a no-op.
+
+    LP-0MVOJ6KAW004EBV0 AC1 (fairness hold cap): regardless of which signal
+    would have extended the lease, once the record's total first-byte-less
+    hold reaches ``local_dispatch_no_first_byte_hold_seconds`` (default
+    ``local_prefill_deadline_seconds + buffer``) the extension is refused and
+    the dispatch record + ``local_prefill_in_flight`` marker are released so
+    a queued session is admitted. A record that already delivered a first
+    byte is not capped here (AC2 handles between-turn fairness).
     """
     poll_seconds, buffer_seconds = _get_prefill_lease_config(srv)
     if poll_seconds <= 0 or buffer_seconds <= 0:
@@ -3420,15 +3507,12 @@ async def _extend_lease_during_prefill(
             in_flight_own = bool(_markers) and session_key in _markers
         except Exception:
             in_flight_own = False
-    if not advancing and not alive and not in_flight_own:
-        # Unobservable and not processing: no extension. Keeps the adaptive
-        # estimate applied at acquisition (fallback).
-        return last_progress, False
 
     # Preserve the caller's numeric baseline when only liveness is observed.
     observed_progress = progress if progress is not None else last_progress
-
+    hold_cap_seconds = _get_no_first_byte_hold_seconds(srv)
     extended = False
+    hold_capped = False
     try:
         lock = getattr(srv, "local_dispatch_records_lock", None)
         if lock is not None:
@@ -3441,55 +3525,103 @@ async def _extend_lease_during_prefill(
                 record_key = _dispatch_lease_key(endpoint, session_key)
                 record = srv.local_dispatch_records.get(record_key)
                 if record is not None and record.get("active"):
-                    record["expires_at"] = time.monotonic() + buffer_seconds
-                    if progress is not None:
-                        record["last_progress"] = progress
-                    # LP-0MVKUKFSO008GI6O AC4: an open request is not
-                    # progress. The in-flight signal (``prefill_in_flight``)
-                    # extends the lease but must NOT refresh the no-progress
-                    # clock, otherwise a wedged in-flight prefill defeats the
-                    # 180s watchdog and holds the pool for hours (2026-10-23
-                    # incident; ``last_progress_ts`` was refreshed every 10s
-                    # with ``progress=None alive=False in_flight=True``). The
-                    # clock advances only on observed numeric progress or
-                    # liveness — a genuinely progress-less in-flight record is
-                    # still released by ``_watchdog_no_progress``.
-                    if advancing or alive:
-                        record["last_progress_ts"] = time.monotonic()
-                    extended = True
-                    # LP-0MW8VOKB9002W2C1 AC1: distinguish a measured-
-                    # progress extension from a liveness-only or in-flight-only
-                    # one so the window can be analysed by reason.
-                    _extend_reason = (
-                        "measured_progress" if advancing
-                        else ("liveness" if alive else "in_flight")
-                    )
-                    try:
-                        srv.logger.info(
-                            "lease_extended_during_prefill session=%s progress=%s "
-                            "alive=%s in_flight=%s reason=%s buffer=%.0fs",
-                            session_key if session_key else "unknown",
-                            progress,
-                            alive,
-                            in_flight_own,
-                            _extend_reason,
-                            buffer_seconds,
+                    now = time.monotonic()
+                    # LP-0MVOJ6KAW004EBV0 AC1: cap the total no-first-byte
+                    # hold regardless of the extension signal (progress,
+                    # liveness or in-flight). A record that already delivered
+                    # its first byte is not capped here.
+                    if hold_cap_seconds > 0 and not record.get("first_byte_seen"):
+                        _hold_started = record.get(
+                            "no_first_byte_hold_started_at"
                         )
-                        if advancing:
-                            # Parent AC2: a bounded extension based on measured
-                            # tokens, logged under its own name so the rate is
-                            # directly countable.
+                        if _hold_started is None:
+                            _hold_started = record.get("started_at")
+                        try:
+                            _hold_started = float(_hold_started)
+                        except (TypeError, ValueError):
+                            _hold_started = None
+                        if (
+                            _hold_started is not None
+                            and now - _hold_started >= hold_cap_seconds
+                        ):
+                            hold_capped = True
+                    if hold_capped:
+                        try:
                             srv.logger.info(
-                                "lease_extended_on_measured_progress session=%s "
-                                "progress=%s buffer=%.0fs",
+                                "lease_hold_cap_exceeded session=%s held_s=%.1f "
+                                "bound_s=%.0fs progress=%s alive=%s in_flight=%s",
+                                session_key if session_key else "unknown",
+                                max(0.0, now - (_hold_started or now)),
+                                hold_cap_seconds,
+                                progress,
+                                alive,
+                                in_flight_own,
+                            )
+                        except Exception:
+                            pass
+                    elif advancing or alive or in_flight_own:
+                        record["expires_at"] = now + buffer_seconds
+                        if progress is not None:
+                            record["last_progress"] = progress
+                        # LP-0MVKUKFSO008GI6O AC4: an open request is not
+                        # progress. The in-flight signal (``prefill_in_flight``)
+                        # extends the lease but must NOT refresh the no-progress
+                        # clock, otherwise a wedged in-flight prefill defeats the
+                        # 180s watchdog and holds the pool for hours (2026-10-23
+                        # incident; ``last_progress_ts`` was refreshed every 10s
+                        # with ``progress=None alive=False in_flight=True``). The
+                        # clock advances only on observed numeric progress or
+                        # liveness — a genuinely progress-less in-flight record is
+                        # still released by ``_watchdog_no_progress``.
+                        if advancing or alive:
+                            record["last_progress_ts"] = now
+                        extended = True
+                        # LP-0MW8VOKB9002W2C1 AC1: distinguish a measured-
+                        # progress extension from a liveness-only or in-flight-only
+                        # one so the window can be analysed by reason.
+                        _extend_reason = (
+                            "measured_progress" if advancing
+                            else ("liveness" if alive else "in_flight")
+                        )
+                        try:
+                            srv.logger.info(
+                                "lease_extended_during_prefill session=%s progress=%s "
+                                "alive=%s in_flight=%s reason=%s buffer=%.0fs",
                                 session_key if session_key else "unknown",
                                 progress,
+                                alive,
+                                in_flight_own,
+                                _extend_reason,
                                 buffer_seconds,
                             )
-                    except Exception:
-                        pass
+                            if advancing:
+                                # Parent AC2: a bounded extension based on measured
+                                # tokens, logged under its own name so the rate is
+                                # directly countable.
+                                srv.logger.info(
+                                    "lease_extended_on_measured_progress session=%s "
+                                    "progress=%s buffer=%.0fs",
+                                    session_key if session_key else "unknown",
+                                    progress,
+                                    buffer_seconds,
+                                )
+                        except Exception:
+                            pass
     except Exception:
         pass
+    if hold_capped:
+        # AC1: release the gate at the bound so a queued session is admitted.
+        try:
+            await _release_unserved_dispatch(
+                srv,
+                session_key,
+                endpoint=endpoint,
+                release_reason=NO_FIRST_BYTE_HOLD_CAP_REASON,
+                eviction_reason=NO_FIRST_BYTE_HOLD_CAP_REASON,
+            )
+        except Exception:
+            pass
+        return observed_progress, False
     return observed_progress, extended
 
 
@@ -4197,6 +4329,9 @@ async def _increment_local_active_queries(
                         new_record = {
                             "backend": backend,
                             "started_at": now,
+                            # LP-0MVOJ6KAW004EBV0 AC1: first acquisition of this
+                            # no-first-byte hold chain.
+                            "no_first_byte_hold_started_at": now,
                             "active": True,
                             "expires_at": now + lease_timeout,
                             "model_name": model_name,
@@ -5519,18 +5654,27 @@ def mark_local_first_byte(srv, session_key: str | None, endpoint: str | None = N
     After this the dispatch is no longer "accepted and unserved", so a later
     release is normal churn and must NOT be reported as an eviction error.
     Best-effort: a missing record or lock is a no-op.
+
+    LP-0MVOJ6KAW004EBV0 AC2: also records the per-session first-byte timestamp
+    in the contention queue so the fairness yield recognises a returning
+    session after its dispatch record is released/popped at turn end.
     """
     try:
         key = _dispatch_lease_key(endpoint, session_key)
         records = getattr(srv, "local_dispatch_records", None)
-        if records is None:
-            return
-        record = records.get(key)
-        if record is None:
-            # Legacy string-key form (pre per-endpoint keys).
-            record = records.get(session_key) if session_key else None
-        if record is not None:
-            record["first_byte_seen"] = True
+        if records is not None:
+            record = records.get(key)
+            if record is None:
+                # Legacy string-key form (pre per-endpoint keys).
+                record = records.get(session_key) if session_key else None
+            if record is not None:
+                record["first_byte_seen"] = True
+    except Exception:
+        pass
+    try:
+        from proxy import contention_queue
+
+        contention_queue.note_local_first_byte(session_key)
     except Exception:
         pass
 
@@ -5564,6 +5708,95 @@ def _emit_eviction_after_acceptance(
         )
     except Exception:
         return False
+
+
+def _should_yield_local_dispatch_for_fairness(
+    srv,
+    session_key: str | None,
+    own_record: dict | None,
+    request=None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Whether a returning session must yield the gate to queued sessions.
+
+    LP-0MVOJ6KAW004EBV0 AC2 (request-boundary yield): a session that already
+    delivered a local first byte and is re-acquiring between turns gives way
+    when another session is waiting in the contention queue (or while its own
+    yield hold-off is still in effect, so the woken waiter wins the slot).
+    In-request re-acquisitions (the request already carries a dispatch token)
+    and active streaming records are never yielded: this is a turn-boundary
+    decision, never a mid-stream kill (Appendix Q2).
+    """
+    if not session_key:
+        return False
+    if _get_fairness_yield_holdoff_seconds(srv) <= 0:
+        return False
+    if request is not None and _dispatch_token_from_request(request) is not None:
+        # Within-request re-acquisition (provider retry loop): not a boundary.
+        return False
+    try:
+        from proxy import contention_queue
+    except Exception:
+        return False
+    current = time.monotonic() if now is None else now
+    grace = _get_contention_queue_lease_grace_seconds(srv)
+    if not contention_queue.has_recent_local_first_byte(
+        session_key, grace, now=current
+    ):
+        return False
+    if isinstance(own_record, dict) and own_record.get("active"):
+        streaming = _dispatch_streaming_tokens(own_record)
+        # A legacy active record (no marker) or one still streaming a response
+        # is genuine in-flight work: never yield it mid-stream.
+        if streaming is None or streaming:
+            return False
+    if contention_queue.in_fairness_yield_holdoff(
+        session_key, now=current
+    ):
+        return True
+    return contention_queue.other_session_waiter_count(session_key) > 0
+
+
+async def _apply_fairness_yield(
+    srv, session_key: str, *, endpoint: str | None = None
+) -> bool:
+    """Release a yielding session's idle lease and start its hold-off.
+
+    Returns whether a dispatch record was released. The queued waiter is woken
+    (by the release, or explicitly when there was no idle record) so it can
+    claim the freed slot. Retention state is deliberately preserved: the
+    yielding session stays a recent local owner (warm-slot affinity, AC3).
+    """
+    holdoff = _get_fairness_yield_holdoff_seconds(srv)
+    released = False
+    try:
+        released = await _release_local_dispatch(
+            srv, session_key, endpoint=endpoint, reason="fairness_yield"
+        )
+    except Exception:
+        released = False
+    try:
+        from proxy import contention_queue
+
+        contention_queue.note_fairness_yield(
+            session_key, holdoff if holdoff > 0 else 0.0
+        )
+        if not released:
+            await contention_queue.wake(1)
+    except Exception:
+        pass
+    try:
+        srv.logger.info(
+            "local_dispatch_yield session=%s reason=other_sessions_queued "
+            "released_idle_lease=%s holdoff=%.0fs",
+            session_key or "unknown",
+            released,
+            holdoff,
+        )
+    except Exception:
+        pass
+    return released
 
 
 async def _try_acquire_local_dispatch(
@@ -5653,6 +5886,33 @@ async def _try_acquire_local_dispatch(
 
     lease_timeout = _get_adaptive_lease_timeout_seconds(srv, body_json)
     now = time.monotonic()
+
+    # LP-0MVOJ6KAW004EBV0 AC2 (request-boundary fairness yield): a returning
+    # session that already delivered a first byte yields the local gate to a
+    # queued other-session waiter instead of re-acquiring indefinitely. Own
+    # active streaming work and in-request re-acquisitions are exempt.
+    _fairness_preview = srv.local_dispatch_records.get(
+        _dispatch_lease_key(backend, session_key)
+    )
+    if not isinstance(_fairness_preview, dict) and session_key:
+        _fallback_preview = srv.local_dispatch_records.get(session_key)
+        if isinstance(_fallback_preview, dict):
+            _fairness_preview = _fallback_preview
+    if _should_yield_local_dispatch_for_fairness(
+        srv,
+        session_key,
+        _fairness_preview if isinstance(_fairness_preview, dict) else None,
+        request,
+        now=now,
+    ):
+        await _apply_fairness_yield(srv, session_key, endpoint=backend)
+        if request is not None:
+            try:
+                request._local_fairness_yield = True
+            except Exception:
+                pass
+        _holdoff = _get_fairness_yield_holdoff_seconds(srv)
+        return (False, None, 0, max(1.0, _holdoff))
 
     # Lock ordering: acquire local_active_queries_lock BEFORE
     # local_dispatch_records_lock so the occupancy count (records) and the
@@ -5860,6 +6120,10 @@ async def _try_acquire_local_dispatch(
                     srv.local_dispatch_records[record_key] = {
                         "backend": backend,
                         "started_at": now,
+                        # LP-0MVOJ6KAW004EBV0 AC1: first acquisition of this
+                        # no-first-byte hold chain. Preserved when a same-
+                        # session re-acquisition reuses the active record.
+                        "no_first_byte_hold_started_at": now,
                         "active": True,
                         "expires_at": now + lease_timeout,
                         "model_name": model_name,
@@ -5989,7 +6253,7 @@ def _client_identity_extra(request: Request | None) -> dict:
         return {}
 
 
-async def _release_local_dispatch(srv, session_id: str, request: Request | None = None, endpoint: str | None = None) -> bool:
+async def _release_local_dispatch(srv, session_id: str, request: Request | None = None, endpoint: str | None = None, *, reason: str = "explicit_release") -> bool:
     """Explicitly release the dispatch lease for *session_id*.
 
     Removes the dispatch record from ``local_dispatch_records`` under
@@ -6038,8 +6302,9 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     removed = True
                     try:
                         srv.logger.info(
-                            "lease_released session=%s reason=explicit_release",
+                            "lease_released session=%s reason=%s",
                             session_id if session_id else "unknown",
+                            reason,
 
                             extra=_client_identity_extra(request),
                         )
@@ -6049,7 +6314,7 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     _note_local_dispatch_release(
                         srv,
                         session_id,
-                        reason="explicit_release",
+                        reason=reason,
                         record=released_record,
                         record_key=record_key,
                         endpoint=endpoint,
@@ -6076,8 +6341,9 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     removed = True
                     try:
                         srv.logger.info(
-                            "lease_released session=%s reason=explicit_release",
+                            "lease_released session=%s reason=%s",
                             session_id[:8] if session_id else "unknown",
+                            reason,
                             extra=_client_identity_extra(request),
                         )
                     except Exception:
@@ -6086,7 +6352,7 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     _note_local_dispatch_release(
                         srv,
                         session_id,
-                        reason="explicit_release",
+                        reason=reason,
                         record=released_record,
                         record_key=(endpoint, session_id),
                         endpoint=endpoint,

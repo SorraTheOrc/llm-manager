@@ -2200,50 +2200,67 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                 request, session_id, "refused", endpoint=endpoint
             )
             _cold = cold_start.is_cold(server_config)
-            # AC2/AC3 (LP-0MW0KZTWC004HXQ5): a refusal must be diagnosable from
-            # the log alone. The evidence snapshot names every input the gate
-            # refuses on (record keys with active/expiry state, the active
-            # counter, max_local, generating/prefill counts and the effective
-            # prefill cap, plus llama-server's last known slot counts), and a
-            # contradiction between the refusal and that view gets its own
-            # ``local_occupancy_divergence`` line instead of being left for a
-            # poll reader to spot. Both are additive suffixes: the
-            # operator-facing prefix of the denial line is unchanged.
-            _occupancy = await _local_dispatch_occupancy_evidence(
-                srv, max_local=local_max
+            # LP-0MVOJ6KAW004EBV0 AC2: a fairness yield is a deliberate
+            # request-boundary hand-over to queued sessions, not a capacity
+            # denial. Keep the local_lease_active routing signal (so the
+            # provider queues/falls through) but log it under its own name and
+            # skip the denial counter/diagnostic noise.
+            _fairness_yield = (
+                bool(getattr(request, "_local_fairness_yield", False))
+                and not _cold
             )
-            srv.logger.info(
-                "local_dispatch_denied session=%s owner=%s active=%s cold_start=%s%s %s",
-                session_id if session_id else "unknown",
-                owner if owner else "none",
-                active_count,
-                _cold,
-                turn_field(),
-                _format_occupancy_evidence(_occupancy),
-            )
-            _divergence = _occupancy_divergence_reason(_occupancy)
-            if _divergence:
-                # ``occupancy_unexplained`` is a bookkeeping defect (our
-                # numbers cannot reproduce the refusal) and is worth a
-                # WARNING; ``llama_reports_free_slots`` is an expected
-                # capacity-view disagreement (an idle-leased slot counts as
-                # free to llama while the prefill cap refuses), so it is
-                # logged at INFO beside the denial rather than flooding the
-                # WARNING stream that produced 2,633 denial lines in the
-                # observed window.
-                _log = (
-                    srv.logger.warning
-                    if _divergence == LOCAL_OCCUPANCY_DIVERGENCE_UNEXPLAINED
-                    else srv.logger.info
+            if _fairness_yield:
+                srv.logger.info(
+                    "local_dispatch_yield session=%s retry_after=%.0fs%s",
+                    session_id if session_id else "unknown",
+                    float(retry_after or 1.0),
+                    turn_field(),
                 )
-                _log(
-                    "local_occupancy_divergence reason=%s session=%s owner=%s %s",
-                    _divergence,
+            else:
+                # AC2/AC3 (LP-0MW0KZTWC004HXQ5): a refusal must be diagnosable from
+                # the log alone. The evidence snapshot names every input the gate
+                # refuses on (record keys with active/expiry state, the active
+                # counter, max_local, generating/prefill counts and the effective
+                # prefill cap, plus llama-server's last known slot counts), and a
+                # contradiction between the refusal and that view gets its own
+                # ``local_occupancy_divergence`` line instead of being left for a
+                # poll reader to spot. Both are additive suffixes: the
+                # operator-facing prefix of the denial line is unchanged.
+                _occupancy = await _local_dispatch_occupancy_evidence(
+                    srv, max_local=local_max
+                )
+                srv.logger.info(
+                    "local_dispatch_denied session=%s owner=%s active=%s cold_start=%s%s %s",
                     session_id if session_id else "unknown",
                     owner if owner else "none",
+                    active_count,
+                    _cold,
+                    turn_field(),
                     _format_occupancy_evidence(_occupancy),
                 )
-            _record_backend_signal("local_dispatch_denied")
+                _divergence = _occupancy_divergence_reason(_occupancy)
+                if _divergence:
+                    # ``occupancy_unexplained`` is a bookkeeping defect (our
+                    # numbers cannot reproduce the refusal) and is worth a
+                    # WARNING; ``llama_reports_free_slots`` is an expected
+                    # capacity-view disagreement (an idle-leased slot counts as
+                    # free to llama while the prefill cap refuses), so it is
+                    # logged at INFO beside the denial rather than flooding the
+                    # WARNING stream that produced 2,633 denial lines in the
+                    # observed window.
+                    _log = (
+                        srv.logger.warning
+                        if _divergence == LOCAL_OCCUPANCY_DIVERGENCE_UNEXPLAINED
+                        else srv.logger.info
+                    )
+                    _log(
+                        "local_occupancy_divergence reason=%s session=%s owner=%s %s",
+                        _divergence,
+                        session_id if session_id else "unknown",
+                        owner if owner else "none",
+                        _format_occupancy_evidence(_occupancy),
+                    )
+                _record_backend_signal("local_dispatch_denied")
 
             if _cold:
                 # Retryable deferral with a short, cold-specific Retry-After
@@ -2274,21 +2291,29 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                 )
 
             _lease_retry_after = max(1, int(retry_after))
+            if _fairness_yield:
+                _lease_message = (
+                    "Local backend yielded to a queued session; retry."
+                )
+            else:
+                _lease_message = (
+                    f"Local backend busy. Owner session "
+                    f"{(owner[:8] + '...') if owner else 'unknown'} "
+                    f"holds the lease."
+                )
             payload = {
                 "error": {
                     "type": "server_busy",
                     "code": "no_slots_available",
-                    "message": (
-                        f"Local backend busy. Owner session "
-                        f"{(owner[:8] + '...') if owner else 'unknown'} "
-                        f"holds the lease."
-                    ),
+                    "message": _lease_message,
                 },
                 "status": 503,
                 "retry_after": _lease_retry_after,
                 "reason": "local_lease_active",
                 "local_owner_session_id": owner,
             }
+            if _fairness_yield:
+                payload["local_fairness_yield"] = True
             # LP-0MUCEFCV5006UKSZ: denied sessions must be able to honor
             # Retry-After — surface it as a header (not just the JSON body).
             return JSONResponse(

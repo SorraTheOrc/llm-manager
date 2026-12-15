@@ -107,6 +107,12 @@ EVICTION_BACKEND_RESTART = "backend_restart"
 #: The orphan-cleanup sweep released a dispatch with no live backend slot.
 EVICTION_ORPHAN_CLEANUP = "orphan_cleanup"
 
+#: The dispatch hit the no-first-byte fairness hold cap
+#: (LP-0MVOJ6KAW004EBV0 AC1): total pre-first-byte hold reached
+#: ``local_dispatch_no_first_byte_hold_seconds`` and the gate was released so
+#: a queued session could be admitted.
+EVICTION_NO_FIRST_BYTE_HOLD_CAP = "no_first_byte_hold_cap"
+
 #: The reasons an ACCEPTED-and-unserved dispatch can be released for
 #: (LP-0MVN4LCED00661MX AC1, extended by LP-0MVZVZLCS000LQNB AC3). Every one of
 #: these is an ERROR when it happens before the first byte.
@@ -123,6 +129,7 @@ EVICTION_REASONS_AFTER_ACCEPTANCE: tuple[str, ...] = (
     EVICTION_LEASE_EVICTED,
     EVICTION_SLOT_ASSIGNMENT_FREED,
     EVICTION_BACKEND_RESTART,
+    EVICTION_NO_FIRST_BYTE_HOLD_CAP,
 )
 
 #: The closed vocabulary of eviction reasons (AC6/AC7).
@@ -141,6 +148,7 @@ EVICTION_REASONS: tuple[str, ...] = (
     EVICTION_IDLE_TIMEOUT,
     EVICTION_ORPHAN_CLEANUP,
     EVICTION_BACKEND_RESTART,
+    EVICTION_NO_FIRST_BYTE_HOLD_CAP,
 )
 
 

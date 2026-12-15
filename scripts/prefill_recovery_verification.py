@@ -90,6 +90,9 @@ _FINISH_RE = re.compile(r"Stream finished:.*session=(\S+) provider=(\S+)")
 #: denials it caused, and the first-byte events that make a holder productive.
 _LEASE_EXT_RE = re.compile(r"lease_extended_during_prefill session=(\S+)")
 _DENY_RE = re.compile(r"local_dispatch_denied session=(\S+) owner=(\S+)")
+#: LP-0MVOJ6KAW004EBV0 AC2: a returning session yielded at a request boundary
+#: to queued other sessions (distinct from a capacity denial).
+_YIELD_RE = re.compile(r"local_dispatch_yield session=(\S+)")
 _START_LOCAL_RE = re.compile(r"Stream started:.*provider=local.*session=(\S+)")
 _RELEASE_ANY_SESSION_RE = re.compile(r"lease_released session=(\S+) reason=(\w+)")
 _LOCAL_FINISH_SESSION_RE = re.compile(
@@ -358,6 +361,10 @@ class WedgeDenialSummary:
     stale_owner_denials: int = 0
     #: Denials with no usable owner value (never attributable).
     unleased_denials: int = 0
+    #: Denials where the denied session names itself as the owner — a
+    #: request-boundary fairness yield (LP-0MVOJ6KAW004EBV0 AC2), not a holder
+    #: blocking another session. Excluded from the productive-holder class.
+    fairness_yield_denials: int = 0
     #: All denials examined inside the requested window.
     denials_examined: int = 0
     #: Longest unproductive hold chain observed while closing a chain.
@@ -378,6 +385,7 @@ class WedgeDenialSummary:
             "short_hold_denials": self.short_hold_denials,
             "stale_owner_denials": self.stale_owner_denials,
             "unleased_denials": self.unleased_denials,
+            "fairness_yield_denials": self.fairness_yield_denials,
             "denials_examined": self.denials_examined,
             "max_unproductive_hold_seconds": self.max_unproductive_hold_seconds,
             "max_productive_hold_seconds": self.max_productive_hold_seconds,
@@ -433,6 +441,12 @@ def measure_wedge_denials(
         if ts is None:
             continue
 
+        m = _YIELD_RE.search(line)
+        if m:
+            if (since is None or ts >= since) and (until is None or ts <= until):
+                summary.fairness_yield_denials += 1
+            continue
+
         m = _LEASE_EXT_RE.search(line)
         if m:
             owner = m.group(1)
@@ -468,6 +482,11 @@ def measure_wedge_denials(
 
         denied_session, owner = m.group(1), m.group(2)
         summary.denials_examined += 1
+        if denied_session == owner:
+            # Self-denial: a returning session yielding to queued sessions
+            # (fairness yield), not a productive holder denying a victim.
+            summary.fairness_yield_denials += 1
+            continue
         if owner.strip().lower() in _NO_OWNER_VALUES:
             summary.unleased_denials += 1
             continue
@@ -997,6 +1016,7 @@ def _render(report: dict) -> str:
     out.append(f"  denials examined                 : {a1['denials_examined']}")
     out.append(f"  wedge denials                    : {a1['wedge_denials']}")
     out.append(f"  productive-holder denials        : {a1['productive_holder_denials']}")
+    out.append(f"  fairness-yield self-denials      : {a1['fairness_yield_denials']}")
     out.append(f"  short-hold denials               : {a1['short_hold_denials']}")
     out.append(f"  stale-owner denials              : {a1['stale_owner_denials']}")
     out.append(

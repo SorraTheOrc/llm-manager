@@ -2945,6 +2945,24 @@ server:
   #   the measured p50-p75 queue wait (~26-57 s). 0 = disabled.
   local_dispatch_queue_wait_budget_seconds: 45
   local_prefill_deadline_seconds: 180
+  # Fairness hold cap (LP-0MVOJ6KAW004EBV0 AC1): maximum total time a local
+  # dispatch record may hold the gate before its first byte, regardless of the
+  # extension signal (numeric progress, slot liveness or in-flight). Once the
+  # bound is reached the extension is refused and the dispatch record +
+  # ``local_prefill_in_flight`` marker are released so a queued session is
+  # admitted. Default when absent: local_prefill_deadline_seconds +
+  # local_dispatch_lease_prefill_buffer_seconds (210 s at the shipped 180 + 30)
+  # so it never fires before the prefill deadline's own cancellation. 0 =
+  # disabled (rollback to the pre-change unbounded extension).
+  local_dispatch_no_first_byte_hold_seconds: 210
+  # Same-session fairness yield (LP-0MVOJ6KAW004EBV0 AC2): when a session that
+  # has already delivered a first byte re-acquires the local gate between turns
+  # while other sessions are queued in the contention queue, it yields the slot
+  # (releasing its idle lease and waking the queued waiter) and may not
+  # re-acquire for this hold-off window. Retention priority is preserved so the
+  # returning session keeps warm-slot affinity. 0 = disabled (rollback to
+  # unconditional same-session re-acquisition). Default 2 s.
+  local_dispatch_fairness_yield_holdoff_seconds: 2
   # DEADLINE TOKEN CAPACITY (LP-0MW957RB3000ER79). The deadline above is also
   # expressed as an explicit number of COLD tokens, derived from the same cold
   # calibration the admission guard prices cold large prompts with (the cold

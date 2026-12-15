@@ -81,6 +81,10 @@ BASE_SERVER_CONFIG = {
         "local_dispatch_lease_max_seconds": 1500,
         "local_dispatch_lease_prefill_poll_seconds": 0.05,
         "local_dispatch_lease_prefill_buffer_seconds": 0.5,
+        # These tests isolate the prefill-extension/watchdog semantics with
+        # old started_at values; the AC1 no-first-byte hold cap
+        # (LP-0MVOJ6KAW004EBV0) is covered by test_lease_fairness.py.
+        "local_dispatch_no_first_byte_hold_seconds": 0,
         "session_single_flight_mode": "bypass",
         "disconnect_cleanup_timeout": 1,
         "stream_heartbeat_interval_seconds": 0.05,

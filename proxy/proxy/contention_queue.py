@@ -56,6 +56,18 @@ _local_grant_times: dict[str, float] = {}
 #: Cap on the grant registry (one entry per session, pruned on insert).
 _MAX_GRANT_ENTRIES = 1000
 
+#: ``session_id -> monotonic`` time of its most recent local first byte
+#: (LP-0MVOJ6KAW004EBV0 AC2). Persists after the dispatch record is released or
+#: popped at turn end so a returning session is still recognised as one that
+#: already delivered a first byte when it re-acquires between turns.
+_local_first_byte_times: dict[str, float] = {}
+
+#: ``session_id -> monotonic`` end of a deliberate fairness yield hold-off
+#: (LP-0MVOJ6KAW004EBV0 AC2). While in effect the yielding session may not
+#: re-acquire the local gate, so the queued other-session waiter it woke can
+#: claim the slot first.
+_fairness_yield_until: dict[str, float] = {}
+
 
 def _get_condition() -> asyncio.Condition:
     global _condition
@@ -70,12 +82,14 @@ def reset() -> None:
     _waiters = deque()
     _condition = None
     _local_grant_times.clear()
+    _local_first_byte_times.clear()
+    _fairness_yield_until.clear()
     _publish_depth()
 
 
 def queue_depth() -> int:
     """Current number of waiters in the cross-session queue."""
-    return len(_waiters)
+    return len(list(_waiters))
 
 
 #: Canonical fall-through reason the queue records when it drops a request.
@@ -146,6 +160,131 @@ def forget_local_grant(session_id: str | None) -> None:
     if not session_id:
         return
     _local_grant_times.pop(session_id, None)
+    _local_first_byte_times.pop(session_id, None)
+    _fairness_yield_until.pop(session_id, None)
+
+
+def note_local_first_byte(
+    session_id: str | None, *, now: float | None = None
+) -> None:
+    """Record that *session_id* delivered a local first byte.
+
+    LP-0MVOJ6KAW004EBV0 AC2: the fairness yield applies to a session that has
+    already delivered a first byte and keeps re-acquiring the gate between
+    turns while other sessions queue. The timestamp survives the dispatch
+    record's release/pop at turn end, unlike the record's ``first_byte_seen``
+    flag. Never raises.
+    """
+    if not session_id:
+        return
+    try:
+        timestamp = time.monotonic() if now is None else float(now)
+        if (
+            session_id not in _local_first_byte_times
+            and len(_local_first_byte_times) >= _MAX_GRANT_ENTRIES
+        ):
+            try:
+                _local_first_byte_times.pop(
+                    next(iter(_local_first_byte_times)), None
+                )
+            except StopIteration:
+                pass
+        _local_first_byte_times[session_id] = timestamp
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("note_local_first_byte failed", exc_info=True)
+
+
+def has_recent_local_first_byte(
+    session_id: str | None,
+    grace_seconds: float,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True when *session_id* delivered a local first byte within the grace.
+
+    ``grace_seconds <= 0`` disables the predicate (returns False), which keeps
+    the pre-change unconditional same-session re-acquisition reachable as the
+    fairness rollback.
+    """
+    if not session_id or grace_seconds <= 0:
+        return False
+    delivered = _local_first_byte_times.get(session_id)
+    if delivered is None:
+        return False
+    current = time.monotonic() if now is None else float(now)
+    return (current - delivered) <= grace_seconds
+
+
+def note_fairness_yield(
+    session_id: str | None,
+    holdoff_seconds: float,
+    *,
+    now: float | None = None,
+) -> None:
+    """Record that *session_id* yielded the local gate to queued sessions.
+
+    The hold-off keeps the yielding session from immediately re-acquiring the
+    slot ahead of the waiter it just woke (LP-0MVOJ6KAW004EBV0 AC2). Bounded
+    registry, fail-open.
+    """
+    if not session_id or holdoff_seconds <= 0:
+        return
+    try:
+        timestamp = time.monotonic() if now is None else float(now)
+        if (
+            session_id not in _fairness_yield_until
+            and len(_fairness_yield_until) >= _MAX_GRANT_ENTRIES
+        ):
+            try:
+                _fairness_yield_until.pop(
+                    next(iter(_fairness_yield_until)), None
+                )
+            except StopIteration:
+                pass
+        _fairness_yield_until[session_id] = timestamp + float(holdoff_seconds)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("note_fairness_yield failed", exc_info=True)
+
+
+def in_fairness_yield_holdoff(
+    session_id: str | None, *, now: float | None = None
+) -> bool:
+    """True while *session_id* is inside its fairness-yield hold-off."""
+    if not session_id:
+        return False
+    until = _fairness_yield_until.get(session_id)
+    if until is None:
+        return False
+    current = time.monotonic() if now is None else float(now)
+    if current >= until:
+        _fairness_yield_until.pop(session_id, None)
+        return False
+    return True
+
+
+def other_session_waiter_count(session_id: str | None) -> int:
+    """Count queued waiters that belong to sessions other than *session_id*.
+
+    Used by the fairness yield (LP-0MVOJ6KAW004EBV0 AC2): a returning session
+    only gives way when another session is actually waiting in the contention
+    queue. Anonymous/unknown waiters are not counted (they cannot be
+    attributed to another session). Never raises.
+    """
+    count = 0
+    try:
+        for waiter in list(_waiters):
+            try:
+                waiter_session = waiter[2]
+            except (IndexError, TypeError):
+                waiter_session = None
+            if not waiter_session:
+                continue
+            if session_id and waiter_session == session_id:
+                continue
+            count += 1
+    except Exception:  # pragma: no cover - defensive
+        return 0
+    return count
 
 
 def is_recent_local_owner(
