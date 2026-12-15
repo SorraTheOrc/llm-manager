@@ -92,3 +92,40 @@ def test_the_connection_error_tuple_is_connection_level_only():
     # A programming error must still fail open, never become a client 503.
     assert ValueError not in r._PEEK_CONNECTION_ERRORS
     assert TimeoutError not in r._PEEK_CONNECTION_ERRORS
+
+
+def test_a_captured_peek_connection_error_detours_when_nothing_is_buffered():
+    """LP-0MXP2NSSP004ELU0: the peek captured the ReadError and replayed it.
+
+    Measured 2026-12-15 18:51:54: `Stream started` then `ReadError` 1 ms later and
+    `tokens=missing`. With no buffered chunk, the error must detour (503) now.
+    """
+    import httpx
+
+    from proxy import router as r
+
+    assert r._peek_failure_is_detour(httpx.ReadError("dead"), []) is True
+    assert r._peek_failure_is_detour(httpx.ConnectError("dead"), []) is True
+    assert r._peek_failure_is_detour(httpx.RemoteProtocolError("dead"), []) is True
+
+
+def test_buffered_bytes_keep_the_stream_path():
+    """If a chunk was already read it is replayed — never detour over it."""
+    import httpx
+
+    from proxy import router as r
+
+    assert r._peek_failure_is_detour(httpx.ReadError("dead"), [b"data: x"]) is False
+
+
+def test_non_connection_errors_never_become_a_detour():
+    from proxy import router as r
+
+    assert r._peek_failure_is_detour(ValueError("bug"), []) is False
+    assert r._peek_failure_is_detour(TimeoutError(), []) is False
+    assert r._peek_failure_is_detour(None, []) is False
+
+
+def test_the_router_raises_the_captured_peek_error_when_it_should_detour():
+    src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
+    assert "if _peek_failure_is_detour(" in src

@@ -139,6 +139,29 @@ _PEEK_CONNECTION_ERRORS = (
 )
 
 
+def _peek_failure_is_detour(error: BaseException | None, buffered_chunks) -> bool:
+    """Whether a captured peek error must detour (503) instead of streaming.
+
+    LP-0MXP2NSSP004ELU0. The first-iteration failure observed on 2026-12-15
+    (18:51:54) was a `ReadError` the peek had **captured** in ``_prefetch.error``
+    and then *replayed* into the stream loop one chunk later — so the client got
+    `finish_reason=error tokens=missing` although nothing had been yielded.
+
+    A connection-level error with **no buffered chunk** is a detour: nothing has
+    reached the client, so raising now lets the outer handler release the dispatch
+    and return the retryable 503 the provider chain detours on. A non-empty buffer
+    means bytes were already read and replayed, so the stream path keeps them.
+    """
+    if error is None:
+        return False
+    if not isinstance(error, _PEEK_CONNECTION_ERRORS):
+        return False
+    try:
+        return len(buffered_chunks or ()) == 0
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
 class MeasuredCacheAbortDetourError(Exception):
     """Raised when a dispatch is released early on a measured cache deficit.
 
@@ -2654,6 +2677,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     dispatch_session_id=session_id,
                                 )
                                 _prefetch_error = _prefetch.error
+                                # A connection error the peek *captured* (rather
+                                # than raised) used to be replayed into the stream
+                                # loop, ending the turn with `tokens=missing`
+                                # (LP-0MXP2NSSP004ELU0). With nothing buffered,
+                                # detour now — the outer handler returns the
+                                # retryable 503 and the chain serves the request
+                                # elsewhere.
+                                if _peek_failure_is_detour(
+                                    _prefetch_error, _prefetched_chunks
+                                ):
+                                    raise _prefetch_error
                                 if _prefetch.abort:
                                     raise MeasuredCacheAbortDetourError(
                                         _prefetch.decision, _prefetch.measured
