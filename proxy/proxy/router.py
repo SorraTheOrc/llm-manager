@@ -2599,7 +2599,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             "cache=%s measured_new_tokens=%s "
                                             "priced_new_tokens=%s "
                                             "deficit_ratio=%s bound_tokens=%s "
-                                            "measured_eta_s=%s budget_s=%s "
+                                            "measured_eta_s=%s budget_s=%s %s "
                                             "→ measured deficit fits the "
                                             "prefill budget, continuing local "
                                             "dispatch",
@@ -2621,6 +2621,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             ),
                                             _format_abort_seconds(
                                                 _continue_budget_s
+                                            ),
+                                            # The credit the guard actually
+                                            # priced (LP-0MXNW7LT6006YC2Q /
+                                            # LP-0MXNZCOIU007W873): the
+                                            # continuing variant is the one that
+                                            # fires in practice, so without the
+                                            # field the abort join still read the
+                                            # ladder's verdict.
+                                            _abort_priced_basis(
+                                                _prefetch.measured,
+                                                _continue_decision,
                                             ),
                                         )
                                     except Exception:

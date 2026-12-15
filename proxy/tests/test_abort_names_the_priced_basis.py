@@ -50,3 +50,28 @@ def test_the_abort_line_carries_the_basis():
     src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
     assert "_abort_priced_basis(" in src
     assert src.count("_abort_priced_basis(") >= 2, "the call site is missing"
+
+
+def test_every_abort_emitter_carries_the_priced_basis():
+    """Both emitters — continuing and cancelling — must name the priced basis.
+
+    LP-0MXNZCOIU007W873: only the cancelling variant carried the field, and every
+    abort in the window came from the continuing one. This enumerates the emitters
+    so a third cannot repeat it.
+    """
+    import re
+
+    src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
+    # Every measured_cache_abort emitter is a log call whose format string starts
+    # with the event name; each must be followed by a call to _abort_priced_basis
+    # within its argument list.
+    emitters = [m.start() for m in re.finditer(r'"measured_cache_abort ', src)]
+    assert len(emitters) >= 2, f"expected both emitters, found {len(emitters)}"
+    for pos in emitters:
+        # the closing paren of the log call is the next `)\n` after the final
+        # string; scan a bounded window for the helper call
+        window = src[pos : pos + 4000]
+        assert "_abort_priced_basis(" in window, (
+            "a measured_cache_abort emitter does not carry priced_basis "
+            f"(near offset {pos})"
+        )
