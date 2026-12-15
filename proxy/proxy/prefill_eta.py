@@ -2486,6 +2486,12 @@ def evaluate_admission(
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
             budget_tokens=budget_cap_tokens,
+            # The capacity in scope — including the one the free-pool price just
+            # used (LP-0MXOQYD96006WUYL): without it half the lines that prove
+            # the rule fired reported `deadline_capacity_tokens=unknown`.
+            deadline_capacity_tokens=capacity.tokens,
+            deadline_capacity_calibrated=capacity.calibrated,
+            cold_ms_per_token=capacity.cold_ms_per_token,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,

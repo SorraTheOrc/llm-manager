@@ -242,3 +242,14 @@ def test_the_validator_keys_the_free_pool_verdict_on_the_budget():
     rows = mod.verdicts(fake)
     row = next(r for r in rows if r["item"] == "LP-0MXMI4WQ7006KYS4")
     assert row["verdict"] == "validated"
+
+
+def test_a_refused_free_pool_prompt_reports_the_capacity_it_compared():
+    """LP-0MXOQYD96006WUYL: the refusal line must not say cap=unknown."""
+    decision = _decide(_config(), tokens=60_000)  # above the raised 46 153 cap
+
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.free_pool_deadline_price is True
+    assert decision.deadline_capacity_tokens is not None
+    assert decision.deadline_capacity_tokens >= decision.budget_tokens
+    assert decision.cold_ms_per_token is not None
