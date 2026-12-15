@@ -35,6 +35,13 @@ fi
 
 CLEANUP_HOUR="${CLEANUP_HOUR:-3}"
 CLEANUP_LOG="${CLEANUP_LOG:-$HOME/logs/pi-cleanup.log}"
+# Slot-cache size-cap enforcement schedule (LP-0MXODJE2N004WAN2). Measured
+# 2026-12-15: a single day of writes refills the cache past its cap within ~3
+# hours (19 GB after the 04:00 run -> 37 GB by 07:21 -> 79-80 GB by midday), so
+# the 20 GB cap bound only just after the daily job. Every 2 hours keeps the cap
+# meaningful all day; the script's own --protect-minutes 10 guard still protects
+# an in-flight save.
+SLOT_CACHE_SCHEDULE="${SLOT_CACHE_SCHEDULE:-0 */2 * * *}"
 
 # Ensure the log directory exists (user-writable path)
 LOG_DIR="$(dirname "$CLEANUP_LOG")"
@@ -111,8 +118,10 @@ build_cron_entries() {
     if [ -x "$SLOT_CACHE_SCRIPT" ]; then
         entries+="
 # Slot cache cleanup (separate item LP-0MQMC4MNU002QJK4)
-# Runs at a different hour to avoid resource contention
-0 $((CLEANUP_HOUR + 1)) * * * cd ${PROJECT_ROOT} && ${SLOT_CACHE_SCRIPT} >> ${CLEANUP_LOG} 2>&1
+# Every 2 hours by default (LP-0MXODJE2N004WAN2): the cache refills past its cap
+# within hours of the daily run, so once a day let it grow to ~80 GB. Override
+# with SLOT_CACHE_SCHEDULE.
+${SLOT_CACHE_SCHEDULE} cd ${PROJECT_ROOT} && ${SLOT_CACHE_SCRIPT} >> ${CLEANUP_LOG} 2>&1
 "
     fi
 

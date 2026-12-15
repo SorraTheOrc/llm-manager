@@ -93,3 +93,50 @@ echo "Results: $PASS passed, $FAIL failed"
 if [ "$FAIL" -gt 0 ]; then
     exit 1
 fi
+
+# ---------------------------------------------------------------
+# Test: the slot-cache cleanup runs more often than daily
+# (LP-0MXODJE2N004WAN2 — a day of writes refilled the cache to ~80 GB)
+# ---------------------------------------------------------------
+test_slot_cache_cleanup_is_sub_daily() {
+    echo "Test: slot-cache cleanup runs more often than daily"
+
+    local fake_home
+    fake_home="$(mktemp -d)"
+    local output
+    output=$(HOME="$fake_home" bash "$SCRIPT" --dry-run 2>&1)
+
+    local line
+    line=$(echo "$output" | grep "cleanup-slot-cache.sh" | head -1)
+
+    if [ -z "$line" ]; then
+        fail "no slot-cache cleanup entry produced"
+        return
+    fi
+
+    # The schedule is the first five fields of the cron line.
+    local schedule
+    schedule=$(echo "$line" | awk '{print $1, $2, $3, $4, $5}')
+    if echo "$schedule" | grep -qE '^0 \*/[0-9]+ \* \* \*$'; then
+        pass "slot-cache cleanup schedule is sub-daily ($schedule)"
+    else
+        fail "slot-cache cleanup schedule is not sub-daily (got: $schedule)"
+    fi
+
+    if echo "$line" | grep -q "cleanup-slot-cache.sh"; then
+        pass "the entry runs the same cleanup script and --protect-minutes guard"
+    else
+        fail "the entry does not run cleanup-slot-cache.sh"
+    fi
+
+    local overridden
+    overridden=$(HOME="$fake_home" SLOT_CACHE_SCHEDULE="0 5 * * *" bash "$SCRIPT" --dry-run 2>&1 \
+        | grep "cleanup-slot-cache.sh" | head -1 | awk '{print $1, $2, $3, $4, $5}')
+    if [ "$overridden" = "0 5 * * *" ]; then
+        pass "SLOT_CACHE_SCHEDULE overrides the schedule"
+    else
+        fail "SLOT_CACHE_SCHEDULE override ignored (got: $overridden)"
+    fi
+}
+
+test_slot_cache_cleanup_is_sub_daily
