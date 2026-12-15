@@ -1601,6 +1601,37 @@ def _contended_count(
     return len(contended_window) if contended_window else 0
 
 
+def _cold_donor_bucket(
+    model_key: str, bucket: int, min_samples: int
+) -> int | None:
+    """The most conservative calibrated cold bucket to borrow a rate from.
+
+    LP-0MXNUGADE008126B. Cold samples only accumulate for genuinely-cold LARGE
+    prefills (``processed_tokens >= COLD_MIN_PROCESSED_TOKENS``, 32 000), so the
+    small prompt buckets can never contain them — measured 2026-12-15,
+    ``deadline_capacity_tokens=unknown`` on **every** free-pool guard line while
+    every busy-pool line showed 46 153. A free-pool request is by definition one
+    that got through, so its ``new_tokens`` is small: the rule was evaluated in a
+    bucket that cannot hold its own input.
+
+    Borrowing the **largest** calibrated bucket's cold window is conservative by
+    construction: per-token prefill cost grows with context length, so the
+    long-context rate over-estimates a short prompt's cost and therefore
+    under-states the capacity it affords.
+    """
+    if min_samples <= 0:
+        return None
+    best: int | None = None
+    for (model_name, candidate_bucket), samples in _cold_samples.items():
+        if model_name != model_key or candidate_bucket == bucket:
+            continue
+        if not samples or len(samples) < min_samples:
+            continue
+        if best is None or candidate_bucket > best:
+            best = candidate_bucket
+    return best
+
+
 def _cold_coefficients_for(
     model: str | None, prompt_tokens: int, config: dict | None
 ) -> Coefficients:
@@ -1612,12 +1643,22 @@ def _cold_coefficients_for(
     single rate basis for the deadline token capacity
     (LP-0MW957RB3000ER79), so the capacity can never drift from the ordinary
     cold priced ETA.
+
+    When the prompt's own bucket has no calibrated cold window — which is true of
+    every small prompt, because cold samples only exist for >= 32 000-token cold
+    prefills (LP-0MXNUGADE008126B) — the **most conservative calibrated** bucket
+    is borrowed so the deadline capacity is known rather than ``unknown`` and the
+    free-pool deadline price can finally apply.
     """
     guard_cfg = resolve_config(config)
     model_key = str(model or "").strip()
     bucket = bucket_for(prompt_tokens)
     cold_window = _cold_samples.get((model_key, bucket))
     cold = list(cold_window) if cold_window else []
+    if len(cold) < guard_cfg.min_samples:
+        donor = _cold_donor_bucket(model_key, bucket, guard_cfg.min_samples)
+        if donor is not None:
+            cold = list(_cold_samples.get((model_key, donor)) or [])
     return _fit_coefficients_from_samples(
         cold,
         guard_cfg,
@@ -2255,6 +2296,14 @@ def evaluate_admission(
         occupancy if in_flight_prefills is None else min(occupancy, in_flight)
     )
 
+    # The effective cold-prefill budget (LP-0MXMI4WQ7006KYS4 / LP-0MXNUGADE008126B).
+    # Declared before the closures so the inert decisions report the budget that
+    # was actually compared — an inert line used to show the flat cap even when a
+    # free-pool deadline price had raised it (and the rule was invisible in the
+    # log).
+    budget_cap_tokens: int | None = None
+    free_pool_deadline_price = False
+
     def _inert(reason: str, eta: float | None = None, budget: float | None = None,
                coeffs: Coefficients | None = None,
                projected: ProjectedWait | None = None) -> AdmissionDecision:
@@ -2283,7 +2332,12 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            budget_tokens=(
+                budget_cap_tokens
+                if budget_cap_tokens is not None
+                else guard_cfg.cold_prefill_budget_tokens
+            ),
+            free_pool_deadline_price=free_pool_deadline_price,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             rate_bucket=adjudicated.rate_bucket if adjudicated else "solitary",
             contended_samples=(
@@ -2339,7 +2393,12 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            budget_tokens=(
+                budget_cap_tokens
+                if budget_cap_tokens is not None
+                else guard_cfg.cold_prefill_budget_tokens
+            ),
+            free_pool_deadline_price=free_pool_deadline_price,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
@@ -2377,7 +2436,6 @@ def evaluate_admission(
     #    is exactly why a global cap raise would be wrong).
     # ``local_free_pool_deadline_price: false`` restores the flat cap everywhere.
     budget_cap_tokens = guard_cfg.cold_prefill_budget_tokens
-    free_pool_deadline_price = False
     if (
         budget_cap_tokens > 0
         and _free_pool_deadline_price_enabled(config)
