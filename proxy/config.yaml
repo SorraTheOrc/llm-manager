@@ -2203,7 +2203,12 @@ server:
   #   projected_s = prefill ETA (calibrated from dispatch_first_byte_ms)
   #                 + local_capacity_admission_decode_seconds
   #   budget_s    = local_capacity_admission_budget_ratio *
-  #                 (slots * horizon - union(busy slot intervals in horizon))
+  #                 (gpu_count * horizon - union(busy slot intervals in horizon))
+  # The capacity term is GPU-seconds (not slots x horizon): busy_slot_seconds()
+  # is the union of busy intervals, so the two terms must share units. With two
+  # slots on one GPU the old formula overstated idle headroom by 2x — ~2.4x at
+  # budget_ratio 0.8 (LP-0MX4UR2ED003ELY6). gpu_count is
+  # ``local_capacity_admission_gpu_count`` (default 1, the single-GPU host).
   # The prefill-ETA admission guard (LP-0MVGDUV5E005UWBQ) and prefill
   # serialisation (LP-0MVGDUUV3001XFRJ) supply the admission control this
   # depends on.
@@ -2242,6 +2247,9 @@ server:
   # widening a fixed threshold; capacity-based admission is used instead.
   local_capacity_admission_enabled: false
   local_capacity_admission_budget_ratio: 0.8
+  # GPUs in the host for the capacity ledger (LP-0MX4UR2ED003ELY6). 1 is the
+  # single-GPU host; the capacity term is gpu_count * horizon GPU-seconds.
+  local_capacity_admission_gpu_count: 1
   local_capacity_admission_horizon_seconds: 3600
   # Decode allowance per admitted request (seconds). 5 (was 30): measured
   # 2026-11-01 13:12-14:00, local completions are tiny — 5 027 completion

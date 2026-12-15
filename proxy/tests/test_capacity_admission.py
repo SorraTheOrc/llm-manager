@@ -105,7 +105,8 @@ class TestBusyAccounting:
         now = 10_000.0
 
         assert ca.busy_slot_seconds(3600, now=now) == 0.0
-        assert ca.idle_slot_seconds(_config(), 3600, now=now) == pytest.approx(7200.0)
+        # GPU-seconds, not slots x horizon (LP-0MX4UR2ED003ELY6): one GPU, one hour.
+        assert ca.idle_slot_seconds(_config(), 3600, now=now) == pytest.approx(3600.0)
 
     def test_overlapping_intervals_are_merged(self):
         now = 10_000.0
@@ -125,8 +126,8 @@ class TestBusyAccounting:
         now = 10_000.0
         ca.record_slot_busy(now - 1000, now - 400)  # 600 s busy
 
-        # 2 slots * 3600 s = 7200 s capacity
-        assert ca.idle_slot_seconds(_config(), 3600, now=now) == pytest.approx(6600.0)
+        # 1 GPU * 3600 s = 3600 s capacity (LP-0MX4UR2ED003ELY6)
+        assert ca.idle_slot_seconds(_config(), 3600, now=now) == pytest.approx(3000.0)
 
 
 class TestProjection:
@@ -184,7 +185,7 @@ class TestAdmissionDecision:
         assert decision is not None
         assert decision["reason"] == "capacity_admission"
         assert decision["projected_seconds"] == pytest.approx(150.0)
-        assert decision["budget_seconds"] == pytest.approx(0.8 * 7200.0)
+        assert decision["budget_seconds"] == pytest.approx(0.8 * 3600.0)
         assert decision["admitted_seconds"] == pytest.approx(150.0)
 
     def test_refuses_when_projection_exceeds_idle_budget(self, monkeypatch):
@@ -417,3 +418,48 @@ class TestPrefillDeadlineBound:
         )
 
         assert decision is not None, "no deadline bound may refuse this prompt"
+
+
+class TestGpuSecondsUnits:
+    """LP-0MX4UR2ED003ELY6 — the ledger must charge GPU-seconds, not slot-seconds."""
+
+    def test_idle_capacity_is_gpu_times_horizon(self):
+        now = 10_000.0
+        config = {"server": {"session_slot_pool_size": 2}}
+
+        idle = ca.idle_slot_seconds(config, 3600, now=now)
+
+        assert idle == pytest.approx(3600.0), (
+            "one GPU, one hour: idle must be 3 600 GPU-seconds, not 2 x 3600"
+        )
+
+    def test_idle_never_exceeds_gpu_count_times_horizon_minus_union_busy(self):
+        now = 10_000.0
+        ca.record_slot_busy(now - 1746, now - 1000)  # 746 s busy
+        ca.record_slot_busy(now - 1200, now - 500)    # overlaps -> union 1 000 s
+
+        idle = ca.idle_slot_seconds({"server": {"session_slot_pool_size": 2}}, 3600, now=now)
+        union_busy = ca.busy_slot_seconds(3600, now=now)
+
+        assert idle <= 3600.0 - union_busy + 1e-6
+        assert idle == pytest.approx(3600.0 - union_busy)
+
+    def test_a_multi_gpu_host_can_raise_the_capacity_with_config(self):
+        now = 10_000.0
+        config = {"server": {"session_slot_pool_size": 2, "local_capacity_admission_gpu_count": 4}}
+
+        assert ca.idle_slot_seconds(config, 3600, now=now) == pytest.approx(4 * 3600.0)
+
+    def test_the_budget_invariant_holds_when_fully_busy(self):
+        now = 10_000.0
+        ca.record_slot_busy(now - 3600, now)
+
+        idle = ca.idle_slot_seconds({"server": {"session_slot_pool_size": 2}}, 3600, now=now)
+
+        assert idle == 0.0
+        assert 0.8 * idle == 0.0
+
+    def test_the_gpu_count_defaults_to_one_and_ignores_bad_values(self):
+        assert ca._gpu_count({}) == 1
+        assert ca._gpu_count({"server": {"local_capacity_admission_gpu_count": 0}}) == 1
+        assert ca._gpu_count({"server": {"local_capacity_admission_gpu_count": "x"}}) == 1
