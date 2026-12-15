@@ -208,3 +208,37 @@ def test_the_shipped_config_enables_it():
 
     config = yaml.safe_load((REPO_ROOT / "proxy" / "config.yaml").read_text())
     assert config["server"]["local_free_pool_deadline_price"] is True
+
+
+def test_a_raised_cap_reports_the_capacity_it_used():
+    """LP-0MXON3884004OD66: the line must not say budget=46153 and cap=unknown."""
+    decision = _decide(_config(), tokens=30_000)
+
+    assert decision.free_pool_deadline_price is True
+    assert decision.deadline_capacity_tokens is not None
+    assert decision.deadline_capacity_tokens >= decision.budget_tokens
+
+
+def test_the_validator_keys_the_free_pool_verdict_on_the_budget():
+    """A firing rule must not read `unexercised` because the cap field was stale."""
+    import importlib.util
+
+    script = REPO_ROOT / "scripts" / "validate_residency_chain.py"
+    spec = importlib.util.spec_from_file_location("vrc", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fake = {
+        "counters": {},
+        "seed_coverage_p50": None,
+        "seed_coverage_n": 0,
+        "guard_size_rejects": {"zero_credit": 0, "credited": 0},
+        "big_rejects": {"total": 0, "zero_credit": 0},
+        "free_pool": {"lines": 15, "calibrated": 0, "calibrated_above_cap": 0, "budget_max": 46153},
+        "promoted_reasons": {},
+        "measured_cache_abort": 0,
+        "aborts_attributed_to_recorded_prefix": 0,
+        "measured_cache_abort_since_deploy": 0,
+    }
+    rows = mod.verdicts(fake)
+    row = next(r for r in rows if r["item"] == "LP-0MXMI4WQ7006KYS4")
+    assert row["verdict"] == "validated"

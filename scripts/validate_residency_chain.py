@@ -144,12 +144,13 @@ def collect(log_dir: Path, since: str) -> dict:
                         free_pool += 1
                         cap = kv.get("deadline_capacity_tokens")
                         budget = kv.get("budget_tokens")
-                        if cap and cap != "unknown" and budget:
-                            free_calibrated += 1
+                        if budget:
                             try:
                                 free_budget_max = max(free_budget_max, int(budget))
                             except ValueError:
                                 pass
+                        if cap and cap != "unknown" and budget:
+                            free_calibrated += 1
                             if nt > 25_000:
                                 free_calibrated_above_cap += 1
                 elif "slot_persistence_deferred" in line:
@@ -305,13 +306,17 @@ def verdicts(data: dict) -> list[dict]:
     )
 
     fp = data["free_pool"]
+    # LP-0MXON3884004OD66: the verdict keys on `budget_tokens > 25000` — the
+    # field the free-pool price actually sets. It used to require a *calibrated*
+    # deadline_capacity_tokens, so a rule that had fired 15 times still read
+    # `unexercised`; the capacity is now reported beside the verdict instead.
     fired = fp["budget_max"] > 25_000
     add(
         "LP-0MXMI4WQ7006KYS4",
         "free-pool deadline price",
         "validated" if fired else "unexercised",
-        f"free-pool guard lines={fp['lines']} calibrated={fp['calibrated']} "
-        f"above-cap={fp['calibrated_above_cap']} budget_max={fp['budget_max']}",
+        f"free-pool guard lines={fp['lines']} budget_max={fp['budget_max']} "
+        f"(calibrated={fp['calibrated']} above-cap={fp['calibrated_above_cap']})",
         "a budget_tokens above 25 000 is the proof it fired",
     )
     return out

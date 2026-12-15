@@ -2459,6 +2459,12 @@ def evaluate_admission(
             if int(_capacity.tokens) > budget_cap_tokens:
                 budget_cap_tokens = int(_capacity.tokens)
                 free_pool_deadline_price = True
+                # Keep the decision's capacity fields consistent with the cap
+                # it just used (LP-0MXON3884004OD66): `deadline_capacity_tokens`
+                # is otherwise filled by a later, separate computation that is
+                # skipped on this path, so the line said `budget_tokens=46153`
+                # beside `deadline_capacity_tokens=unknown`.
+                capacity = _capacity
     if (
         budget_cap_tokens > 0
         and new_tokens > budget_cap_tokens
