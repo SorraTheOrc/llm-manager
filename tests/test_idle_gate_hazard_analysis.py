@@ -48,13 +48,11 @@ JSON schema (``--json``)
 
 Percentages are rounded to two decimals; a zero denominator yields 0.0.
 
-Red-first convention
---------------------
-This child is the test-first slice: the implementation lands in
-WL-0MXNNWE9C005QDZO. Until that script exists each case is guarded with an
-imperative ``pytest.xfail`` naming that child so the suite stays green (the
-repository's established red-first convention); once the script lands the
-guards disappear and the assertions run for real.
+Implementation status
+---------------------
+The analyser ships in WL-0MXNNWE9C005QDZO; this file is the contract it is
+written against. The red-first guard that xfailed every case while the script
+did not exist was removed when scripts/idle_gate_hazard_analysis.py landed.
 """
 
 import gzip
@@ -63,26 +61,14 @@ import os
 import subprocess
 import sys
 
-import pytest
-
 SCRIPT = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "scripts", "idle_gate_hazard_analysis.py")
 )
-IMPLEMENTATION_ITEM = "WL-0MXNNWE9C005QDZO"
 DEFAULT_THRESHOLDS = [30, 45, 60, 90, 180]
 
 DATE = "2026-05-01"
 WINDOW_START = "2026-05-01 10:00:00"
 WINDOW_END = "2026-05-01 10:10:00"
-
-
-def _require_impl():
-    """Red-first guard: xfail (single named reason) until the analyser lands."""
-    if not os.path.exists(SCRIPT):
-        pytest.xfail(
-            "scripts/idle_gate_hazard_analysis.py not implemented yet "
-            f"({IMPLEMENTATION_ITEM})"
-        )
 
 
 def _run(args, tmp_path):
@@ -258,7 +244,6 @@ def _by_threshold(payload):
 
 def test_hazard_metrics_exact(tmp_path):
     """All three shares for the 30/45/60/90/180 s thresholds, exact arithmetic."""
-    _require_impl()
     (tmp_path / "proxy.log").write_text(
         "\n".join(_sorted_main_lines()) + "\n", encoding="utf-8"
     )
@@ -295,7 +280,6 @@ def test_hazard_metrics_exact(tmp_path):
 
 def test_window_boundaries_inclusive_start_exclusive_end(tmp_path):
     """Lines at --start are included; lines at --end are excluded."""
-    _require_impl()
     entries = []
     # W starts before the window but finishes exactly at --start (included),
     # then returns inside the window: a 20 s return gap.
@@ -356,7 +340,6 @@ def test_window_boundaries_inclusive_start_exclusive_end(tmp_path):
 
 def test_gzip_and_rotated_segment_discovery(tmp_path):
     """Both rotated naming schemes, plain and .gz, plus live proxy.log."""
-    _require_impl()
     lines = _sorted_main_lines()
 
     # Deliberately split so file-name order is not chronological: the live
@@ -419,7 +402,6 @@ def test_gzip_and_rotated_segment_discovery(tmp_path):
 
 def test_pool_quiet_window_is_pool_level(tmp_path):
     """Overlapping local streams keep the pool busy; only zero-active gaps count."""
-    _require_impl()
     entries = []
     # P is active 10:00:00-10:00:20 while Q runs 10:00:10-10:00:30: P's finish
     # does NOT open a pool quiet window because Q is still active.
@@ -467,7 +449,6 @@ def test_pool_quiet_window_is_pool_level(tmp_path):
 
 def test_markdown_output(tmp_path):
     """Default (non-JSON) output renders the hazard table for the report."""
-    _require_impl()
     (tmp_path / "proxy.log").write_text(
         "\n".join(_sorted_main_lines()) + "\n", encoding="utf-8"
     )
@@ -495,7 +476,6 @@ def test_markdown_output(tmp_path):
 
 def test_invalid_window_rejected(tmp_path):
     """A malformed --start/--end is an input error (exit 2), not a traceback."""
-    _require_impl()
     (tmp_path / "proxy.log").write_text(
         _stream_started("10:00:00", "A") + "\n", encoding="utf-8"
     )
