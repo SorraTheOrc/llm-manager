@@ -2364,8 +2364,12 @@ server:
   # ``X-Local-Fallback-Reason: deferral_refusals_exhausted`` (distinct from a
   # ``too_large`` promotion), no ``Retry-After``, and one
   # ``local_deferral_escalated`` line naming the session, the count and this
-  # threshold. The counter resets on a local serve, on a non-retryable refusal
-  # or ``too_large`` promotion, on TTL expiry and when this value changes.
+  # threshold. The counter resets on a local serve, on an escalation promotion
+  # (the budget belongs to the retry loop: the request after an escalation is
+  # pinned to local again with a fresh count — LP-0MXNUGB970046L8P), on a
+  # non-retryable refusal or ``too_large`` promotion, on TTL expiry and when
+  # this value changes. Policy review for work sessions and the rollout/rollback
+  # keys: docs/dev/local-preferred-rollout.md.
   # 0 disables the escalation (today's unbounded deferral — the rollback).
   # A chain with no remote entry (e.g. ``private``) never escalates. A request
   # with no resolvable session id is never counted. Server restart required to

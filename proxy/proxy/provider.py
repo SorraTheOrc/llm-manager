@@ -10352,13 +10352,29 @@ def _deferral_escalation_applies(
       (parent assumption A4);
     * the escalation switched on (``local_deferral_max_refusals > 0``).
 
+    The budget belongs to the **retry loop**, not to the session
+    (LP-0MXNUGB970046L8P): the escalation answers the loop that spent it, so
+    the spent budget is restored here and the *next* request from the session
+    re-tests local with a fresh count instead of being locked remote for the
+    counter's 1 h TTL. A transient burst of refusals can therefore promote one
+    request, never the session. The decision is idempotent per request: the
+    stamped ``_deferral_escalated`` flag short-circuits a second call in the
+    same dispatch (a loop re-entry or the other cycle), so the restored budget
+    can never turn a promotion back into a refusal.
+
     Side effects on ``True``: the escalation reason token is stamped on the
     request (so the response header, the ``reason=`` log field and the outcome
-    line all name it) and exactly one escalation line is emitted for the
-    request, however many cycle re-entries it takes.
+    line all name it), the session's refusal budget is restored, and exactly
+    one escalation line is emitted for the request, however many cycle
+    re-entries it takes.
     """
     if preference != PREF_LOCAL_PREFERRED:
         return False
+    try:
+        if getattr(request, "_deferral_escalated", False):
+            return True
+    except Exception:  # pragma: no cover - stamping is best-effort
+        pass
     threshold = _deferral_max_refusals(config)
     if threshold <= 0:
         return False
@@ -10369,7 +10385,13 @@ def _deferral_escalation_applies(
         return False
     if not _has_non_local_provider(model_config):
         return False
+    spent = local_deferral.refusal_count(session, threshold=threshold)
+    # Bounded deferral ends THIS retry loop: restore the budget so the next
+    # request re-tests local with a fresh count rather than being locked remote
+    # for the counter's TTL (LP-0MXNUGB970046L8P).
+    local_deferral.reset(session)
     try:
+        setattr(request, "_deferral_escalated", True)
         escalations = int(getattr(request, "_deferral_escalations", 0) or 0) + 1
         setattr(request, "_deferral_escalations", escalations)
         setattr(request, "_local_routing_outcome", LOCAL_ROUTING_OUTCOME_PROMOTED)
@@ -10379,7 +10401,7 @@ def _deferral_escalation_applies(
     if escalations == 1:
         _log_deferral_escalation(
             session,
-            local_deferral.refusal_count(session, threshold=threshold),
+            spent,
             threshold,
             preference=preference,
         )

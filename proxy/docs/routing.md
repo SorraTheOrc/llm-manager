@@ -3672,12 +3672,23 @@ A pinned request is never *silently* promoted while it still fits local — but
 it is also never deferred for ever. The proxy keeps a per-session count of
 **consecutive retryable local-capacity refusals** (keyed by the resolved
 session id, TTL one hour, store bounded) and escalates at the threshold
-`local_deferral_max_refusals` (default `3`):
+`local_deferral_max_refusals` (default `3`; the work-session policy review is
+recorded in
+[local-preferred rollout and bounded-deferral policy](../../docs/dev/local-preferred-rollout.md)):
 
 | Stage | What the client sees |
 |---|---|
 | Refusals 1–3 | Unchanged retryable `429`: `X-Local-Route: refused`, `X-Local-Fallback-Reason: <exit token>`, `retryable: true`, `Retry-After` + `retry_at`. The body additionally reports `deferral_refusals` (count so far) and `deferral_refusals_remaining` (`0` on the third), so the client can see the escalation coming — compact or switch preference before it happens. |
 | The next request from that session | **Not refused.** The local entry leaves the chain before dispatch and a remote tier serves the request: the upstream status, `X-Local-Route: remote`, `X-Local-Fallback-Reason: deferral_refusals_exhausted`, **no** `Retry-After` (the terminal path advertises no wait it will not honour), and one `local_deferral_escalated session=… refusals=… threshold=…` log line. |
+| The request after that | Pinned to local again with a **fresh budget**: the refusal count restarts at `deferral_refusals=1` of `3`. |
+
+**The budget belongs to the retry loop, not to the session**
+(`LP-0MXNUGB970046L8P`): the escalation answers the loop that spent it, so the
+spent budget is restored when the escalated request is promoted. A transient
+burst of refusals can therefore promote one request, never lock the session
+off local for the counter's one-hour TTL. Before this, the un-restored counter
+made 84 % of escalation promotions sticky repeats (333 of 395 over
+2026-12-14 → 2026-12-15, up to 19 in a row).
 
 `deferral_refusals_exhausted` is a *different* token from the `too_large`
 promotion, so a client (and an operator reading `proxy.log`) can always tell
@@ -3690,7 +3701,8 @@ stamp the outcome with no reason at all, so the largest lost-local class read
 |---|---|---|---|
 | Prompt cannot fit the local entry (capacity strip, `too_large`) | `too_large` | promoting | one `local_preference_resolved preference=local-preferred outcome=promoted reason=too_large` |
 
-The counter resets when the session is served locally, when a non-retryable
+The counter resets when the session is served locally, when an **escalation
+promotion restores it** (the retry loop ended), when a non-retryable
 refusal (a prompt that must be compacted) or a `too_large` promotion happens,
 when the entry's TTL expires and when the threshold is reconfigured. Three
 cases never escalate:
@@ -3701,6 +3713,34 @@ cases never escalate:
   the pin keeps refusing; that is the documented zero-remote-spend escape hatch.
 * **`local_deferral_max_refusals: 0`** — the escalation is off and behaviour is
   exactly as before the bound existed (the rollback).
+
+#### Rollout and rollback: the `local-preferred` knobs
+
+The policy is rolled out client-side (the `X-Local-Preference` header) and
+tuned server-side; every knob has a documented off-switch:
+
+| Knob | Where | Shipped | Rollout / rollback |
+|---|---|---|---|
+| `X-Local-Preference` request header | client config | absent ⇒ `remote-ok` | **Rollout:** opt one client class in at a time (`local-preferred`); watch `local_preference_resolved preference=local-preferred`. **Rollback:** send `remote-ok` (or drop the header) — immediate, no proxy restart. |
+| `server.local_deferral_max_refusals` | `proxy/config.yaml` | `3` | **Rollout:** keep `3` for work sessions — each refusal can spend up to the 30 s queue wait, so a larger count multiplies a wait that fails 92 % of the time. **Rollback:** `0` disables the escalation (unbounded deferral, the pre-bound behaviour). Server restart required. |
+| `server.contention_queue_policy` | `proxy/config.yaml` | `queue` | Medium-priority queue entry only; `fallback` restores immediate remote fall-through for medium. `low` and `high` ignore it. Server restart required. |
+| `server.contention_queue_max_wait_seconds` | `proxy/config.yaml` | `30` | Bounds the per-refusal wait (measured: 92 % of pinned waits exhaust it). Lower it to cap latency, raise it only with the dispatch rate measured. Server restart required. |
+| `server.contention_queue_max_depth` | `proxy/config.yaml` | `2` | Queue depth cap (straggler net). `1` disables queueing behind one waiter. Server restart required. |
+
+`high` priority keeps its "never queue" semantics under every preference: no
+`X-Local-Preference` value — including `local-preferred` — puts a
+high-priority request into the contention queue (`priority_routing_profile`
+returns `queue: false` for `high`).
+
+Operator observability for the rollout (all from `proxy.log`):
+`local_preference_resolved preference=… outcome=… reason=…` (one line per
+request), `local_only_refused reason=… preference=… verdict=…` (each refusal),
+`local_deferral_escalated` (each promotion), and the contention-queue trio
+`contention_queue_wait` / `contention_queue_dispatch` /
+`contention_queue_fallback_after_queue`. The before/after comparison of
+queue-wait distribution and remote moves is produced by
+`scripts/local_preferred_rollout_report.py` — see
+[local-preferred rollout and bounded-deferral policy](../../docs/dev/local-preferred-rollout.md).
 
 #### Client migration: what a client author must do
 
