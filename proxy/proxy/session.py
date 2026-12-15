@@ -1004,13 +1004,40 @@ async def _restore_slot_snapshot(
     endpoint: str | None = None,
     source: str = "unknown",
     session_id: str | None = None,
+    *,
+    server_config: dict | None = None,
+    body_json: dict | None = None,
+    estimated_tokens: int | None = None,
 ) -> bool:
     try:
         if not Path(filename).exists():
             return False
     except Exception:
         return False
-    return await _call_slot_endpoint(
+    # Restore break-even gate (LP-0MXNUGC3H006THEC): skip a restore whose
+    # predicted cached ratio does not clear the break-even threshold and fall
+    # back to cold prefill. Inert when the virtual-slot scheduler is disabled
+    # (no server_config, or the config key is absent).
+    if server_config is not None:
+        try:
+            from proxy.virtual_slot_scheduler import gate_restore
+
+            prompt_tokens = int(estimated_tokens or 0)
+            if prompt_tokens <= 0 and isinstance(body_json, dict):
+                prompt_tokens = _estimate_slot_prompt_tokens(body_json, server_config)
+            messages = body_json.get("messages") if isinstance(body_json, dict) else None
+            decision = gate_restore(
+                session_id,
+                filename,
+                prompt_tokens,
+                server_config,
+                incoming_messages=len(messages) if isinstance(messages, list) else None,
+            )
+            if not decision.restore:
+                return False
+        except Exception:
+            logger.debug("virtual slot restore gate failed", exc_info=True)
+    restored = await _call_slot_endpoint(
         llama_port,
         slot_id,
         "restore",
@@ -1021,6 +1048,21 @@ async def _restore_slot_snapshot(
         source=source,
         session_id=session_id,
     )
+    if server_config is not None:
+        try:
+            from proxy.virtual_slot_scheduler import (
+                get_scheduler,
+                note_restore_outcome,
+            )
+
+            note_restore_outcome(session_id, restored=restored, server_config=server_config)
+            if restored:
+                scheduler = get_scheduler(server_config)
+                if scheduler is not None and session_id:
+                    scheduler.touch_snapshot(session_id)
+        except Exception:
+            logger.debug("virtual slot restore outcome failed", exc_info=True)
+    return restored
 
 
 async def _save_slot_snapshot(
@@ -1227,6 +1269,21 @@ async def save_slot_on_turn_completion(
             source="completion",
             session_id=session_id,
         )
+        if saved:
+            # Retain the refreshed snapshot in the bounded LRU pool
+            # (LP-0MXNUGC3H006THEC): bounded by entry count and disk budget,
+            # evicting LRU entries together with their .ratio.json sidecars.
+            try:
+                from proxy.virtual_slot_scheduler import note_snapshot_saved
+
+                note_snapshot_saved(
+                    session_id,
+                    filename,
+                    server_config,
+                    tokens=_recorded_eviction_prompt_tokens(session_id),
+                )
+            except Exception:
+                pass
         _last_completion_save[session_id] = stamp
         report["saved"] = bool(saved)
         report["slot_id"] = slot_id
@@ -1327,6 +1384,17 @@ async def flush_deferred_slot_saves(
                 continue
             _deferred_slot_saves.pop(key, None)
             if saved:
+                try:
+                    from proxy.virtual_slot_scheduler import note_snapshot_saved
+
+                    note_snapshot_saved(
+                        session_id,
+                        filename,
+                        server_config,
+                        tokens=_recorded_eviction_prompt_tokens(session_id),
+                    )
+                except Exception:
+                    pass
                 report["completed"] += 1
                 logger.info(
                     "slot_persistence_deferred_completed session=%s slot=%s "
@@ -1420,6 +1488,20 @@ async def save_evicted_session_snapshot(
                 slot_id=slot_id,
                 server_config=server_config,
             )
+            # Retain the snapshot in the bounded LRU pool only after its
+            # sidecar exists, so the pool records the measured token count and
+            # any eviction retires the pair together (LP-0MXNUGC3H006THEC).
+            try:
+                from proxy.virtual_slot_scheduler import note_snapshot_saved
+
+                note_snapshot_saved(
+                    session_id,
+                    filename,
+                    server_config,
+                    tokens=_recorded_eviction_prompt_tokens(session_id),
+                )
+            except Exception:
+                pass
     except Exception:
         report["reason"] = f"{reason}:snapshot_error"
     return report
@@ -2732,6 +2814,19 @@ async def _invalidate_session_and_slot(
 
     if reason:
         _record_session_invalidation(reason)
+    # Drop the session's retained snapshot from the virtual-slot pool so a
+    # stale entry cannot be restored into a free slot after invalidation
+    # (LP-0MXNUGC3H006THEC).
+    if session_id:
+        try:
+            from proxy.virtual_slot_scheduler import forget_session_snapshot
+
+            server_cfg = getattr(_srv(), "config", None) or {}
+            if isinstance(server_cfg, dict) and isinstance(server_cfg.get("server"), dict):
+                server_cfg = server_cfg["server"]
+            forget_session_snapshot(session_id, server_cfg)
+        except Exception:
+            pass
     # Every snapshot unlink goes through the coupling helper so a sidecar can
     # never outlive (or precede the removal of) its snapshot.
     # LP-0MVK0E80C009HUQC AC3.

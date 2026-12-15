@@ -224,6 +224,41 @@ async def wake_all() -> None:
 # Bounded wait
 # ---------------------------------------------------------------------------
 
+def _promote_aged_newcomers(now: float, promote_after_seconds: float) -> tuple | None:
+    """Move a long-waiting non-retained waiter to the head of the queue.
+
+    Retained priority (LP-0MVI2VRT2000V1AP) is bounded in time
+    (`LP-0MXNUGC3H006THEC` AC4, *returning sessions keep retention priority
+    without starving other sessions*): once a newcomer has waited
+    *promote_after_seconds*, a steady stream of returning sessions must not keep
+    jumping it, so it is promoted ahead of the retained class at the next
+    arrival. No-op when promotion is disabled (``0``), which keeps the
+    pre-change ordering byte-for-byte.
+    """
+    if promote_after_seconds <= 0:
+        return None
+    for waiter in list(_waiters):
+        try:
+            retained = bool(waiter[3])
+        except (IndexError, TypeError):
+            retained = False
+        if retained:
+            continue
+        try:
+            age = now - float(waiter[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if age < promote_after_seconds:
+            continue
+        try:
+            _waiters.remove(waiter)
+        except ValueError:
+            continue
+        _waiters.appendleft(waiter)
+        return waiter
+    return None
+
+
 def _enqueue(
     entry: tuple,
     retained: bool,
@@ -249,6 +284,10 @@ def _enqueue(
     so a long prefill that keeps losing still gets the slot once it has
     waited long enough.
     """
+    # Starvation bound across classes: an aged newcomer is moved ahead of the
+    # retained class before this entry is placed (LP-0MXNUGC3H006THEC AC4).
+    promoted = _promote_aged_newcomers(time.monotonic(), promote_after_seconds)
+
     def _eta_of(waiter: tuple) -> float | None:
         return waiter[4] if len(waiter) > 4 else None
 
@@ -271,8 +310,11 @@ def _enqueue(
         while segment_start < len(_waiters) and _waiters[segment_start][3]:
             segment_start += 1
         return _insert_sorted(entry, segment_start, len(_waiters), _key)
-    insert_at = 0
-    for index, existing in enumerate(_waiters):
+    # An aged newcomer promoted to the head outranks the retained class, so a
+    # retained arrival is placed after it rather than in front of it.
+    insert_at = 1 if promoted is not None and _waiters and _waiters[0] is promoted else 0
+    for index in range(insert_at, len(_waiters)):
+        existing = _waiters[index]
         if existing[3] if len(existing) > 3 else False:
             insert_at = index + 1
         else:

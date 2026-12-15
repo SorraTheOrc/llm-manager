@@ -764,6 +764,23 @@ async def _update_session_and_slot(
                         cached_tokens=_cached,
                         prompt_tokens=_prompt,
                     )
+                    # Confirm or invalidate a pending restored snapshot from
+                    # the measured cached ratio (LP-0MXNUGC3H006THEC): a
+                    # restored-but-invalidated (hybrid-attention) snapshot is
+                    # dropped and the session cooled down so the next turn
+                    # falls back to cold prefill instead of thrashing.
+                    try:
+                        from proxy.router_helpers import _server_config_of
+                        from proxy.virtual_slot_scheduler import note_measured_turn
+
+                        note_measured_turn(
+                            session_id,
+                            cached_tokens=_cached,
+                            prompt_tokens=_prompt,
+                            server_config=_server_config_of(srv),
+                        )
+                    except Exception:
+                        pass
                     # Record the prompt size + message fingerprints so the
                     # *next* turn can earn expected-reuse credit even when
                     # this turn measured 0 cached tokens (LP-0MVI2XOTY008Q4UV).
@@ -845,6 +862,21 @@ async def _update_session_and_slot(
                     session_id[:8] if session_id else "unknown",
                     slot_id,
                 )
+                # Retain the fresh snapshot in the bounded LRU pool
+                # (LP-0MXNUGC3H006THEC): bounds entries and disk budget and
+                # retires evicted snapshots together with their sidecars.
+                try:
+                    from proxy.router_helpers import _server_config_of
+                    from proxy.virtual_slot_scheduler import note_snapshot_saved
+
+                    note_snapshot_saved(
+                        session_id,
+                        slot_filename,
+                        _server_config_of(srv),
+                        tokens=_measured_prompt_tokens,
+                    )
+                except Exception:
+                    pass
                 # Update per-session cached-tokens ratio (LP-0MRMMBZ7T007ER59)
                 # as a FALLBACK when no real usage data was reported.
                 if session_id and srv.current_model and not _real_usage_applied:
@@ -1100,7 +1132,29 @@ async def _cleanup_after_request(
         # remove the dispatch record instead of letting it linger with
         # a 60-second inactive lease — these one-shot sessions won't
         # return, so accumulating inactive records would block slots.
-        if not session_explicit and session_id:
+        #
+        # Per-turn virtual-slot scheduler (LP-0MXNUGC3H006THEC): with the
+        # feature enabled the physical slot lease is per-turn for explicit
+        # sessions too — the completed session's record is released at turn end
+        # (reason=virtual_slot_turn_end) instead of held for the post-stream
+        # cooldown, while its warm snapshot stays in the bounded LRU pool as its
+        # virtual slot. That is what lets >= 4 sessions interleave locally over
+        # the 2 physical slots without per-session lease starvation.
+        try:
+            from proxy.router_helpers import _server_config_of as _vslot_cfg_of
+            from proxy.virtual_slot_scheduler import (
+                note_turn_end as _vslot_note_turn_end,
+            )
+            from proxy.virtual_slot_scheduler import (
+                virtual_slot_enabled as _vslot_enabled_fn,
+            )
+
+            _vslot_cfg = _vslot_cfg_of(srv)
+            _vslot_on = bool(_vslot_enabled_fn(_vslot_cfg))
+        except Exception:
+            _vslot_cfg = {}
+            _vslot_on = False
+        if (_vslot_on or not session_explicit) and session_id:
             try:
                 lock = getattr(srv, "local_dispatch_records_lock", None)
                 if lock is not None:
@@ -1123,10 +1177,16 @@ async def _cleanup_after_request(
                             records.get(record_key)
                         ):
                             removed_record = records.pop(record_key, None)
+                            _release_reason = (
+                                "virtual_slot_turn_end"
+                                if session_explicit and _vslot_on
+                                else "non_explicit"
+                            )
                             try:
                                 srv.logger.info(
-                                    "lease_released session=%s reason=non_explicit",
+                                    "lease_released session=%s reason=%s",
                                     session_id if session_id else "unknown",
+                                    _release_reason,
                                     extra=_client_identity_extra(request),
                                 )
                             except Exception:
@@ -1136,11 +1196,16 @@ async def _cleanup_after_request(
                             _note_local_dispatch_release(
                                 srv,
                                 session_id,
-                                reason="non_explicit",
+                                reason=_release_reason,
                                 record=removed_record,
                                 record_key=record_key,
                                 endpoint=backend,
                             )
+            except Exception:
+                pass
+        if _vslot_on and session_id:
+            try:
+                _vslot_note_turn_end(session_id, _vslot_cfg)
             except Exception:
                 pass
 
@@ -1566,6 +1631,16 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
         server_config, session_id, body_json, endpoint
     )
     slot_enabled = slot_id is not None and slot_filename is not None
+    # Per-turn virtual-slot scheduler (LP-0MXNUGC3H006THEC): bind this turn's
+    # physical slot so turn-end release and the bounded snapshot pool observe
+    # the real assignment. Inert unless session_virtual_slot_enabled is set.
+    if slot_id is not None and session_id:
+        try:
+            from proxy.virtual_slot_scheduler import note_turn_start
+
+            note_turn_start(session_id, server_config, slot_id=slot_id)
+        except Exception:
+            pass
 
     # Log request with resolved session_id and slot_id (LP-0MQQSM1V7004QOGL)
     log_request(
@@ -2292,6 +2367,8 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             model=slot_model_payload,
                             endpoint=endpoint,
                             session_id=session_id,
+                            server_config=server_config,
+                            body_json=body_json,
                         )
 
                         if restored:
@@ -4504,6 +4581,8 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             endpoint=endpoint,
                             source="router",
                             session_id=session_id,
+                            server_config=server_config,
+                            body_json=body_json,
                         )
 
                         if restored:

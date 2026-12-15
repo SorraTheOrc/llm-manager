@@ -3630,6 +3630,47 @@ server:
   # 0.13-0.58 s p50 at 38-100k tokens (LP-0MVKU2ID0005FOJN), so a busy session
   # must not turn every turn into a KV write. 0 disables the limit.
   session_slot_completion_save_min_interval_seconds: 60
+  # -----------------------------------------------------------------------
+  # Per-turn virtual-slot scheduler with a bounded LRU snapshot pool
+  # (LP-0MXNUGC3H006THEC, epic LP-0MXNUFNZM003YTA9 step 4).
+  #
+  # The physical geometry is unchanged: session_slot_pool_size stays 2 and
+  # local_model_ctx_size stays 655,360 (327,680 per slot). The scheduler instead
+  # multiplexes N *virtual* session slots over those 2 physical slots at
+  # per-turn granularity: a session's physical slot lease is released at turn
+  # end (not held for the post-stream cooldown) while its warm snapshot stays in
+  # a bounded LRU pool; the next turn (of any session) restores its snapshot
+  # into any free physical slot when the predicted cached ratio clears the
+  # break-even threshold, else falls back to cold prefill.
+  #
+  # Disabled when absent so existing behaviour is byte-for-byte unchanged;
+  # shipped `true` here after the busy-gate-fixed bake-off (GO, evidence in
+  # proxy/benchmarks/results/pool_bakeoff_virtual_2026_12_15/ and
+  # docs/dev/virtual-slot-scheduler-LP-0MXNUGC3H006THEC.md).
+  session_virtual_slot_enabled: true
+  # Logical (virtual) session slots over the physical slots. >= 4 so at least
+  # four sessions interleave locally; default 8 (the virtual-slot spike size).
+  session_virtual_slot_pool_size: 8
+  # Configured disk budget for retained snapshots: LRU pruning deletes the
+  # oldest snapshot together with its .ratio.json sidecar until the total fits.
+  # 20 GiB matches the cleanup budget (scripts/cleanup-slot-cache.sh).
+  session_snapshot_pool_max_gib: 20
+  # Entry cap on the retained snapshot pool (default = the virtual slot count).
+  # session_snapshot_pool_max_entries: 8
+  # Restore break-even gate: skip a restore whose predicted cached ratio is
+  # below max(floor, restore_cost_s * cold_rate / prompt_tokens). The floor
+  # stops a low-confidence prediction being restored on a large prompt; the
+  # economic term prices the measured restore cost (0.02-0.09 s) against the
+  # measured cold prefill rate (156-254 tok/s). Below the threshold the request
+  # falls back to cold prefill (slot_restore_skipped reason=below_break_even).
+  session_snapshot_restore_min_cached_ratio: 0.05
+  # Cooldown after a failed or invalidated (hybrid-attention) restore for that
+  # session: prevents restoring the same unprofitable snapshot every turn.
+  session_snapshot_restore_cooldown_seconds: 300
+  # Window in which a returning session's retained snapshot keeps eviction
+  # priority (it is evicted only after non-priority entries; the pool always
+  # enforces its caps, so priority cannot starve the bound).
+  session_snapshot_retention_priority_seconds: 900
   # Circuit breaker: after this many consecutive save/restore failures for
   # a slot, stop issuing persistence calls for that slot until the cooldown
   # expires. Prevents piling doomed KV-cache copies onto a wedged GPU.
