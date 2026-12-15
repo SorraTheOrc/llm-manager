@@ -4538,6 +4538,11 @@ class OccupantOccupancy:
     measured_service_seconds: float = 0.0
     lease_hold_seconds: float = 0.0
     total_seconds: float = 0.0
+    #: Number of foreign dispatch leases skipped as verified idle
+    #: (LP-0MXMI4TYQ002JJSC): a lease with no in-flight streaming token is
+    #: non-occupancy by the same predicate the concurrency-gate reuse uses.
+    #: Reported so a reduced occupancy is attributable from the guard log.
+    verified_idle_excluded: int = 0
 
 
 def _live_prefill_remaining_seconds(
@@ -4636,6 +4641,14 @@ def _live_prefill_occupancy(
     lower bound. A record with *no* measured progress signal keeps the raw
     lease ceiling — the under-pricing cure above must never be relaxed.
 
+    LP-0MXMI4TYQ002JJSC (verified-idle occupancy): a foreign lease with no
+    in-flight streaming dispatch token is verified idle by the same predicate
+    the routing concurrency gate uses (:func:`proxy.provider._is_foreign_
+    verified_idle_non_occupancy`), so it contributes **0** occupancy instead of
+    being priced from its lease age. Honours the same
+    ``local_idle_lease_reuse_enabled`` rollback key; the count of skipped
+    leases travels on :attr:`OccupantOccupancy.verified_idle_excluded`.
+
     Fail-open by construction (LP-0MVS9YK9P006M1NQ AC3): a missing/invalid
     ``new_tokens``, ``eta_prefill_s``, ``started_at`` or ``expires_at``,
     malformed timestamps, a missing record set, or an uncalibrated contended
@@ -4650,15 +4663,29 @@ def _live_prefill_occupancy(
             return OccupantOccupancy()
         _now = time.monotonic() if now is None else float(now)
         config = getattr(srv, "config", None)
+        # Verified-idle predicate (LP-0MXMI4TYQ002JJSC): reuse the gate's own
+        # predicate and rollback key rather than re-implementing liveness.
+        exclude_verified_idle = False
+        is_verified_idle = None
+        if exclude_session:
+            try:
+                from proxy.provider import (
+                    _is_foreign_verified_idle_non_occupancy,
+                    _local_idle_lease_reuse_enabled,
+                )
+
+                if _local_idle_lease_reuse_enabled(config):
+                    is_verified_idle = _is_foreign_verified_idle_non_occupancy
+                    exclude_verified_idle = True
+            except Exception:
+                exclude_verified_idle = False
+                is_verified_idle = None
         service_total = 0.0
         lease_total = 0.0
         total = 0.0
+        verified_idle_excluded = 0
         for key, record in list(records.items()):
             if not isinstance(record, dict):
-                continue
-            if not record.get("active"):
-                continue
-            if record.get("first_byte_seen"):
                 continue
             session_id = _dispatch_key_session_id(key)
             if exclude_session is not None and session_id == exclude_session:
@@ -4670,6 +4697,20 @@ def _live_prefill_occupancy(
                 and record_endpoint != endpoint
             ):
                 continue
+            if (
+                exclude_verified_idle
+                and is_verified_idle is not None
+                and is_verified_idle(key, record, exclude_session)
+            ):
+                # Counted before the ``active`` skip: an inactive retention
+                # lease is non-occupancy too, and the guard log must show the
+                # predicate was applied whenever it removed a lease.
+                verified_idle_excluded += 1
+                continue
+            if not record.get("active"):
+                continue
+            if record.get("first_byte_seen"):
+                continue
             service, lease, priced = _occupant_hold_breakdown(record, config, _now)
             service_total += service
             lease_total += lease
@@ -4678,6 +4719,7 @@ def _live_prefill_occupancy(
             measured_service_seconds=max(0.0, service_total),
             lease_hold_seconds=max(0.0, lease_total),
             total_seconds=max(0.0, total),
+            verified_idle_excluded=verified_idle_excluded,
         )
     except Exception:
         return OccupantOccupancy()

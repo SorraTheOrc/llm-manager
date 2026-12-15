@@ -1708,7 +1708,10 @@ server:
   # ROLLBACK — one value, byte-for-byte: set
   # `local_idle_lease_reuse_enabled: false`. A foreign idle lease counts as
   # occupancy again and the request falls through with `local_concurrency_limit`
-  # exactly as before this change; no reuse line is emitted. `false` / `0` /
+  # exactly as before this change; no reuse line is emitted. The admission
+  # guard's occupancy pricing uses the same predicate and rollback key
+  # (LP-0MXMI4TYQ002JJSC), so `false` restores its pre-change pricing too.
+  # `false` / `0` /
   # `off` / `no` are all accepted; a missing or malformed value keeps the
   # default (a typo never silently disables the reuse). No code revert and no
   # extra restart-ordering constraint beyond the usual process restart.

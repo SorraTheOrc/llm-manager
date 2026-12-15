@@ -1806,6 +1806,10 @@ class ProjectedWait:
     #: ``eta * busy_slots`` floor alone governs. Reported so a refusal can be
     #: attributed to measured blocker evidence rather than inferred.
     measured_occupancy_seconds: float = 0.0
+    #: Whether the measured occupant term skipped at least one verified-idle
+    #: foreign lease (LP-0MXMI4TYQ002JJSC). Reported so a reduced occupancy is
+    #: never mistaken for a faster model / calibration change.
+    occupant_verified_idle: bool = False
 
 
 def projected_wait_seconds(
@@ -1816,6 +1820,7 @@ def projected_wait_seconds(
     config: dict | None = None,
     occupant_prefill_seconds: float | None = None,
     contended: bool | None = None,
+    occupant_verified_idle: bool = False,
 ) -> ProjectedWait:
     """Projected pre-gate wait for a newcomer behind *busy_slots* occupants.
 
@@ -1842,6 +1847,10 @@ def projected_wait_seconds(
     ``None``/unparseable values leave the floor verdict byte-for-byte
     unchanged, so every caller that does not probe the live records keeps
     today's behaviour.
+
+    *occupant_verified_idle* (LP-0MXMI4TYQ002JJSC) records that the measured
+    occupant term skipped at least one verified-idle foreign lease; it only
+    annotates the projection/log so a reduced occupancy is attributable.
 
     *contended* (LP-0MVS9Y76R004B5M8) selects the co-residency calibration
     window: when True the newcomer's own prefill is priced from the contended
@@ -1881,6 +1890,7 @@ def projected_wait_seconds(
         busy_slots=busy,
         coefficients=coeffs,
         measured_occupancy_seconds=measured_occupancy,
+        occupant_verified_idle=bool(occupant_verified_idle),
     )
 
 
@@ -1977,6 +1987,10 @@ class AdmissionDecision:
     #: inferred from the aggregate occupancy term. ``None`` only when no
     #: projection was costed at all (``policy_off`` / cold-prefill refusal).
     occupant_hold_seconds: float | None = None
+    #: True when the occupancy projection skipped at least one verified-idle
+    #: foreign lease (LP-0MXMI4TYQ002JJSC) — the pricing line reports it so a
+    #: reduced occupancy is never mistaken for a faster model.
+    occupant_verified_idle: bool = False
     #: Basis the ``new_tokens`` price was derived from (LP-0MWRQ6LSV009DVP4
     #: AC1): ``measured`` when a measured resident prefix priced the request,
     #: ``predicted`` when the predicted ratio did (or the ``predicted``
@@ -2135,6 +2149,7 @@ def evaluate_admission(
     busy_slots: int = 0,
     in_flight_prefills: int | None = None,
     occupant_prefill_seconds: float | None = None,
+    occupant_verified_idle: bool = False,
     contended: bool | None = None,
     capacity_admitted: bool = False,
     residency_measured: bool | None = None,
@@ -2381,6 +2396,11 @@ def evaluate_admission(
             occupant_hold_seconds=(
                 projected.measured_occupancy_seconds if projected else None
             ),
+            occupant_verified_idle=(
+                projected.occupant_verified_idle
+                if projected
+                else bool(occupant_verified_idle)
+            ),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
             base_prefill_ms=(
@@ -2593,6 +2613,7 @@ def evaluate_admission(
         config,
         occupant_prefill_seconds=occupant_prefill_seconds,
         contended=_contended,
+        occupant_verified_idle=occupant_verified_idle,
     )
     coeffs = projected.coefficients
     eta = projected.own_prefill_seconds
@@ -2694,6 +2715,7 @@ def evaluate_admission(
         contended_samples=coeffs.contended_samples,
         cold_samples=coeffs.cold_samples,
         occupant_hold_seconds=projected.measured_occupancy_seconds,
+        occupant_verified_idle=projected.occupant_verified_idle,
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
         base_prefill_ms=coeffs.base_prefill_ms,
@@ -3144,6 +3166,7 @@ def record_guard_decision(
         "local_admission_guard decision=%s reason=%s%s enforced=%s "
         "eta_prefill_s=%.1f eta_occupancy_s=%.1f occupant_hold_s=%.1f "
         "occupant_service_s=%.1f occupant_lease_s=%.1f "
+        "occupant_verified_idle=%s "
         "projected_wait_s=%.1f "
         "budget_s=%.1f bound_s=%.1f deadline_s=%.1f deadline_budget_s=%.1f "
         "new_tokens=%d budget_tokens=%d "
@@ -3168,6 +3191,7 @@ def record_guard_decision(
         # lease hold, so an over-priced occupancy verdict is attributable.
         float(occupant_service_seconds or 0.0),
         float(occupant_lease_seconds or 0.0),
+        "true" if decision.occupant_verified_idle else "false",
         float(projected),
         float(decision.budget_seconds or 0.0),
         float(

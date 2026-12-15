@@ -10210,8 +10210,60 @@ def _measured_slot_remaining_seconds(
         return 0.0
 
 
+def _verified_idle_foreign_record_count(
+    config: dict, endpoint: str | None, session_id: str | None
+) -> int:
+    """Count present foreign verified-idle dispatch records for *endpoint*.
+
+    LP-0MXMI4TYQ002JJSC: used only to remove verified-idle foreign leases from
+    the guard's occupancy read while keeping the shared ``_local_concurrency_info``
+    call anonymous (so the own-record predicate stays routing-only). A record
+    that is not verified idle, the requester's own record, an expired record
+    and a legacy record without the streaming marker are not counted.
+    """
+    if not session_id or not endpoint:
+        return 0
+    try:
+        import proxy.server as _srv
+
+        records = getattr(_srv, "local_dispatch_records", None)
+        if not isinstance(records, dict) or not records:
+            return 0
+        try:
+            _server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+            default_ep = "http://localhost:{}".format(
+                int(_server_cfg.get("llama_server_port", 8080) or 8080)
+            )
+        except (TypeError, ValueError):
+            default_ep = "http://localhost:8080"
+        if endpoint == default_ep and not any(isinstance(k, tuple) for k in records):
+            # Legacy global-counter path: no per-record state to discount.
+            return 0
+        now = time.monotonic()
+        count = 0
+        for key, record in list(records.items()):
+            if not isinstance(record, dict):
+                continue
+            if isinstance(key, tuple) and len(key) == 2:
+                if key[0] != endpoint:
+                    continue
+            elif endpoint != default_ep:
+                continue
+            if not (record.get("active") or record.get("expires_at", 0) > now):
+                continue
+            if _is_foreign_verified_idle_non_occupancy(key, record, session_id):
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
 def _local_gate_occupancy(
-    config: dict, max_local: int, endpoint: str | None = None
+    config: dict,
+    max_local: int,
+    endpoint: str | None = None,
+    *,
+    requester_session_id: str | None = None,
 ) -> tuple[int, int]:
     """Return ``(busy_slots, in_flight_prefills)`` for this request's gate.
 
@@ -10243,6 +10295,13 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     ``busy_slots=1 in_flight_prefills=1; available_slots=0`` for every other
     session.
 
+    *requester_session_id* (LP-0MXMI4TYQ002JJSC) discounts **foreign**
+    verified-idle leases (the same non-occupancy predicate and
+    ``local_idle_lease_reuse_enabled`` rollback the routing concurrency gate
+    uses) from the counted occupancy, without forwarding the session into the
+    anonymous ``_local_concurrency_info`` read (so the own-record predicate
+    stays routing-only). Absent it the pre-change pool-wide count is kept.
+
     Never raises: a routing decision must not break on an observability gap.
     """
     in_flight = 0
@@ -10257,6 +10316,14 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     try:
         cur_local, _ = _local_concurrency_info(config, endpoint=endpoint)
         cur_local = max(0, int(cur_local or 0))
+        if requester_session_id:
+            cur_local = max(
+                0,
+                cur_local
+                - _verified_idle_foreign_record_count(
+                    config, endpoint, requester_session_id
+                ),
+            )
     except Exception:
         cur_local = 0
     measured_busy = 0
@@ -10360,6 +10427,7 @@ def _local_occupant_occupancy(
                     ),
                     lease_hold_seconds=occupancy.lease_hold_seconds,
                     total_seconds=measured,
+                    verified_idle_excluded=occupancy.verified_idle_excluded,
                 )
     except Exception:
         pass
@@ -12190,7 +12258,10 @@ async def _prefill_admission_guard(
         # it, so the guard needs the occupants before it can compare against
         # the budget.
         occupancy, in_flight_prefills = _local_gate_occupancy(
-            config, max_local, endpoint=endpoint
+            config,
+            max_local,
+            endpoint=endpoint,
+            requester_session_id=session_id,
         )
         # Occupant-evidence pricing (LP-0MVOFVCA2008DQVE): price the remaining
         # service the in-flight prefills still owe, not the newcomer's own
@@ -12208,10 +12279,14 @@ async def _prefill_admission_guard(
             occupant_prefill_seconds = occupant_occupancy.total_seconds
             occupant_service_seconds = occupant_occupancy.measured_service_seconds
             occupant_lease_seconds = occupant_occupancy.lease_hold_seconds
+            occupant_verified_idle = bool(
+                getattr(occupant_occupancy, "verified_idle_excluded", 0)
+            )
         else:
             occupant_prefill_seconds = 0.0
             occupant_service_seconds = 0.0
             occupant_lease_seconds = 0.0
+            occupant_verified_idle = False
         decision = prefill_eta.evaluate_admission(
             config,
             model_name,
@@ -12221,6 +12296,7 @@ async def _prefill_admission_guard(
             busy_slots=occupancy,
             in_flight_prefills=in_flight_prefills,
             occupant_prefill_seconds=occupant_prefill_seconds,
+            occupant_verified_idle=occupant_verified_idle,
             capacity_admitted=capacity_admitted,
             # Deadline token capacity (LP-0MW957RB3000ER79 AC3): a measured
             # residency record prices the measured new tokens; anything else

@@ -2937,6 +2937,46 @@ full deadline. Fail-open by construction: stale/missing slot evidence
 contributes nothing (byte-for-byte the old floor), an uncalibrated contended
 bucket contributes no guessed rate, and the gate read stays a pure read.
 
+**Verified-idle leases price zero occupancy in the guard
+(LP-0MXMI4TYQ002JJSC).** The guard's occupancy term used to price a foreign
+occupant's remaining work from its lease age even when the lease was verified
+idle — the same state the routing concurrency gate already treats as
+non-occupancy under `local_idle_lease_reuse_enabled`. Both the measured
+occupant term (`router_helpers._live_prefill_occupancy`) and the gate count
+(`_local_gate_occupancy`) now use the reuse gate's predicate
+(`provider._is_foreign_verified_idle_non_occupancy`): a foreign lease with no
+in-flight streaming dispatch token (an `active: false` retention lease, or a
+finished-but-not-released `active: true` record with an empty
+`streaming_dispatch_tokens` set) contributes **0** occupancy. A lease holding
+at least one streaming token is genuine work and its occupancy is unchanged;
+a legacy record without the marker keeps the pre-change `active`-only count.
+The same `local_idle_lease_reuse_enabled: false` rollback restores the
+pre-change pricing exactly.
+
+The `local_admission_guard` pricing line carries `occupant_verified_idle=true|
+false` so a reduced occupancy is never mistaken for a faster model or a
+calibration change.
+
+*Measurement (AC4, equal 24 h window `2026-12-13 00:00:00 -> 2026-12-14
+00:00:00`, replay of the retained log via
+`python3 scripts/attribute_verified_idle_occupancy.py --log-dir
+/var/log/llama-proxy --start "2026-12-13 00:00:00" --end "2026-12-14
+00:00:00" --json`):* of 6,247 priced guard lines, 948 had a verified-idle
+foreign lease present, 5 had their occupancy term reduced and 3 replayed from
+`reject` to `admit`.
+
+| metric | before | after (same-window replay) |
+| --- | ---: | ---: |
+| `eta_occupancy_s` p50 / p90 / p99 / mean / max | 0.0 / 0.0 / 31.5 / 0.85 / 313.3 | 0.0 / 0.0 / 30.4 / 0.84 / 313.3 |
+| ETA-bound rejects | 47 | 44 |
+| `local_concurrency_limit` bounces | 1,365 | 1,365 (unchanged: the guard sits downstream of the concurrency gate) |
+
+The replay removes verified-idle foreign leases from the logged `busy_slots`
+and, when no foreign prefill is streaming, zeroes `occupant_hold_s`; a line
+with both a streaming and an idle foreign session keeps the logged measured
+hold (conservative). Re-run the same command on a post-deploy window of equal
+length to confirm the live distribution.
+
 The occupancy term matters because prefills are serialised
 (`local_max_concurrent_prefills: 1`): the in-flight prefill holds the gate
 first, so a newcomer's real wait is its own prefill **plus** the service the
