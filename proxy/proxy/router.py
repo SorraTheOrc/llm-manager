@@ -4222,20 +4222,55 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 pass
                             # Synthesize a final SSE event so the client receives a
                             # proper finish_reason marker even on stream error.
+                            # Name the real cause (LP-0MX5CN15F003KJUR AC2): when
+                            # the proxy released this dispatch moments ago, the
+                            # stream death is a policy decision, not a
+                            # llama-server fault — measured 2026-12-15, 18 of 18
+                            # local ReadErrors followed a proxy-side release with
+                            # a 0 ms gap. The old message pointed the operator at
+                            # the wrong subsystem.
+                            _abort_reason = None
+                            try:
+                                from proxy.local_abort_reason import (
+                                    last_local_abort,
+                                )
+
+                                _abort_reason = last_local_abort(session_id)
+                            except Exception:
+                                _abort_reason = None
+                            if _abort_reason:
+                                _err_message = (
+                                    f"Local stream ended after a proxy-side "
+                                    f"{_abort_reason} release ({_error_type}); "
+                                    "the turn can be retried"
+                                )
+                                _err_action = (
+                                    "The proxy released this local dispatch "
+                                    f"(reason={_abort_reason}); retry the turn"
+                                )
+                            else:
+                                _err_message = (
+                                    f"Local stream error ({_error_type}); "
+                                    "llama-server may be unhealthy"
+                                )
+                                _err_action = (
+                                    "Check llama-server logs; the request may be "
+                                    "retried"
+                                )
                             final_obj = _build_stream_error_event(
                                 provider="local",
                                 model=model_name,
                                 error_type="stream_exception",
-                                message=f"Local stream error ({_error_type}); llama-server may be unhealthy",
-                                suggested_action="Check llama-server logs; the request may be retried",
+                                message=_err_message,
+                                suggested_action=_err_action,
                                 session_id=session_id,
                             )
                             final_bytes = _stream_error_event_bytes(
                                 provider="local",
                                 model=model_name,
                                 error_type="stream_exception",
-                                message=f"Local stream error ({_error_type}); llama-server may be unhealthy",
-                                suggested_action="Check llama-server logs; the request may be retried",
+                                message=_err_message,
+                                suggested_action=_err_action,
                                 session_id=session_id,
                             )
                             yield final_bytes

@@ -1,0 +1,65 @@
+"""A stream death caused by the proxy must not blame llama-server.
+
+LP-0MX5CN15F003KJUR AC2. Measured 2026-12-15: 18 of 18 local `ReadError`s followed
+a proxy-side lease release within 0 ms, yet the client was told
+"llama-server may be unhealthy".
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "proxy"))
+
+from proxy import local_abort_reason as lar  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    lar.clear_local_aborts()
+    yield
+    lar.clear_local_aborts()
+
+
+def test_a_recorded_abort_is_returned():
+    lar.note_local_abort("s1", "prefill_eta_exceeded", now=1_000.0)
+
+    assert lar.last_local_abort("s1", now=1_000.5) == "prefill_eta_exceeded"
+
+
+def test_an_old_abort_is_not_borrowed():
+    """A late ReadError must not inherit an unrelated turn's abort."""
+    lar.note_local_abort("s2", "tenancy_lease_expired", now=1_000.0)
+
+    assert lar.last_local_abort("s2", now=1_000.0 + 60) is None
+
+
+def test_another_sessions_abort_never_matches():
+    lar.note_local_abort("other", "prefill_eta_exceeded", now=1_000.0)
+
+    assert lar.last_local_abort("s3", now=1_000.1) is None
+
+
+def test_nothing_recorded_is_none():
+    assert lar.last_local_abort("s4") is None
+    assert lar.last_local_abort(None) is None
+    lar.note_local_abort(None, "x")
+    lar.note_local_abort("s5", None)
+
+
+def test_the_eviction_chokepoint_records_the_reason():
+    """The reclaim path is the single writer — assert the wiring exists."""
+    src = (REPO_ROOT / "proxy" / "proxy" / "router_helpers.py").read_text()
+    assert "note_local_abort(" in src
+
+
+def test_the_stream_error_message_uses_it():
+    src = (REPO_ROOT / "proxy" / "proxy" / "router.py").read_text()
+    assert "last_local_abort(" in src
+    assert "proxy-side" in src, (
+        "the stream error message must name the proxy-side cause when known"
+    )

@@ -5213,6 +5213,16 @@ def _record_local_eviction(
     except Exception:
         pass
 
+    # Name the abort for the stream-error message (LP-0MX5CN15F003KJUR AC2): a
+    # ReadError that follows a proxy-side release must not be reported as a
+    # llama-server fault.
+    try:
+        from proxy.local_abort_reason import note_local_abort
+
+        note_local_abort(session_key, reason)
+    except Exception:
+        pass
+
     slot_owner = slot_owner_session or session_key
     try:
         from proxy.admission_events import log_local_eviction
