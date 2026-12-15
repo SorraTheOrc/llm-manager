@@ -461,6 +461,12 @@ def test_build_pins_a_rev_before_configuring(tmp_path):
     )
     cmake_stub.chmod(0o755)
 
+    # patchelf is not installed on this host (see _fake_tools); the script's
+    # pre-flight check requires it on PATH even for the build-only path.
+    patchelf_stub = tools / "patchelf"
+    patchelf_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    patchelf_stub.chmod(0o755)
+
     record_file = tmp_path / "record.json"
     proc = subprocess.run(
         [SCRIPT, "--rev", "98c7da3730c48714ded9bb79cc74da276cebf0a0",
