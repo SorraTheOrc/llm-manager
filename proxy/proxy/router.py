@@ -207,6 +207,43 @@ def _log_measured_prefill(srv, session_id, model_name, measured) -> None:
         pass
 
 
+async def _record_prefill_progress(
+    srv, endpoint, session_id, processed: int | None
+) -> None:
+    """Feed the measured prefill progress into the dispatch record.
+
+    LP-0MWNRBUUX0015S4A: ``record["last_progress"]`` is what the runaway-ETA cut
+    consults to project completion from the *measured* rate
+    (``_projected_prefill_completion_s``). Nothing populated it on this build —
+    measured 2026-12-15, **107 of 111** abandoned-slot records were
+    ``progress_observed=no`` — so the conservative ``elapsed > 2 x ETA`` bound
+    still cut dispatches that were progressing. The proxy already observes the
+    count in each ``prompt_progress`` event (``processed``); record the maximum
+    seen so a reordered or duplicate event cannot move it backwards. Never raises.
+    """
+    try:
+        if processed is None or session_id is None:
+            return
+        value = int(processed)
+        if value <= 0:
+            return
+        _lock = getattr(srv, "local_dispatch_records_lock", None)
+        if _lock is None:
+            return
+        record_key = _dispatch_lease_key(endpoint, session_id)
+        async with _lock:
+            _record = getattr(srv, "local_dispatch_records", {}).get(record_key)
+            if isinstance(_record, dict):
+                try:
+                    current = int(_record.get("last_progress") or 0)
+                except (TypeError, ValueError):
+                    current = 0
+                if value > current:
+                    _record["last_progress"] = value
+    except Exception:
+        pass
+
+
 async def _stamp_measured_prefill_record(srv, endpoint, session_id, measured) -> None:
     """Expose the measurement on the dispatch record (F2 AC3). Never raises."""
     try:
@@ -3397,6 +3434,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 _measured_prefill.set_measured_prefill(
                                     model_name, session_id, _measured
                                 )
+                                # Advance the dispatch record's progress clock so
+                                # the runaway-ETA cut is priced from the measured
+                                # rate rather than a blind elapsed bound
+                                # (LP-0MWNRBUUX0015S4A). Every event, not only the
+                                # first: the projection needs the latest count.
+                                try:
+                                    await _record_prefill_progress(
+                                        srv,
+                                        endpoint,
+                                        session_id,
+                                        getattr(_progress, "processed", None),
+                                    )
+                                except Exception:
+                                    pass
                                 if _prompt_progress.events_seen == 1:
                                     # AC6: one attributable line per dispatch.
                                     # LP-0MW81DS4W008DKDV: the same (first)
