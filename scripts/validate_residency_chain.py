@@ -181,6 +181,14 @@ def collect(log_dir: Path, since: str) -> dict:
                         abort_since_bound += 1
                         kv = dict(_KV.findall(line))
                         sess = kv.get("session")
+                        # The PRICED basis wins when the line carries it
+                        # (LP-0MXNW7LT6006YC2Q): a `priced_basis=cold` abort had
+                        # no guard credit at all, so no rung can be blamed for
+                        # it however the ladder voted. Older lines without the
+                        # field keep the ladder-source join.
+                        priced = kv.get("priced_basis")
+                        if priced == "cold":
+                            continue
                         hist = sources.get(sess, [])
                         for when, src in reversed(hist):
                             if (dt.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")

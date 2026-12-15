@@ -30,6 +30,30 @@ logger = logging.getLogger("llama-proxy.router")
 
 
 # Lazy server import — avoids circular imports when server.py imports us
+def _abort_priced_basis(measured, decision) -> str:
+    """The priced basis of an aborted dispatch, for the abort line.
+
+    LP-0MXNW7LT6006YC2Q: the abort join used to read the session's last ladder
+    source, which names what the *router* saw — not what the **guard** priced.
+    After `recorded_prefix` was removed from the guard's evidence set the two
+    disagree, and the join still blamed a rung the guard could no longer use.
+
+    ``priced_basis=<measured|cold>`` and ``priced_cached_ratio=`` come from the
+    abort decision itself: a dispatch priced from a measured prefix has
+    ``priced_new_tokens`` below the whole prompt.
+    """
+    try:
+        total = int(getattr(measured, "total", 0) or 0)
+        priced = int(getattr(decision, "priced_new_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return "priced_basis=unknown"
+    if total <= 0:
+        return "priced_basis=unknown"
+    ratio = max(0.0, min(1.0, 1.0 - (priced / float(total))))
+    basis = "measured" if priced < total else "cold"
+    return f"priced_basis={basis} priced_cached_ratio={ratio:.4f}"
+
+
 def _srv():
     import proxy.server as _m
     return _m
@@ -2757,7 +2781,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 "measured_new_tokens=%s priced_new_tokens=%s "
                                 "deficit_ratio=%s bound_tokens=%s "
                                 "measured_eta_s=%s budget_s=%s "
-                                "elapsed_s=%.1f → cancelling local dispatch "
+                                "elapsed_s=%.1f %s → cancelling local dispatch "
                                 "early and detouring to the next provider",
                                 session_id or "unknown",
                                 model_name or "unknown",
@@ -2776,6 +2800,14 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 ),
                                 _format_abort_seconds(_abort_decision.budget_s),
                                 _abort_elapsed,
+                                # The credit the GUARD actually priced
+                                # (LP-0MXNW7LT6006YC2Q): a join on the ladder
+                                # source cannot tell "the router saw a prefix"
+                                # from "the guard priced one", and after the
+                                # recorded_prefix revert those differ.
+                                _abort_priced_basis(
+                                    _abort_measured, _abort_decision
+                                ),
                             )
                         except Exception:
                             pass
