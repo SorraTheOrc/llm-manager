@@ -247,6 +247,14 @@ class TestLogLineParsing:
                 "n_tokens = 500, batch.n_tokens = 500, progress = 0.5",
                 (1, 500, 0.5),
             ),
+            # Deployed llama.cpp build logs prompt progress on print_timing
+            # (not update_slots) — the real slot id must still be parsed.
+            (
+                "[33825] 100.48.583.130 I slot print_timing: id  1 | task 76519 "
+                "| prompt processing, n_tokens =   9845, progress = 0.96, "
+                "t =  12.21 s / 806.57 tokens per second",
+                (1, 9845, 0.96),
+            ),
         ],
     )
     def test_parses_real_log_shapes(self, line, expected):

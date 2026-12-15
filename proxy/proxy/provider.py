@@ -10038,6 +10038,178 @@ def _resolve_tenancy_idle(config: dict | None) -> float | None:
         return None
 
 
+def _default_local_endpoint(config: dict | None) -> str:
+    """The default single-server local endpoint the proxy itself launches."""
+    try:
+        server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+        port = int(server_cfg.get("llama_server_port", 8080) or 8080)
+    except (TypeError, ValueError):
+        port = 8080
+    return f"http://localhost:{port}"
+
+
+def _measured_slot_state(
+    config: dict | None, endpoint: str | None = None
+) -> tuple[set[int], set[int]]:
+    """Return measured ``(occupied_slot_ids, prefilling_slot_ids)``.
+
+    LP-0MVZF50MJ00654O1: the admission gate's occupancy used to come only from
+    proxy-owned dispatch records and prefill markers, so a slot genuinely held
+    on llama-server by work the proxy does not own (a direct-to-backend
+    compaction summary, an abandoned/draining prefill, or a marker/bookkeeping
+    race) was priced at 0 while a small warm prompt queued behind it until the
+    prefill deadline. This reads the *measured* slot signals the rest of the
+    proxy already derives:
+
+    - the fresh cached ``/slots`` detail via :mod:`proxy.residency`
+      (``is_processing`` / ``n_decoded`` -> prefill when nothing decoded yet),
+      and
+    - the fresh llama-server log progress cache
+      (``observability._slot_progress_cache``), which is exactly the signal
+      that remains when ``/slots`` is held for >15 s during a long prefill
+      (LP-0MUXTW4MD003TVIC).
+
+    The union is delegated to :func:`observability.measured_occupied_slot_ids`
+    (the same derivation the status surface and residual analyser use, so
+    occupancy cannot drift between them), then reconciled against the fresh
+    ``/slots`` detail: a slot that snapshot reports idle is not occupied even
+    if a fossil log line is still inside its trust window. Fail-open: a
+    missing/stale snapshot and an empty progress cache return ``(set(), set())``
+    byte-for-byte as before. Never raises.
+    """
+    occupied: set[int] = set()
+    prefilling: set[int] = set()
+    try:
+        from proxy import observability
+        from proxy.residency import get_residency_view
+
+        view = get_residency_view(endpoint=endpoint)
+        fresh_slots: list[dict] = []
+        fresh_idle: set[int] = set()
+        decode_ids: set[int] = set()
+        if view.known:
+            for slot in view.slots:
+                if (
+                    endpoint is not None
+                    and slot.endpoint
+                    and slot.endpoint != endpoint
+                ):
+                    continue
+                fresh_slots.append(
+                    {"slot_id": slot.slot_id, "is_processing": slot.is_processing}
+                )
+                if not slot.is_processing:
+                    fresh_idle.add(slot.slot_id)
+                    continue
+                if slot.prefilling:
+                    prefilling.add(slot.slot_id)
+                else:
+                    decode_ids.add(slot.slot_id)
+        occupied = set(
+            observability.measured_occupied_slot_ids(fresh_slots)
+        )
+        # The log-derived progress cache is only the proxy-launched local
+        # server's log, so it is scoped to the default endpoint.
+        log_scoped = endpoint is None or endpoint == _default_local_endpoint(config)
+        if not log_scoped:
+            occupied &= {
+                entry["slot_id"]
+                for entry in fresh_slots
+                if entry.get("is_processing")
+            }
+        else:
+            now = time.time()
+            for sid, entry in list(observability._slot_progress_cache.items()):
+                if not isinstance(sid, int) or isinstance(sid, bool):
+                    continue
+                if sid in decode_ids or sid in fresh_idle:
+                    continue
+                if not observability._slot_progress_is_fresh(entry, now):
+                    continue
+                try:
+                    progress = float(entry.get("progress"))
+                except (TypeError, ValueError):
+                    continue
+                if progress < 1.0:
+                    prefilling.add(sid)
+        # A fresh snapshot saying the slot is idle is authoritative over a
+        # fossil log-progress entry inside the log cache's trust window.
+        occupied -= fresh_idle
+    except Exception:
+        return set(), set()
+    return occupied, prefilling
+
+
+def _measured_slot_remaining_seconds(
+    model_name: str | None,
+    config: dict | None,
+    endpoint: str | None = None,
+) -> float:
+    """Measured remaining prefill service from llama-server log progress.
+
+    LP-0MVZF50MJ00654O1: an occupant measured only through the log-progress
+    cache (a direct-to-backend compaction summary, a draining prefill, or any
+    slot with no live proxy dispatch record) has no ``new_tokens``/``eta``
+    record to price from. Its own ``prompt processing progress`` line carries
+    both the tokens consumed and the fraction of the prompt completed, so the
+    remaining uncached tokens are ``n_tokens * (1 - progress) / progress`` —
+    the occupant's measured work — priced at the contended co-residency rate.
+
+    Fail-open: only a genuinely in-progress entry (``0 < progress < 1``) with
+    positive ``n_tokens`` and a calibrated contended window contributes; a
+    missing/stale cache, an uncalibrated window or a malformed entry yields
+    ``0.0`` and leaves the symmetric floor in charge. Never raises.
+    """
+    if not model_name or config is None:
+        return 0.0
+    if endpoint is not None and endpoint != _default_local_endpoint(config):
+        # The tailed llama-server log belongs to the proxy-launched default
+        # server; never attribute its progress to another endpoint's slot.
+        return 0.0
+    try:
+        from proxy import observability, prefill_eta
+        from proxy.residency import get_residency_view
+
+        view = get_residency_view(endpoint=endpoint)
+        decode_ids: set[int] = set()
+        if view.known:
+            decode_ids = {
+                slot.slot_id
+                for slot in view.slots
+                if slot.is_processing and not slot.prefilling
+            }
+        now = time.time()
+        total = 0.0
+        for sid, entry in list(observability._slot_progress_cache.items()):
+            if not isinstance(sid, int) or isinstance(sid, bool):
+                continue
+            if sid in decode_ids:
+                continue
+            if not observability._slot_progress_is_fresh(entry, now):
+                continue
+            try:
+                n_tokens = int(entry.get("n_tokens"))
+                progress = float(entry.get("progress"))
+            except (TypeError, ValueError):
+                continue
+            if n_tokens <= 0 or not (0.0 < progress < 1.0):
+                continue
+            remaining_tokens = int(round(n_tokens * (1.0 - progress) / progress))
+            if remaining_tokens <= 0:
+                continue
+            seconds, coeffs = prefill_eta.estimate_prefill_seconds(
+                model_name, remaining_tokens, 0.0, config, contended=True
+            )
+            if not coeffs.calibrated:
+                continue
+            if not math.isfinite(seconds) or seconds <= 0.0:
+                continue
+            total += float(seconds)
+        return max(0.0, total)
+    except Exception:
+        return 0.0
+
+
 def _local_gate_occupancy(
     config: dict, max_local: int, endpoint: str | None = None
 ) -> tuple[int, int]:
@@ -10054,7 +10226,14 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     - the prefill-in-flight count (``_get_live_prefill_in_flight_count``), which is
       the signal that remains when per-slot prefill progress is unobservable
       (``prefill_progress_unobservable``, ``alive=False``). An in-flight
-      prefill must never be read as "free soon".
+      prefill must never be read as "free soon", and
+    - the **measured** slot occupancy (:func:`_measured_slot_state`): a slot
+      llama-server reports processing via the fresh ``/slots`` snapshot or
+      fresh log-derived prompt progress, even when the proxy owns no dispatch
+      record or marker for it (LP-0MVZF50MJ00654O1 — the gate-visibility tail:
+      a direct-to-backend compaction summary or a draining/abandoned prefill
+      held the slot while a small warm prompt was priced ``busy_slots=0`` and
+      stalled to the prefill deadline).
 
     LP-0MVKUKFSO008GI6O AC3: only in-flight entries *backed by a live
     dispatch record* are counted — an orphaned marker (record released by the
@@ -10080,13 +10259,27 @@ the occupied gate ahead of it* against the budget, so it needs the number of
         cur_local = max(0, int(cur_local or 0))
     except Exception:
         cur_local = 0
+    measured_busy = 0
+    measured_prefill = 0
+    try:
+        measured_occupied, measured_prefilling = _measured_slot_state(
+            config, endpoint=endpoint
+        )
+        measured_busy = len(measured_occupied)
+        measured_prefill = len(measured_prefilling)
+    except Exception:
+        measured_busy = 0
+        measured_prefill = 0
     try:
         pool = max(1, int(max_local or 1))
     except (TypeError, ValueError):
         pool = 1
+    # A measured in-progress prefill occupies the serialised prefill gate even
+    # when the proxy holds no marker for it.
+    in_flight = max(in_flight, measured_prefill)
     # Never claim more occupants than the gate can physically hold: a stale
     # counter must not multiply the occupancy term without bound.
-    busy = min(pool, max(cur_local, in_flight))
+    busy = min(pool, max(cur_local, in_flight, measured_busy))
     return busy, in_flight
 
 
@@ -10124,7 +10317,11 @@ def _local_occupant_prefill_seconds(
 
 
 def _local_occupant_occupancy(
-    endpoint: str | None = None, session_id: str | None = None
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    model_name: str | None = None,
+    config: dict | None = None,
 ):
     """Component-split measured occupancy of other sessions' live prefills.
 
@@ -10133,16 +10330,40 @@ def _local_occupant_occupancy(
     making an over-priced occupancy verdict attributable from one line. Returns
     ``None`` on any observability gap — the caller then logs ``0.0`` for every
     component, exactly as before this split.
+
+    LP-0MVZF50MJ00654O1: the live dispatch records cover only proxy-owned
+    work. When *model_name* and *config* are supplied, the measured remaining
+    prefill service of any occupied slot carrying fresh llama-server log
+    progress (:func:`_measured_slot_remaining_seconds`) is taken as a floor
+    with ``max`` (never summed, so a tracked occupant is not double-counted);
+    the projection therefore includes the slot holder's measured service even
+    when no dispatch record exists.
     """
     try:
         import proxy.server as _srv
-        from proxy.router_helpers import _live_prefill_occupancy
+        from proxy.router_helpers import OccupantOccupancy, _live_prefill_occupancy
 
-        return _live_prefill_occupancy(
+        occupancy = _live_prefill_occupancy(
             _srv, exclude_session=session_id, endpoint=endpoint
         )
     except Exception:
         return None
+    try:
+        if model_name and config is not None:
+            measured = _measured_slot_remaining_seconds(
+                model_name, config, endpoint=endpoint
+            )
+            if measured > occupancy.total_seconds:
+                occupancy = OccupantOccupancy(
+                    measured_service_seconds=max(
+                        occupancy.measured_service_seconds, measured
+                    ),
+                    lease_hold_seconds=occupancy.lease_hold_seconds,
+                    total_seconds=measured,
+                )
+    except Exception:
+        pass
+    return occupancy
 
 
 #: Attribute holding the real expiry (seconds from now) behind the recorded
@@ -11978,7 +12199,10 @@ async def _prefill_admission_guard(
         # priced term (``occupant_hold_s``) is attributable to its measured
         # service vs its raw lease hold.
         occupant_occupancy = _local_occupant_occupancy(
-            endpoint=endpoint, session_id=session_id
+            endpoint=endpoint,
+            session_id=session_id,
+            model_name=model_name,
+            config=config,
         )
         if occupant_occupancy is not None:
             occupant_prefill_seconds = occupant_occupancy.total_seconds

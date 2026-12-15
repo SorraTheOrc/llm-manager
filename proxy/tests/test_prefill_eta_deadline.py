@@ -853,3 +853,247 @@ def test_high_priority_refusal_emits_the_guard_log_line(caplog):
     assert "reason=prefill_eta_exceeds_deadline" in line
     assert "priority=high" in line
     assert "session=sess-high" in line
+
+
+# ---------------------------------------------------------------------------
+# LP-0MVZF50MJ00654O1 — measured slot occupancy closes the gate-visibility gap
+# ---------------------------------------------------------------------------
+
+_MODEL = "Qwen3"
+
+
+def _seed_measured_gate_class() -> None:
+    """Calibrate a small warm newcomer and a large contended occupant."""
+    # Warm newcomer (~5k prompt, solo path because ratio >= WARM_CACHE_RATIO).
+    for _ in range(6):
+        prefill_eta.record_dispatch_sample(_MODEL, 5_000, 0.0, 5_000 * 3.9)
+        prefill_eta.record_dispatch_sample(_MODEL, 5_000, 0.985, 500.0)
+    # Large occupant bucket, priced on the contended co-residency window.
+    for _ in range(6):
+        prefill_eta.record_dispatch_sample(
+            _MODEL, 40_000, 0.0, 40_000 * 8.33, contended=True
+        )
+        prefill_eta.record_cold_measured_sample(
+            _MODEL, 40_000, 0.0, 40_000, 40_000 * 8.33
+        )
+
+
+def _measured_cfg() -> dict:
+    return _cfg(
+        local_prefill_deadline_seconds=90,
+        local_admission_guard_budget_safety_fraction=0.95,
+        local_admission_guard_free_gate_deadline_budget=True,
+    )
+
+
+def test_measured_slot_occupancy_counts_untracked_processing_slot(monkeypatch):
+    """A slot the proxy owns no record/marker for is still measured occupancy.
+
+    The fresh cached ``/slots`` snapshot reports slot 0 processing with no
+    decoded token (prefill): the gate must price one busy, one in-flight
+    prefill even though ``local_dispatch_records`` and
+    ``local_prefill_in_flight`` are empty.
+    """
+    import time
+
+    import proxy.observability as obs
+    import proxy.provider as provider
+
+    monkeypatch.setattr(
+        obs,
+        "_last_slot_details_cache",
+        [
+            {
+                "slot_id": 0,
+                "is_processing": True,
+                "n_decoded": 0,
+                "context_tokens": None,
+                "id_task": 7,
+            }
+        ],
+    )
+    monkeypatch.setattr(obs, "_last_slot_details_at", time.monotonic())
+    monkeypatch.setattr(obs, "_slot_progress_cache", {})
+
+    busy, in_flight = provider._local_gate_occupancy(
+        _measured_cfg(), 1, endpoint="http://localhost:8080"
+    )
+
+    assert (busy, in_flight) == (1, 1)
+
+
+def test_measured_slot_occupancy_uses_fresh_log_progress_when_slots_held(
+    monkeypatch,
+):
+    """``/slots`` is held >15 s during a long prefill; fresh log progress counts."""
+    import time
+
+    import proxy.observability as obs
+    import proxy.provider as provider
+
+    # Stale/absent /slots detail (the exact situation during a long prefill),
+    # but a fresh llama-server prompt-progress line for slot 0.
+    monkeypatch.setattr(obs, "_last_slot_details_cache", [])
+    monkeypatch.setattr(obs, "_last_slot_details_at", 0.0)
+    monkeypatch.setattr(
+        obs,
+        "_slot_progress_cache",
+        {0: {"n_tokens": 50_000, "progress": 0.5, "timestamp": time.time()}},
+    )
+
+    busy, in_flight = provider._local_gate_occupancy(
+        _measured_cfg(), 1, endpoint="http://localhost:8080"
+    )
+
+    assert (busy, in_flight) == (1, 1)
+
+
+def test_measured_slot_occupancy_fails_open_on_stale_evidence(monkeypatch):
+    """Stale snapshot + stale log progress contribute nothing (0, 0)."""
+    import time
+
+    import proxy.observability as obs
+    import proxy.provider as provider
+
+    monkeypatch.setattr(
+        obs,
+        "_last_slot_details_cache",
+        [{"slot_id": 0, "is_processing": True, "n_decoded": 0}],
+    )
+    monkeypatch.setattr(obs, "_last_slot_details_at", time.monotonic() - 3600.0)
+    monkeypatch.setattr(
+        obs,
+        "_slot_progress_cache",
+        {0: {"n_tokens": 50_000, "progress": 0.5, "timestamp": time.time() - 3600}},
+    )
+
+    assert provider._local_gate_occupancy(
+        _measured_cfg(), 1, endpoint="http://localhost:8080"
+    ) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_small_warm_prompt_priced_at_zero_without_measured_occupant(
+    monkeypatch, caplog
+):
+    """Baseline: with no measured signal the same prompt is admitted at 0.
+
+    Pins the class the item reports: no proxy dispatch record, no marker, no
+    measured slot evidence => the guard sees a free gate and admits the small
+    warm prompt at ``busy_slots=0`` / ``eta_occupancy_s=0.0``.
+    """
+    import re
+    from unittest.mock import patch
+
+    import proxy.observability as obs
+    import proxy.provider as provider
+
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_measured_gate_class()
+    monkeypatch.setattr(obs, "_last_slot_details_cache", [])
+    monkeypatch.setattr(obs, "_last_slot_details_at", 0.0)
+    monkeypatch.setattr(obs, "_slot_progress_cache", {})
+
+    with (
+        patch("proxy.provider._get_local_concurrency_info", _FreeConcurrency()),
+        patch(
+            "proxy.router_helpers._get_live_prefill_in_flight_count",
+            lambda _srv: 0,
+        ),
+        patch("proxy.provider.expected_cached_ratio", lambda *a, **k: 0.985),
+        patch("proxy.provider._resolve_eta_residency", lambda *a, **k: (None, {})),
+    ):
+        decision = await provider._prefill_admission_guard(
+            _measured_cfg(),
+            {"name": "local-llama", "llama_model": _MODEL},
+            5_000,
+            "session-small",
+            priority="low",
+            max_local=1,
+            endpoint="http://localhost:8080",
+            free_slot=True,
+        )
+
+    assert decision is not None
+    assert decision.admit is True
+    assert decision.busy_slots == 0
+    assert decision.eta_occupancy_seconds == 0.0
+    line = next(
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("local_admission_guard decision=")
+    )
+    assert "busy_slots=0" in line
+    assert float(re.search(r"eta_occupancy_s=([0-9.]+)", line).group(1)) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_small_warm_prompt_includes_measured_occupant_service(
+    monkeypatch, caplog
+):
+    """AC1/AC2: the occupied slot's measured service is in the projected wait.
+
+    The slot holder is an untracked prefill (no dispatch record, no marker)
+    measured by a fresh llama-server prompt-progress line: 50,000 tokens at
+    50 % progress leaves ~50,000 tokens, which at the contended calibrated
+    rate exceeds the deadline. The guard must see ``busy_slots>=1`` with a
+    positive occupancy AND refuse the admission up-front, instead of admitting
+    the small warm prompt to stall the full deadline.
+    """
+    import re
+    import time
+    from unittest.mock import patch
+
+    import proxy.observability as obs
+    import proxy.provider as provider
+
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_measured_gate_class()
+    monkeypatch.setattr(obs, "_last_slot_details_cache", [])
+    monkeypatch.setattr(obs, "_last_slot_details_at", 0.0)
+    monkeypatch.setattr(
+        obs,
+        "_slot_progress_cache",
+        {0: {"n_tokens": 50_000, "progress": 0.5, "timestamp": time.time()}},
+    )
+
+    with (
+        patch("proxy.provider._get_local_concurrency_info", _FreeConcurrency()),
+        patch(
+            "proxy.router_helpers._get_live_prefill_in_flight_count",
+            lambda _srv: 0,
+        ),
+        patch("proxy.provider.expected_cached_ratio", lambda *a, **k: 0.985),
+        patch("proxy.provider._resolve_eta_residency", lambda *a, **k: (None, {})),
+    ):
+        decision = await provider._prefill_admission_guard(
+            _measured_cfg(),
+            {"name": "local-llama", "llama_model": _MODEL},
+            5_000,
+            "session-small",
+            priority="low",
+            max_local=1,
+            endpoint="http://localhost:8080",
+            free_slot=True,
+        )
+
+    assert decision is not None
+    assert decision.busy_slots >= 1
+    assert decision.in_flight_prefills >= 1
+    assert decision.eta_occupancy_seconds is not None
+    assert decision.eta_occupancy_seconds > 0.0
+    assert decision.occupant_hold_seconds is not None
+    assert decision.occupant_hold_seconds > 30.0
+    assert decision.admit is False
+    assert decision.reason == "prefill_eta_exceeds_deadline"
+
+    line = next(
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("local_admission_guard decision=")
+    )
+    assert "decision=reject" in line
+    assert "busy_slots=1" in line
+    assert "in_flight_prefills=1" in line
+    occupancy = float(re.search(r"eta_occupancy_s=([0-9.]+)", line).group(1))
+    assert occupancy > 30.0

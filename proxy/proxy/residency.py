@@ -58,11 +58,22 @@ class SlotResidency:
     owner_session: str | None
     context_tokens: int | None
     is_processing: bool
+    #: The snapshot's decoded-token count (``next_token.n_decoded``). ``None``
+    #: when the build does not publish it; ``0``/``None`` while processing is
+    #: prompt prefill, ``> 0`` is decode (see ``infer_slot_phase``).
+    n_decoded: int | None = None
 
     @property
     def reusable(self) -> int | None:
         """Alias making the AC1/AC5 field name explicit at call sites."""
         return self.context_tokens
+
+    @property
+    def prefilling(self) -> bool:
+        """True when the slot is processing and has not decoded a token yet."""
+        if not self.is_processing:
+            return False
+        return not isinstance(self.n_decoded, (int, float)) or self.n_decoded <= 0
 
 
 @dataclass(frozen=True)
@@ -220,6 +231,13 @@ def get_residency_view(
             if isinstance(raw_ctx, (int, float)) and raw_ctx >= 0
             else None
         )
+        raw_decoded = entry.get("n_decoded")
+        n_decoded = (
+            int(raw_decoded)
+            if isinstance(raw_decoded, (int, float))
+            and not isinstance(raw_decoded, bool)
+            else None
+        )
         slots.append(
             SlotResidency(
                 endpoint=ep,
@@ -227,6 +245,7 @@ def get_residency_view(
                 owner_session=owners.get((ep, slot_id)),
                 context_tokens=context_tokens,
                 is_processing=bool(entry.get("is_processing", False)),
+                n_decoded=n_decoded,
             )
         )
 

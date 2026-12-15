@@ -3304,6 +3304,12 @@ def _extract_progress_data_from_log(line: str) -> tuple | None:
 
         slot update_slots: id=5 n_tokens=4096 progress=0.17
 
+    The deployed llama.cpp build logs the same prompt-progress fields on the
+    ``print_timing`` line instead (``slot print_timing: id  0 | task 76519 |
+    prompt processing, n_tokens = 8192, progress = 0.90, ...``); both shapes
+    are parsed so the log-derived progress cache carries the real slot id for
+    either build.
+
     Returns ``None`` if the line does not contain valid progress data.
     """
     if not isinstance(line, str):
@@ -3313,7 +3319,7 @@ def _extract_progress_data_from_log(line: str) -> tuple | None:
         return None
     try:
         m_slot = re.search(
-            r'slot\s+update_slots:.*?id\s+(\d+)|slot\s+(\d+)',
+            r'slot\s+(?:update_slots|print_timing):.*?id\s+(\d+)|slot\s+(\d+)',
             text, flags=re.IGNORECASE,
         )
         m_tokens = re.search(r'\bn_tokens\s*=\s*(\d+)\b', text, flags=re.IGNORECASE)

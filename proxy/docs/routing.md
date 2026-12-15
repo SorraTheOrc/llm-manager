@@ -2896,6 +2896,47 @@ python3 .pi/skills/proxy-usage-analysis/scripts/attribute_prefill_deadline.py \
 A post-rung window returning toward ~26 `rung_accepted` / 24 h is the
 documented accepted behaviour.
 
+**Occupancy priced 0 — the measured-slot gate-visibility gap
+(LP-0MVZF50MJ00654O1).** The `priced_within_queue_budget` row above is a
+separate defect, measured at **8 / 24 h** (12,954 priced new tokens) in the
+same window (the next 24 h window, 2026-11-02 08:21 → 2026-11-03 08:21,
+measured **5 / 36** evictions / 10,967 tokens). Those requests were admitted
+inside the 30 s queue budget (projected 5.3–28.0 s, `new_tokens` 27–4,999)
+yet never produced a first byte in the 120 s deadline, behind another
+session's slow prefill.
+
+The guard's occupancy read only counted proxy-owned state: live dispatch
+records (`_local_concurrency_info`, `_live_prefill_occupancy`) and the
+in-process prefill marker (`_get_live_prefill_in_flight_count`). A slot that
+llama-server was actually processing without a live proxy record — a
+compaction summary posted directly to the backend, an abandoned/draining
+prefill whose record was already released, or a marker/bookkeeping race —
+was therefore priced `eta_occupancy_s=0.0` and admitted.
+
+The gate now unions the **measured** slot signals the status surface and the
+residual analyser already derive:
+
+- the fresh cached `/slots` detail (`is_processing`, with `n_decoded` giving
+the prefill/decode phase) via `proxy.residency`, and
+- the fresh llama-server `prompt processing progress` log cache
+  (`observability._slot_progress_cache`), which is exactly the signal that
+  remains when `/slots` is held for >15 s during a long prefill. The parser
+  recognises both the `slot update_slots` and the deployed
+  `slot print_timing` line shapes.
+
+`_local_gate_occupancy` counts those slots into `busy_slots` and
+`in_flight_prefills` (so the `local_admission_guard` line reports
+`busy_slots>=1` with `eta_occupancy_s>0`), and `_local_occupant_occupancy`
+prices an untracked occupant's **measured remaining tokens** —
+`n_tokens * (1 - progress) / progress` from its own progress line — at the
+contended calibrated rate, taken with `max` against the record-based term so
+a tracked occupant is never double-counted. A small warm prompt behind a
+slow prefill is therefore priced with the occupant's real remaining service
+and refused (or deferred with a satisfiable deadline) instead of stalling the
+full deadline. Fail-open by construction: stale/missing slot evidence
+contributes nothing (byte-for-byte the old floor), an uncalibrated contended
+bucket contributes no guessed rate, and the gate read stays a pure read.
+
 The occupancy term matters because prefills are serialised
 (`local_max_concurrent_prefills: 1`): the in-flight prefill holds the gate
 first, so a newcomer's real wait is its own prefill **plus** the service the
