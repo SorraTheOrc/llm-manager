@@ -2431,9 +2431,9 @@ def evaluate_admission(
     #    behind a bigger prefill;
     #  * only a non-interactive priority — ``high`` keeps the flat cap whatever
     #    the pool state;
-    #  * only a CALIBRATED cold bucket, and the derived number is what is used,
-    #    never a constant (at the p10 rate the ceiling collapses to ~25 k, which
-    #    is exactly why a global cap raise would be wrong).
+    #  * the derived number is what is used, never a constant; it comes from
+    #    the cold window when calibrated, otherwise from the same default rate
+    #    the guard prices cold prompts with (LP-0MXOF6MMF003ZGCB).
     # ``local_free_pool_deadline_price: false`` restores the flat cap everywhere.
     budget_cap_tokens = guard_cfg.cold_prefill_budget_tokens
     if (
@@ -2445,7 +2445,17 @@ def evaluate_admission(
         and not _is_interactive_priority(priority)
     ):
         _capacity = deadline_capacity(model, prompt_tokens, config)
-        if _capacity.calibrated and _capacity.tokens:
+        # LP-0MXOF6MMF003ZGCB: an UNCALIBRATED capacity is used here too. The
+        # cold window has never reached min_samples in this workload (max 3
+        # samples in the whole log history vs 5), so requiring calibration made
+        # this rule permanently dead. The rate an uncalibrated capacity uses is
+        # the default 3.9 ms/token — the same rate the guard already prices
+        # cold prompts with (`cold_ms_per_token=3.9000` on every cold line) — so
+        # this is the rate-consistent deadline price, not a guess. AC5 still
+        # holds in the other direction: `capacity_exceeded` requires
+        # `capacity.calibrated`, so an uncalibrated capacity can never *refuse*
+        # — it may only raise this cap, and only on a free, non-interactive gate.
+        if _capacity.tokens:
             if int(_capacity.tokens) > budget_cap_tokens:
                 budget_cap_tokens = int(_capacity.tokens)
                 free_pool_deadline_price = True

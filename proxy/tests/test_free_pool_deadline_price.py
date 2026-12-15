@@ -170,12 +170,22 @@ def test_an_in_flight_prefill_keeps_the_flat_cap():
 # ---------------------------------------------------------------------------
 
 
-def test_an_uncalibrated_bucket_never_raises_the_cap():
-    """Fail-open means inert, never a bigger price from a guessed rate."""
+def test_an_uncalibrated_bucket_uses_the_default_rate_capacity():
+    """LP-0MXOF6MMF003ZGCB: the cold window never calibrates, so the free-pool
+    price uses the same default rate the guard already prices cold prompts
+    with (3.9 ms/token -> 46 153 at the 180 s deadline)."""
     decision = _decide(_config(), tokens=30_000)
 
-    assert decision.reason == "prefill_budget_exceeded"
-    assert decision.budget_tokens == 25_000
+    assert decision.free_pool_deadline_price is True
+    assert decision.budget_tokens > 25_000
+    assert decision.reason != "prefill_budget_exceeded"
+
+
+def test_an_uncalibrated_capacity_can_never_refuse():
+    """AC5 in the other direction: an uncalibrated capacity is never exceeded."""
+    decision = _decide(_config(), tokens=200_000, busy=1)
+
+    assert decision.reason != "prefill_eta_exceeds_capacity"
 
 
 def test_the_rollback_key_restores_the_flat_cap_everywhere():
