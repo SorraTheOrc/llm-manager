@@ -162,6 +162,66 @@ def _peek_failure_is_detour(error: BaseException | None, buffered_chunks) -> boo
         return False
 
 
+def _is_pre_content_stream_detour(
+    error: BaseException | None, yielded_any: bool
+) -> bool:
+    """Whether a stream-loop failure must detour (503) instead of erroring.
+
+    LP-0MXP2NSSP004ELU0. The failures measured on 2026-12-15 (18:51:54 and
+    19:37:59) died in the stream loop on the first iteration with a
+    `ReadError` **before any chunk reached the client** (`tokens=missing`), on a
+    path the peek-only detour could not reach (the peek had buffered a
+    ``prompt_progress`` chunk, or the error arrived on the live read after the
+    peek exited).
+
+    A connection-level error with nothing yielded yet is a detour: the stream
+    is not committed, so raising hands it to ``proxy_to_local`` which returns
+    the retryable 503 the provider chain detours on. Once any chunk was yielded
+    the stream is committed and the behaviour is unchanged (no duplicated
+    output; accurate error naming the proxy-side abort).
+    """
+    if error is None or yielded_any:
+        return False
+    return isinstance(error, _PEEK_CONNECTION_ERRORS)
+
+
+class PreContentStreamDetourError(Exception):
+    """Unwinds the local stream generator on a pre-content connection error.
+
+    LP-0MXP2NSSP004ELU0. Raised out of the generator (instead of synthesising
+    ``finish_reason=error``) when its first iteration fails with a
+    connection-level error and nothing has been yielded to the client. The
+    generator is only primed by ``proxy_to_local`` before the response is
+    committed, so this unwinds to the detour there.
+    """
+
+    def __init__(self, cause: BaseException) -> None:
+        self.cause = cause
+        super().__init__(
+            f"pre-content local stream error ({type(cause).__name__})"
+        )
+
+
+async def _replay_primed_stream(first_chunk, inner):
+    """Replay the primed first chunk, then continue *inner* verbatim.
+
+    LP-0MXP2NSSP004ELU0: ``proxy_to_local`` primes the local stream generator
+    by one chunk before committing the ``StreamingResponse`` so a connection
+    error on the first iteration can still detour instead of synthesising
+    ``finish_reason=error``. The primed chunk is forwarded byte-for-byte.
+    """
+    try:
+        if first_chunk is not None:
+            yield first_chunk
+        async for chunk in inner:
+            yield chunk
+    finally:
+        try:
+            await inner.aclose()
+        except Exception:
+            pass
+
+
 class MeasuredCacheAbortDetourError(Exception):
     """Raised when a dispatch is released early on a measured cache deficit.
 
@@ -3239,6 +3299,12 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             except Exception:
                                 pass
                             cm = None
+                        if isinstance(_exc, _PEEK_CONNECTION_ERRORS):
+                            # LP-0MXP2NSSP004ELU0: the peek connection-error
+                            # detour is terminal for local inside this request
+                            # too (the same marking the deadline detour uses),
+                            # so an in-request retry cannot re-dispatch local.
+                            _mark_local_dispatch_terminal(request)
                         srv.backend_ready = False
                         await _cleanup_after_request(
                             srv, session_id,
@@ -3431,6 +3497,11 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         # between chunks so a split read is never counted as
                         # client data (parent AC3: first-byte path unchanged).
                         _progress_fragment_open = False
+                        # LP-0MXP2NSSP004ELU0: whether any chunk has been yielded
+                        # to the consumer yet, and whether this unwound as a
+                        # pre-content detour (skip session/slot persistence).
+                        _yielded_any = False
+                        _pre_content_detour = False
 
                         async def _stamp_measured_prefill(_measured):
                             """Expose the measurement on the dispatch record (AC3)."""
@@ -3728,6 +3799,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         f'"max_tokens":{max_completion_tokens},'
                                         f'"pct":{_pct}}}' + '\n\n'
                                     ).encode("utf-8")
+                                    _yielded_any = True
                                     yield _hb
                                     continue
 
@@ -4307,6 +4379,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             expect_usage=True,
                                         )
                                         continue
+                                    _yielded_any = True
                                     yield _event
                                     log_response_chunk(_event, session_id=session_id, model=model_name, provider="local", body_json=body_json, expect_usage=_expect_usage_chunk)
 
@@ -4338,11 +4411,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 final_bytes = (
                                     f"data: {json.dumps(final_obj)}\n\n"
                                 ).encode()
+                                _yielded_any = True
                                 yield final_bytes
                                 log_response_chunk(final_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                                 # Emit [DONE] marker after synthetic finish event
                                 # so client agents detect stream completion (LP-0MS14PM7I0077MXD)
                                 done_bytes = b"data: [DONE]\n\n"
+                                _yielded_any = True
                                 yield done_bytes
                                 log_response_chunk(done_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                         except GeneratorExit:
@@ -4364,6 +4439,16 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             )
                             raise
                         except Exception as exc:
+                            # LP-0MXP2NSSP004ELU0: a connection-level error before
+                            # any chunk was yielded means nothing reached the
+                            # client. Unwind instead of synthesising
+                            # ``finish_reason=error`` so ``proxy_to_local`` can
+                            # return the retryable 503 detour the provider chain
+                            # serves from the next provider.
+                            if _is_pre_content_stream_detour(exc, _yielded_any):
+                                _pre_content_detour = True
+                                slot_save_allowed = False
+                                raise PreContentStreamDetourError(exc) from exc
                             # httpx stream error (e.g. RemoteProtocolError, ReadTimeout).
                             # Log and let the finally block handle cleanup so backend_ready
                             # is not spuriously set to False (which would cooldown the
@@ -4484,11 +4569,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 suggested_action=_err_action,
                                 session_id=session_id,
                             )
+                            _yielded_any = True
                             yield final_bytes
                             log_response_chunk(final_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                             # Emit [DONE] marker after synthetic error finish event
                             # so client agents detect stream completion (LP-0MS14PM7I0077MXD)
                             done_bytes = b"data: [DONE]\n\n"
+                            _yielded_any = True
                             yield done_bytes
                             log_response_chunk(done_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                         finally:
@@ -4520,7 +4607,12 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # Zero GPU footprint: same save/restore calls and
                             # timeouts (AC4), just ordered behind the existing
                             # SlotLockCoordinator (AC2 unchanged).
-                            if slot_save_allowed and slot_enabled and slot_id is not None:
+                            if (
+                                not _pre_content_detour
+                                and slot_save_allowed
+                                and slot_enabled
+                                and slot_id is not None
+                            ):
                                 async with slot_lock_coordinator.acquire(slot_id):
                                     await _update_session_and_slot(
                                         srv, session_id, body_json,
@@ -4542,7 +4634,11 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         _record_hot_slot_owner(slot_id, session_id)
                                     except Exception:
                                         pass
-                            else:
+                            elif not _pre_content_detour:
+                                # Nothing was yielded on a pre-content detour and
+                                # the provider chain will serve this request
+                                # elsewhere: do not persist session history or a
+                                # slot snapshot.
                                 await _update_session_and_slot(
                                     srv, session_id, body_json,
                                     is_delta_request, delta_messages,
@@ -4633,8 +4729,42 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 backend=endpoint,
                             )
 
+                    _stream_iterator = stream_generator()
+                    try:
+                        _first_stream_chunk = await _stream_iterator.__anext__()
+                    except StopAsyncIteration:
+                        _first_stream_chunk = None
+                    except PreContentStreamDetourError as _pre_detour_exc:
+                        # LP-0MXP2NSSP004ELU0: the stream loop's first iteration
+                        # failed with a connection error before anything reached
+                        # the client. Nothing is committed, so this is the same
+                        # retryable 503 detour as the peek/deadline path: mark
+                        # local terminal for this request (existing terminal
+                        # marking) and let the provider chain serve it from the
+                        # next provider (respecting its quota and failure
+                        # domains). The generator's own ``finally`` already
+                        # released the dispatch and closed the upstream stream.
+                        _mark_local_dispatch_terminal(request)
+                        try:
+                            srv.logger.warning(
+                                "local_stream_pre_content_detour session=%s "
+                                "provider=local model=%s error=%s%s → nothing was "
+                                "yielded; detouring to the next provider",
+                                session_id or "unknown",
+                                model_name,
+                                type(_pre_detour_exc.cause).__name__,
+                                turn_field(),
+                            )
+                        except Exception:
+                            pass
+                        return _build_backend_error_response(
+                            srv, path, session_id, session_created,
+                            is_delta_request, session_fallback_reason,
+                        )
                     return StreamingResponse(
-                        stream_generator(),
+                        _replay_primed_stream(
+                            _first_stream_chunk, _stream_iterator
+                        ),
                         media_type=media_type,
                         headers=outgoing_headers,
                         status_code=upstream_status,

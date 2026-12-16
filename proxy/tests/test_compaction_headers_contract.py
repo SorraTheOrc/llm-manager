@@ -191,7 +191,17 @@ def _reset_cooldown():
     """Reset provider cooldown state between tests to avoid leakage."""
     provider._provider_unavailable_until.clear()
     provider._usage_reset_at.clear()
+    # LP-0MXP2NSSP004ELU0: proxy_to_local now primes the stream generator by one
+    # chunk before returning the StreamingResponse, so these header-only rows
+    # also run the first stream-loop iteration and record a first-byte
+    # calibration sample. Reset the process-global prefill-ETA window so the
+    # sample cannot leak into later suites (test_contention_queue prices its
+    # economic-bypass case against this bucket).
+    from proxy import prefill_eta
+
+    prefill_eta.reset()
     yield
+    prefill_eta.reset()
 
 
 @pytest.fixture(autouse=True)

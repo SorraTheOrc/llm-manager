@@ -5066,6 +5066,29 @@ LP-0MSDFKCK4007CPMY; see `proxy/docs/error-analysis-2026-08-03.md`):
 Emission sites and the single-helper enrichment point are documented in
 `proxy/docs/sse-error-emission-audit.md`.
 
+### Pre-content local stream detour (LP-0MXP2NSSP004ELU0)
+
+A local stream that dies on the stream loop's first iteration with a
+connection-level error (`httpx.ReadError` / `ConnectError` /
+`RemoteProtocolError`) **before any chunk has been yielded** is a pre-content
+failure too. `proxy_to_local` primes the stream generator by one chunk before
+committing the `StreamingResponse`; if that priming raises a connection error
+with nothing yielded, the router marks the request terminal for local
+(`_mark_local_dispatch_terminal`, the same request-scoped marking the
+deadline detour uses), skips session/slot persistence, logs
+`local_stream_pre_content_detour session=… provider=local model=… error=<type>
+→ nothing was yielded; detouring to the next provider`, and returns the same
+retryable 503 the peek/deadline detours return. The provider chain then serves
+the same request from the next provider, respecting its quota gate and
+failure-domain exclusions. This covers the failures the peek-only detour could
+not reach (measured 2026-12-15 18:51:54 and 19:37:59: a buffered
+`prompt_progress` chunk or a live read after the peek exited), so the turn no
+longer ends with the synthetic `finish_reason=error tokens=missing`.
+
+Once any chunk has been yielded the stream is committed: a later connection
+error keeps the existing behaviour — no re-dispatch (no duplicated output) and
+the synthetic error event naming the proxy-side abort.
+
 ## Local cold-start immunity (LP-0MV9UNIOZ009RIAN)
 
 After a proxy restart, requests that race llama-server warm-up receive
