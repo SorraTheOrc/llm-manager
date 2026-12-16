@@ -5185,6 +5185,19 @@ teardown's exactly-once claim finds nothing left to release). The existing
 `local_eviction*`, `lease_released` and `Stream finished` log grammars are
 unchanged; only the stream error text and the detour response change.
 
+**Attribution and re-measurement (LP-0MX5CN15F003KJUR).**
+`scripts/explain_local_stream_readerror.py` re-derives the release → ReadError
+join for any window and lists the residual classes with counts. On the archived
+24 h window (2026-11-30 23:42 → 2026-12-01 23:42) it resolves 328 of 330 local
+ReadErrors (99.4 %) to `prefill_eta_exceeded` and 2 (0.6 %) to
+`prefill_stalled`, median gap 0 ms; the same-ms `local_eviction reason=tenancy_lease_expired`
+line is the downstream ledger consequence of the prefill release, not a
+competing cause. The measurement record is
+[local-stream-readerror-measurement-2026-12-16.md](../../docs/dev/local-stream-readerror-measurement-2026-12-16.md)
+(baseline 0.17 %, 3 of 1,811; regression 10.8 %, 329 of 3,051). The post-detour
+24 h re-measurement awaits a proxy restart onto the detour commits and is tracked
+by LP-0MXQ9M4PH008PANP.
+
 ## Local cold-start immunity (LP-0MV9UNIOZ009RIAN)
 
 After a proxy restart, requests that race llama-server warm-up receive

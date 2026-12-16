@@ -11,10 +11,29 @@ Classes (closed vocabulary):
 
 | class | preceding event |
 |---|---|
-| `prefill_eta_exceeded` | `lease_released … reason=prefill_eta_exceeded` (or an eviction with that reason) in the same session within the join window |
+| `prefill_eta_exceeded` | `lease_released … reason=prefill_eta_exceeded` (or `local_eviction_after_acceptance` with that reason) in the same session within the join window |
 | `prefill_deadline` | the same for `prefill_deadline` / `prefill_stalled` / `prefill_max_exceeded` |
+| `tenancy_lease_expired` | a tenancy expiry release with no prefill-family release in the window |
 | `other_release` | any other `lease_released`/`local_eviction` in the window |
 | `backend_only` | no proxy release preceded it — a genuine backend/connection problem |
+
+The **causal** event wins over its downstream cleanup. A watchdog abort emits
+`lease_released … reason=prefill_eta_exceeded` (or
+`local_eviction_after_acceptance … reason=prefill_eta_exceeded`) and then, in
+the same millisecond, `local_eviction … reason=tenancy_lease_expired` for the
+same session. The `local_eviction` is the ledger consequence of the lease
+release, not a competing cause: taking the *last* line of the burst would have
+mislabelled all 330 ReadErrors in the archived 2026-11-30→12-01 window as
+`tenancy_lease_expired` when 328 (99.4 %) were `prefill_eta_exceeded` and 2
+were `prefill_stalled`. The join therefore prefers a lease release /
+after-acceptance eviction over a bare `local_eviction`, and only falls back to
+the bare eviction when no causal line is in the window.
+
+Re-derived on the archived 24 h window (2026-11-30 23:42 → 2026-12-01 23:42,
+raw logs in `~/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/raw`):
+3,054 local turns, 330 local `ReadError` (10.8 %), median release → ReadError
+gap 0 ms, **328 `prefill_eta_exceeded` (99.4 %)** and 2 `prefill_stalled`
+(0.6 %).
 
 Usage:
   ./scripts/explain_local_stream_readerror.py --hours 24
@@ -40,6 +59,27 @@ from lib.proxy_logs import discover_proxy_log_files, open_proxy_log_text  # noqa
 _TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _SESSION = re.compile(r"\bsession=(\S+)")
 _REASON = re.compile(r"\breason=(\S+)")
+
+#: Event-kind anchors. The negative lookbehind excludes ``audit_lease_released``
+#: (a different lease namespace); the trailing ``\b`` keeps a bare
+#: ``local_eviction`` line from matching ``local_eviction_after_acceptance``
+#: (an underscore is a word character, so there is no boundary there).
+_LEASE_RELEASED = re.compile(r"(?<![\w-])lease_released\b")
+_AFTER_ACCEPTANCE = re.compile(r"(?<![\w-])local_eviction_after_acceptance\b")
+_LOCAL_EVICTION = re.compile(r"(?<![\w-])local_eviction\b")
+
+#: Causal preference (lower wins): the after-acceptance record and the lease
+#: release both name the reason that cut the dispatch; the bare
+#: ``local_eviction reason=tenancy_lease_expired`` is the downstream ledger
+#: consequence and is used only when no causal line is present.
+_PRIORITY_AFTER_ACCEPTANCE = 0
+_PRIORITY_LEASE_RELEASED = 1
+_PRIORITY_EVICTION = 2
+_PRIORITY_NAMES = {
+    _PRIORITY_AFTER_ACCEPTANCE: "local_eviction_after_acceptance",
+    _PRIORITY_LEASE_RELEASED: "lease_released",
+    _PRIORITY_EVICTION: "local_eviction",
+}
 
 #: How far back a release is allowed to be the cause. The intake observed the
 #: release 1 ms before the ReadError; 3 s is generous enough for a log-timestamp
@@ -81,7 +121,7 @@ def classify(preceding_reason: str | None) -> str:
 
 def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
     """Scan the log once, joining each local ReadError to its preceding release."""
-    releases: dict[str, list[tuple[dt.datetime, str]]] = collections.defaultdict(list)
+    releases: dict[str, list[tuple[dt.datetime, int, str]]] = collections.defaultdict(list)
     read_errors: list[tuple[str, dt.datetime]] = []
     local_turns = 0
     gaps_ms: list[float] = []
@@ -102,11 +142,18 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                     s = _SESSION.search(line)
                     read_errors.append((s.group(1) if s else "?", stamp))
                     continue
-                if "lease_released" in line or "local_eviction" in line:
+                priority = None
+                if _AFTER_ACCEPTANCE.search(line):
+                    priority = _PRIORITY_AFTER_ACCEPTANCE
+                elif _LEASE_RELEASED.search(line):
+                    priority = _PRIORITY_LEASE_RELEASED
+                elif _LOCAL_EVICTION.search(line):
+                    priority = _PRIORITY_EVICTION
+                if priority is not None:
                     s = _SESSION.search(line)
                     r = _REASON.search(line)
                     if s and r:
-                        releases[s.group(1)].append((stamp, r.group(1)))
+                        releases[s.group(1)].append((stamp, priority, r.group(1)))
 
     for k in releases:
         releases[k].sort()
@@ -115,14 +162,21 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
     per_reason: collections.Counter[str] = collections.Counter()
     rows = []
     for session, stamp in read_errors:
-        best: tuple[dt.datetime, str] | None = None
-        for when, reason in releases.get(session, ()):
+        best: tuple[dt.datetime, int, str] | None = None
+        candidates = []
+        for entry in releases.get(session, ()):
+            when = entry[0]
             if when > stamp:
                 break
-            delta = (stamp - when).total_seconds()
-            if delta <= JOIN_WINDOW_SECONDS:
-                best = (when, reason)
-        reason = best[1] if best else None
+            if (stamp - when).total_seconds() <= JOIN_WINDOW_SECONDS:
+                candidates.append(entry)
+        if candidates:
+            wanted_priority = min(entry[1] for entry in candidates)
+            preferred = [e for e in candidates if e[1] == wanted_priority]
+            # Latest line of the preferred kind is the one closest to the
+            # failure; ordering is stable because ``releases`` is sorted.
+            best = preferred[-1]
+        reason = best[2] if best else None
         klass = classify(reason)
         classes[klass] += 1
         if reason:
@@ -130,7 +184,8 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         if best is not None:
             gaps_ms.append((stamp - best[0]).total_seconds() * 1000.0)
         rows.append({"session": session, "at": stamp.strftime("%Y-%m-%d %H:%M:%S"),
-                     "reason": reason, "class": klass})
+                     "reason": reason, "class": klass,
+                     "source": _PRIORITY_NAMES[best[1]] if best else None})
 
     total = len(read_errors)
     return {

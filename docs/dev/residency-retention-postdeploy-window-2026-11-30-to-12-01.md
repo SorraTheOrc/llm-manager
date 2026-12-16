@@ -273,7 +273,13 @@ turns that die deliver no tokens).
    diagnose.
 2. **LP-0MX5CN15F003KJUR** — local `ReadError` rate ~10 % of local turns
    (330 of 3,051; 329 unanswered local turns vs 3 at baseline); standing
-   local-stream stability regression.
+   local-stream stability regression. **Follow-up outcome (2026-12-16):** the
+   causal-attribution command resolves 328 of the 330 ReadErrors (99.4 %) to
+   `prefill_eta_exceeded` (2 `prefill_stalled`); the watchdog-abort pre-content
+   detour, post-content error naming and same-turn retry-cascade fixes landed on
+   `dev`. Re-measurement record:
+   [`local-stream-readerror-measurement-2026-12-16.md`](local-stream-readerror-measurement-2026-12-16.md);
+   the post-detour 24 h window is tracked by LP-0MXQ9M4PH008PANP.
 3. **LP-0MX5CMQY1005FDLM** — measurement **availability** (not a re-run): the
    gate now passes at 8.58 % on measurable decisions, but 1,257 `stale_view`
    decisions (19.6 %) and the `no_prior_measurement` rise (2.8 % → 24.1 %) are
