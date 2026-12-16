@@ -79,6 +79,10 @@ python3 proxy/scripts/analyse_prefill_deadline_residual.py \
 python3 proxy/scripts/analyse_prefill_deadline_residual.py \
   --start "2026-10-29 00:00:00" --end "2026-10-30 00:00:00" \
   --llama-log /var/log/llama-proxy/llama-server.log-2026-10-30 --json
+
+# per-local-turn answered vs unanswered + remote-exit duration (Markdown)
+python3 proxy/scripts/analyse_prefill_deadline_residual.py \
+  --start "2026-12-16 00:00:00" --end "2026-12-16 06:00:00" --markdown
 ```
 
 Source files are read from `/var/log/llama-proxy/proxy.log*` (`.gz` handled

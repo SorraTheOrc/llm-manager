@@ -119,6 +119,37 @@ skipped, the sweep verifies liveness before freeing a lease:
   `local_prefill_in_flight` are updated on the same paths as the lease, so
   admission and serialisation never see a slot the backend is still using.
 
+#### Local turn outcome attribution (LP-0MXBBYCR8005SCNH)
+
+`proxy/scripts/analyse_prefill_deadline_residual.py` reports a
+`local_turn_outcomes` block (JSON) and renders it as a Markdown section with
+`--markdown`: per **local turn** (a `(session, turn)` admitted by
+`local_dispatch_outcome outcome=local_accepted` or `Stream started:
+provider=local`), answered vs unanswered with counts and the unanswered share,
+the lease-release join, and the **remote-exit duration** per unanswered turn
+(failure → the same session's next local route re-entry, either a
+`local_accepted` or a local `Stream started`; `null` when the session does not
+return locally inside the window). A turn is `answered` (local non-error
+terminal), `answered_elsewhere` (local attempt did not answer but a remote
+`Stream finished` for the same turn did) or `unanswered` (`error_terminal` for
+`reason=error` / `client_disconnect`, or `no_terminal`). The answered/unanswered
+share uses the local `Stream finished` turn denominator (matching the parent
+baseline/regression); `answered_elsewhere` and `client_visible_unanswered` are
+reported separately.
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py \
+  --log-dir /var/log/llama-proxy \
+  --start "2026-12-16 00:00:00" --end "2026-12-16 06:00:00" --markdown
+```
+
+The implementation reads all three grammars through the single
+`WindowLog` parser: `lease_released` (anchored to exclude
+`audit_lease_released`), `local_eviction*` and `Stream finished`/`Stream
+error`/`Stream started`. No field is renamed or removed, and
+`report_served_dispatch_releases.py` replays the same `WindowLog` events in
+source-line order with unchanged output.
+
 #### Lease fairness: bounded prefill hold and between-turn yield (LP-0MVOJ6KAW004EBV0)
 
 One session must not monopolise the local gate by chaining prefill-lease

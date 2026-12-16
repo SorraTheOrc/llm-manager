@@ -26,6 +26,11 @@ Definition
   (``LP-0MX5CN15F003KJUR``: 10.8 % of local turns unanswered) is downstream of
   the release.
 
+LP-0MXBBYCR8005SCNH folded the original light parser into
+:class:`analyse_prefill_deadline_residual.WindowLog` (AC2: one log grammar).
+The report's output is unchanged; the events are replayed in source-line order
+via each event's ``seq`` so ties and turn rollover behave exactly as before.
+
 Usage
 -----
 
@@ -45,25 +50,12 @@ a ``ReadError``. Post-fix the expected count is 0.
 from __future__ import annotations
 
 import argparse
-import gzip
 import json
-import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+)")
-SESSION_RE = re.compile(r"session=([^\s]+)")
-TURN_RE = re.compile(r"turn=([0-9a-zA-Z]+)")
-ELAPSED_RE = re.compile(r"elapsed_s=([0-9.]+)")
-STALLED_RE = re.compile(r"stalled_for_s=([0-9.]+)")
-
-LOCAL_STREAM_STARTED = "Stream started: provider=local"
-#: A **dispatch** lease release. Anchored so the audit-tier
-#: ``audit_lease_released`` line (a different event, same suffix) is not
-#: mistaken for one — it is preceded by ``_``, a word character.
-LEASE_RELEASED_RE = re.compile(r"(?<![\w-])lease_released\b")
-READ_ERROR = "error=ReadError"
+import analyse_prefill_deadline_residual as residual
 
 #: The prefill-family reasons. A served (post-first-byte) release carrying one
 #: of these is the defect: the bound prices a prefill that already finished.
@@ -75,32 +67,28 @@ PREFILL_REASONS = (
 )
 
 
-def _open(path: str):
-    if path.endswith(".gz"):
-        return gzip.open(path, "rt", errors="replace")
-    return open(path, errors="replace")
-
-
-def _timestamp(line: str) -> datetime | None:
-    match = TS_RE.match(line)
-    if not match:
-        return None
-    try:
-        return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(
-            microsecond=int(match.group(2)[:3]) * 1000
-        )
-    except ValueError:
-        return None
-
-
-def _reason(line: str) -> str | None:
-    match = re.search(r"reason=([a-z_]+)", line)
-    return match.group(1) if match else None
-
-
 def analyse(paths: list[str], since: datetime | None = None,
             until: datetime | None = None) -> dict:
     """Return the served-vs-unserved split for *paths* (never raises)."""
+    start = since if since is not None else datetime.min
+    # ``--until`` is inclusive in this report; WindowLog windows are half-open.
+    end = until + timedelta(microseconds=1) if until is not None else datetime.max
+    lines = residual.read_log_lines([str(path) for path in paths])
+    log = residual.parse_window(lines, start, end, deduplicate=False)
+
+    events: list[tuple[int, str, object]] = []
+    for event in log.local_stream_starts:
+        events.append((event.seq, "start", event))
+    for event in log.lease_releases:
+        events.append((event.seq, "release", event))
+    for event in log.first_bytes:
+        if event.provider == "local":
+            events.append((event.seq, "first_byte", event))
+    for event in log.stream_errors:
+        if event.error == "ReadError":
+            events.append((event.seq, "read_error", event))
+    events.sort(key=lambda item: item[0])
+
     # session -> {"first_byte": datetime | None, "turn": str | None}
     turns: dict[str, dict] = {}
     releases_total = 0
@@ -108,81 +96,61 @@ def analyse(paths: list[str], since: datetime | None = None,
     served_by_reason: dict[str, int] = {}
     served_events: list[dict] = []
     read_errors = {"total": 0, "served": 0, "unserved": 0}
-    lines = 0
 
-    for path in paths:
-        try:
-            handle = _open(path)
-        except OSError:
+    for _seq, kind, event in events:
+        session = event.session
+        if session is None:
             continue
-        with handle:
-            for line in handle:
-                stamp = _timestamp(line)
-                if stamp is None:
-                    continue
-                if since is not None and stamp < since:
-                    continue
-                if until is not None and stamp > until:
-                    continue
-                lines += 1
-                session_match = SESSION_RE.search(line)
-                session = session_match.group(1) if session_match else None
-                if session is None:
-                    continue
+        stamp = event.ts
 
-                if LOCAL_STREAM_STARTED in line:
-                    turn_match = TURN_RE.search(line)
-                    turns[session] = {
-                        "first_byte": None,
-                        "turn": turn_match.group(1) if turn_match else None,
+        if kind == "start":
+            turns[session] = {
+                "first_byte": None,
+                "turn": event.turn,
+            }
+            continue
+
+        if kind == "release":
+            reason = event.reason or "unknown"
+            releases_total += 1
+            releases_by_reason[reason] = releases_by_reason.get(reason, 0) + 1
+            turn = turns.get(session) or {}
+            first_byte = turn.get("first_byte")
+            if first_byte is not None and first_byte <= stamp:
+                served_by_reason[reason] = served_by_reason.get(reason, 0) + 1
+                served_events.append(
+                    {
+                        "ts": stamp.isoformat(sep=" "),
+                        "session": session,
+                        "turn": turn.get("turn"),
+                        "reason": reason,
+                        "first_byte_before_release_s": round(
+                            (stamp - first_byte).total_seconds(), 3
+                        ),
+                        "elapsed_s": event.elapsed_s,
+                        "stalled_for_s": event.stalled_for_s,
                     }
-                    continue
+                )
+            continue
 
-                if LEASE_RELEASED_RE.search(line):
-                    reason = _reason(line) or "unknown"
-                    releases_total += 1
-                    releases_by_reason[reason] = releases_by_reason.get(reason, 0) + 1
-                    turn = turns.get(session) or {}
-                    first_byte = turn.get("first_byte")
-                    if first_byte is not None and first_byte <= stamp:
-                        served_by_reason[reason] = served_by_reason.get(reason, 0) + 1
-                        elapsed = ELAPSED_RE.search(line)
-                        stalled = STALLED_RE.search(line)
-                        served_events.append(
-                            {
-                                "ts": stamp.isoformat(sep=" "),
-                                "session": session,
-                                "turn": turn.get("turn"),
-                                "reason": reason,
-                                "first_byte_before_release_s": round(
-                                    (stamp - first_byte).total_seconds(), 3
-                                ),
-                                "elapsed_s": float(elapsed.group(1)) if elapsed else None,
-                                "stalled_for_s": (
-                                    float(stalled.group(1)) if stalled else None
-                                ),
-                            }
-                        )
-                    continue
+        if kind == "first_byte":
+            turn = turns.setdefault(session, {"first_byte": None, "turn": None})
+            turn["first_byte"] = stamp
+            continue
 
-                if "dispatch_first_byte_ms=" in line:
-                    turn = turns.setdefault(session, {"first_byte": None, "turn": None})
-                    turn["first_byte"] = stamp
-                    continue
-
-                if READ_ERROR in line:
-                    read_errors["total"] += 1
-                    turn = turns.get(session) or {}
-                    first_byte = turn.get("first_byte")
-                    if first_byte is not None and first_byte <= stamp:
-                        read_errors["served"] += 1
-                    else:
-                        read_errors["unserved"] += 1
+        if kind == "read_error":
+            read_errors["total"] += 1
+            turn = turns.get(session) or {}
+            first_byte = turn.get("first_byte")
+            if first_byte is not None and first_byte <= stamp:
+                read_errors["served"] += 1
+            else:
+                read_errors["unserved"] += 1
 
     served_total = sum(served_by_reason.values())
     return {
-        "files": paths,
-        "lines": lines,
+        "files": [str(path) for path in paths],
+        "lines": log.lines_in_window,
         "since": since.isoformat(sep=" ") if since else None,
         "until": until.isoformat(sep=" ") if until else None,
         "lease_releases": {

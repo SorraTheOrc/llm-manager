@@ -393,7 +393,23 @@ ABANDONED_RECORD_EVICTION_PAIR_S = 2.0
 #: evidence is not borrowed.
 ABANDONED_RECORD_EVIDENCE_HORIZON_S = 300.0
 
-LINE_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3})")
+#: LP-0MXBBYCR8005SCNH: a **dispatch** ``lease_released`` event. Anchored so
+#: the audit-tier ``audit_lease_released`` line (a different lease, same
+#: suffix) is never mistaken for one. This is the same grammar the served-
+#: dispatch report consumed; it now lives in :class:`WindowLog` so there is a
+#: single parser in the analysis scripts.
+LEASE_RELEASED_RE = re.compile(r"(?<![\w-])lease_released\b")
+
+#: The local stream-start marker (``Stream started: provider=local ...``).
+LOCAL_STREAM_STARTED = "Stream started: provider=local"
+
+#: A terminal ``Stream finished`` reason that is **not** an answer to the
+#: caller: ``error`` is the synthetic error terminal (e.g. a local ReadError)
+#: and ``client_disconnect`` is a client-side cancellation. Both leave the
+#: turn unanswered.
+NON_ANSWER_TERMINAL_REASONS: frozenset[str] = frozenset({"error", "client_disconnect"})
+
+LINE_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+)")
 FIELD = re.compile(r"([A-Za-z_]+)=(\S+)")
 
 #: ``llama-server.log`` task-lifecycle grammar (the log carries no wall-clock
@@ -635,6 +651,9 @@ class DispatchOutcome:
     outcome: str
     prompt_fp: str | None = None
     turn: str | None = None
+    #: LP-0MXBBYCR8005SCNH: source line order, so consumers can replay events
+    #: that share a millisecond in their original order.
+    seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -651,6 +670,61 @@ class FirstByte:
     session: str
     provider: str
     turn: str | None = None
+    seq: int = 0
+
+
+@dataclass(frozen=True)
+class LeaseReleaseEvent:
+    """One dispatch ``lease_released`` line (LP-0MXBBYCR8005SCNH).
+
+    ``stalled_for_s`` and ``progress_observed`` are optional because a line may
+    predate either field; absence stays ``None`` (unknown), never ``0``/``no``.
+    The parse is shared with the served-dispatch report so both scripts read
+    the same grammar through :class:`WindowLog`.
+    """
+
+    ts: datetime
+    session: str
+    reason: str
+    elapsed_s: float | None = None
+    stalled_for_s: float | None = None
+    progress_observed: bool | None = None
+    turn: str | None = None
+    seq: int = 0
+
+
+@dataclass(frozen=True)
+class LocalStreamStart:
+    """One ``Stream started: provider=local`` line — a local turn's stream."""
+
+    ts: datetime
+    session: str
+    turn: str | None = None
+    seq: int = 0
+
+
+@dataclass(frozen=True)
+class StreamFinishedEvent:
+    """One ``Stream finished`` line, any provider (LP-0MXBBYCR8005SCNH)."""
+
+    ts: datetime
+    session: str | None
+    provider: str | None
+    reason: str | None
+    turn: str | None = None
+    seq: int = 0
+
+
+@dataclass(frozen=True)
+class StreamErrorEvent:
+    """One ``Stream error`` line, any provider (LP-0MXBBYCR8005SCNH)."""
+
+    ts: datetime
+    session: str | None
+    provider: str | None
+    error: str | None
+    turn: str | None = None
+    seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -815,6 +889,15 @@ class WindowLog:
     #: reported none (``progress=None``). This is the fallback evidence for a
     #: pre-change abandonment whose exact eviction line is absent.
     lease_progress: list[tuple[datetime, str, int | None]] = field(default_factory=list)
+    #: LP-0MXBBYCR8005SCNH: per-turn outcome attribution's raw material. The
+    #: lease/stream grammar now lives here once, so the served-dispatch report
+    #: and this analyser share one parser instead of two.
+    lease_releases: list[LeaseReleaseEvent] = field(default_factory=list)
+    local_stream_starts: list[LocalStreamStart] = field(default_factory=list)
+    stream_finishes: list[StreamFinishedEvent] = field(default_factory=list)
+    stream_errors: list[StreamErrorEvent] = field(default_factory=list)
+    #: Source-line order for the events appended by :func:`_parse_line`.
+    line_seq: int = field(default=0, repr=False)
     lines_in_window: int = 0
     duplicate_lines_dropped: int = 0
     files_read: int = 0
@@ -832,8 +915,12 @@ def parse_timestamp(line: str) -> datetime | None:
     match = LINE_TS.match(line)
     if not match:
         return None
+    # LP-0MXBBYCR8005SCNH: accept any digit count after the comma (the
+    # served-dispatch report historically allowed more than three) while still
+    # truncating to milliseconds, so the folded parser keeps its output.
+    fraction = (match.group(2) + "000")[:3]
     return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S").replace(
-        microsecond=int(match.group(2)) * 1000
+        microsecond=int(fraction) * 1000
     )
 
 
@@ -923,13 +1010,17 @@ def read_log_lines(paths, failures: list[str] | None = None) -> list[str]:
     return lines
 
 
-def parse_window(lines, start: datetime, end: datetime) -> WindowLog:
+def parse_window(
+    lines, start: datetime, end: datetime, *, deduplicate: bool = True
+) -> WindowLog:
     """Parse *lines* into a :class:`WindowLog` restricted to ``[start, end)``.
 
     Identical lines are de-duplicated: rotation preserves pre-restart copies of
     the same log file, so without this the same eviction can be counted twice.
     ``duplicate_lines_dropped`` reports the number removed so the figure is
-    auditable rather than silent.
+    auditable rather than silent. ``deduplicate=False`` preserves the historical
+    line-counting behaviour of the served-dispatch report, whose output is
+    contract-tested byte-for-byte (LP-0MXBBYCR8005SCNH AC2).
     """
     log = WindowLog()
     seen: set[str] = set()
@@ -938,7 +1029,7 @@ def parse_window(lines, start: datetime, end: datetime) -> WindowLog:
         if ts is None or not (start <= ts < end):
             continue
         log.lines_in_window += 1
-        if raw in seen:
+        if deduplicate and raw in seen:
             log.duplicate_lines_dropped += 1
             continue
         seen.add(raw)
@@ -947,6 +1038,8 @@ def parse_window(lines, start: datetime, end: datetime) -> WindowLog:
 
 
 def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
+    log.line_seq += 1
+    seq = log.line_seq
     if "local_eviction_after_acceptance " in line:
         fields = parse_fields(line)
         reason = fields.get("reason")
@@ -1043,9 +1136,71 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
                 ProgressSignature(ts, session, "prefill_wait_exceeds_threshold", fields.get("progress") or "unknown")
             )
         return
-    if "Stream finished" in line and "provider=local" in line:
-        session = parse_fields(line).get("session")
+    if LOCAL_STREAM_STARTED in line:
+        # LP-0MXBBYCR8005SCNH: a local turn's stream entry. The turn id makes
+        # the turn the unit of outcome attribution (answered vs unanswered).
+        fields = parse_fields(line)
+        session = fields.get("session")
         if session:
+            log.local_stream_starts.append(
+                LocalStreamStart(
+                    ts=ts,
+                    session=session,
+                    turn=_maybe_str(fields.get("turn")),
+                    seq=seq,
+                )
+            )
+        return
+    if LEASE_RELEASED_RE.search(line):
+        # LP-0MXBBYCR8005SCNH: the dispatch release half of the release→turn
+        # and release→ReadError joins. The anchored regex excludes the
+        # audit-tier ``audit_lease_released`` (a different lease).
+        fields = parse_fields(line)
+        session = fields.get("session")
+        if session:
+            log.lease_releases.append(
+                LeaseReleaseEvent(
+                    ts=ts,
+                    session=session,
+                    reason=fields.get("reason") or "unknown",
+                    elapsed_s=_float(fields.get("elapsed_s")),
+                    stalled_for_s=_float(fields.get("stalled_for_s")),
+                    progress_observed=_tri_state(fields.get("progress_observed")),
+                    turn=_maybe_str(fields.get("turn")),
+                    seq=seq,
+                )
+            )
+        return
+    if "Stream error" in line:
+        # LP-0MXBBYCR8005SCNH: stream errors are the failure side of an
+        # unanswered turn. Both providers are recorded; consumers filter.
+        fields = parse_fields(line)
+        log.stream_errors.append(
+            StreamErrorEvent(
+                ts=ts,
+                session=_maybe_str(fields.get("session")),
+                provider=_maybe_str(fields.get("provider")),
+                error=_maybe_str(fields.get("error")),
+                turn=_maybe_str(fields.get("turn")),
+                seq=seq,
+            )
+        )
+        return
+    if "Stream finished" in line:
+        fields = parse_fields(line)
+        session = _maybe_str(fields.get("session"))
+        provider = _maybe_str(fields.get("provider"))
+        log.stream_finishes.append(
+            StreamFinishedEvent(
+                ts=ts,
+                session=session,
+                provider=provider,
+                reason=_maybe_str(fields.get("reason")),
+                turn=_maybe_str(fields.get("turn")),
+                seq=seq,
+            )
+        )
+        if "provider=local" in line and session:
             log.local_completions.append((ts, session))
         return
     if "status_request " in line:
@@ -1089,6 +1244,7 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
                     outcome=outcome,
                     prompt_fp=_maybe_str(fields.get("prompt_fp")),
                     turn=_maybe_str(fields.get("turn")),
+                    seq=seq,
                 )
             )
         return
@@ -1102,6 +1258,7 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
                     session=session,
                     provider="local",
                     turn=_maybe_str(fields.get("turn")),
+                    seq=seq,
                 )
             )
         return
@@ -1115,6 +1272,7 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
                     session=session,
                     provider=fields.get("provider") or "remote",
                     turn=_maybe_str(fields.get("turn")),
+                    seq=seq,
                 )
             )
         return
@@ -1673,6 +1831,423 @@ def retry_join(log: WindowLog, hours: float) -> dict:
         "note": RETRY_JOIN_NOTE,
         "rows": rows,
     }
+
+
+# ---------------------------------------------------------------------------
+# Local turn outcome attribution (LP-0MXBBYCR8005SCNH)
+# ---------------------------------------------------------------------------
+
+
+def _iso_ms(ts: datetime | None) -> str | None:
+    if ts is None:
+        return None
+    return ts.isoformat(sep=" ", timespec="milliseconds")
+
+
+def local_turn_outcomes(log: WindowLog, hours: float) -> dict:
+    """Classify every local turn as answered or unanswered.
+
+    LP-0MXBBYCR8005SCNH residual scope. A **local turn** is a ``(session,
+    turn)`` pair the proxy admitted locally: either a
+    ``local_dispatch_outcome outcome=local_accepted`` line or a ``Stream
+    started: provider=local`` line.
+
+    Outcomes are classified from the terminals recorded for that turn:
+
+    * ``answered`` — a local ``Stream finished`` with a non-error reason;
+    * ``answered_elsewhere`` — the local attempt did not answer, but a remote
+      provider's ``Stream finished`` for the same turn did (fallback);
+    * ``unanswered`` — ``error_terminal`` (a synthetic
+      ``Stream finished: reason=error`` / ``client_disconnect``) or
+      ``no_terminal`` (no terminal chunk from any provider in the window).
+
+    The parent AC4 share uses the ``Stream finished … provider=local`` turn
+    denominator (the same 3-of-1,811 baseline and 329-of-3,051 regression);
+    ``answered_elsewhere`` and ``client_visible_unanswered`` are reported
+    separately so neither silently changes that denominator.
+
+    Every dispatch ``lease_released`` is attached to the session's active turn
+    so a turn that saw a release can be reported answered vs unanswered. For
+    each unanswered turn the **remote-exit duration** is the interval from the
+    turn's failure to the session's next local route re-entry (the next
+    ``local_accepted`` or local ``Stream started`` for that session, whichever
+    is earlier). A session that never returns locally inside the window
+    reports ``null`` and is counted as ``open`` rather than silently dropped.
+
+    The events are read from :class:`WindowLog` only; no second log grammar is
+    introduced (AC2).
+    """
+    hours = max(hours, 0.0)
+    # (ts, seq, rank, kind, event) — rank only breaks exact ties when a log was
+    # built by hand without sequence numbers.
+    events: list[tuple[datetime, int, int, str, object]] = []
+    for event in log.dispatch_outcomes:
+        if event.outcome == "local_accepted":
+            events.append((event.ts, event.seq, 20, "accepted", event))
+    for event in log.local_stream_starts:
+        events.append((event.ts, event.seq, 30, "stream_started", event))
+    for event in log.first_bytes:
+        if event.provider == "local":
+            events.append((event.ts, event.seq, 40, "first_byte", event))
+    for event in log.lease_releases:
+        events.append((event.ts, event.seq, 50, "lease_released", event))
+    for event in log.stream_errors:
+        if event.provider == "local":
+            events.append((event.ts, event.seq, 60, "stream_error", event))
+    for event in log.stream_finishes:
+        # Remote terminals are read too: a local attempt that fell back and was
+        # answered elsewhere must not be reported as an unanswered turn.
+        events.append((event.ts, event.seq, 70, "stream_finished", event))
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    turns: dict[tuple[str, str], dict] = {}
+    current_turn: dict[str, tuple[str, str]] = {}
+    reentries: dict[str, list[tuple[datetime, tuple[str, str]]]] = defaultdict(list)
+    unmatched_releases = 0
+
+    def ensure(session: str, turn: str | None, ts: datetime, seq: int) -> tuple[str, str]:
+        key = (session, turn) if turn else (session, f"#{seq}")
+        record = turns.get(key)
+        if record is None:
+            record = {
+                "session": session,
+                "turn": turn,
+                "start_ts": ts,
+                "accepted_ts": None,
+                "stream_started_ts": None,
+                "first_byte_ts": None,
+                "first_byte": None,
+                "finishes": [],
+                "errors": [],
+                "releases": [],
+            }
+            turns[key] = record
+        else:
+            record["start_ts"] = min(record["start_ts"], ts)
+        return key
+
+    def key_for(session: str | None, turn: str | None) -> tuple[str, str] | None:
+        if not session:
+            return None
+        if turn and (session, turn) in turns:
+            return (session, turn)
+        return current_turn.get(session)
+
+    for ts, seq, _rank, kind, event in events:
+        if kind == "accepted":
+            key = ensure(event.session, event.turn, ts, seq)
+            turns[key]["accepted_ts"] = ts
+            current_turn[event.session] = key
+            reentries[event.session].append((ts, key))
+        elif kind == "stream_started":
+            key = ensure(event.session, event.turn, ts, seq)
+            if turns[key]["stream_started_ts"] is None:
+                turns[key]["stream_started_ts"] = ts
+            current_turn[event.session] = key
+            reentries[event.session].append((ts, key))
+        elif kind == "first_byte":
+            key = key_for(event.session, event.turn)
+            if key is not None:
+                if turns[key]["first_byte_ts"] is None:
+                    turns[key]["first_byte_ts"] = ts
+        elif kind == "lease_released":
+            key = key_for(event.session, event.turn)
+            if key is None:
+                unmatched_releases += 1
+            else:
+                turns[key]["releases"].append((ts, event.reason))
+        elif kind == "stream_error":
+            key = key_for(event.session, event.turn)
+            if key is not None:
+                turns[key]["errors"].append((ts, event.error))
+        elif kind == "stream_finished":
+            if event.turn and (event.session, event.turn) in turns:
+                key: tuple[str, str] | None = (event.session, event.turn)
+            elif event.provider == "local":
+                key = ensure(event.session, event.turn, ts, seq)
+            else:
+                key = key_for(event.session, event.turn)
+            if key is not None:
+                turns[key]["finishes"].append((ts, event.reason, event.provider))
+
+    rows: list[dict] = []
+    for key, record in turns.items():
+        finishes = sorted(record["finishes"], key=lambda item: item[0])
+        errors = sorted(record["errors"], key=lambda item: item[0])
+        releases = sorted(record["releases"], key=lambda item: item[0])
+        local_finishes = [item for item in finishes if item[2] == "local"]
+        local_answer = next(
+            (
+                (ts, reason)
+                for ts, reason, _provider in local_finishes
+                if (reason or "") not in NON_ANSWER_TERMINAL_REASONS
+            ),
+            None,
+        )
+        anywhere_answer = next(
+            (
+                (ts, reason)
+                for ts, reason, _provider in finishes
+                if (reason or "") not in NON_ANSWER_TERMINAL_REASONS
+            ),
+            None,
+        )
+        if local_answer is not None:
+            outcome = "answered"
+            cause = None
+            terminal_ts, terminal_reason = local_answer
+        elif local_finishes:
+            # A local terminal already reached the client with an error; that
+            # is the local stream's outcome even if a remote answer follows.
+            outcome = "unanswered"
+            cause = "error_terminal"
+            terminal_ts, terminal_reason, _provider = local_finishes[0]
+        elif anywhere_answer is not None:
+            # The local attempt did not answer, but a remote provider reached a
+            # terminal chunk for the same turn: answered elsewhere, not lost.
+            outcome = "answered_elsewhere"
+            cause = None
+            terminal_ts, terminal_reason = anywhere_answer
+        elif finishes:
+            outcome = "unanswered"
+            cause = "error_terminal"
+            terminal_ts, terminal_reason, _provider = finishes[0]
+        else:
+            outcome = "unanswered"
+            cause = "no_terminal"
+            terminal_reason = errors[0][1] if errors else None
+            terminal_ts = (
+                errors[-1][0]
+                if errors
+                else (releases[-1][0] if releases else None)
+            )
+        failure_ts = terminal_ts or record["start_ts"]
+        remote_exit_s: float | None = None
+        resumed_ts: datetime | None = None
+        if outcome == "unanswered":
+            candidates = sorted(
+                (
+                    (ts, reentry_key)
+                    for ts, reentry_key in reentries.get(record["session"], [])
+                    if ts > failure_ts and reentry_key != key
+                ),
+                key=lambda item: item[0],
+            )
+            if candidates:
+                resumed_ts = candidates[0][0]
+                remote_exit_s = round(
+                    (resumed_ts - failure_ts).total_seconds(), 3
+                )
+        rows.append(
+            {
+                "session": record["session"],
+                "turn": record["turn"],
+                "started_ts": _iso_ms(record["start_ts"]),
+                "accepted_ts": _iso_ms(record["accepted_ts"]),
+                "stream_started_ts": _iso_ms(record["stream_started_ts"]),
+                "first_byte_ts": _iso_ms(record["first_byte_ts"]),
+                "outcome": outcome,
+                "cause": cause,
+                "has_local_terminal": bool(local_finishes),
+                "terminal_ts": _iso_ms(terminal_ts),
+                "terminal_reason": terminal_reason,
+                "failure_ts": _iso_ms(failure_ts),
+                "lease_releases": [
+                    {"ts": _iso_ms(ts), "reason": reason}
+                    for ts, reason in releases
+                ],
+                "release_reasons": sorted({reason for _ts, reason in releases}),
+                "remote_exit_s": remote_exit_s,
+                "resumed_ts": _iso_ms(resumed_ts),
+                "remote_exit_open": outcome == "unanswered" and remote_exit_s is None,
+            }
+        )
+    rows.sort(key=lambda row: (row["started_ts"] or "", row["session"] or "", row["turn"] or ""))
+
+    # Parent AC4's share uses the ``Stream finished … provider=local`` turn
+    # denominator (same as the 3-of-1,811 baseline and 329-of-3,051
+    # regression); local attempts whose terminal came from a remote provider or
+    # never arrived are reported separately, never folded into that share.
+    stream_finished_turns = [row for row in rows if row["has_local_terminal"]]
+    answered = [row for row in stream_finished_turns if row["outcome"] == "answered"]
+    unanswered_local = [
+        row for row in stream_finished_turns if row["outcome"] == "unanswered"
+    ]
+    answered_elsewhere = [row for row in rows if row["outcome"] == "answered_elsewhere"]
+    client_unanswered = [row for row in rows if row["outcome"] == "unanswered"]
+    with_release = [row for row in rows if row["lease_releases"]]
+    by_reason: dict[str, dict] = {}
+    for row in with_release:
+        answered_flag = row["outcome"] in ("answered", "answered_elsewhere")
+        for reason in row["release_reasons"]:
+            bucket = by_reason.setdefault(
+                reason,
+                {
+                    "turns": 0,
+                    "answered": 0,
+                    "answered_local": 0,
+                    "answered_elsewhere": 0,
+                    "unanswered": 0,
+                },
+            )
+            bucket["turns"] += 1
+            bucket["answered" if answered_flag else "unanswered"] += 1
+            if row["outcome"] == "answered":
+                bucket["answered_local"] += 1
+            elif row["outcome"] == "answered_elsewhere":
+                bucket["answered_elsewhere"] += 1
+    observed_exit = [
+        row["remote_exit_s"]
+        for row in client_unanswered
+        if row["remote_exit_s"] is not None
+    ]
+    error_terminal = sum(
+        1 for row in client_unanswered if row["cause"] == "error_terminal"
+    )
+    no_terminal = len(client_unanswered) - error_terminal
+    total = len(rows)
+    finished_total = len(stream_finished_turns)
+    return {
+        "hours": round(hours, 3),
+        "local_turns": {
+            "total": total,
+            "per_hour": round(total / hours, 3) if hours else None,
+        },
+        "local_stream_finished_turns": {
+            "total": finished_total,
+            "per_hour": round(finished_total / hours, 3) if hours else None,
+            "answered": len(answered),
+            "answered_share": _share(len(answered), finished_total),
+            "unanswered": len(unanswered_local),
+            "unanswered_share": _share(len(unanswered_local), finished_total),
+        },
+        "answered": {
+            "total": len(answered),
+            "share": _share(len(answered), finished_total),
+        },
+        "unanswered": {
+            "total": len(unanswered_local),
+            "share": _share(len(unanswered_local), finished_total),
+            "per_hour": round(len(unanswered_local) / hours, 3) if hours else None,
+        },
+        "answered_elsewhere": {
+            "total": len(answered_elsewhere),
+            "per_hour": round(len(answered_elsewhere) / hours, 3) if hours else None,
+        },
+        # Reported separately from the local-stream share (parent AC4): turns
+        # where no usable answer reached the client (error terminal or none).
+        "client_visible_unanswered": {
+            "total": len(client_unanswered),
+            "error_terminal": error_terminal,
+            "no_terminal": no_terminal,
+            "share_of_all_local_turns": _share(len(client_unanswered), total),
+        },
+        "lease_release_join": {
+            "turns": len(with_release),
+            "answered": sum(
+                1
+                for row in with_release
+                if row["outcome"] in ("answered", "answered_elsewhere")
+            ),
+            "answered_local": sum(
+                1 for row in with_release if row["outcome"] == "answered"
+            ),
+            "answered_elsewhere": sum(
+                1 for row in with_release if row["outcome"] == "answered_elsewhere"
+            ),
+            "unanswered": sum(
+                1 for row in with_release if row["outcome"] == "unanswered"
+            ),
+            "by_reason": dict(sorted(by_reason.items())),
+            "unmatched_releases": unmatched_releases,
+        },
+        "remote_exit": {
+            "unanswered": len(client_unanswered),
+            "observed": len(observed_exit),
+            "open": sum(1 for row in client_unanswered if row["remote_exit_open"]),
+            "duration_s": _percentiles(observed_exit, points=(50, 90)),
+            "definition": (
+                "seconds from an unanswered turn's failure to the same session's "
+                "next local route re-entry (local_accepted or local Stream started); "
+                "null when the session does not return locally inside the window"
+            ),
+        },
+        "turns": rows,
+    }
+
+
+def local_turn_outcome_markdown(block: dict) -> str:
+    """Render the ``local_turn_outcomes`` block as a Markdown section."""
+    turns = block["local_turns"]
+    finished = block["local_stream_finished_turns"]
+    answered = block["answered"]
+    unanswered = block["unanswered"]
+    elsewhere = block["answered_elsewhere"]
+    client = block["client_visible_unanswered"]
+    join = block["lease_release_join"]
+    exit_block = block["remote_exit"]
+    duration = exit_block["duration_s"]
+    lines = [
+        "### Local turn outcomes",
+        "",
+        f"- Local turns: **{turns['total']}**"
+        + (f" ({turns['per_hour']}/h)" if turns["per_hour"] is not None else ""),
+        f"- Local `Stream finished` turns: {finished['total']}"
+        + (
+            f" ({finished['per_hour']}/h)"
+            if finished["per_hour"] is not None
+            else ""
+        )
+        + " — the parent AC4 denominator",
+        f"- Answered: {answered['total']} ({answered['share']:.1%})",
+        f"- Unanswered: {unanswered['total']} ({unanswered['share']:.1%})",
+        f"- Answered elsewhere (remote terminal for the same turn): "
+        f"{elsewhere['total']}",
+        f"- Client-visible unanswered (no usable answer): "
+        f"{client['total']} (error terminal {client['error_terminal']}, "
+        f"no terminal {client['no_terminal']}; "
+        f"{client['share_of_all_local_turns']:.1%} of all local turns)",
+        f"- Turns that saw a `lease_released`: {join['turns']} "
+        f"(answered {join['answered']} = local {join['answered_local']} + "
+        f"elsewhere {join['answered_elsewhere']}, unanswered {join['unanswered']})",
+        "",
+        "#### Turns by release reason",
+        "",
+    ]
+    if join["by_reason"]:
+        lines += [
+            "| release reason | turns | answered | local answer | elsewhere | unanswered |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for reason, bucket in join["by_reason"].items():
+            lines.append(
+                f"| {reason} | {bucket['turns']} | {bucket['answered']} "
+                f"| {bucket['answered_local']} | {bucket['answered_elsewhere']} "
+                f"| {bucket['unanswered']} |"
+            )
+    else:
+        lines.append("No local turn saw a `lease_released` in the window.")
+    lines += [
+        "",
+        "#### Remote exit after an unanswered turn",
+        "",
+        f"- Observed: {exit_block['observed']} of {exit_block['unanswered']} "
+        f"(open at window end: {exit_block['open']})",
+        f"- Duration (s): p50 {duration['p50']}, p90 {duration['p90']}, "
+        f"max {duration['max']}",
+        "",
+        "| started | session | turn | cause | terminal reason | remote exit s |",
+        "|---|---|---|---|---|---:|",
+    ]
+    for row in block["turns"]:
+        if row["outcome"] != "unanswered":
+            continue
+        lines.append(
+            f"| {row['started_ts']} | {row['session']} | {row['turn'] or '—'} "
+            f"| {row['cause']} | {row['terminal_reason'] or '—'} "
+            f"| {row['remote_exit_s'] if row['remote_exit_s'] is not None else '—'} |"
+        )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -3276,6 +3851,11 @@ def build_report(
         # caller's next dispatch, so a fast successful retry is distinguished
         # from a request left unanswered.
         "retry_join": retry_join(log, hours),
+        # AC1/AC2 (LP-0MXBBYCR8005SCNH): per-local-turn answered vs unanswered,
+        # the lease-release join and the remote-exit duration per unanswered
+        # turn, all from the one WindowLog parser. Always present so an empty
+        # window reports explicit zeros.
+        "local_turn_outcomes": local_turn_outcomes(log, hours),
         # AC1/AC2 (LP-0MW7V30AZ007JB5Z): the stall-weighted rate and stall
         # shape beside the per-event rate above. ``deadline_seconds`` is echoed
         # so the ``>= deadline - 1 s`` bucket is always relative to a stated
@@ -3398,6 +3978,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--json", action="store_true", help="emit the JSON dataset (default: a short text summary)")
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help=(
+            "emit only the Markdown local turn outcome section "
+            "(answered vs unanswered, lease-release join, remote-exit duration)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -3428,6 +4016,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if failures:
         report["source"]["unreadable_files"] = failures
+    if args.markdown:
+        print(local_turn_outcome_markdown(report["local_turn_outcomes"]))
+        return 0
     payload = json.dumps(report, indent=2, sort_keys=True)
     if args.output:
         Path(args.output).expanduser().write_text(payload + "\n")
@@ -3611,6 +4202,33 @@ def _text_summary(report: dict) -> str:
             f"recorded entry, {reconciliation['refusals_unmatched']} unmatched, "
             f"{reconciliation['entries_without_refusals']} entries never deferred, "
             f"{reconciliation['double_counted']} double counted"
+        )
+    outcome_block = report.get("local_turn_outcomes")
+    if outcome_block:
+        finished = outcome_block["local_stream_finished_turns"]
+        lines.append(
+            f"Local turns: {outcome_block['local_turns']['total']}; "
+            f"local Stream finished turns {finished['total']} — "
+            f"answered {finished['answered']} ({finished['answered_share']:.1%}), "
+            f"unanswered {finished['unanswered']} "
+            f"({finished['unanswered_share']:.1%})"
+        )
+        lines.append(
+            "  answered elsewhere: "
+            f"{outcome_block['answered_elsewhere']['total']}; "
+            "client-visible unanswered: "
+            f"{outcome_block['client_visible_unanswered']['total']} "
+            f"(error terminal "
+            f"{outcome_block['client_visible_unanswered']['error_terminal']}, "
+            f"no terminal "
+            f"{outcome_block['client_visible_unanswered']['no_terminal']})"
+        )
+        exit_block = outcome_block["remote_exit"]
+        lines.append(
+            f"  remote exit after unanswered turn: observed "
+            f"{exit_block['observed']}/{exit_block['unanswered']}, "
+            f"p50={exit_block['duration_s']['p50']}s "
+            f"p90={exit_block['duration_s']['p90']}s"
         )
     restarts = report["source"].get("restarts_in_window") or []
     if restarts:
