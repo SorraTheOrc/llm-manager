@@ -17,6 +17,7 @@ Covers:
 5. CR/LF in a client-supplied session value   -> header-injection guarded
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -245,3 +246,30 @@ async def test_session_value_crlf_injection_guarded(mock_request):
     # A second (injected) header must not appear either.
     injected = [k for k in upstream_headers if "injected" in k.lower()]
     assert not injected, f"Header injection must be prevented, got {injected}"
+
+
+@pytest.mark.asyncio
+async def test_crlf_session_recording_does_not_touch_live_recordings(
+    mock_request, tmp_path, monkeypatch
+):
+    """A CRLF session id must not create a directory in ~/.llm-proxy.
+
+    The proxy background recording task builds its recorder from server
+    config; the conftest autouse fixture redirects that to tmp_path so no
+    synthetic session directory leaks into the operator's live recordings.
+    """
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    mock_request.headers = {
+        "x-client-request-id": "evil-session\r\nX-Injected: boom",
+    }
+    captured = []
+    await _run_proxy_to_remote(mock_request, captured, _CONSOLE_GO_CFG)
+    # Let any fire-and-forget recording tasks run.
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert not (fake_home / ".llm-proxy").exists()
+    recording_root = tmp_path / "session-recordings"
+    names = [p.name for p in recording_root.iterdir()] if recording_root.exists() else []
+    assert all("\r" not in n and "\n" not in n for n in names)

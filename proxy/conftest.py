@@ -57,6 +57,26 @@ def _reset_slot_counts_cache():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_session_recordings(tmp_path, monkeypatch):
+    """Keep test-generated session recordings out of the live recordings dir.
+
+    ``_schedule_traffic_recording`` builds a ``SessionRecorder`` from
+    ``proxy.server.config`` and falls back to ``~/.llm-proxy/session-recordings``
+    when no path is configured.  Without this override, tests that exercise
+    remote dispatch leak synthetic session directories (e.g. the CRLF
+    header-injection test) into the operator's live recordings tree
+    (LP-0MXPF1E2N0025YFP).
+    """
+    import proxy.server as server
+
+    cfg = dict(getattr(server, "config", {}) or {})
+    recording_cfg = dict(cfg.get("session_recording") or {})
+    recording_cfg["path"] = str(tmp_path / "session-recordings")
+    cfg["session_recording"] = recording_cfg
+    monkeypatch.setattr(server, "config", cfg)
+
+
+@pytest.fixture(autouse=True)
 def _reset_slots_poll_cache():
     """Reset the coalesced /slots poll cache before every test.
 
