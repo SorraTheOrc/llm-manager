@@ -115,11 +115,43 @@ def reset_queue():
 
 @pytest.fixture
 def prefill_state(monkeypatch):
-    """Expose a mutable ``local_prefill_in_flight`` dict on proxy.server."""
+    """Expose a mutable ``local_prefill_in_flight`` dict on proxy.server.
+
+    A marker only counts as a *live* prefill when an ``active`` dispatch
+    record backs it (LP-0MVKUKFSO008GI6O / LP-0MWM8BQ5H008N3WF), so this
+    fixture keeps the backing records in step with writes to the returned
+    dict: setting ``state[sid] = True`` inserts an ``active`` record for
+    ``sid`` and popping/clearing removes it. The orphan case is pinned by
+    ``test_orphan_marker_does_not_read_as_prefill``, which deliberately writes
+    a marker with no record.
+    """
     import proxy.server as srv
 
-    state: dict = {}
+    records: dict = {}
+
+    class _LiveBackedMarkers(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if value:
+                records[key] = {
+                    "active": True,
+                    "backend": "local",
+                    "expires_at": 10**12,
+                }
+            else:
+                records.pop(key, None)
+
+        def pop(self, key, *default):
+            records.pop(key, None)
+            return super().pop(key, *default)
+
+        def clear(self):
+            super().clear()
+            records.clear()
+
+    state: dict = _LiveBackedMarkers()
     monkeypatch.setattr(srv, "local_prefill_in_flight", state, raising=False)
+    monkeypatch.setattr(srv, "local_dispatch_records", records, raising=False)
     return state
 
 
@@ -154,6 +186,23 @@ class TestLocalSlotSaturation:
         prefill_state.pop("s0")
         with patch("proxy.provider._get_local_concurrency_info", _Concurrency(0, 3)):
             assert provider._local_slot_free(_cfg(slots=3), 3) is True
+
+    def test_orphan_marker_does_not_read_as_prefill(self, monkeypatch):
+        """LP-0MWM8BQ5H008N3WF AC1: a marker with no active record is free.
+
+        The contention-queue wake predicate prices the *live* prefill count,
+        so an orphaned marker (no ``active`` dispatch record) must not read as
+        ``prefill`` saturation and hold back a queued waiter.
+        """
+        import proxy.server as srv
+
+        monkeypatch.setattr(
+            srv, "local_prefill_in_flight", {"orphan-session": True}, raising=False
+        )
+        monkeypatch.setattr(srv, "local_dispatch_records", {}, raising=False)
+        with patch("proxy.provider._get_local_concurrency_info", _Concurrency(0, 1)):
+            assert provider._local_slot_saturation(_cfg(), 1) is None
+            assert provider._local_slot_free(_cfg(), 1) is True
 
     def test_missing_prefill_state_fails_open(self, monkeypatch):
         """No prefill tracking attribute → generating-only behaviour."""

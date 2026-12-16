@@ -1754,12 +1754,16 @@ per-path pop's job, so the sweep only ever discounts phantom markers and can
 never race a live prefill — the marker is written *after* its record is
 inserted, and the pass holds no `await`. Recovery needs **no proxy restart**
 and no configuration change, and is bounded by one tick (~10 s; the cleanup
-loop's documented end-to-end self-healing bound is ~20 s). One residual,
-bounded raw-count use remains outside the lease gate:
-`provider._local_slot_saturation` treats any marker as possible prefill
-saturation for the contention-queue wake decision, so an orphan can delay a
-queued wake until the tick (tracked as LP-0MWM8BQ5H008N3WF). It can never deny
-the direct dispatch path.
+loop's documented end-to-end self-healing bound is ~20 s).
+
+The contention-queue wake predicate (`provider._local_slot_saturation`) prices
+the same live count, so an orphaned marker no longer reads as `prefill`
+saturation and cannot hold back a queued waiter. When the sweep reclaims a
+marker it also wakes the contention queue (`await contention_queue.wake(len(reclaimed))`
+in `_dispatch_cleanup_loop`), so a waiter blocked on the prefill gate
+re-evaluates it immediately instead of waiting out the tick or its queue
+budget (LP-0MWM8BQ5H008N3WF). A genuine `active` prefill still reports
+`saturation=prefill` and serialises exactly as before.
 
 #### Motivating measurement (2026-11-17)
 

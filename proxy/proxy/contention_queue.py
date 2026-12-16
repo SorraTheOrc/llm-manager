@@ -26,8 +26,10 @@ decrement (a local stream ended → a slot freed) AND slot-persistence /
 lease release (slot save/restore frees the backend during model switches).
 Call sites: router_helpers._decrement_local_active_queries,
 router_helpers._release_local_dispatch,
-router_helpers._cleanup_stale_local_dispatch, and
-router_helpers._recover_stuck_local_active_queries.
+router_helpers._cleanup_stale_local_dispatch,
+router_helpers._recover_stuck_local_active_queries, and
+server._dispatch_cleanup_loop (after an orphaned prefill marker is reclaimed,
+LP-0MWM8BQ5H008N3WF).
 
 The queue is cross-session: state lives at module scope (one proxy process),
 so a request from session B can wait behind a long audit stream from session

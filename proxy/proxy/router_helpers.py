@@ -4504,10 +4504,12 @@ def _get_prefill_in_flight_count(srv) -> int:
     This is the *unfiltered* marker count, including orphans left behind by a
     deletion path that pruned the dispatch record without popping the marker
     (LP-0MWKWGLRT003AUG4). It is kept exported for observability/back-compat
-    and for tests that pin the marker bookkeeping itself, but it is **not** the
-    quantity the dispatch gate prices: ``_try_acquire_local_dispatch`` and the
-    denial evidence use :func:`_get_live_prefill_in_flight_count`, so a marker
-    with no live dispatch record cannot deny a dispatch (LP-0MWL5KL0J006ZVDG).
+    and for tests that pin the marker bookkeeping itself, and it is **not** a
+    pricing quantity anywhere: the dispatch gate (``_try_acquire_local_dispatch``,
+    the denial evidence — LP-0MWL5KL0J006ZVDG) and the contention-queue wake
+    predicate (``provider._local_slot_saturation`` — LP-0MWM8BQ5H008N3WF) both
+    use :func:`_get_live_prefill_in_flight_count`, so a marker with no live
+    dispatch record cannot deny a dispatch or hold back a queued waiter.
 
     Prefill-aware guard (LP-0MTJET4I5009EHNX): the live count caps concurrent
     prefills to ``parallel`` (``session_slot_pool_size`` / ``max_local``) so the
@@ -4619,6 +4621,13 @@ def _reclaim_orphaned_prefill_markers(srv) -> list[str]:
     loop's ``prefill_marker_reclaimed`` log line and for tests. An empty list
     means a healthy tick, which must log nothing at all. Never raises: the
     cleanup loop must keep ticking on an observability gap.
+
+    The sweep is ``await``-free by construction, so the wake it implies
+    (LP-0MWM8BQ5H008N3WF AC2: reclaiming a phantom marker frees a prefill slot
+    in ``_local_slot_saturation``, so queued waiters must re-evaluate the gate
+    rather than lose the rest of their budget) is issued by the async caller —
+    ``server._dispatch_cleanup_loop`` awaits ``contention_queue.wake(len(
+    reclaimed))`` on a non-empty result.
     """
     reclaimed: list[str] = []
     try:

@@ -407,12 +407,25 @@ async def _dispatch_cleanup_loop() -> None:
             # needing a restart or a hand-issued lease release. The pass runs
             # after the stale-record cleanup, holds no ``await`` and logs one
             # line per reclaimed marker; a healthy tick logs nothing.
-            for reclaimed_session in _reclaim_orphaned_prefill_markers(_srv):
+            reclaimed_markers = _reclaim_orphaned_prefill_markers(_srv)
+            for reclaimed_session in reclaimed_markers:
                 try:
                     logger.info(
                         "prefill_marker_reclaimed session=%s reason=orphaned",
                         reclaimed_session,
                     )
+                except Exception:
+                    pass
+            # LP-0MWM8BQ5H008N3WF AC2: reclaiming a marker frees a prefill slot
+            # in the wake predicate, so wake queued waiters to re-evaluate the
+            # gate instead of losing the rest of their queue budget. The wake
+            # is issued here, in the async caller, preserving the own-await-free
+            # sweep.
+            if reclaimed_markers:
+                try:
+                    from proxy.contention_queue import wake
+
+                    await wake(len(reclaimed_markers))
                 except Exception:
                     pass
             await _recover_stuck_local_active_queries(_srv)

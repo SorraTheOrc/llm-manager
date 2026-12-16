@@ -9828,8 +9828,10 @@ def _local_slot_saturation(
 
     - ``"generating"`` — the generating-only pool is at capacity
       (LP-0MTH7JX82000YS5N).
-    - ``"prefill"`` — the prefill-in-flight count is at the slot-pool cap
-      (the router's prefill-aware guard, LP-0MTJET4I5009EHNX).
+    - ``"prefill"`` — the live prefill-in-flight count (markers backed by an
+      ``active`` dispatch record) is at the prefill cap (the router's
+      prefill-aware guard, LP-0MTJET4I5009EHNX; live pricing per
+      LP-0MWM8BQ5H008N3WF).
     - ``None`` — at least one slot is free for a new dispatch.
 
     Generating is checked first so a busy generating pool (the common case)
@@ -9852,11 +9854,14 @@ def _local_slot_saturation(
         import proxy.server as _srv
         from proxy.router_helpers import (
             _effective_prefill_cap,
-            _get_prefill_in_flight_count,
+            _get_live_prefill_in_flight_count,
         )
 
         server_cfg = config.get("server", config) if isinstance(config, dict) else {}
-        if _get_prefill_in_flight_count(_srv) >= _effective_prefill_cap(
+        # Price the *live* prefill count (LP-0MWM8BQ5H008N3WF): an orphaned
+        # marker with no ``active`` dispatch record must not read as prefill
+        # saturation and keep a queued waiter from being admitted.
+        if _get_live_prefill_in_flight_count(_srv) >= _effective_prefill_cap(
             server_cfg, max_local
         ):
             return "prefill"
