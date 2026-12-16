@@ -186,12 +186,21 @@ def _select_current_model_from_preload(resolved: list[str]) -> str | None:
     return non_embed[0] if non_embed else resolved[0] if resolved else None
 
 
-async def _release_lease_on_session_eviction(session_id: str) -> None:
+async def _release_lease_on_session_eviction(
+    session_id: str, invalidation_reason: str | None = None
+) -> None:
     """Callback invoked when a session is evicted from the session manager.
 
     Releases the local dispatch lease for the evicted session so that
     other sessions can acquire the local backend immediately, rather
     than waiting for the lease timeout (LP-0MRHV4UYE0013F6P).
+
+    *invalidation_reason* is the invalidation class (``history_mismatch`` ...)
+    when the eviction follows an explicit invalidation. It and the per-request
+    turn id are appended to the ``lease_released reason=session_evicted`` line
+    as additive fields so a same-turn eviction is diagnosable without a
+    rebuild (LP-0MXKM6FHG003LJK1 AC3); with neither present the line is
+    byte-identical to the pre-change grammar.
     """
     try:
         import proxy.server as _srv
@@ -304,9 +313,21 @@ async def _release_lease_on_session_eviction(session_id: str) -> None:
                 reason="session_evicted",
                 record=record,
             )
+        try:
+            from proxy.turn_id import turn_field
+
+            _turn_field = turn_field()
+        except Exception:
+            _turn_field = ""
         logger.info(
-            "lease_released session=%s reason=session_evicted",
+            "lease_released session=%s reason=session_evicted%s%s",
             session_id if session_id else "unknown",
+            (
+                f" mismatch_class={invalidation_reason}"
+                if invalidation_reason
+                else ""
+            ),
+            _turn_field,
         )
         # LP-0MVYWLHNI000AQ7X AC1: release attribution for the self-healing
         # clamp (the evicted session's request never runs its own cleanup).

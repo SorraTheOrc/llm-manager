@@ -190,3 +190,117 @@ def test_cli_renders_the_split(report_mod, tmp_path, capsys):
 
     assert report_mod.main([str(path), "--json"]) == 0
     assert '"prefill_family": 1' in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXKM6FHG003LJK1 AC5 — same-turn session_evicted cascade block
+# ---------------------------------------------------------------------------
+
+
+def _cascade_line(ts: str, session: str, reason: str, extra: str = "") -> str:
+    return (
+        f"2026-12-12 {ts} - INFO - lease_released session={session} "
+        f"reason={reason}{extra}"
+    )
+
+
+_CASCADE_LOG = "\n".join(
+    [
+        # A genuine same-turn cascade: abort release → eviction 2.1 s later.
+        _cascade_line("10:40:00,000", "sess-cascade", "prefill_eta_exceeded"),
+        _cascade_line("10:40:02,100", "sess-cascade", "session_evicted"),
+        # Control: an eviction with no predecessor release.
+        _cascade_line("10:41:00,000", "sess-alone", "session_evicted"),
+        # Control: predecessor outside the 60 s window (120 s).
+        _cascade_line("10:42:00,000", "sess-far", "prefill_eta_exceeded"),
+        _cascade_line("10:44:00,000", "sess-far", "session_evicted"),
+        # Control: the same request's invalidation release, turn-less legacy
+        # format — not a retry cascade.
+        _cascade_line("10:45:00,000", "sess-legacy-edit", "history_mismatch"),
+        _cascade_line("10:45:00,001", "sess-legacy-edit", "session_evicted"),
+        # Control: same-request invalidation with the SAME turn id — excluded.
+        _cascade_line(
+            "10:46:00,000", "sess-edit", "history_mismatch", " turn=turnA"
+        ),
+        _cascade_line(
+            "10:46:00,001",
+            "sess-edit",
+            "session_evicted",
+            " mismatch_class=history_mismatch turn=turnA",
+        ),
+        # A turn-aware cascade: abort on turnA, eviction on the retry turnB.
+        _cascade_line("10:47:00,000", "sess-turn", "decode_stalled", " turn=turnA"),
+        _cascade_line(
+            "10:47:04,500", "sess-turn", "session_evicted", " turn=turnB"
+        ),
+        # Control: a normal turn-end release is not an abort predecessor.
+        _cascade_line(
+            "10:48:00,000", "sess-churn", "virtual_slot_turn_end"
+        ),
+        _cascade_line(
+            "10:48:30,000", "sess-churn", "session_evicted"
+        ),
+        # Control: an inactive-lease idle sweep is normal churn too.
+        _cascade_line("10:49:00,000", "sess-idle", "idle_timeout"),
+        _cascade_line("10:49:05,000", "sess-idle", "session_evicted"),
+    ]
+) + "\n"
+
+
+def _write_cascade(tmp_path: Path) -> Path:
+    path = tmp_path / "cascade.log"
+    path.write_text(_CASCADE_LOG)
+    return path
+
+
+def test_cascade_block_counts_same_turn_eviction_pairs(report_mod, tmp_path):
+    report = report_mod.analyse([str(_write_cascade(tmp_path))])
+
+    cascade = report["session_evicted_cascade"]
+    assert cascade["window_seconds"] == 60.0
+    assert cascade["session_evicted_releases"] == 8
+    assert cascade["pairs"] == 2, cascade["events"]
+    assert cascade["predecessor_reasons"] == {
+        "prefill_eta_exceeded": 1,
+        "decode_stalled": 1,
+    }
+    assert cascade["gap_s"]["p50"] == pytest.approx(2.1, abs=0.01)
+    assert cascade["gap_s"]["max"] == pytest.approx(4.5, abs=0.01)
+    assert cascade["sessions_affected"] == 2
+    pair_sessions = {e["session"] for e in cascade["events"]}
+    assert pair_sessions == {"sess-cascade", "sess-turn"}
+
+
+def test_cascade_block_excludes_eviction_without_predecessor(report_mod, tmp_path):
+    report = report_mod.analyse([str(_write_cascade(tmp_path))])
+
+    pair_sessions = {
+        e["session"] for e in report["session_evicted_cascade"]["events"]
+    }
+    assert "sess-alone" not in pair_sessions
+    assert "sess-far" not in pair_sessions, "predecessor outside the 60 s window"
+    assert "sess-legacy-edit" not in pair_sessions, (
+        "same-request invalidation release is not a retry cascade"
+    )
+    assert "sess-edit" not in pair_sessions, (
+        "same-turn invalidation pair is not a retry cascade"
+    )
+    assert "sess-churn" not in pair_sessions, (
+        "a normal turn-end release is not an abort predecessor"
+    )
+    assert "sess-idle" not in pair_sessions, (
+        "an idle lease sweep is not an abort predecessor"
+    )
+
+
+def test_cascade_block_is_rendered(report_mod, tmp_path, capsys):
+    path = _write_cascade(tmp_path)
+
+    assert report_mod.main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "same-turn session_evicted cascades: 2 of 8 evictions" in out
+    assert "predecessor reasons: decode_stalled=1, prefill_eta_exceeded=1" in out
+    assert "sessions affected: 2" in out
+
+    assert report_mod.main([str(path), "--json"]) == 0
+    assert '"session_evicted_cascade"' in capsys.readouterr().out

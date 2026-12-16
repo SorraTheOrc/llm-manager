@@ -150,6 +150,45 @@ error`/`Stream started`. No field is renamed or removed, and
 `report_served_dispatch_releases.py` replays the same `WindowLog` events in
 source-line order with unchanged output.
 
+#### Aborted local turn does not poison the retry (LP-0MXKM6FHG003LJK1)
+
+An aborted local turn (client disconnect, task cancellation, or a mid-stream
+error after content) is **not** written into session history: the streaming
+generator's `finally` calls `_update_session_and_slot(..., persist_history=False)`,
+which logs `session_history_skipped session=… reason=aborted_turn` and leaves
+the stored history at the last *completed* turn. Completed turns (and the
+buffered path) keep the default `persist_history=True`.
+
+Why: the aborted stream's partial assistant message used to be merged into the
+stored history, so the client's identical retry arrived with a message list
+*shorter* than the stored history. `compute_delta` then failed
+(`history_mismatch`), `_handle_session` invalidated the session, and the
+eviction callback released the lease as `session_evicted` ~2 s later. Measured
+2026-12-12 (10:36 → 16:06, 6.5 h): **37 of 55** `session_evicted` releases were
+such same-turn cascades (predecessor `prefill_eta_exceeded` 37/37; gap p50
+2.1 s, p90 4.1 s, max 4.2 s; 22 sessions), and the discarded prefix kept the
+session remote afterwards.
+
+With the abort-skip, the identical retry prefix-matches the last completed turn
+and is admitted locally (warm restore or full prompt per the existing routing
+rules). A genuinely edited or truncated history still mismatches and still
+invalidates exactly as before.
+
+Attributable release lines (additive fields only; absent values leave the
+pre-change grammar byte-identical):
+
+- `lease_released session=<id> reason=<class> turn=<id>` — the
+  `_invalidate_session_and_slot` release (class e.g. `history_mismatch`).
+- `lease_released session=<id> reason=session_evicted mismatch_class=<class>
+  turn=<id>` — the `SessionManager` eviction callback, carrying the recorded
+  invalidation class and the per-request turn id.
+
+`proxy/scripts/report_served_dispatch_releases.py` emits a
+`session_evicted_cascade` block (JSON) and renders it: same-turn evictions
+(≤ 60 s predecessor on the same session, excluding the same request's own
+invalidation release), predecessor reasons, gap p50/p90/max and sessions
+affected. The 2026-12-12 window re-derives the 37-of-55 baseline above.
+
 #### Lease fairness: bounded prefill hold and between-turn yield (LP-0MVOJ6KAW004EBV0)
 
 One session must not monopolise the local gate by chaining prefill-lease

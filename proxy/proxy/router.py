@@ -766,12 +766,21 @@ async def _update_session_and_slot(
     llama_log_path=None,
     llama_log_offset: int = 0,
     endpoint: str | None = None,
+    persist_history: bool = True,
 ) -> None:
     """Update session history and save slot snapshot after a response.
 
     Shared by both streaming and buffered paths. When *endpoint* is
     provided, the slot snapshot is saved to that specific llama-server
     instance (LP-0MRPILSMW004T4H8).
+
+    *persist_history* is False for an aborted/incomplete local stream
+    (LP-0MXKM6FHG003LJK1): persisting a partial assistant message made the
+    client's identical retry fail ``compute_delta`` (incoming shorter than the
+    stored history) and evict the session as ``session_evicted`` ~2 s later.
+    The last completed turn stays the stored history so the retry
+    prefix-matches it and is admitted locally. Default True keeps every
+    completed-turn caller unchanged.
     """
     if not session_id:
         return
@@ -805,7 +814,18 @@ async def _update_session_and_slot(
         )
 
     # Update session history
-    if (
+    if not persist_history:
+        try:
+            from proxy.turn_id import turn_field
+
+            srv.logger.info(
+                "session_history_skipped session=%s reason=aborted_turn%s",
+                session_id,
+                turn_field(),
+            )
+        except Exception:
+            pass
+    elif (
         session_id
         and isinstance(body_json, dict)
         and "messages" in body_json
@@ -3580,6 +3600,10 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         # pre-content detour (skip session/slot persistence).
                         _yielded_any = False
                         _pre_content_detour = False
+                        # LP-0MXKM6FHG003LJK1: the turn was cut mid-stream
+                        # (client disconnect / cancel / stream error), so its
+                        # partial output must not become session history.
+                        _stream_aborted = False
 
                         async def _stamp_measured_prefill(_measured):
                             """Expose the measurement on the dispatch record (AC3)."""
@@ -4420,6 +4444,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         _dc = await request.is_disconnected()
                                         if isinstance(_dc, bool) and _dc:
                                             disconnected = True
+                                            _stream_aborted = True
                                             # Terminal line so the aborted stream
                                             # is attributable (LP-0MSVRRTAB0078TMK)
                                             _log_local_stream_client_disconnect(
@@ -4503,6 +4528,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # Log a terminal line so the aborted stream is
                             # attributable (LP-0MSVRRTAB0078TMK), then skip the
                             # final event yield and proceed directly to cleanup.
+                            _stream_aborted = True
                             _log_local_stream_client_disconnect(
                                 srv, session_id, model_name
                             )
@@ -4512,6 +4538,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # the connection. Log a terminal line so the aborted
                             # stream is attributable, then re-raise so the task
                             # cancellation propagates normally (LP-0MSVRRTAB0078TMK).
+                            _stream_aborted = True
                             _log_local_stream_client_disconnect(
                                 srv, session_id, model_name
                             )
@@ -4549,6 +4576,10 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 _pre_content_detour = True
                                 slot_save_allowed = False
                                 raise PreContentStreamDetourError(exc) from exc
+                            # LP-0MXKM6FHG003LJK1: the stream died mid-turn and
+                            # is about to synthesise a terminal error — the
+                            # partial turn is not persisted as session history.
+                            _stream_aborted = True
                             # httpx stream error (e.g. RemoteProtocolError, ReadTimeout).
                             # Log and let the finally block handle cleanup so backend_ready
                             # is not spuriously set to False (which would cooldown the
@@ -4716,6 +4747,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         llama_log_path=llama_log_path,
                                         llama_log_offset=llama_log_offset,
                                         endpoint=endpoint,
+                                        persist_history=not _stream_aborted,
                                     )
                                     try:
                                         from proxy.session import _record_hot_slot_owner
@@ -4741,6 +4773,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     llama_log_path=llama_log_path,
                                     llama_log_offset=llama_log_offset,
                                     endpoint=endpoint,
+                                    persist_history=not _stream_aborted,
                                 )
 
 

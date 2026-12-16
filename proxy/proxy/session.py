@@ -2728,12 +2728,21 @@ async def _invalidate_session_and_slot(
     if session_id:
         try:
             srv = _srv()
-            await srv.session_manager.invalidate(session_id)
+            # Carry the invalidation class to the eviction callback so the
+            # later ``session_evicted`` release line can name it
+            # (LP-0MXKM6FHG003LJK1 AC3).
+            try:
+                await srv.session_manager.invalidate(session_id, reason=reason)
+            except TypeError:
+                # A session manager double without the additive keyword.
+                await srv.session_manager.invalidate(session_id)
         except Exception:
             pass
 
         # Also release any dispatch lease record for this session
         try:
+            from proxy.turn_id import get_turn_id, turn_field
+
             srv = _srv()
             async with srv.local_dispatch_records_lock:
                 matching = [
@@ -2745,9 +2754,12 @@ async def _invalidate_session_and_slot(
                     removed_record = srv.local_dispatch_records.pop(k, None)
                     try:
                         _srv().logger.info(
-                            "lease_released session=%s reason=%s",
+                            "lease_released session=%s reason=%s%s",
                             session_id if session_id else "unknown",
                             reason or "invalidation",
+                            # Additive: the per-request turn id (empty when no
+                            # turn is bound, keeping the legacy grammar).
+                            turn_field(),
                         )
                     except Exception:
                         pass
@@ -2766,6 +2778,7 @@ async def _invalidate_session_and_slot(
                             reason=reason or "invalidation",
                             record=removed_record,
                             record_key=k,
+                            turn=get_turn_id(),
                         )
                     except Exception:
                         pass

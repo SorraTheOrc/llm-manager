@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -65,6 +66,125 @@ PREFILL_REASONS = (
     "prefill_max_exceeded",
     "prefill_queue_wait_exceeded",
 )
+
+#: LP-0MXKM6FHG003LJK1 AC5: the "same-turn" window for an eviction cascade.
+CASCADE_WINDOW_SECONDS = 60.0
+
+#: Reasons that are the *same request's* invalidation release rather than an
+#: unrelated abort: an invalidated session's eviction follows its own
+#: ``lease_released reason=history_mismatch`` (or ``guardrail_*``) within
+#: milliseconds, so on turn-less/legacy logs these are not retry cascades.
+_INVALIDATION_REASONS = ("history_mismatch",)
+
+#: Normal turn-end / lease-churn releases. A cascade predecessor must be a
+#: release that *cut a turn short*: a completed turn's ordinary end release
+#: (``virtual_slot_turn_end`` ...) followed by an unrelated eviction on a later
+#: request is not an abort cascade.
+_NON_ABORT_PREDECESSOR_REASONS = frozenset(
+    {
+        "virtual_slot_turn_end",
+        "request_completed",
+        "completed",
+        "fairness_yield",
+        "idle_timeout",
+        "explicit_release",
+    }
+)
+
+
+def _is_invalidation_reason(reason: str | None) -> bool:
+    if not reason:
+        return False
+    return reason in _INVALIDATION_REASONS or reason.startswith("guardrail_")
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    """Nearest-rank percentile (deterministic, no interpolation)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(pct / 100.0 * len(ordered)))
+    return round(ordered[min(rank - 1, len(ordered) - 1)], 3)
+
+
+def _cascade_report(log) -> dict:
+    """Same-turn ``session_evicted`` cascades (LP-0MXKM6FHG003LJK1 AC5).
+
+    A cascade is a ``lease_released … reason=session_evicted`` whose session
+    had a release on an earlier turn within :data:`CASCADE_WINDOW_SECONDS`.
+    The predecessor is the most recent non-``session_evicted`` release for the
+    same session in that window. Two exclusions keep the definition honest:
+
+    * a predecessor carrying the same ``turn=`` id as the eviction is the
+      *same request's* invalidation release, not a retry;
+    * on legacy logs without turn ids, the invalidation reasons
+      (``history_mismatch`` / ``guardrail_*``) are excluded for the same
+      reason — a genuine abort predecessor (``prefill_eta_exceeded``,
+      ``decode_stalled`` ...) still pairs;
+    * normal turn-end churn (:data:`_NON_ABORT_PREDECESSOR_REASONS`) is not
+      an abort: a completed turn's release followed by a later eviction is not
+      a cascade of that turn.
+
+    Baseline re-derived on the 2026-12-12 10:36 → 16:06 window: 37 pairs of
+    55 evictions (67 %), predecessor ``prefill_eta_exceeded`` 37 of 37, gap
+    p50 2.1 s / p90 4.1 s / max 4.2 s, 22 sessions.
+    """
+    releases = sorted(log.lease_releases, key=lambda e: (e.ts, e.seq))
+    evicted = [e for e in releases if e.reason == "session_evicted"]
+    pairs: list[dict] = []
+    gaps: list[float] = []
+    predecessor_reasons: dict[str, int] = {}
+    sessions_affected: set[str] = set()
+
+    for event in evicted:
+        candidates = [
+            prior
+            for prior in releases
+            if prior.session == event.session
+            and prior.reason != "session_evicted"
+            and prior.reason not in _NON_ABORT_PREDECESSOR_REASONS
+            and (prior.ts, prior.seq) < (event.ts, event.seq)
+            and 0.0 <= (event.ts - prior.ts).total_seconds() <= CASCADE_WINDOW_SECONDS
+        ]
+        if not candidates:
+            continue
+        predecessor = max(candidates, key=lambda e: (e.ts, e.seq))
+        if predecessor.turn and event.turn:
+            if predecessor.turn == event.turn:
+                continue
+        elif _is_invalidation_reason(predecessor.reason):
+            continue
+        gap = round((event.ts - predecessor.ts).total_seconds(), 3)
+        gaps.append(gap)
+        predecessor_reasons[predecessor.reason] = (
+            predecessor_reasons.get(predecessor.reason, 0) + 1
+        )
+        sessions_affected.add(event.session)
+        pairs.append(
+            {
+                "ts": event.ts.isoformat(sep=" "),
+                "session": event.session,
+                "turn": event.turn,
+                "predecessor_reason": predecessor.reason,
+                "predecessor_ts": predecessor.ts.isoformat(sep=" "),
+                "gap_s": gap,
+            }
+        )
+
+    return {
+        "window_seconds": CASCADE_WINDOW_SECONDS,
+        "session_evicted_releases": len(evicted),
+        "pairs": len(pairs),
+        "share": round(len(pairs) / len(evicted), 4) if evicted else 0.0,
+        "predecessor_reasons": predecessor_reasons,
+        "gap_s": {
+            "p50": _percentile(gaps, 50),
+            "p90": _percentile(gaps, 90),
+            "max": round(max(gaps), 3) if gaps else None,
+        },
+        "sessions_affected": len(sessions_affected),
+        "events": pairs,
+    }
 
 
 def analyse(paths: list[str], since: datetime | None = None,
@@ -153,6 +273,7 @@ def analyse(paths: list[str], since: datetime | None = None,
         "lines": log.lines_in_window,
         "since": since.isoformat(sep=" ") if since else None,
         "until": until.isoformat(sep=" ") if until else None,
+        "session_evicted_cascade": _cascade_report(log),
         "lease_releases": {
             "total": releases_total,
             "by_reason": releases_by_reason,
@@ -209,6 +330,32 @@ def render(report: dict) -> str:
         f"ReadError streams: {read_errors['total']} "
         f"(served {read_errors['served']}, unserved {read_errors['unserved']})"
     )
+    cascade = report.get("session_evicted_cascade") or {}
+    if cascade:
+        out.append("")
+        out.append(
+            f"same-turn session_evicted cascades: {cascade['pairs']} of "
+            f"{cascade['session_evicted_releases']} evictions "
+            f"({cascade['share'] * 100:.1f} %, window "
+            f"{cascade['window_seconds']:.0f} s)"
+        )
+        if cascade["predecessor_reasons"]:
+            out.append(
+                "  predecessor reasons: "
+                + ", ".join(
+                    f"{reason}={count}"
+                    for reason, count in sorted(
+                        cascade["predecessor_reasons"].items()
+                    )
+                )
+            )
+            gaps = cascade["gap_s"]
+            out.append(
+                f"  gap_s: p50={gaps['p50']} p90={gaps['p90']} max={gaps['max']}"
+            )
+            out.append(
+                f"  sessions affected: {cascade['sessions_affected']}"
+            )
     if releases["events"]:
         out.append("")
         out.append("post-first-byte releases:")
