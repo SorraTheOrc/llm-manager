@@ -222,6 +222,45 @@ async def _replay_primed_stream(first_chunk, inner):
             pass
 
 
+def _local_stream_error_message(
+    error_type: str,
+    watchdog_abort_reason: str | None,
+    abort_reason: str | None,
+) -> tuple[str, str]:
+    """Return the (message, suggested_action) for a synthetic stream error.
+
+    LP-0MXBBYHQJ004P07H: a watchdog prefill abort
+    (``prefill_eta_exceeded`` / ``prefill_stalled`` / ``prefill_max_exceeded``)
+    is a proxy policy decision, not a llama-server fault — the message names
+    the abort. Otherwise the existing proxy-side-release / llama-server-health
+    wording is kept byte-identical.
+    """
+    if watchdog_abort_reason:
+        abort_label = (
+            "prefill-ETA abort"
+            if watchdog_abort_reason == "prefill_eta_exceeded"
+            else "prefill abort"
+        )
+        return (
+            f"Local stream ended after a {abort_label} "
+            f"(reason={watchdog_abort_reason}, {error_type}); "
+            "the turn can be retried",
+            "The proxy aborted this local prefill "
+            f"(reason={watchdog_abort_reason}); retry the turn",
+        )
+    if abort_reason:
+        return (
+            f"Local stream ended after a proxy-side {abort_reason} release "
+            f"({error_type}); the turn can be retried",
+            "The proxy released this local dispatch "
+            f"(reason={abort_reason}); retry the turn",
+        )
+    return (
+        f"Local stream error ({error_type}); llama-server may be unhealthy",
+        "Check llama-server logs; the request may be retried",
+    )
+
+
 class MeasuredCacheAbortDetourError(Exception):
     """Raised when a dispatch is released early on a measured cache deficit.
 
@@ -429,6 +468,7 @@ from .router_helpers import (  # noqa: E402  # noqa: E402, F401
     _schedule_traffic_recording,
     _spawn_detached_release,
     _try_acquire_local_dispatch,
+    _watchdog_prefill_abort_reason,
     flush_pending_stream_finish,
     is_usage_only_chunk,
     log_non_stream_usage,
@@ -3165,6 +3205,41 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             local_dispatch_reason=MEASURED_CACHE_DEFICIT_REASON,
                         )
                     except Exception as _exc:
+                        # LP-0MXBBYHQJ004P07H: a watchdog prefill abort that
+                        # killed the upstream stream before any client-visible
+                        # content is the same retryable detour as the deadline
+                        # and connection-error detours — a proxy policy
+                        # decision, not a llama-server fault. Mark local
+                        # terminal for this request and do not blame the
+                        # backend (``backend_ready`` stays True).
+                        _watchdog_abort_reason = None
+                        try:
+                            _watchdog_abort_reason = (
+                                _watchdog_prefill_abort_reason(
+                                    srv,
+                                    session_id,
+                                    endpoint=endpoint,
+                                    slot_id=slot_id,
+                                )
+                            )
+                        except Exception:
+                            _watchdog_abort_reason = None
+                        if _watchdog_abort_reason:
+                            _mark_local_dispatch_terminal(request)
+                            try:
+                                srv.logger.warning(
+                                    "local_stream_pre_content_detour session=%s "
+                                    "provider=local model=%s reason=%s error=%s%s "
+                                    "→ nothing was yielded; detouring to the next "
+                                    "provider",
+                                    session_id or "unknown",
+                                    model_name,
+                                    _watchdog_abort_reason,
+                                    type(_exc).__name__,
+                                    turn_field(),
+                                )
+                            except Exception:
+                                pass
                         # LP-0MUCEFB8E003YVFF: distinct, observable log line
                         # when the first-byte ceiling aborts a stuck prefill.
                         # LP-0MVIQ0G2M0006QF6: when the (tighter) prefill
@@ -3305,7 +3380,10 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # too (the same marking the deadline detour uses),
                             # so an in-request retry cannot re-dispatch local.
                             _mark_local_dispatch_terminal(request)
-                        srv.backend_ready = False
+                        if not _watchdog_abort_reason:
+                            # LP-0MXBBYHQJ004P07H: a watchdog prefill abort is
+                            # not evidence that llama-server is unhealthy.
+                            srv.backend_ready = False
                         await _cleanup_after_request(
                             srv, session_id,
                             decrement_local=True,
@@ -4439,6 +4517,28 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             )
                             raise
                         except Exception as exc:
+                            # LP-0MXBBYHQJ004P07H: a watchdog prefill abort is a
+                            # proxy policy decision, not a llama-server fault.
+                            # Before any client-visible chunk the dispatch must
+                            # detour (the same retryable 503 the connection-error
+                            # detour returns) so the provider chain serves the
+                            # request remotely; after content it must never
+                            # re-dispatch and must name the prefill abort.
+                            try:
+                                _watchdog_abort_reason = (
+                                    _watchdog_prefill_abort_reason(
+                                        srv,
+                                        session_id,
+                                        endpoint=endpoint,
+                                        slot_id=slot_id,
+                                    )
+                                )
+                            except Exception:
+                                _watchdog_abort_reason = None
+                            if _watchdog_abort_reason and not _yielded_any:
+                                _pre_content_detour = True
+                                slot_save_allowed = False
+                                raise PreContentStreamDetourError(exc) from exc
                             # LP-0MXP2NSSP004ELU0: a connection-level error before
                             # any chunk was yielded means nothing reached the
                             # client. Unwind instead of synthesising
@@ -4534,25 +4634,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 _abort_reason = last_local_abort(session_id)
                             except Exception:
                                 _abort_reason = None
-                            if _abort_reason:
-                                _err_message = (
-                                    f"Local stream ended after a proxy-side "
-                                    f"{_abort_reason} release ({_error_type}); "
-                                    "the turn can be retried"
+                            _err_message, _err_action = (
+                                _local_stream_error_message(
+                                    _error_type,
+                                    _watchdog_abort_reason,
+                                    _abort_reason,
                                 )
-                                _err_action = (
-                                    "The proxy released this local dispatch "
-                                    f"(reason={_abort_reason}); retry the turn"
-                                )
-                            else:
-                                _err_message = (
-                                    f"Local stream error ({_error_type}); "
-                                    "llama-server may be unhealthy"
-                                )
-                                _err_action = (
-                                    "Check llama-server logs; the request may be "
-                                    "retried"
-                                )
+                            )
                             final_obj = _build_stream_error_event(
                                 provider="local",
                                 model=model_name,

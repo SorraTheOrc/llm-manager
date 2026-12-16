@@ -5352,6 +5352,7 @@ def _record_local_eviction(
     *,
     endpoint: str | None = None,
     reason: str,
+    abort_reason: str | None = None,
     slot_id: int | None = None,
     slot_owner_session: str | None = None,
 ) -> bool:
@@ -5367,6 +5368,12 @@ def _record_local_eviction(
     is incremented. A reclaim discards the resident KV prefix, so the counter
     and this event describe the same handover, and the label reuses the
     ``reason`` the save/restore path already receives.
+
+    *abort_reason* names the distinct cause for the per-session abort registry
+    when it differs from the eviction event's ``reason`` (LP-0MXBBYHQJ004P07H):
+    the watchdog reports the umbrella ``tenancy_lease_expired`` on the
+    ``local_eviction`` line (grammar unchanged — AC4) while the stream-error
+    message must name the distinct verdict (``prefill_eta_exceeded``).
 
     Returns whether a snapshot save was planned (i.e. not gated off).
     """
@@ -5396,7 +5403,7 @@ def _record_local_eviction(
     try:
         from proxy.local_abort_reason import note_local_abort
 
-        note_local_abort(session_key, reason)
+        note_local_abort(session_key, abort_reason or reason)
     except Exception:
         pass
 
@@ -8817,6 +8824,18 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                         record_key=sid,
                         endpoint=endpoint_from_record,
                     )
+                    # LP-0MXBBYHQJ004P07H: record the distinct watchdog verdict
+                    # now (before the deferred loop closes the upstream stream)
+                    # so the stream-error message can name the prefill abort
+                    # instead of the umbrella ``tenancy_lease_expired`` (the
+                    # local_eviction* and lease_released grammars stay
+                    # unchanged).
+                    try:
+                        from proxy.local_abort_reason import note_local_abort
+
+                        note_local_abort(session_key, _watchdog_reason)
+                    except Exception:
+                        pass
                     # Deferred: free slot assignment and preflight tracking
                     # after the lock, and close the upstream stream.
                     deferred_watchdog.append(
@@ -9129,6 +9148,9 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                 session_key,
                 endpoint=endpoint_from_record,
                 reason="tenancy_lease_expired",
+                # The eviction event keeps the umbrella reason (AC4 grammar);
+                # the abort registry carries the distinct watchdog verdict.
+                abort_reason=watchdog_reason,
             )
             # LP-0MVN4LCED00661MX AC1 (``no_progress_watchdog``): the watchdog
             # released an accepted dispatch that never produced a first byte.
@@ -9639,6 +9661,133 @@ def _note_local_dispatch_release(
         del history[: -LOCAL_DISPATCH_RELEASE_HISTORY_LIMIT]
     except Exception:
         pass
+
+
+#: The watchdog release reasons that are a *prefill* abort: the sweep cut an
+#: accepted dispatch before any client-visible byte was served
+#: (LP-0MXBBYHQJ004P07H). A stream that dies with one of these reasons in flight
+#: is a proxy policy decision about the prompt, not a llama-server fault. Kept
+#: as literals (mirroring ``proxy.admission_events.EVICTION_PREFILL_*``) so this
+#: hot module takes no import of the eviction sink.
+WATCHDOG_PREFILL_ABORT_REASONS: frozenset[str] = frozenset(
+    {
+        "prefill_eta_exceeded",
+        "prefill_stalled",
+        "prefill_max_exceeded",
+    }
+)
+
+#: The umbrella reason the watchdog eviction event carries when no distinct
+#: reason applies (mirrors ``admission_events.EVICTION_NO_PROGRESS_WATCHDOG``).
+WATCHDOG_UMBRELLA_REASON = "no_progress_watchdog"
+
+#: How long a recorded watchdog release may attribute a later stream error.
+#: The measured release -> ``ReadError`` gap is ~1 ms; generous but bounded so
+#: an old release cannot describe a new failure.
+WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS = 10.0
+
+
+def _watchdog_prefill_abort_reason(
+    srv,
+    session_id: str | None,
+    *,
+    endpoint: str | None = None,
+    slot_id: int | None = None,
+    now: float | None = None,
+    window_seconds: float | None = None,
+) -> str | None:
+    """Return the recent watchdog prefill-abort reason that released this dispatch.
+
+    LP-0MXBBYHQJ004P07H. The watchdog releases an accepted dispatch and closes
+    the pinned upstream stream; llama-server then drops the connection and the
+    stream loop's next read raises. The stream-error handler asks this helper
+    whether that death was a proxy prefill abort -- so it can detour before any
+    client-visible content (the retryable 503 the provider chain serves from a
+    remote provider) or, after content, name the prefill abort instead of
+    blaming llama-server health.
+
+    Two seams are consulted, newest evidence first:
+
+    * the bounded release history (:data:`LOCAL_DISPATCH_RELEASE_HISTORY_ATTR`)
+      written next to every ``lease_released`` line carries the distinct
+      watchdog verdict (``prefill_eta_exceeded`` / ``prefill_stalled`` /
+      ``prefill_max_exceeded``);
+    * the abandoned-slot seam (:func:`_abandoned_slot_for`, or the endpoint-wide
+      entry when there is no slot identity) proves a watchdog abandonment when
+      the history entry has already scrolled out, and the per-session abort
+      registry (:mod:`proxy.local_abort_reason`, written at the same
+      chokepoint) supplies the distinct verdict.
+
+    Only a recent release for this session attributes: a stale release, another
+    session's release, or a release for a non-watchdog reason returns ``None``.
+    Never raises.
+    """
+    if not session_id:
+        return None
+    try:
+        current = time.monotonic() if now is None else float(now)
+    except (TypeError, ValueError):
+        return None
+    try:
+        window = (
+            WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+            if window_seconds is None
+            else float(window_seconds)
+        )
+    except (TypeError, ValueError):
+        window = WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+    if not math.isfinite(window):
+        window = WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+
+    try:
+        history = (
+            getattr(srv, LOCAL_DISPATCH_RELEASE_HISTORY_ATTR, None)
+            if srv is not None
+            else None
+        )
+    except Exception:
+        history = None
+    if isinstance(history, list):
+        for entry in reversed(history):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("session") != session_id:
+                continue
+            try:
+                age = current - float(entry.get("released_at"))
+            except (TypeError, ValueError):
+                continue
+            if age > window:
+                continue
+            reason = entry.get("reason")
+            return reason if reason in WATCHDOG_PREFILL_ABORT_REASONS else None
+
+    # Fallback: the abandoned-slot annotation proves a watchdog release when
+    # the history entry has scrolled out; the per-session abort registry names
+    # the distinct verdict.
+    try:
+        if slot_id is not None and _abandoned_slot_is_real_id(slot_id):
+            abandonment = _abandoned_slot_for(slot_id, endpoint=endpoint)
+        else:
+            abandonment = _abandoned_slot_endpoint_wide(endpoint=endpoint)
+    except Exception:
+        abandonment = None
+    if not isinstance(abandonment, dict):
+        return None
+    if abandonment.get("session_id") != session_id:
+        return None
+    abandonment_reason = abandonment.get("reason")
+    if abandonment_reason in WATCHDOG_PREFILL_ABORT_REASONS:
+        return abandonment_reason
+    if abandonment_reason not in (None, WATCHDOG_UMBRELLA_REASON):
+        return None
+    try:
+        from proxy.local_abort_reason import last_local_abort
+
+        reason = last_local_abort(session_id)
+    except Exception:
+        return None
+    return reason if reason in WATCHDOG_PREFILL_ABORT_REASONS else None
 
 
 def _unique_identifiers(values) -> str:

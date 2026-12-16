@@ -80,11 +80,10 @@ Both rows assert the dispatch credit is released **exactly once** (one release
 record, ``local_active_queries`` back to zero, no surviving record).
 
 Red-first encoding (the repository convention, see
-``test_abandoned_local_dispatch.py``): the behaviour assertions carry
-``xfail(strict=True)`` until the paired implementation child
-(:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) lands and removes the markers.
-``strict`` means an unexpectedly passing row fails the suite, so the marker
-cannot be forgotten.
+``test_abandoned_local_dispatch.py``): the behaviour assertions originally
+carried ``xfail(strict=True)`` until the paired implementation child
+(:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) landed and removed the markers, so
+both rows now run unmarked.
 
 The abort is driven from a **deterministic seam** — the production watchdog
 sweep (``_cleanup_stale_local_dispatch``) with the record's clocks aged so the
@@ -133,20 +132,12 @@ POOL = 2
 ME = "session-me"
 MODEL = "Qwen3"
 
-#: The implementation child that turns the pinned prefill-ETA rows green.
-PREFILL_ETA_IMPLEMENTATION_ITEM = "LP-0MXBBYHQJ004P07H"
 #: Session key of the aborted local dispatch in the prefill-ETA rows.
 PREFILL_ETA_SESSION = "sess-prefill-eta-abort"
 
 
-def _red_first(reason: str):
-    """Pin a pre-fix-red assertion (the repository's red-first encoding)."""
-    return pytest.mark.xfail(
-        strict=True,
-        reason=(
-            f"red-first: {reason} until {PREFILL_ETA_IMPLEMENTATION_ITEM} lands"
-        ),
-    )
+#: The implementation child that removed the red-first markers above.
+PREFILL_ETA_IMPLEMENTATION_ITEM = "LP-0MXBBYHQJ004P07H"
 
 
 # ---------------------------------------------------------------------------
@@ -1055,10 +1046,6 @@ async def _drain(response) -> bytes:
     return received
 
 
-@_red_first(
-    "a pre-content prefill-ETA abort still commits a stream ending in "
-    "stream_exception instead of the retryable detour"
-)
 @pytest.mark.asyncio
 async def test_prefill_eta_abort_before_content_detours_before_the_stream_commits(
     monkeypatch,
@@ -1108,10 +1095,6 @@ async def test_prefill_eta_abort_before_content_detours_before_the_stream_commit
     _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)
 
 
-@_red_first(
-    "a post-content prefill-ETA abort still blames llama-server health "
-    "instead of naming the prefill-ETA abort"
-)
 @pytest.mark.asyncio
 async def test_prefill_eta_abort_after_content_never_detours_and_names_the_abort(
     monkeypatch,

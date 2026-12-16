@@ -5120,6 +5120,32 @@ Once any chunk has been yielded the stream is committed: a later connection
 error keeps the existing behaviour — no re-dispatch (no duplicated output) and
 the synthetic error event naming the proxy-side abort.
 
+### Watchdog prefill-abort detour (LP-0MXBBYHQJ004P07H)
+
+A watchdog-driven local abort (`lease_released reason=prefill_eta_exceeded`, or
+`prefill_stalled` / `prefill_max_exceeded`) closes the pinned upstream stream;
+llama-server drops the connection and the stream loop's next read raises. That
+death is a **proxy policy decision**, not a llama-server fault, and is handled
+by position:
+
+- **Before any client-visible chunk** — the request detours: the router raises
+  the existing pre-content detour, marks local terminal for the request, returns
+  the retryable 503 the provider chain serves from the next provider, and does
+  not set `backend_ready = False`. The same request is served remotely; when
+  every remote is exhausted the existing provider-exhausted error is returned.
+- **After content was forwarded** — the turn is committed and is never
+  re-dispatched (no duplicated tokens). The synthetic terminal error names the
+  prefill abort (`Local stream ended after a prefill-ETA abort (reason=…, …)`)
+  instead of blaming llama-server health.
+
+The abort is attributed through the release-history seam
+(`LOCAL_DISPATCH_RELEASE_HISTORY_ATTR`) and, when that entry has scrolled out,
+the abandoned-slot seam plus the per-session abort registry. The local
+dispatch credit is released exactly once (the watchdog owns the release; the
+teardown's exactly-once claim finds nothing left to release). The existing
+`local_eviction*`, `lease_released` and `Stream finished` log grammars are
+unchanged; only the stream error text and the detour response change.
+
 ## Local cold-start immunity (LP-0MV9UNIOZ009RIAN)
 
 After a proxy restart, requests that race llama-server warm-up receive

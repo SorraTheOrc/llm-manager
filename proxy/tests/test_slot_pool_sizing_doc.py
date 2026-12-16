@@ -230,7 +230,7 @@ class TestCitationsStillResolve:
         ("proxy/proxy/session.py", 2120, "effective_per_slot_threshold"),
         # 5 — dispatch-lease cap
         ("proxy/proxy/router.py", 240, "def _get_local_max_concurrent_queries"),
-        ("proxy/proxy/router.py", 2177, "_try_acquire_local_dispatch"),
+        ("proxy/proxy/router.py", 2277, "_try_acquire_local_dispatch"),
         ("proxy/proxy/router_helpers.py", 5116, "async def _try_acquire_local_dispatch"),
         ("proxy/proxy/provider.py", 9216, "def _get_local_concurrency_info"),
         # 6 — slot-ID space

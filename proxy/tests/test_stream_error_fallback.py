@@ -37,12 +37,12 @@ The abort is driven from the deterministic watchdog seam, never from wall-clock
 timing: the fake upstream raises the transport error when the release closes
 its pinned stream context manager, so both land in the same tick.
 
-The pre-content row carries ``xfail(strict=True)`` until the paired
-implementation child (:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) lands — the
-repository's red-first encoding (see ``test_abandoned_local_dispatch.py``).
-The post-content row is a *control*: it already holds on today's code (a
-committed stream is never pre-flighted), so it runs unmarked and guards that
-the fix does not introduce a duplicate-output re-dispatch.
+The pre-content row originally carried ``xfail(strict=True)`` until the paired
+implementation child (:data:`PREFILL_ETA_IMPLEMENTATION_ITEM`) landed — the
+repository's red-first encoding (see ``test_abandoned_local_dispatch.py``);
+the marker has since been removed. The post-content row is a *control*: it
+already held on the pre-fix code (a committed stream is never pre-flighted),
+so it guards that the fix does not introduce a duplicate-output re-dispatch.
 """
 
 import asyncio
@@ -60,7 +60,6 @@ from test_local_dispatch_stream_finished_marking import (
     _CONTENT_CHUNK,
     _DONE,
     _FINISH_CHUNK,
-    PREFILL_ETA_IMPLEMENTATION_ITEM,
     PREFILL_ETA_SESSION,
     _assert_credit_released_exactly_once,
     _install_prefill_eta_abort_scenario,
@@ -553,14 +552,6 @@ async def _drive_chain(calls: _ChainCalls) -> bytes:
     return received
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red-first: a pre-content prefill-ETA abort is still a terminal local "
-        f"stream error instead of a remote detour until "
-        f"{PREFILL_ETA_IMPLEMENTATION_ITEM} lands"
-    ),
-)
 @pytest.mark.asyncio
 async def test_local_prefill_eta_abort_before_content_is_served_remotely(
     monkeypatch,
