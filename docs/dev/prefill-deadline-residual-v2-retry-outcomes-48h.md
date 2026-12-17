@@ -386,3 +386,13 @@ stall gate. The join does not change that verdict; it explains the shape of the
 cost the gate cannot see: **absorbed aborts, expensive restarts, and a 58-minute
 median for the `prefill_stalled` class.** The verdict itself remains owned by
 LP-0MWM0CTPX002K0Z3.
+
+## 10. Occupancy attribution basis re-read — pointer (2026-12-17)
+
+This report's published occupancy figures above use the contract count basis
+(`local_in_flight_requests >= 2`) and are **not rewritten**. The session-scoped
+both-ways re-read of this same window (`session_intervals` basis) is recorded
+in [prefill-deadline-residual.md § 10](prefill-deadline-residual.md#10-occupancy-attribution-basis-and-the-v2-both-ways-re-read-lp-0mx5cboe6007sfa0)
+(LP-0MX5CBOE6007SFA0): 10/10 occupancy on the count basis becomes **3/10
+occupancy / 6 capacity / 1 predicted-warmth**, with every changed event named
+and the analyser command quoted verbatim there.

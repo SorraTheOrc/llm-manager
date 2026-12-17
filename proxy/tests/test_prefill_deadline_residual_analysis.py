@@ -27,7 +27,7 @@ import importlib
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -407,3 +407,262 @@ def test_seconds_basis_without_a_llama_log_explains_itself(script, report):
     basis = report["seconds_basis"]
     assert basis["tok_s"] is None
     assert "--llama-log" in basis["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Occupancy attribution basis: session-scoped local stream intervals first,
+# global in-flight count only as the named legacy fallback (LP-0MX5CBOE6007SFA0)
+# ---------------------------------------------------------------------------
+
+
+def _log_line(ts, level, message):
+    return (
+        f"{ts.strftime('%Y-%m-%d %H:%M:%S')},{ts.microsecond // 1000:03d} - "
+        f"{level} - {message}\n"
+    )
+
+
+def _local_stream_start(ts, session, turn="turn-1"):
+    return _log_line(
+        ts,
+        "INFO",
+        "Stream started: provider=local model=Qwen3 "
+        f"session={session} request=[{{'type': 'text'}}] turn={turn}",
+    )
+
+
+def _local_stream_finish(ts, session, turn="turn-1", provider="local"):
+    return _log_line(
+        ts,
+        "INFO",
+        "Stream finished: reason=stop tokens=10/5/15 "
+        f"session={session} provider={provider} model=Qwen3 "
+        f"request=[{{'type': 'text'}}] turn={turn}",
+    )
+
+
+def _status_poll(ts, *, in_flight=2, measured=None, owner=None, available=0):
+    parts = [
+        "status_request",
+        "active_query=true",
+        f"available_slots={available}",
+        "capacity_hint=saturated",
+        f"local_in_flight_requests={in_flight}",
+    ]
+    if measured is not None:
+        parts.append(f"measured_in_flight_requests={measured}")
+    if owner is not None:
+        parts.append(f"local_owner_session_id={owner}")
+    parts.append("total_slots=2")
+    return _log_line(ts, "INFO", " ".join(parts))
+
+
+def _deadline_eviction(
+    ts, session, *, elapsed=120.0, estimated=40000, new_tokens=40000
+):
+    return _log_line(
+        ts,
+        "ERROR",
+        "local_eviction_after_acceptance "
+        f"session={session} reason=prefill_deadline "
+        f"estimated_tokens={estimated} new_tokens={new_tokens} "
+        f"eta_prefill_s=80.0 elapsed_s={elapsed} slot_id=unknown "
+        "llama_task_id=unknown endpoint=http://localhost:8080",
+    )
+
+
+def test_occupancy_from_other_session_local_stream_interval(script):
+    """AC1(a): a different session's overlapping local stream interval"""
+    lines = [
+        _local_stream_start(WINDOW_START + timedelta(seconds=60), "neighbour", "t-n"),
+        _local_stream_finish(
+            WINDOW_START + timedelta(seconds=300), "neighbour", "t-n"
+        ),
+        # dispatch window 00:02:00-00:04:00 overlaps the neighbour's 00:01-00:05;
+        # the neighbour's finish at 00:05 is outside the event window, so only
+        # the reconstructed interval can attribute this event.
+        _deadline_eviction(WINDOW_START + timedelta(seconds=240), "user-z"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    row = script.attribute_events(log)[0]
+    assert row["occupancy_basis"] == script.OCCUPANCY_BASIS_SESSION_INTERVALS
+    assert row["attribution"] == "occupancy"
+    assert row["evidence"]["other_session_local_completions"] == []
+    assert row["evidence"]["other_session_stream_overlaps"] == ["neighbour"]
+
+
+def test_same_session_self_drain_only_is_not_occupancy(script):
+    """AC1(b): the evicted session's own draining prefill is not a neighbour.
+
+    The window has stream-start lines (so the session basis applies) and a
+    status poll reporting two in-flight requests owned by the victim itself.
+    The global count is demoted to corroboration and must not attribute
+    occupancy.
+    """
+    lines = [
+        _local_stream_start(WINDOW_START + timedelta(seconds=10), "user-self", "t-self"),
+        _status_poll(
+            WINDOW_START + timedelta(seconds=125),
+            in_flight=2,
+            measured=2,
+            owner="user-self",
+        ),
+        _deadline_eviction(WINDOW_START + timedelta(seconds=130), "user-self"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    row = script.attribute_events(log)[0]
+    assert row["occupancy_basis"] == script.OCCUPANCY_BASIS_SESSION_INTERVALS
+    assert row["evidence"]["in_flight_requests_max"] == 2
+    assert row["evidence"]["other_session_stream_overlaps"] == []
+    assert row["evidence"]["other_session_owner_ids"] == []
+    assert row["attribution"] == "capacity"
+
+
+def test_missing_tenant_signals_fall_through_to_capacity_and_predicted_warmth(
+    script,
+):
+    """AC1(c): with all tenant signals absent the rules fall through."""
+    lines = [
+        _local_stream_start(WINDOW_START + timedelta(seconds=5), "unrelated", "t-u"),
+        _local_stream_finish(
+            WINDOW_START + timedelta(seconds=15), "unrelated", "t-u"
+        ),
+        _deadline_eviction(
+            WINDOW_START + timedelta(seconds=300),
+            "cold-user",
+            estimated=40000,
+            new_tokens=40000,
+        ),
+        _deadline_eviction(
+            WINDOW_START + timedelta(seconds=900),
+            "warm-user",
+            estimated=40000,
+            new_tokens=173,
+        ),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    rows = {row["session"]: row for row in report["events"]}
+    assert rows["cold-user"]["attribution"] == "capacity"
+    assert rows["warm-user"]["attribution"] == "predicted-warmth"
+    for row in rows.values():
+        assert row["occupancy_basis"] == script.OCCUPANCY_BASIS_SESSION_INTERVALS
+        assert row["evidence"]["other_session_stream_overlaps"] == []
+        assert row["evidence"]["other_session_leases"] == []
+        assert row["evidence"]["other_session_local_completions"] == []
+    assert (
+        report["attribution"]["occupancy_basis"]["basis"]
+        == script.OCCUPANCY_BASIS_SESSION_INTERVALS
+    )
+
+
+def test_legacy_window_publishes_in_flight_count_basis_and_caveat(script):
+    """AC2: a pre-stream-start window renders the legacy basis with a caveat."""
+    lines = [
+        _status_poll(WINDOW_START + timedelta(seconds=125), in_flight=2),
+        _deadline_eviction(WINDOW_START + timedelta(seconds=130), "legacy-user"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    row = report["events"][0]
+    assert row["occupancy_basis"] == script.OCCUPANCY_BASIS_IN_FLIGHT_COUNT
+    assert row["attribution"] == "occupancy"
+    basis = report["attribution"]["occupancy_basis"]
+    assert basis["basis"] == script.OCCUPANCY_BASIS_IN_FLIGHT_COUNT
+    assert basis["counts"] == {
+        "session_intervals": 0,
+        "in_flight_count": 1,
+        "no_polls": 0,
+    }
+    assert basis["stream_start_lines"] == 0
+    assert "Stream started: provider=local" in basis["caveat"]
+    assert "local_in_flight_requests" in basis["caveat"]
+
+
+def test_legacy_window_without_status_polls_publishes_no_polls_basis(script):
+    """AC2: a legacy event with no poll in its window says ``no_polls``."""
+    lines = [
+        _deadline_eviction(WINDOW_START + timedelta(seconds=130), "legacy-cold")
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    row = report["events"][0]
+    assert row["occupancy_basis"] == script.OCCUPANCY_BASIS_NO_POLLS
+    assert row["attribution"] == "capacity"
+    basis = report["attribution"]["occupancy_basis"]
+    assert basis["basis"] == script.OCCUPANCY_BASIS_NO_POLLS
+    assert basis["counts"] == {
+        "session_intervals": 0,
+        "in_flight_count": 0,
+        "no_polls": 1,
+    }
+    assert basis["caveat"] is not None
+
+
+def test_aggregate_mixed_basis_publishes_counts(script):
+    """AC2: different per-event bases aggregate to ``mixed`` plus counts."""
+    lines = [
+        _status_poll(WINDOW_START + timedelta(seconds=130), in_flight=2),
+        _deadline_eviction(WINDOW_START + timedelta(seconds=140), "legacy-a"),
+        _deadline_eviction(
+            WINDOW_START + timedelta(seconds=900), "legacy-b"
+        ),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    rows = {row["session"]: row for row in report["events"]}
+    assert rows["legacy-a"]["occupancy_basis"] == script.OCCUPANCY_BASIS_IN_FLIGHT_COUNT
+    assert rows["legacy-b"]["occupancy_basis"] == script.OCCUPANCY_BASIS_NO_POLLS
+    basis = report["attribution"]["occupancy_basis"]
+    assert basis["basis"] == script.OCCUPANCY_BASIS_MIXED
+    assert basis["counts"] == {
+        "session_intervals": 0,
+        "in_flight_count": 1,
+        "no_polls": 1,
+    }
+
+
+def test_local_owner_session_id_is_parsed_and_fallback_corroboration(script):
+    """The status owner id is parsed and corroborates only the legacy basis."""
+    lines = [
+        _status_poll(
+            WINDOW_START + timedelta(seconds=125), in_flight=1, owner="other-owner"
+        ),
+        _deadline_eviction(WINDOW_START + timedelta(seconds=130), "legacy-user"),
+        _status_poll(
+            WINDOW_START + timedelta(seconds=485), in_flight=1, owner="self-owner"
+        ),
+        _deadline_eviction(WINDOW_START + timedelta(seconds=490), "self-owner"),
+    ]
+    log = script.parse_window(lines, WINDOW_START, WINDOW_END)
+    assert log.status_polls[0].owner_session_id == "other-owner"
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    rows = {row["session"]: row for row in report["events"]}
+    assert rows["legacy-user"]["occupancy_basis"] == script.OCCUPANCY_BASIS_IN_FLIGHT_COUNT
+    assert rows["legacy-user"]["attribution"] == "occupancy"
+    assert rows["legacy-user"]["evidence"]["status_poll_owner_sessions"] == [
+        "other-owner"
+    ]
+    assert rows["legacy-user"]["evidence"]["other_session_owner_ids"] == [
+        "other-owner"
+    ]
+    assert rows["self-owner"]["attribution"] == "capacity"
+    assert rows["self-owner"]["evidence"]["status_poll_owner_sessions"] == [
+        "self-owner"
+    ]
+    assert rows["self-owner"]["evidence"]["other_session_owner_ids"] == []
+
+
+def test_empty_attribution_window_publishes_zero_basis_counts(script):
+    """No deadline events: aggregate keeps zero counts and a null basis."""
+    log = script.parse_window([], WINDOW_START, WINDOW_END)
+    report = script.build_report(log, WINDOW_START, WINDOW_END)
+    basis = report["attribution"]["occupancy_basis"]
+    assert basis["basis"] is None
+    assert basis["counts"] == {
+        "session_intervals": 0,
+        "in_flight_count": 0,
+        "no_polls": 0,
+    }
+    assert basis["stream_start_lines"] == 0
+    assert basis["caveat"] is None

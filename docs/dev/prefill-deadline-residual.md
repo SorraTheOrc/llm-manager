@@ -185,6 +185,13 @@ Rules are deterministic, ordered, and recorded in the report payload
    window: a `lease_extended_during_prefill` from a *different* session, or a
    different session's `provider=local` stream finishing inside the window, or a
    status poll reporting `local_in_flight_requests >= 2`.
+
+   > **Basis note (LP-0MX5CBOE6007SFA0, 2026-12-17).** The rule above is the
+   > original global-count rule under which §§ 6–9 were published; those
+   > figures are recorded history and are not rewritten. The current rule
+   > attributes occupancy from session-scoped evidence first and demotes the
+   > global count to a named legacy fallback — see § 10 for the bases,
+   > precedence and the V2 both-ways re-read.
 2. **predicted-warmth** — no other tenant, and admission priced ≤ 10 % of the
    prompt as new compute (a warmth *prediction*), while the evidence contradicts
    that price: the backend reported **no** prefill progress at all inside the
@@ -347,4 +354,107 @@ agreed ≤ 0.5/h gate — the measured-basis abandoned-window share falls from
 remain the pre-change column, unchanged and still visible. One confounder
 travels with the comparison: `local_prefill_deadline_seconds` moved 120 → 180
 on 2026-11-04 (`31c842157`), so `elapsed_s` is not comparable across the change.
+
+## 10. Occupancy attribution basis and the V2 both-ways re-read (LP-0MX5CBOE6007SFA0)
+
+Measurement-only change (no proxy behaviour, no restart, no `(b2)` threshold or
+window definition moved). The analyser now attributes occupancy from
+session-scoped evidence first and publishes which basis produced every verdict.
+
+### 10.1 Bases and precedence
+
+The basis is chosen per event, in this order:
+
+1. **`session_intervals`** — the window carries `Stream started: provider=local`
+   lines. Each session's local stream interval is reconstructed from its
+   `Stream started: provider=local` line to the matching `Stream finished …
+   provider=local` line (joined by `turn`, else FIFO per session); a start with
+   no finish inside the window stays open to the eviction. `tenant_present` is
+   true only from session-scoped evidence: a **different** session's interval
+   overlapping `[dispatch_start, eviction_ts]`, a different session's
+   `lease_extended_during_prefill`, or a different session's `provider=local`
+   stream finishing in that window. The global in-flight count and
+   `local_owner_session_id` are published as corroboration but cannot set
+   `tenant_present` — so the evicted session's own draining prefill no longer
+   reads as a neighbour.
+2. **`in_flight_count`** — legacy fallback for a window captured before the
+   stream-start grammar existed (no `Stream started: provider=local` lines). The
+   two session-scoped signals above still apply, plus
+   `max(local_in_flight_requests, measured_in_flight_requests) >= 2` or a
+   different session's `local_owner_session_id`. The report publishes the
+   caveat that this count cannot separate a neighbour from the victim's own
+   drain.
+3. **`no_polls`** — a legacy window where the event's dispatch window has no
+   status poll at all.
+4. **`mixed`** — the aggregate value when a window's events used more than one
+   basis.
+
+Published fields: every event row carries `occupancy_basis` and evidence
+`other_session_stream_overlaps`, `other_session_leases`,
+`other_session_local_completions`, `status_poll_owner_sessions`,
+`other_session_owner_ids`, `in_flight_requests_max`, `available_slots_min`;
+the aggregate `attribution.occupancy_basis` is
+`{basis, counts: {session_intervals, in_flight_count, no_polls},
+stream_start_lines, caveat}`. A legacy window renders `in_flight_count` (or
+`no_polls`) with the caveat so old datasets stay comparable; no existing block
+of a dataset is rewritten.
+
+### 10.2 V2 both-ways re-read
+
+Reproduced from the archived V2 logs with the analyser command (verbatim):
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py \
+  --log-dir ~/proxy-usage-reports/residency-retention-2026-11-29/raw \
+  --log-glob 'proxy.log*' \
+  --start "2026-11-27 21:26:00" --end "2026-11-29 23:41:30" \
+  --deadline-seconds 180 \
+  --json --output /tmp/v2-occupancy-session-basis.json
+```
+
+Both readings side by side (same 10 `prefill_deadline` events, same window):
+
+| Basis | occupancy | capacity | predicted-warmth | occupancy share |
+|---|---:|---:|---:|---:|
+| contract count basis (`in_flight_count`, published V2) | **10** | 0 | 0 | **100 %** |
+| session basis (`session_intervals`, re-read 2026-12-17) | **3** | **6** | **1** | **30 %** |
+
+By session class on the session basis: user 2 occupancy / 3 capacity / 1
+predicted-warmth; audit 1 occupancy / 3 capacity.
+
+Per event (each changed class and why):
+
+| ts (UTC) | session class | count → session | session-scoped evidence in the event window |
+|---|---|---|---|
+| 2026-11-27 22:01:22 | user | occupancy → **predicted-warmth** | no overlap/lease/completion; priced new ratio 0.09998 ≤ 0.10 and no backend progress observed |
+| 2026-11-28 01:05:55 | audit | occupancy → **capacity** | no overlap/lease/completion; priced ratio 1.0 |
+| 2026-11-28 07:24:32 | user | occupancy → **capacity** | no overlap/lease/completion; priced ratio 1.0 |
+| 2026-11-28 09:40:48 | audit | occupancy → **capacity** | no overlap/lease/completion; priced ratio 1.0 |
+| 2026-11-28 13:05:30 | user | occupancy → occupancy (unchanged) | overlapping stream `01a2223e-ac64-7559-8109-e33fad163df5` + lease + completion (owner id agrees) |
+| 2026-11-28 18:23:31 | user | occupancy → occupancy (unchanged class, **new evidence**) | overlapping stream `audit-RISE-0MWR0QDZU0034ZSI-parent-57f57ccb` (owner id agrees); priced ratio 0.385 would have been capacity without it |
+| 2026-11-29 06:05:38 | audit | occupancy → **capacity** | no overlap/lease/completion; priced ratio 1.0 |
+| 2026-11-29 11:10:54 | audit | occupancy → occupancy (unchanged) | overlapping stream `herdr-1795949991-3743214-29750` + lease + completion (owner id agrees) |
+| 2026-11-29 18:20:26 | user | occupancy → **capacity** | no overlap/lease/completion; priced ratio 0.441 |
+| 2026-11-29 23:34:38 | user | occupancy → **capacity** | no overlap/lease/completion; priced ratio 0.376 |
+
+**Reading.** Seven of the ten events change class; all seven fired on the
+global count alone (`local_in_flight_requests = 2`, `available_slots_min = 0`)
+and had no other session's stream overlap, lease extension or local completion
+in their dispatch window. Three retain occupancy on session-scoped evidence:
+the original independent pair (`13:05:30` and `11:10:54`, lease + completion)
+and one event (`18:23:31`) whose overlapping neighbour stream is newly named.
+The historical 100 % occupancy share was therefore **seven-tenths self-drain /
+saturation artefact, three-tenths real contention (30 %)**. The session basis
+still exceeds the 25 % value (3/10, one event = 10 pp on this base), so whether
+the gate binds to this basis — and what threshold it uses — remains a producer
+decision; no threshold moved here.
+
+**Byte-identity check.** Re-running the pre-change analyser at the dev tip
+(`4de1c6eb5`) and the changed analyser over the same V2 inputs leaves every
+non-attribution block identical (`window`, `source`, `evictions`,
+`reason_split`, `release_context_split`, `retry_join`, `stall_cost`,
+`distributions`, `abandoned_prefill_windows`, `seconds_basis`, `local_turn_outcomes`,
+`abandoned_drain`), the 10-event population unchanged, and every per-event field
+identical except `attribution`, the new `occupancy_basis` and the new evidence
+fields listed in § 10.1.
 

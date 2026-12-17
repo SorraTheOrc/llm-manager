@@ -515,12 +515,45 @@ ATTRIBUTION_OCCUPANCY = "occupancy"
 ATTRIBUTION_CAPACITY = "capacity"
 ATTRIBUTION_PREDICTED_WARMTH = "predicted-warmth"
 
+#: LP-0MX5CBOE6007SFA0: the basis that attributed an occupancy verdict.
+#: ``session_intervals`` uses the reconstructed local stream intervals (plus
+#: the two pre-existing session-scoped signals) and ignores the global count;
+#: ``in_flight_count`` is the named legacy fallback for windows captured before
+#: the ``Stream started: provider=local`` grammar existed; ``no_polls`` is a
+#: legacy event window with no status poll at all; ``mixed`` is the aggregate
+#: value when the events in one window used more than one basis.
+OCCUPANCY_BASIS_SESSION_INTERVALS = "session_intervals"
+OCCUPANCY_BASIS_IN_FLIGHT_COUNT = "in_flight_count"
+OCCUPANCY_BASIS_NO_POLLS = "no_polls"
+OCCUPANCY_BASIS_MIXED = "mixed"
+OCCUPANCY_BASES = (
+    OCCUPANCY_BASIS_SESSION_INTERVALS,
+    OCCUPANCY_BASIS_IN_FLIGHT_COUNT,
+    OCCUPANCY_BASIS_NO_POLLS,
+)
+
+#: Why the legacy fallback is weaker: the global in-flight count cannot tell a
+#: neighbouring session from the evicted session's own draining prefill.
+LEGACY_OCCUPANCY_BASIS_CAVEAT = (
+    "legacy occupancy basis: this window has no 'Stream started: "
+    "provider=local' lines (pre-stream-start grammar), so occupancy falls back "
+    "to the global local_in_flight_requests/measured_in_flight_requests >= 2 "
+    "count (plus a different session's local owner id, lease extension or local "
+    "completion). The global count cannot distinguish a neighbouring session "
+    "from the evicted session's own draining prefill."
+)
+
 RULES = {
     ATTRIBUTION_OCCUPANCY: (
-        "another tenant occupied the slot pool during the dispatch window: a "
-        "lease_extended_during_prefill from a DIFFERENT session, or a different "
-        "session's provider=local stream finishing inside the window, or a "
-        "status poll reporting local_in_flight_requests>=2"
+        "another tenant occupied the slot pool during the dispatch window, "
+        "attributed from session-scoped evidence first: a different session's "
+        "local stream interval (Stream started: provider=local to Stream "
+        "finished: provider=local or the eviction) overlapping [dispatch_start, "
+        "eviction_ts], a lease_extended_during_prefill from a DIFFERENT "
+        "session, or a different session's provider=local stream finishing "
+        "inside the window. Legacy windows without stream-start lines (basis "
+        "in_flight_count) additionally accept a status poll reporting "
+        "local_in_flight_requests>=2 or a different session's local owner id"
     ),
     ATTRIBUTION_PREDICTED_WARMTH: (
         "no other tenant, and admission priced <="
@@ -769,6 +802,10 @@ class StatusPoll:
     #: occupied (union of ``/slots`` ``is_processing`` and fresh log-derived
     #: progress). ``None`` in a window captured before the field existed.
     measured_in_flight_requests: int | None = None
+    #: LP-0MX5CBOE6007SFA0: the session owner recorded beside
+    #: ``local_in_flight_requests``. Corroboration only on the legacy
+    #: ``in_flight_count`` basis; ``None`` when the line predates the field.
+    owner_session_id: str | None = None
 
 
 @dataclass
@@ -1224,6 +1261,11 @@ def _parse_line(log: WindowLog, ts: datetime, line: str) -> None:
                     _int(fields.get("measured_in_flight_requests"))
                     if fields.get("measured_in_flight_requests")
                     else None
+                ),
+                # LP-0MX5CBOE6007SFA0: the owner id travels as legacy-basis
+                # corroboration (the status line already carries it).
+                owner_session_id=_maybe_str(
+                    fields.get("local_owner_session_id")
                 ),
             )
         )
@@ -3059,8 +3101,116 @@ def _seconds_after(ts: datetime, seconds: float) -> datetime:
     return ts + timedelta(seconds=seconds)
 
 
+def local_stream_intervals(
+    log: WindowLog,
+) -> list[tuple[str, datetime, datetime | None]]:
+    """Reconstruct each session's local stream intervals (LP-0MX5CBOE6007SFA0).
+
+    A local stream interval starts at ``Stream started: provider=local`` and
+    ends at that turn's ``Stream finished … provider=local`` line (matched by
+    ``turn`` when both lines carry it, otherwise FIFO per session). A start
+    with no finish inside the window stays open (``end_ts=None``) so it still
+    overlaps a later eviction. A finish with no start inside the window (a
+    rotation seam) is *not* turned into a fabricated interval; the pre-existing
+    ``other_session_local_completions`` signal already covers it.
+    """
+    items: list[tuple[datetime, int, int, str, object]] = []
+    for event in log.local_stream_starts:
+        items.append((event.ts, event.seq, 0, "start", event))
+    for event in log.stream_finishes:
+        if event.provider == "local" and event.session:
+            items.append((event.ts, event.seq, 1, "finish", event))
+    items.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    intervals: list[dict] = []
+    open_by_turn: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    open_by_session: dict[str, list[dict]] = defaultdict(list)
+
+    def _close(record: dict, ts: datetime) -> None:
+        record["end_ts"] = ts
+        try:
+            open_by_session[record["session"]].remove(record)
+        except ValueError:
+            pass
+        turn = record["turn"]
+        if turn:
+            try:
+                open_by_turn[(record["session"], turn)].remove(record)
+            except ValueError:
+                pass
+
+    for ts, _seq, _order, kind, event in items:
+        session = getattr(event, "session", None)
+        if not session:
+            continue
+        if kind == "start":
+            turn = getattr(event, "turn", None)
+            record = {
+                "session": session,
+                "turn": turn,
+                "start_ts": ts,
+                "end_ts": None,
+            }
+            intervals.append(record)
+            open_by_session[session].append(record)
+            if turn:
+                open_by_turn[(session, turn)].append(record)
+            continue
+        turn = getattr(event, "turn", None)
+        record = None
+        if turn:
+            candidates = open_by_turn.get((session, turn), [])
+            if not candidates:
+                # A turn-less start can still close on a turn-bearing finish;
+                # never steal a different turn's open interval.
+                candidates = [
+                    item for item in open_by_session.get(session, [])
+                    if item["turn"] is None
+                ]
+            record = candidates[0] if candidates else None
+        else:
+            queue = open_by_session.get(session, [])
+            record = queue[0] if queue else None
+        if record is not None:
+            _close(record, ts)
+    return [
+        (record["session"], record["start_ts"], record["end_ts"])
+        for record in intervals
+    ]
+
+
+def _other_session_stream_overlaps(
+    log: WindowLog, event: EvictionEvent
+) -> list[str]:
+    """Different sessions whose local stream interval overlaps the window."""
+    start, end = event.dispatch_start, event.ts
+    return sorted(
+        {
+            session
+            for session, interval_start, interval_end in local_stream_intervals(log)
+            if session != event.session
+            and interval_start <= end
+            and (interval_end is None or interval_end >= start)
+        }
+    )
+
+
 def occupancy_evidence(log: WindowLog, event: EvictionEvent) -> dict:
-    """Other-tenant evidence for one dispatch window (the original hypothesis)."""
+    """Other-tenant evidence for one dispatch window.
+
+    LP-0MX5CBOE6007SFA0: session-scoped evidence decides occupancy first. A
+    window that carries ``Stream started: provider=local`` lines is attributed
+    on the ``session_intervals`` basis: a different session's overlapping local
+    stream interval, plus the two existing session-scoped signals (a different
+    session's lease extension or local completion). The global in-flight count
+    is corroboration there and never sets ``tenant_present``.
+
+    A window captured before the stream-start grammar has no intervals, so it
+    falls back to the named legacy basis ``in_flight_count`` (or ``no_polls``
+    when the event window has no status poll): the same two session-scoped
+    signals plus the global count >= 2 and a different session's recorded
+    ``local_owner_session_id``. Both bases are published in the payload.
+    """
     start, end = event.dispatch_start, event.ts
     other_leases = sorted(
         {
@@ -3094,13 +3244,40 @@ def occupancy_evidence(log: WindowLog, event: EvictionEvent) -> dict:
     own_signatures = [s for s in log.progress_signatures if s.session == event.session and start <= s.ts <= end]
     zero_progress = [s for s in own_signatures if s.progress in ("None", "0", "unknown")]
     min_available = min((p.available_slots for p in polls if p.available_slots is not None), default=None)
+    owner_sessions = sorted(
+        {p.owner_session_id for p in polls if p.owner_session_id}
+    )
+    other_owner_sessions = [
+        owner for owner in owner_sessions if owner != event.session
+    ]
+    session_interval_basis = bool(log.local_stream_starts)
+    overlapping_streams = (
+        _other_session_stream_overlaps(log, event) if session_interval_basis else []
+    )
+    if session_interval_basis:
+        basis = OCCUPANCY_BASIS_SESSION_INTERVALS
+        tenant_present = bool(
+            other_leases or other_completions or overlapping_streams
+        )
+    else:
+        basis = OCCUPANCY_BASIS_IN_FLIGHT_COUNT if polls else OCCUPANCY_BASIS_NO_POLLS
+        tenant_present = bool(
+            other_leases
+            or other_completions
+            or max_in_flight >= 2
+            or other_owner_sessions
+        )
     return {
+        "occupancy_basis": basis,
         "other_session_leases": other_leases,
         "other_session_local_completions": other_completions,
+        "other_session_stream_overlaps": overlapping_streams,
+        "status_poll_owner_sessions": owner_sessions,
+        "other_session_owner_ids": other_owner_sessions,
         "in_flight_requests_max": max_in_flight,
         "available_slots_min": min_available,
         "status_polls": len(polls),
-        "tenant_present": bool(other_leases or other_completions or max_in_flight >= 2),
+        "tenant_present": tenant_present,
         "own_lease_extensions": sum(
             1 for s in own_signatures if s.kind == "lease_extended_during_prefill"
         ),
@@ -3248,12 +3425,22 @@ def attribute_events(
                 "eta_prefill_s": event.eta_prefill_s,
                 "elapsed_s": event.elapsed_s,
                 "attribution": verdict,
+                "occupancy_basis": occupancy["occupancy_basis"],
                 "evidence": {
                     **evidence,
                     **{
                         "other_session_leases": occupancy["other_session_leases"],
                         "other_session_local_completions": occupancy[
                             "other_session_local_completions"
+                        ],
+                        "other_session_stream_overlaps": occupancy[
+                            "other_session_stream_overlaps"
+                        ],
+                        "status_poll_owner_sessions": occupancy[
+                            "status_poll_owner_sessions"
+                        ],
+                        "other_session_owner_ids": occupancy[
+                            "other_session_owner_ids"
                         ],
                         "in_flight_requests_max": occupancy["in_flight_requests_max"],
                         "available_slots_min": occupancy["available_slots_min"],
@@ -3272,12 +3459,40 @@ def attribute_events(
     return rows
 
 
+def _occupancy_basis_summary(
+    rows: list[dict], stream_start_lines: int
+) -> dict:
+    """Aggregate the per-event occupancy bases with counts and caveat."""
+    counts = {basis: 0 for basis in OCCUPANCY_BASES}
+    for row in rows:
+        basis = row.get("occupancy_basis")
+        if basis in counts:
+            counts[basis] += 1
+    used = [basis for basis in OCCUPANCY_BASES if counts[basis]]
+    if not used:
+        basis = None
+    elif len(used) == 1:
+        basis = used[0]
+    else:
+        basis = OCCUPANCY_BASIS_MIXED
+    legacy_used = bool(
+        counts[OCCUPANCY_BASIS_IN_FLIGHT_COUNT] or counts[OCCUPANCY_BASIS_NO_POLLS]
+    )
+    return {
+        "basis": basis,
+        "counts": counts,
+        "stream_start_lines": stream_start_lines,
+        "caveat": LEGACY_OCCUPANCY_BASIS_CAVEAT if legacy_used else None,
+    }
+
+
 def attribution_summary(
     rows,
     capture_available: bool = True,
     *,
     abandoned_prefill_overlap: dict | None = None,
     zero_progress_while_draining: dict | None = None,
+    stream_start_lines: int = 0,
 ) -> dict:
     counts = Counter(row["attribution"] for row in rows)
     by_class: dict[str, dict[str, int]] = {}
@@ -3292,6 +3507,7 @@ def attribution_summary(
         "totals": {name: counts.get(name, 0) for name in RULES},
         "by_session_class": {name: dict(counter) for name, counter in by_class.items()},
         "rules": RULES,
+        "occupancy_basis": _occupancy_basis_summary(rows, stream_start_lines),
         "capture_available": capture_available,
         "capture_caveat": (
             None
@@ -3890,6 +4106,7 @@ def build_report(
             zero_progress_while_draining=_zero_progress_while_draining(
                 log, window_rows, verdict_basis
             ),
+            stream_start_lines=len(log.local_stream_starts),
         ),
         # AC1/AC2 (LP-0MXAZWCP80004FJN): the abandoned-drain refusals split by
         # class, with the cooldown distribution and the reconciliation to the
@@ -4154,6 +4371,19 @@ def _text_summary(report: dict) -> str:
     lines.append(
         "Attribution: " + ", ".join(f"{name}={count}" for name, count in sorted(attribution.items()))
     )
+    occupancy_basis = report["attribution"].get("occupancy_basis")
+    if occupancy_basis:
+        counts = ", ".join(
+            f"{name}={count}"
+            for name, count in occupancy_basis["counts"].items()
+            if count
+        ) or "none"
+        lines.append(
+            f"Occupancy basis: {occupancy_basis['basis']} ({counts}); "
+            f"stream-start lines: {occupancy_basis['stream_start_lines']}"
+        )
+        if occupancy_basis.get("caveat"):
+            lines.append(f"  caveat: {occupancy_basis['caveat']}")
     overlap = report["attribution"].get("abandoned_prefill_overlap")
     if overlap and "total" in overlap:
         lines.append(
