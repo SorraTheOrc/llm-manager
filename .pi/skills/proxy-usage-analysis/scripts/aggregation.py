@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import ClassVar
 
+import attribute_residency_residuals
 import bucketing
 import capacity_signals
 from bucketing import ModeTransition
@@ -883,6 +884,11 @@ class AnalysisResult:
     #: per-session maximum. Lines without usage (``tokens=missing``) carry no
     #: prompt figure and are therefore absent — never recorded as ``0``.
     local_prompt_samples: list[tuple[str | None, int]] = field(default_factory=list)
+    #: Raw log lines the residency-residual classifier joins on
+    #: (LP-0MXBECOW0007Q1PJ): collected in one streaming pass so the report
+    #: reuses ``attribute_residency_residuals`` over the same evidence instead
+    #: of re-reading the log directory. Never counted as parsed events.
+    residency_attribution_lines: list[str] = field(default_factory=list)
 
     @property
     def restart_events_sorted(self) -> list[LogEvent]:
@@ -2474,6 +2480,7 @@ def aggregate(
     unattributed = 0
     lines_skipped = 0
     total_lines = 0
+    attribution_lines: list[str] = []
     # Measured-usage coverage (LP-0MVMHNVKT003PRIK AC4): terminal lines seen
     # and terminal lines whose payload carried no ``tokens=``.
     streams_finished = 0
@@ -2509,6 +2516,15 @@ def aggregate(
     restart_events: list[LogEvent] = []
 
     for ev in events:
+        # Residency-residual attribution evidence (LP-0MXBECOW0007Q1PJ):
+        # collect the raw lines the classifier joins on before any counter or
+        # window filter; an evidence-only event contributes nothing else.
+        if ev.raw is not None and attribute_residency_residuals.is_evidence_line(
+            ev.raw
+        ):
+            attribution_lines.append(ev.raw)
+        if ev.kind == "residency_attribution_evidence":
+            continue
         if ev.kind == "mode_switch":
             if ev.mode in ("fast", "cheap"):
                 mode_transitions.append(
@@ -2836,6 +2852,7 @@ def aggregate(
         streams_without_usage=streams_without_usage,
         streams_without_usage_by_provider=streams_without_usage_by_provider,
         local_prompt_samples=local_prompt_samples,
+        residency_attribution_lines=attribution_lines,
     )
 
 

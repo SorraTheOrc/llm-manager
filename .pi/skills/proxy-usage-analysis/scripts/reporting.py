@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-LP-0MXS0MXM0005VJF7
+# smell: unused_import
+# severity: critical
+# description: Local variable `no_slot_total` is assigned to but never used
+# -->
+
 """CSV and Markdown report generation, plus the end-to-end analysis runner.
 
 Outputs (per acceptance criteria):
@@ -26,6 +32,7 @@ from itertools import chain
 from pathlib import Path
 
 import aggregation
+import attribute_residency_residuals as residency_attribution
 import bucketing
 import capacity_signals
 import config_loader
@@ -356,6 +363,18 @@ def _no_slot_cause_breakdown(
     return len(events), counts, unrecorded
 
 
+def _unmeasured_residency_events(summary: AnalysisResult):
+    """Yield ``(event, reason)`` for every unmeasured residency decision.
+
+    The single selection used by both ``_residency_measurement_breakdown`` and
+    the residual-attribution tables (LP-0MXBECOW0007Q1PJ), so the counts can
+    never drift between the per-reason table and the per-class attribution.
+    """
+    for ev in (getattr(summary, "residency_events", []) or []):
+        if ev.reuse_ratio is None:
+            yield ev, ev.measurement or UNRECORDED_MEASUREMENT_LABEL
+
+
 def _residency_measurement_breakdown(
     summary: AnalysisResult,
 ) -> tuple[int, Counter]:
@@ -373,9 +392,7 @@ def _residency_measurement_breakdown(
     events = list(getattr(summary, "residency_events", []) or [])
     measured_count = sum(1 for ev in events if ev.reuse_ratio is not None)
     reasons = Counter(
-        ev.measurement or UNRECORDED_MEASUREMENT_LABEL
-        for ev in events
-        if ev.reuse_ratio is None
+        reason for _ev, reason in _unmeasured_residency_events(summary)
     )
     return measured_count, reasons
 
@@ -2818,6 +2835,210 @@ def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
     return inp, out
 
 
+def _dominant_cause_sentence(dominant: dict | None) -> str:
+    """Render the one-sentence dominant-cause + disposition summary."""
+    if not dominant:
+        return ""
+    residual_label = {
+        "stale_view": "`stale_view`",
+        "no_prior_measurement": "`no_prior_measurement`",
+        "no_slot": "`no_slot`",
+    }.get(dominant["residual"], dominant["residual"])
+    share = dominant.get("share")
+    share_text = (
+        f", {share * 100:.1f} % of unmeasured decisions"
+        if share is not None
+        else ""
+    )
+    status = dominant["disposition"]
+    linked = dominant.get("linked_work_item")
+    detail = dominant.get("disposition_detail") or ""
+    if status == "fixed":
+        disposition = "**fixed**"
+        if linked:
+            disposition += f" in {linked}"
+    elif status == "accepted":
+        disposition = "**accepted**"
+    else:
+        disposition = f"**linked work item** {linked}"
+    if detail:
+        disposition += f" — {detail}"
+    return (
+        f"**Dominant residual cause:** `{dominant['cause']}` in "
+        f"{residual_label} ({dominant['decisions']:,} "
+        f"decision(s){share_text}) — {disposition}."
+    )
+
+
+def _residency_attribution_metrics(summary: AnalysisResult) -> dict:
+    """Attribution breakdowns built from the classifier over the window.
+
+    LP-0MXBECOW0007Q1PJ: every figure reuses the existing computation path —
+    the observations come from the same unmeasured-event selection
+    ``_residency_measurement_breakdown`` counts, the classes and age bands
+    come from :mod:`attribute_residency_residuals`, and the no-slot causes
+    from ``_no_slot_cause_breakdown``. Never a second, divergent definition.
+    """
+    _measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
+    unmeasured_pairs = list(_unmeasured_residency_events(summary))
+    raw_lines = list(
+        getattr(summary, "residency_attribution_lines", None) or []
+    )
+    evidence = (
+        residency_attribution.collect_evidence(raw_lines)
+        if raw_lines
+        else residency_attribution.empty_evidence()
+    )
+    # The observations are exactly the events the per-reason breakdown counts,
+    # so the per-class counts always reconcile with it (and a summary built
+    # without raw lines still classifies its decisions, never dropping them).
+    evidence["stale_observations"] = [
+        residency_attribution.stale_observation(
+            ev.ts, ev.session or "", getattr(ev, "raw", None)
+        )
+        for ev, reason in unmeasured_pairs
+        if reason == "unavailable:stale_view"
+    ]
+    evidence["no_prior_observations"] = [
+        residency_attribution.no_prior_observation(ev.ts, ev.session or "")
+        for ev, reason in unmeasured_pairs
+        if reason == "unavailable:no_prior_measurement"
+    ]
+    attributed = residency_attribution.attribute_evidence(
+        evidence, summary.window_start, summary.window_end
+    )
+
+    stale_total = int(unmeasured_reasons.get("unavailable:stale_view", 0))
+    no_prior_total = int(
+        unmeasured_reasons.get("unavailable:no_prior_measurement", 0)
+    )
+    no_slot_total = int(unmeasured_reasons.get("unavailable:no_slot", 0))
+
+    stale_by_class = {
+        cls: {
+            "decisions": int(
+                attributed["stale_view"]["by_class"].get(cls, 0)
+            ),
+            "share": (
+                attributed["stale_view"]["by_class"].get(cls, 0) / stale_total
+                if stale_total
+                else None
+            ),
+        }
+        for cls in residency_attribution.STALE_VIEW_CLASSES
+    }
+    stale_by_age_band = {
+        band: int(attributed["stale_view"]["by_age_band"].get(band, 0))
+        for band in residency_attribution.STALE_VIEW_AGE_BANDS
+    }
+    stale_by_refresh_outcome = {
+        outcome: int(
+            attributed["stale_view"]["by_refresh_outcome"].get(outcome, 0)
+        )
+        for outcome in residency_attribution.STALE_VIEW_REFRESH_OUTCOMES
+    }
+    by_session = attributed["no_prior"].get("by_session", {})
+    no_prior_by_class = {}
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        decisions = int(attributed["no_prior"]["by_class"].get(cls, 0))
+        sessions = sum(
+            1
+            for class_counts in by_session.values()
+            if class_counts.get(cls, 0) > 0
+        )
+        no_prior_by_class[cls] = {
+            "sessions": sessions,
+            "decisions": decisions,
+            "share": (
+                decisions / no_prior_total if no_prior_total else None
+            ),
+        }
+
+    stale_attribution = {
+        "decisions": stale_total,
+        "zero": stale_total == 0,
+        "by_class": stale_by_class,
+        "by_age_band": stale_by_age_band,
+        "by_refresh_outcome": stale_by_refresh_outcome,
+    }
+    no_prior_attribution = {
+        "decisions": no_prior_total,
+        "sessions": int(attributed["no_prior"].get("sessions", 0)),
+        "zero": no_prior_total == 0,
+        "by_class": no_prior_by_class,
+    }
+
+    # Dominant residual cause across the three residual targets: stale_view
+    # classes, no_prior classes and the no_slot cause split. Every candidate
+    # count comes from its single existing computation.
+    _, no_slot_counts, no_slot_unrecorded = _no_slot_cause_breakdown(summary)
+    candidates: list[tuple[int, str, str, residency_baseline.CauseDisposition]] = []
+    for cls in residency_attribution.STALE_VIEW_CLASSES:
+        count = stale_by_class[cls]["decisions"]
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "stale_view",
+                    cls,
+                    residency_baseline.STALE_VIEW_DISPOSITIONS[cls],
+                )
+            )
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        count = no_prior_by_class[cls]["decisions"]
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "no_prior_measurement",
+                    cls,
+                    residency_baseline.NO_PRIOR_DISPOSITIONS[cls],
+                )
+            )
+    for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY:
+        count = int(no_slot_counts.get(cause, 0))
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "no_slot",
+                    cause,
+                    residency_baseline.NO_SLOT_DISPOSITIONS[cause],
+                )
+            )
+    if no_slot_unrecorded:
+        candidates.append(
+            (
+                no_slot_unrecorded,
+                "no_slot",
+                "unrecorded",
+                residency_baseline.NO_SLOT_DISPOSITIONS["unrecorded"],
+            )
+        )
+
+    total_unmeasured = sum(unmeasured_reasons.values())
+    dominant = None
+    if candidates:
+        count, residual, cause, disposition = max(
+            candidates, key=lambda item: item[0]
+        )
+        dominant = {
+            "residual": residual,
+            "cause": cause,
+            "decisions": count,
+            "share": (count / total_unmeasured) if total_unmeasured else None,
+            "disposition": disposition.status,
+            "disposition_detail": disposition.detail,
+            "linked_work_item": disposition.work_item,
+        }
+        dominant["sentence"] = _dominant_cause_sentence(dominant)
+    return {
+        "stale_view_attribution": stale_attribution,
+        "no_prior_attribution": no_prior_attribution,
+        "dominant_residual_cause": dominant,
+    }
+
+
 def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     """Window-side values for every AC9 retention field.
 
@@ -2916,6 +3137,10 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
         "no_slot_causes": no_slot_causes,
         "no_slot_cause_shares": no_slot_cause_shares,
         "slot_pool_exhaustion_share": slot_pool_exhaustion_share,
+        # Residual attribution (LP-0MXBECOW0007Q1PJ): additive keys carrying
+        # the classifier's per-class breakdowns and the dominant-cause
+        # disposition; the renderer reads the same dict.
+        **_residency_attribution_metrics(summary),
     }
 
 
@@ -2982,6 +3207,88 @@ def _measured_ratio_gate_block(metrics: dict) -> str:
     )
 
 
+def _append_residual_attribution_block(ap, metrics: dict) -> None:
+    """Render the residual-attribution tables and dominant-cause sentence.
+
+    LP-0MXBECOW0007Q1PJ: the ``stale_view`` class table, the
+    ``no_prior_measurement`` session-class table and the dominant-cause
+    disposition sentence sit beside the ``no_slot`` cause split. Every closed-
+    vocabulary class is named with an explicit ``none`` on a quiet window, and
+    a window with zero residuals prints an explicit ``no residual`` line.
+    """
+    stale = metrics["stale_view_attribution"]
+    no_prior = metrics["no_prior_attribution"]
+    no_slot_total = int(
+        (metrics.get("unmeasured_reasons") or {}).get("unavailable:no_slot", 0)
+    )
+    total_residual = stale["decisions"] + no_prior["decisions"] + no_slot_total
+
+    ap("")
+    ap(
+        "**Residual attribution** — why unmeasured residency decisions could "
+        "not be measured, from the classifier "
+        "(`attribute_residency_residuals`) over the same decisions the "
+        "measurement breakdown counts."
+    )
+    ap("")
+    if total_residual == 0:
+        ap(
+            "This window has no residual unmeasured residency decisions "
+            "(`stale_view`, `no_prior_measurement` and `no_slot` all zero)."
+        )
+    else:
+        ap(_dominant_cause_sentence(metrics.get("dominant_residual_cause")))
+    ap("")
+    if no_prior["decisions"] == 0:
+        ap(
+            "`no_prior_measurement` residual: **zero** (0 decisions) in this "
+            "window."
+        )
+        ap("")
+
+    ap(
+        "| `stale_view` class | Decisions | Share |"
+    )
+    ap("|---|---|---|")
+    for cls in residency_attribution.STALE_VIEW_CLASSES:
+        row = stale["by_class"][cls]
+        count = row["decisions"]
+        share = row["share"]
+        ap(
+            f"| `{cls}` | {'none' if not count else f'{count:,}'} | "
+            f"{'none' if share is None else f'{share * 100:.1f}%'} |"
+        )
+    ap("")
+    age_parts = [
+        f"`{band}` "
+        + ("none" if not count else f"{count:,}")
+        for band, count in stale["by_age_band"].items()
+    ]
+    ap("`stale_view` age bands: " + " | ".join(age_parts))
+    ap("")
+    outcome_parts = [
+        f"`{outcome}` "
+        + ("none" if not count else f"{count:,}")
+        for outcome, count in stale["by_refresh_outcome"].items()
+    ]
+    ap("`stale_view` refresh outcomes: " + " | ".join(outcome_parts))
+    ap("")
+    ap(
+        "| `no_prior_measurement` class | Sessions | Decisions | Share |"
+    )
+    ap("|---|---|---|---|")
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        row = no_prior["by_class"][cls]
+        decisions = row["decisions"]
+        sessions = row["sessions"]
+        share = row["share"]
+        ap(
+            f"| `{cls}` | {'none' if not sessions else f'{sessions:,}'} | "
+            f"{'none' if not decisions else f'{decisions:,}'} | "
+            f"{'none' if share is None else f'{share * 100:.1f}%'} |"
+        )
+
+
 def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None:
     """Append the ``## Residency retention effectiveness`` section (parent AC9).
 
@@ -3043,15 +3350,17 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
        "outcome). `pool_exhausted` is the starvation/leak signal: every slot "
        "was registered as held by another session.")
     ap("")
-    ap("| Cause | Decisions | Share |")
-    ap("|---|---|---|")
+    ap("| Cause | Meaning | Decisions | Share |")
+    ap("|---|---|---|---|")
     window_causes = metrics["no_slot_causes"] or {}
     window_shares = metrics["no_slot_cause_shares"] or {}
     for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY:
         count = window_causes.get(cause)
         share = window_shares.get(cause)
+        label = residency_baseline.NO_SLOT_CAUSE_LABELS.get(cause, cause)
         ap(
-            f"| `{cause}` | {'none' if not count else f'{count:,}'} | "
+            f"| `{cause}` | {label} | "
+            f"{'none' if not count else f'{count:,}'} | "
             f"{'none' if not share else f'{share * 100:.1f}%'} |"
         )
     no_slot_total, _no_slot_counts, no_slot_unrecorded = (
@@ -3063,6 +3372,8 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
             f"{no_slot_unrecorded:,} of {no_slot_total:,} no-slot decision(s) "
             "predate the `no_slot_cause=` field and are not attributed."
         )
+
+    _append_residual_attribution_block(ap, metrics)
 
     ap("")
     ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "

@@ -212,3 +212,113 @@ BASELINE_VALUES: dict[str, object] = {
     "local_output_tokens": 436_969,
     "gpu_busy_share": 66.4,
 }
+
+#: Human label for each ``no_slot_cause=`` value, rendered beside the code so
+#: the cause-split table reads as the mechanism (LP-0MXBECOW0007Q1PJ scope
+#: update, parent comment LP-C0MXHMMR5U004SFP8).
+NO_SLOT_CAUSE_LABELS: dict[str, str] = {
+    "first_dispatch": "not yet assigned a slot",
+    "pool_exhausted": "slot owned by another session",
+    "reassigned_in_turn": "slot re-assigned within the turn",
+}
+
+
+class CauseDisposition(NamedTuple):
+    """How a residual-attribution cause is dispositioned.
+
+    ``status`` is one of ``"fixed"``, ``"accepted"`` or ``"linked"`` (a linked
+    work item carries its id in ``work_item``). ``detail`` is the short reason
+    rendered in the dominant-cause sentence.
+    """
+
+    status: str
+    detail: str
+    work_item: str | None = None
+
+
+#: Dispositions for the ``stale_view`` classifier classes. ``refresh_stalled``
+#: is fixed by the refresh-path hardening (LP-0MXBECO6U003HK6O); the deliberate
+#: 5 s ceiling, the fail-open absent snapshot and the unclassified follow-up
+#: are recorded explicitly (LP-0MXBECOW0007Q1PJ AC2).
+STALE_VIEW_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "no_snapshot": CauseDisposition(
+        "accepted",
+        "fail-open until the first `/slots` sample; an absent snapshot is "
+        "never fabricated into a measurement",
+    ),
+    "ttl_ceiling": CauseDisposition(
+        "accepted",
+        "deliberate `RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS` (5.0 s) freshness "
+        "ceiling, not a refresh failure",
+    ),
+    "refresh_stalled": CauseDisposition(
+        "fixed",
+        "`/slots` poll-attempt timeout is bounded by the remaining freshness "
+        "budget",
+        "LP-0MXBECO6U003HK6O",
+    ),
+    "child_port_fallback": CauseDisposition(
+        "linked",
+        "tracked by the router-proxied `/slots` direct child-port work item",
+        "LP-0MVP7525P008RXMF",
+    ),
+    "unclassified": CauseDisposition(
+        "linked",
+        "unmatched stale-view decisions still to be attributed",
+        "LP-0MX5CMQY1005FDLM",
+    ),
+}
+
+#: Dispositions for the per-session ``no_prior_measurement`` classes. Every
+#: class is accepted except the unclassified remainder, which links the
+#: parent attribution item (LP-0MXBECOW0007Q1PJ AC2).
+NO_PRIOR_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "capture_disabled": CauseDisposition(
+        "accepted", "the `local_measured_cache_abort_enabled` switch is off"
+    ),
+    "cleared_by_reclaim": CauseDisposition(
+        "accepted", "the measurement is cleared by design on every reclaim"
+    ),
+    "no_progress_event": CauseDisposition(
+        "accepted", "a fully-warm prefix emits no progress event to capture"
+    ),
+    "never_streamed": CauseDisposition(
+        "accepted", "non-streaming local dispatches never arm progress capture"
+    ),
+    "first_turn_only": CauseDisposition(
+        "accepted", "genuinely first local turn: no prior measurement exists"
+    ),
+    "unclassified": CauseDisposition(
+        "linked",
+        "unmatched no-prior decisions still to be attributed",
+        "LP-0MX5CMQY1005FDLM",
+    ),
+}
+
+#: Dispositions for the ``no_slot_cause=`` acquisition outcomes. A first
+#: dispatch is expected; pool exhaustion and in-turn re-assignment link the
+#: slot-ownership follow-up item.
+NO_SLOT_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "first_dispatch": CauseDisposition(
+        "accepted",
+        "the session has not yet been assigned a slot; expected on first "
+        "dispatch",
+    ),
+    "pool_exhausted": CauseDisposition(
+        "linked",
+        "every slot was held by another session; tracked by the slot-ownership "
+        "item",
+        "LP-0MXHML0OJ0045WL6",
+    ),
+    "reassigned_in_turn": CauseDisposition(
+        "linked",
+        "a candidate slot was re-assigned within the turn; tracked by the "
+        "slot-ownership item",
+        "LP-0MXHML0OJ0045WL6",
+    ),
+    "unrecorded": CauseDisposition(
+        "linked",
+        "no-slot decisions predating the `no_slot_cause=` field",
+        "LP-0MX5CMQY1005FDLM",
+    ),
+}

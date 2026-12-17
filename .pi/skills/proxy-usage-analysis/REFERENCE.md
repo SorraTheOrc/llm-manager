@@ -1332,6 +1332,27 @@ rather than a missing row), so a quiet window stays auditable. A line predating
 the field is reported separately as unattributed and is never folded into
 `first_dispatch`.
 
+**Residual attribution (LP-0MXBECOW0007Q1PJ).** Beside the `no_slot` cause
+split the section renders the additive attribution block built from the
+classifier (`scripts/attribute_residency_residuals.py`) over the same
+unmeasured decisions `_residency_measurement_breakdown` counts:
+
+- a **`stale_view` class** table (`no_snapshot`, `ttl_ceiling`,
+  `refresh_stalled`, `child_port_fallback`, `unclassified`) with decisions and
+  share, plus the age-band and decision-provenance refresh-outcome breakdowns
+  (`residency_snapshot_age_s=` / `residency_refresh_outcome=`, when present);
+- a **`no_prior_measurement` class** table (`first_turn_only`,
+  `never_streamed`, `no_progress_event`, `cleared_by_reclaim`,
+  `capture_disabled`, `unclassified`) with sessions, decisions and share;
+- one **dominant residual cause** sentence naming the disposition — `fixed`
+  (`refresh_stalled`, LP-0MXBECO6U003HK6O), `accepted` (deliberate ceiling /
+  expected first-turn or capture-gap causes) or a linked work item — plus an
+  explicit `no_prior_measurement` residual line recording a zero window.
+
+Every class is named with an explicit `none` when empty, and a window with no
+residuals prints an explicit `no residual` line rather than an empty table.
+The per-class counts sum to the existing per-reason counts for the window.
+
 Interpretation: a higher measured-ratio share, more resident admits and fewer
 evicted denials, refusals and skips all read as retention improving; an
 increasing wasted-prefill or post-acceptance-eviction figure is a defect
@@ -1403,6 +1424,14 @@ Contract:
   `no_slot_cause=` field over the `unavailable:no_slot` decisions. Shares are
   fractions over the attributed decisions; all three report `null` when the
   window has no attributed no-slot decision (never a missing key).
+- The residual-attribution keys (`stale_view_attribution`,
+  `no_prior_attribution`, `dominant_residual_cause`) are additive. The first
+  two carry `decisions`, `zero`, `by_class` (counts plus shares; sessions for
+  the no-prior classes) and, for `stale_view`, `by_age_band` and
+  `by_refresh_outcome`. `dominant_residual_cause` is `null` on a zero-residual
+  window, otherwise names `residual`, `cause`, `decisions`, `share`,
+  `disposition` (`fixed` / `accepted` / `linked`), `disposition_detail`,
+  `linked_work_item` and the rendered `sentence`.
 - `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
   (`BASELINE_VALUES`), so the follow-up measurement item
   (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.

@@ -1189,7 +1189,7 @@ def _attribution_from(msg: str) -> tuple[str | None, str | None, str | None]:
     )
 
 
-def parse_log_line(line: str) -> LogEvent | None:
+def _parse_log_line(line: str) -> LogEvent | None:
     """Parse one log line into a :class:`LogEvent`, or ``None`` if the line
     carries no relevant signal (or cannot be parsed).
 
@@ -1906,6 +1906,41 @@ def parse_log_line(line: str) -> LogEvent | None:
             )
 
     return None
+
+
+def parse_log_line(line: str) -> LogEvent | None:
+    """Parse one log line, preserving the raw line for evidence joins.
+
+    Parsed events carry their verbatim ``raw`` line so the usage report can
+    reuse the residency-residual classifier on the same evidence stream. A
+    line the primary parser ignores but the classifier joins on (for example
+    a ``status_request`` / progress-evidence line) is yielded as an inert
+    ``residency_attribution_evidence`` event carrying only its timestamp and
+    raw text; aggregation collects it without affecting any counter.
+    """
+    ev = _parse_log_line(line)
+    if ev is not None:
+        if ev.raw is None:
+            ev.raw = line
+        return ev
+    import attribute_residency_residuals
+
+    if not attribute_residency_residuals.is_evidence_line(line):
+        return None
+    m = LINE_RE.match(line)
+    if m is None:
+        return None
+    try:
+        ts = datetime.strptime(
+            f"{m.group(1)},{m.group(2)}", "%Y-%m-%d %H:%M:%S,%f"
+        )
+    except ValueError:
+        return None
+    return LogEvent(
+        "residency_attribution_evidence",
+        ts,
+        raw=line,
+    )
 
 
 def open_log_text(path: Path):
