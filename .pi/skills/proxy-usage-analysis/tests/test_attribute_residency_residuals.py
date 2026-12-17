@@ -11,14 +11,22 @@ implementation exists.
 
 Red-first ordering
 ------------------
-The classifier behaviour lands in LP-0MXBECM5500583EP. Each behavioural test
-below is marked ``xfail(strict=True)`` with a reason naming that child, so the
-dev-push gate stays green while the red witness is recorded; each strict
-marker turns red (XPASS) as soon as the behaviour lands and forces its
-removal. Do not weaken an assertion to keep it green. The vocabulary and
-fixture-coverage tests are plain green: they pin the constants and prove the
-fixture set reaches every class, which is the closed contract the
-implementation is scored against.
+The classifier behaviour landed in LP-0MXBECM5500583EP, which removed the
+``xfail(strict=True)`` markers that recorded the red-first witness. Do not
+weaken an assertion to keep a test green. The vocabulary and fixture-coverage
+tests pin the constants and prove the fixture set reaches every class, which
+is the closed contract the implementation is scored against.
+
+Combined-corpus fixture isolation
+---------------------------------
+The ``status_request`` samples and ``slots_child_port_unavailable`` warnings
+are *global* evidence (the log lines carry no session), so two stale_view
+scenarios that share a correlation window contaminate each other: six
+indistinguishable decisions at one timestamp cannot be classified into five
+distinct classes. ``_write_scenarios`` therefore gives each stale_view
+scenario its own 11-minute slot when several scenarios are combined; a
+single-scenario file is unshifted. The no_prior evidence is session-scoped and
+needs no stagger.
 
 Fixtures
 --------
@@ -48,18 +56,6 @@ sys.path.insert(0, str(SCRIPTS))
 import attribute_residency_residuals as attribution  # noqa: E402
 
 from tests import fixtures  # noqa: E402
-
-#: The implementation child that makes the red-first assertions pass.
-IMPLEMENTATION_CHILD = "LP-0MXBECM5500583EP"
-
-_RED_FIRST = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "classifier behaviour lands in "
-        f"{IMPLEMENTATION_CHILD}; this is the red-first contract "
-        "(LP-0MXBECLGL001KDJH)"
-    ),
-)
 
 BASE = datetime(2026, 12, 1, 12, 0, 0)
 WINDOW_START = datetime(2026, 12, 1, 11, 0, 0)
@@ -390,10 +386,31 @@ def _scenario(name: str) -> Scenario:
     return next(scenario for scenario in all_scenarios() if scenario.name == name)
 
 
+def _shift_line(line: str, offset: timedelta) -> str:
+    """Rewrite a fixture line's ``YYYY-MM-DD HH:MM:SS,mmm`` prefix."""
+    moment = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S") + offset
+    return moment.strftime("%Y-%m-%d %H:%M:%S") + ",000" + line[23:]
+
+
+#: Per-scenario slot width for combined-corpus writes: the status samples and
+#: child-port warnings are global evidence, so stale_view scenarios must not
+#: share a correlation window (see the module docstring). 11 minutes is wider
+#: than the unclassified scenario's 10-minute lookback sample, so that sample
+#: can never land on the previous scenario's decision.
+SCENARIO_STAGGER = timedelta(minutes=11)
+
+
 def _write_scenarios(directory: Path, scenarios: list[Scenario]) -> Path:
     lines: list[str] = []
+    stale_slot = 0
     for scenario in scenarios:
-        lines.extend(scenario.lines)
+        if scenario.kind == "stale_view":
+            offset = SCENARIO_STAGGER * stale_slot
+            stale_slot += 1
+        else:
+            # no_prior evidence is session-scoped: no stagger needed.
+            offset = timedelta(0)
+        lines.extend(_shift_line(line, offset) for line in scenario.lines)
     # Log files are chronological; all fixtures share one day and the
     # timestamp prefixes sort lexicographically.
     return fixtures.write_proxy_log(directory, sorted(lines))
@@ -520,7 +537,6 @@ def test_fixture_scenarios_cover_every_vocabulary_class() -> None:
 # ---------------------------------------------------------------------------
 
 
-@_RED_FIRST
 @pytest.mark.parametrize(
     "scenario_name",
     [scenario.name for scenario in all_scenarios()],
@@ -550,7 +566,6 @@ def test_each_fixture_scenario_classifies_to_its_expected_class(
         assert row["age_band"] in attribution.STALE_VIEW_AGE_BANDS
 
 
-@_RED_FIRST
 def test_full_fixture_corpus_emits_only_vocabulary_classes_and_reaches_every_class(
     tmp_path: Path,
 ) -> None:
@@ -573,7 +588,6 @@ def test_full_fixture_corpus_emits_only_vocabulary_classes_and_reaches_every_cla
         )
 
 
-@_RED_FIRST
 def test_unmatched_observations_are_unclassified_and_counted(
     tmp_path: Path,
 ) -> None:
@@ -594,7 +608,6 @@ def test_unmatched_observations_are_unclassified_and_counted(
     assert summary["unclassified_total"] == 2
 
 
-@_RED_FIRST
 def test_precedence_child_port_fallback_outranks_refresh_stalled(
     tmp_path: Path,
 ) -> None:
@@ -613,7 +626,6 @@ def test_precedence_child_port_fallback_outranks_refresh_stalled(
     assert summary["stale_view"]["by_class"]["child_port_fallback"] == 1
 
 
-@_RED_FIRST
 def test_output_shape_is_json_serialisable_with_breakdowns(
     tmp_path: Path,
 ) -> None:
@@ -659,7 +671,6 @@ def test_output_shape_is_json_serialisable_with_breakdowns(
     )
 
 
-@_RED_FIRST
 def test_cli_emits_json_summary(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

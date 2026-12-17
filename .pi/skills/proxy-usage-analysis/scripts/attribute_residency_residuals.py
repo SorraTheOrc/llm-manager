@@ -11,8 +11,8 @@ unmatched observation.
 
 The red-first contract (fixtures, vocabularies, precedence and output shape)
 is pinned by ``tests/test_attribute_residency_residuals.py``
-(LP-0MXBECLGL001KDJH). The classifier implementation lands in
-LP-0MXBECM5500583EP, which removes the strict ``xfail`` markers there.
+(LP-0MXBECLGL001KDJH); the classifier implementation landed in
+LP-0MXBECM5500583EP, which removed the strict ``xfail`` markers there.
 
 ``stale_view`` classes
     One per ``routing_resident_prefix`` line with
@@ -118,7 +118,13 @@ and prints JSON with ``--json`` or a Markdown summary otherwise.
 from __future__ import annotations
 
 import argparse
+import bisect
+import glob
+import gzip
 import json
+import re
+from collections import Counter
+from datetime import datetime, timedelta
 
 DEFAULT_LOG_DIR = "/var/log/llama-proxy"
 
@@ -181,28 +187,347 @@ NO_PRIOR_PRECEDENCE = (
 )
 
 
+#: Log line shape: ``%Y-%m-%d %H:%M:%S,%f - LEVEL - message``.
+_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ - \w+ - (.*)$")
+_STATUS_AGE_RE = re.compile(r"\bslots_snapshot_age_seconds=([\d.]+|None)\b")
+_SESSION_RE = re.compile(r"\bsession=(\S+)")
+_PROVIDER_RE = re.compile(r"\bprovider=(\S+)")
+_REASON_RE = re.compile(r"\breason=([A-Za-z_]+)")
+_OUTCOME_RE = re.compile(r"\boutcome=([A-Za-z_]+)")
+_RETURN_PROGRESS_RE = re.compile(r"\breturn_progress=(true|false)")
+_STREAM_RE = re.compile(r"\bstream=(true|false)")
+
+_MEASUREMENT_STALE_VIEW = "measurement=unavailable:stale_view"
+_MEASUREMENT_NO_PRIOR = "measurement=unavailable:no_prior_measurement"
+
+#: Cheap substring gate applied before the timestamp regex, so a 100 MB
+#: corpus is scanned with a handful of ``in`` tests per line.
+_LINE_TOKENS = (
+    "routing_resident_prefix",
+    "status_request",
+    "slots_child_port_unavailable",
+    "local_dispatch_outcome",
+    "prefill_progress_measured",
+    "prompt_progress_capture_skipped",
+    "prompt_progress_outbound",
+    "local_eviction ",
+    "Stream started:",
+    "Mode scheduler: applied",
+    "Grandfathering:",
+    "Mode-switch restart spawned:",
+    "restart_services: router-mode restart complete",
+)
+
+#: Global log markers that invalidate every session's captured measurement:
+#: a mode switch or a proxy restart resets the in-memory measured state, so a
+#: measurement captured before the marker is "cleared" for every session.
+#: (No per-session ``_invalidate_session_and_slot`` marker exists in the log
+#: grammar; a session invalidation that reclaims the slot is logged as a
+#: ``local_eviction`` for the evicted session and is already covered.)
+_CLEAR_MARKERS = (
+    "Mode scheduler: applied scheduled mode",
+    "Grandfathering:",
+    "Mode-switch restart spawned:",
+    "restart_services: router-mode restart complete",
+)
+
+#: A ``local_dispatch_outcome`` value that records an attempt at a local
+#: dispatch. ``outcome=remote`` lines are remote dispatches of the same
+#: request and never armed capture, so they are not local-dispatch evidence.
+_LOCAL_OUTCOMES = ("local_accepted", "local_refused")
+
+
+def _parse_ts(line: str) -> tuple[datetime, str] | None:
+    match = _LINE_RE.match(line)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S"), match.group(2)
+    except ValueError:
+        return None
+
+
+def _session_of(msg: str) -> str:
+    match = _SESSION_RE.search(msg)
+    return match.group(1) if match else ""
+
+
+def _iter_log_lines(log_dir: str):
+    """Yield every line of ``<log_dir>/proxy.log*`` (plain and gzipped)."""
+    for path in sorted(glob.glob(f"{log_dir}/proxy.log*")):
+        if path.endswith(".gz"):
+            handle = gzip.open(path, "rt", encoding="utf-8", errors="replace")
+        else:
+            handle = open(path, encoding="utf-8", errors="replace")
+        try:
+            yield from handle
+        finally:
+            handle.close()
+
+
+def _collect(log_dir: str) -> dict:
+    """Scan the corpus and gather every evidence list the classifier joins.
+
+    Every list is sorted by timestamp. Status samples and child-port warnings
+    are *global* (the log lines carry no session); the dispatch/measurement/
+    capture/eviction evidence is keyed by session.
+    """
+    status_samples: list[tuple[datetime, float | None]] = []
+    child_port_times: list[datetime] = []
+    stale_observations: list[tuple[datetime, str]] = []
+    no_prior_observations: list[tuple[datetime, str]] = []
+    dispatches: dict[str, list[datetime]] = {}
+    measured: dict[str, list[datetime]] = {}
+    capture_disabled: dict[str, list[datetime]] = {}
+    evictions: dict[str, list[datetime]] = {}
+    streaming: dict[str, list[datetime]] = {}
+    clear_markers: list[datetime] = []
+
+    for line in _iter_log_lines(log_dir):
+        if len(line) < 24 or not line[:4].isdigit():
+            continue
+        if not any(token in line for token in _LINE_TOKENS):
+            continue
+        parsed = _parse_ts(line)
+        if parsed is None:
+            continue
+        ts, msg = parsed
+
+        if msg.startswith("routing_resident_prefix "):
+            if _MEASUREMENT_STALE_VIEW in msg:
+                stale_observations.append((ts, _session_of(msg)))
+            elif _MEASUREMENT_NO_PRIOR in msg:
+                no_prior_observations.append((ts, _session_of(msg)))
+        elif msg.startswith("status_request "):
+            age: float | None = None
+            raw = _STATUS_AGE_RE.search(msg)
+            if raw is not None and raw.group(1) != "None":
+                try:
+                    age = float(raw.group(1))
+                except ValueError:
+                    age = None
+            status_samples.append((ts, age))
+        elif "slots_child_port_unavailable" in msg:
+            child_port_times.append(ts)
+        elif msg.startswith("local_dispatch_outcome "):
+            outcome_match = _OUTCOME_RE.search(msg)
+            outcome = outcome_match.group(1) if outcome_match else ""
+            session = _session_of(msg)
+            if session and outcome in _LOCAL_OUTCOMES:
+                dispatches.setdefault(session, []).append(ts)
+        elif msg.startswith("prefill_progress_measured "):
+            session = _session_of(msg)
+            if session:
+                measured.setdefault(session, []).append(ts)
+        elif msg.startswith("prompt_progress_capture_skipped "):
+            reason = _REASON_RE.search(msg)
+            session = _session_of(msg)
+            if session and reason is not None and reason.group(1) == "capture_disabled":
+                capture_disabled.setdefault(session, []).append(ts)
+        elif msg.startswith("prompt_progress_outbound "):
+            session = _session_of(msg)
+            rp = _RETURN_PROGRESS_RE.search(msg)
+            st = _STREAM_RE.search(msg)
+            if (
+                session
+                and rp is not None
+                and rp.group(1) == "true"
+                and st is not None
+                and st.group(1) == "true"
+            ):
+                streaming.setdefault(session, []).append(ts)
+        elif msg.startswith("local_eviction "):
+            # ``local_eviction_after_acceptance`` shares the prefix but is a
+            # different event (a post-acceptance kill, not a reclaim).
+            session = _session_of(msg)
+            if session:
+                evictions.setdefault(session, []).append(ts)
+        elif msg.startswith("Stream started:"):
+            provider = _PROVIDER_RE.search(msg)
+            session = _session_of(msg)
+            if provider is not None and provider.group(1) == "local" and session:
+                streaming.setdefault(session, []).append(ts)
+        else:
+            for marker in _CLEAR_MARKERS:
+                if marker in msg:
+                    clear_markers.append(ts)
+                    break
+
+    status_samples.sort(key=lambda item: item[0])
+    child_port_times.sort()
+    stale_observations.sort()
+    no_prior_observations.sort()
+    clear_markers.sort()
+    for mapping in (dispatches, measured, capture_disabled, evictions, streaming):
+        for times in mapping.values():
+            times.sort()
+
+    return {
+        "status_samples": status_samples,
+        "child_port_times": child_port_times,
+        "stale_observations": stale_observations,
+        "no_prior_observations": no_prior_observations,
+        "dispatches": dispatches,
+        "measured": measured,
+        "capture_disabled": capture_disabled,
+        "evictions": evictions,
+        "streaming": streaming,
+        "clear_markers": clear_markers,
+    }
+
+
+def _parse_bound(value) -> datetime | None:
+    """Normalise a window bound (``None``, ``datetime`` or text) to naive UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text).replace(tzinfo=None)
+    except ValueError as exc:
+        raise ValueError(f"unrecognised timestamp bound: {value!r}") from exc
+
+
+def _age_band(age: float) -> str | None:
+    """The closed-vocabulary band an age at decision time falls in.
+
+    ``None`` means the age is inside the deliberate freshness ceiling
+    (``age <= RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS``), which cannot itself
+    explain a ``stale_view`` decision.
+    """
+    if age > 60.0:
+        return ">60s"
+    if age > 10.0:
+        return "10-60s"
+    if age > RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS:
+        return "5-10s"
+    return None
+
+
 def classify_stale_view(observation, evidence) -> dict:
     """Classify one ``stale_view`` observation against its joined evidence.
 
-    Returns the row mapping documented in the module docstring. Stub:
-    implemented in LP-0MXBECM5500583EP (LP-0MXBECLGL001KDJH pins the contract).
+    *observation* is ``{"ts": datetime, "session": str}``; *evidence* is the
+    mapping built by :func:`attribute` (sorted status samples, child-port
+    warning times). Returns the row mapping documented in the module
+    docstring.
     """
-    raise NotImplementedError(
-        "attribute_residency_residuals.classify_stale_view lands in "
-        "LP-0MXBECM5500583EP"
-    )
+    ts = observation["ts"]
+    lower = ts - timedelta(seconds=CORRELATION_WINDOW_SECONDS)
+
+    samples = evidence["status_samples"]
+    sample_times = [item[0] for item in samples]
+    numeric_samples = [(t, age) for t, age in samples if age is not None]
+    numeric_times = [t for t, _ in numeric_samples]
+    child_port_times = evidence["child_port_times"]
+
+    # The nearest preceding sample with a numeric age inside the correlation
+    # window gives the age, aged by the elapsed time to the decision.
+    idx = bisect.bisect_right(numeric_times, ts) - 1
+    age_at_decision = None
+    if idx >= 0 and numeric_times[idx] >= lower:
+        sample_ts, sample_age = numeric_samples[idx]
+        age_at_decision = sample_age + max((ts - sample_ts).total_seconds(), 0.0)
+
+    # The nearest preceding sample of any kind inside the correlation window
+    # (its ``None`` age is the no-snapshot signal).
+    any_idx = bisect.bisect_right(sample_times, ts) - 1
+    nearest_any = samples[any_idx] if any_idx >= 0 and sample_times[any_idx] >= lower else None
+
+    # "No earlier sample in the corpus reported a numeric age" (whole corpus,
+    # not just the correlation window).
+    prior_numeric_exists = bisect.bisect_right(numeric_times, ts) > 0
+
+    # A coinciding child-port fallback: a warning inside the correlation
+    # window preceding the decision.
+    child_port = False
+    cp_idx = bisect.bisect_right(child_port_times, ts) - 1
+    if cp_idx >= 0 and child_port_times[cp_idx] >= lower:
+        child_port = True
+
+    if age_at_decision is not None:
+        band = _age_band(age_at_decision)
+        if band is None:
+            # A snapshot younger than the ceiling cannot itself explain a
+            # stale view; keep the row in a closed-vocabulary band.
+            band = "unknown"
+        if child_port:
+            # The causal mechanism outranks the stalled-refresh symptom; the
+            # age band still records the magnitude.
+            cls = "child_port_fallback"
+        elif band == "5-10s":
+            cls = "ttl_ceiling"
+        elif band in ("10-60s", ">60s"):
+            cls = "refresh_stalled"
+        else:
+            cls = UNCLASSIFIED
+    elif nearest_any is not None and nearest_any[1] is None and not prior_numeric_exists:
+        cls = "no_snapshot"
+        band = "no_snapshot"
+    elif child_port:
+        cls = "child_port_fallback"
+        band = "unknown"
+    else:
+        cls = UNCLASSIFIED
+        band = "unknown"
+
+    return {
+        "ts": ts.isoformat(sep=" "),
+        "session": observation.get("session", ""),
+        "class": cls,
+        "age_band": band,
+        "snapshot_age_seconds": age_at_decision,
+        "child_port_fallback": child_port,
+    }
 
 
 def classify_no_prior(session, observations, evidence) -> list[dict]:
     """Classify one session's ``no_prior_measurement`` observations.
 
     Returns one row mapping per observation, documented in the module
-    docstring. Stub: implemented in LP-0MXBECM5500583EP.
+    docstring. Each observation is classified against the session evidence
+    available up to its own timestamp, so a session whose later decisions are
+    explained differently is not forced into one class.
     """
-    raise NotImplementedError(
-        "attribute_residency_residuals.classify_no_prior lands in "
-        "LP-0MXBECM5500583EP"
-    )
+    rows: list[dict] = []
+    for observation in sorted(observations, key=lambda item: item["ts"]):
+        ts = observation["ts"]
+
+        def before(times: list[datetime]) -> list[datetime]:
+            return [t for t in times if t <= ts]
+
+        dispatch_times = before(evidence["dispatches"].get(session, []))
+        measured_times = before(evidence["measured"].get(session, []))
+        capture_disabled_times = before(evidence["capture_disabled"].get(session, []))
+        eviction_times = before(evidence["evictions"].get(session, []))
+        streaming_times = before(evidence["streaming"].get(session, []))
+        clear_times = before(evidence["clear_markers"])
+
+        if capture_disabled_times:
+            cls = "capture_disabled"
+        elif measured_times and any(
+            t >= measured_times[0] for t in eviction_times + clear_times
+        ):
+            # A measurement existed and was cleared after capture.
+            cls = "cleared_by_reclaim"
+        elif streaming_times and not measured_times:
+            cls = "no_progress_event"
+        elif dispatch_times and not streaming_times and not measured_times:
+            cls = "never_streamed"
+        elif not dispatch_times and not measured_times:
+            cls = "first_turn_only"
+        else:
+            cls = UNCLASSIFIED
+        rows.append(
+            {"ts": ts.isoformat(sep=" "), "session": session, "class": cls}
+        )
+    return rows
 
 
 def attribute(
@@ -213,12 +538,193 @@ def attribute(
 ) -> dict:
     """Attribute the residual unmeasured residency decisions in *log_dir*.
 
-    Stub: implemented in LP-0MXBECM5500583EP (LP-0MXBECLGL001KDJH pins the
-    contract and the output shape).
+    *window_start* / *window_end* (``None``, ``datetime`` or text) bound the
+    observations that are attributed; the evidence corpus is the whole
+    ``proxy.log*`` set so a decision near a window edge still finds its
+    corroboration. The returned mapping is documented in the module docstring
+    (the output shape is pinned by LP-0MXBECLGL001KDJH).
     """
-    raise NotImplementedError(
-        "attribute_residency_residuals.attribute lands in LP-0MXBECM5500583EP"
+    start = _parse_bound(window_start)
+    end = _parse_bound(window_end)
+
+    def in_window(ts: datetime) -> bool:
+        if start is not None and ts < start:
+            return False
+        if end is not None and ts > end:
+            return False
+        return True
+
+    collected = _collect(log_dir)
+    evidence = dict(collected)
+
+    stale_observations = [
+        {"ts": ts, "session": session}
+        for ts, session in collected["stale_observations"]
+        if in_window(ts)
+    ]
+    stale_rows = [classify_stale_view(obs, evidence) for obs in stale_observations]
+    stale_by_class = Counter(row["class"] for row in stale_rows)
+    stale_by_band = Counter(row["age_band"] for row in stale_rows)
+
+    no_prior_observations: dict[str, list[dict]] = {}
+    for ts, session in collected["no_prior_observations"]:
+        if in_window(ts):
+            no_prior_observations.setdefault(session, []).append(
+                {"ts": ts, "session": session}
+            )
+    no_prior_rows: list[dict] = []
+    for session in sorted(no_prior_observations):
+        no_prior_rows.extend(
+            classify_no_prior(session, no_prior_observations[session], evidence)
+        )
+    no_prior_rows.sort(key=lambda row: (row["ts"], row["session"]))
+    no_prior_by_class = Counter(row["class"] for row in no_prior_rows)
+    no_prior_by_session: dict[str, dict[str, int]] = {}
+    for row in no_prior_rows:
+        counts = no_prior_by_session.setdefault(row["session"], {})
+        counts[row["class"]] = counts.get(row["class"], 0) + 1
+
+    stale_summary: dict = {
+        "decisions": len(stale_rows),
+        "by_class": {
+            cls: stale_by_class.get(cls, 0) for cls in STALE_VIEW_CLASSES
+        },
+        "by_age_band": {
+            band: stale_by_band.get(band, 0) for band in STALE_VIEW_AGE_BANDS
+        },
+        "child_port_fallback_lines": sum(
+            1 for ts in collected["child_port_times"] if in_window(ts)
+        ),
+    }
+    if include_rows:
+        stale_summary["rows"] = stale_rows
+
+    no_prior_summary: dict = {
+        "decisions": len(no_prior_rows),
+        "sessions": len(no_prior_observations),
+        "by_class": {
+            cls: no_prior_by_class.get(cls, 0) for cls in NO_PRIOR_CLASSES
+        },
+        "by_session": no_prior_by_session,
+    }
+    if include_rows:
+        no_prior_summary["rows"] = no_prior_rows
+
+    return {
+        "window": {
+            "start": start.isoformat(sep=" ") if start else None,
+            "end": end.isoformat(sep=" ") if end else None,
+        },
+        "stale_view": stale_summary,
+        "no_prior": no_prior_summary,
+        "unclassified_total": (
+            stale_summary["by_class"][UNCLASSIFIED]
+            + no_prior_summary["by_class"][UNCLASSIFIED]
+        ),
+    }
+
+
+def _pct(count: int, total: int) -> str:
+    if total == 0:
+        return "0.0%"
+    return f"{100.0 * count / total:.1f}%"
+
+
+def render_markdown(summary: dict) -> str:
+    """Render the operator-facing summary, including the AC2 hypothesis verdict."""
+    lines: list[str] = []
+    window = summary.get("window") or {}
+    start, end = window.get("start"), window.get("end")
+    span = (
+        f"{start or 'start'} .. {end or 'end'}"
+        if (start or end)
+        else "whole corpus"
     )
+    lines.append("# Residency residual attribution")
+    lines.append("")
+    lines.append(f"Window: {span}")
+    lines.append("")
+
+    stale = summary["stale_view"]
+    total = stale["decisions"]
+    lines.append(f"## stale_view: {total} decisions")
+    lines.append("")
+    lines.append("| class | decisions | share |")
+    lines.append("|---|---:|---:|")
+    for cls in STALE_VIEW_CLASSES:
+        count = stale["by_class"].get(cls, 0)
+        lines.append(f"| {cls} | {count} | {_pct(count, total)} |")
+    lines.append("")
+    lines.append("### Age bands")
+    lines.append("")
+    lines.append("| age band | decisions | share |")
+    lines.append("|---|---:|---:|")
+    for band in STALE_VIEW_AGE_BANDS:
+        count = stale["by_age_band"].get(band, 0)
+        lines.append(f"| {band} | {count} | {_pct(count, total)} |")
+    lines.append("")
+
+    cp_lines = stale.get("child_port_fallback_lines", 0)
+    cp_decisions = stale["by_class"].get("child_port_fallback", 0)
+    ceiling = (
+        stale["by_class"].get("ttl_ceiling", 0)
+        + stale["by_class"].get("refresh_stalled", 0)
+    )
+    lines.append("### slots_child_port_unavailable hypothesis verdict")
+    lines.append("")
+    lines.append(f"- `slots_child_port_unavailable` lines in window: {cp_lines}")
+    lines.append(
+        f"- stale_view decisions coinciding with a fallback line "
+        f"(`child_port_fallback`): {cp_decisions} ({_pct(cp_decisions, total)})"
+    )
+    lines.append(
+        f"- snapshot-age-ceiling mechanism (`ttl_ceiling` + `refresh_stalled`): "
+        f"{ceiling} ({_pct(ceiling, total)})"
+    )
+    if cp_decisions == 0:
+        verdict = (
+            "NOT supported: no stale_view decision coincides with a "
+            f"`slots_child_port_unavailable` fallback line within the "
+            f"{int(CORRELATION_WINDOW_SECONDS)} s correlation window."
+        )
+        if cp_lines == 0:
+            verdict += (
+                " Zero fallback lines in the window is consistent with the "
+                "300 s warning throttle, but it provides no positive evidence "
+                "for the child-port hypothesis."
+            )
+        verdict += (
+            " The evidence attributes the residual to the residency "
+            f"snapshot-age ceiling and refresh stall ({ceiling} of {total} "
+            "decisions)."
+        )
+    else:
+        verdict = (
+            f"SUPPORTED for {cp_decisions} of {total} decisions "
+            f"({_pct(cp_decisions, total)}); the remaining {ceiling} are "
+            "attributed to the snapshot-age ceiling / refresh stall."
+        )
+    lines.append(f"- **Verdict:** {verdict}")
+    lines.append("")
+
+    no_prior = summary["no_prior"]
+    total_np = no_prior["decisions"]
+    lines.append(
+        f"## no_prior_measurement: {total_np} decisions across "
+        f"{no_prior['sessions']} sessions"
+    )
+    lines.append("")
+    lines.append("| class | decisions | share |")
+    lines.append("|---|---:|---:|")
+    for cls in NO_PRIOR_CLASSES:
+        count = no_prior["by_class"].get(cls, 0)
+        lines.append(f"| {cls} | {count} | {_pct(count, total_np)} |")
+    lines.append("")
+    lines.append(
+        f"Unclassified total (both sides): {summary['unclassified_total']}"
+    )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -237,14 +743,19 @@ def main(argv: list[str] | None = None) -> int:
         "--rows", action="store_true", help="include the per-observation rows"
     )
     args = parser.parse_args(argv)
-    summary = attribute(
-        args.log_dir,
-        window_start=args.start,
-        window_end=args.until,
-        include_rows=args.rows,
-    )
+    try:
+        summary = attribute(
+            args.log_dir,
+            window_start=args.start,
+            window_end=args.until,
+            include_rows=args.rows,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(render_markdown(summary))
     return 0
 
 
