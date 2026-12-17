@@ -77,7 +77,19 @@ def _band(tokens: int) -> str:
     return BANDS[-1][0]
 
 
-def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
+def collect(
+    log_dir: Path,
+    since: dt.datetime,
+    until: dt.datetime,
+    synthetic_prefixes: tuple[str, ...] = (),
+) -> dict:
+    """Collect restore outcomes over ``since..until`` (inclusive).
+
+    ``synthetic_prefixes`` drops any line whose ``session=`` starts with one of
+    the given prefixes (synthetic/test audit sessions, e.g. ``audit-``) before
+    it is counted, so a measurement can report over the real workload only. The
+    default (empty) counts every line — the original behaviour.
+    """
     outcomes: collections.Counter[str] = collections.Counter()
     skipped_reasons: collections.Counter[str] = collections.Counter()
     restore_sessions: set[str] = set()
@@ -98,6 +110,8 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                     continue
                 s = _SESSION.search(line)
                 session = s.group(1) if s else None
+                if synthetic_prefixes and session and session.startswith(synthetic_prefixes):
+                    continue
                 if "slot_restore_skipped" in line:
                     outcomes["skipped"] += 1
                     r = _REASON.search(line)
