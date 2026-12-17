@@ -1638,3 +1638,239 @@ def context_pressure_window(
         ]
     summary.local_prompt_samples = list(local_prompt_samples)
     return summary
+
+
+# --- Residency residual attribution fixtures (LP-0MXBECLGL001KDJH) ----------
+#
+# Synthetic lines for the residency-residual attribution classifier
+# (``scripts/attribute_residency_residuals.py``). Each builder reproduces a
+# real proxy log line shape, sampled from the archived 2026-11-30/12-01
+# post-deploy corpus (``~/proxy-usage-reports/
+# residency-retention-postdeploy-2026-12-01/raw/``) and the current proxy
+# source; only the timestamp, session id and measured values are
+# parameterised. ``None`` renders the proxy's literal ``None`` token (Python
+# logging of a missing value), never an empty field.
+
+
+def _residual_ts(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%d %H:%M:%S") + ",000"
+
+
+def residency_decision_line(
+    moment: datetime,
+    session: str,
+    *,
+    measurement: str = "unavailable:stale_view",
+    decision: str = "unmeasured_residency_cold",
+    residency_source: str = "unknown",
+    slot_owner_session: str = "none",
+    slot_candidate: str = "none",
+    estimated_tokens: int = 57670,
+) -> str:
+    """A ``routing_resident_prefix`` decision line (archived 2026-12-01 shape)."""
+    return (
+        f"{_residual_ts(moment)} - INFO - routing_resident_prefix provider=local "
+        f"model=Qwen3 decision={decision} n_past_actual=none "
+        f"estimated_tokens={estimated_tokens} reuse_ratio=none "
+        f"slot_owner_session={slot_owner_session} "
+        f"residency_source={residency_source} measurement={measurement} "
+        f"min_ratio=0.50 tenants=none occupants=0 session={session} "
+        f"threshold_applied=cold threshold_value=38000 "
+        f"admission_overhead_ms=0.066 slot_candidate={slot_candidate} "
+        f"new_tokens=none"
+    )
+
+
+def status_request_line(
+    moment: datetime,
+    *,
+    snapshot_age_seconds: float | None,
+    snapshot_source: str = "ttl_cache",
+    slots_stale: bool | None = None,
+    slots_stale_reason: str = "None",
+) -> str:
+    """A ``status_request`` line carrying the published snapshot age.
+
+    Field order and names are copied from the archived corpus line; the age
+    and source are the only fields the classifier reads.
+    """
+    age = "None" if snapshot_age_seconds is None else repr(float(snapshot_age_seconds))
+    if slots_stale is None:
+        slots_stale = snapshot_age_seconds is None or (
+            snapshot_age_seconds > 300.0
+        )
+    stale = "true" if slots_stale else "false"
+    geometry = "none" if snapshot_source == "none" else snapshot_source
+    return (
+        f"{_residual_ts(moment)} - INFO - status_request active_query=false "
+        f"availability_unknown=false available_slots=2 capacity_hint=idle "
+        f"client_ip=192.168.0.191 client_ip_source=direct client_port=50870 "
+        f"current_model=Qwen3 deadline_capacity_calibrated=true "
+        f"deadline_capacity_tokens=42676 latency_ms=7 "
+        f"llama_server_running=true local_abandoned_slots=0 "
+        f"local_active_query=false local_idle_seconds=546.925 "
+        f"local_in_flight_requests=0 local_owner_lease_remaining_seconds=None "
+        f"local_owner_session_id=None local_route_available=true "
+        f"local_route_cooldown_remaining_s=None local_route_failure_count=0 "
+        f"local_route_reason=None measured_in_flight_requests=1 "
+        f"model_switch_in_progress=false prefill_eta_assumed_cached_ratio=0.0 "
+        f"prefill_eta_calibrated=true prefill_eta_kind=reference_cold_bound "
+        f"prefill_eta_rate_bucket=cold prefill_eta_reference_tokens=21499 "
+        f"prefill_eta_samples=5 prefill_eta_seconds=90.7 "
+        f"prefill_eta_stale=false queue_eta_seconds=90.7 queue_eta_stale=false "
+        f"slot_counts_stale=false slots_counts_ms=0 slots_detail_ms=0 "
+        f"slots_detail_stale=false slots_geometry_source={geometry} "
+        f"slots_max_snapshot_age_seconds=300.0 slots_metrics_available=false "
+        f"slots_snapshot_age_seconds={age} slots_snapshot_source={snapshot_source} "
+        f"slots_stale={stale} slots_stale_reason={slots_stale_reason} "
+        f"slots_upstream_calls=0 status_query_ms=4 status_schema_version=9 "
+        f"total_slots=2"
+    )
+
+
+def child_port_fallback_line(
+    moment: datetime,
+    *,
+    model: str = "Qwen",
+    router_port: int = 8080,
+    source: str = "config",
+) -> str:
+    """A throttled ``slots_child_port_unavailable`` fallback warning."""
+    return (
+        f"{_residual_ts(moment)} - WARNING - slots_child_port_unavailable: no "
+        f"model child port discovered for model={model} (source={source}); "
+        f"falling back to router port {router_port} — every proxy-initiated "
+        f"/slots poll will traverse the router and can 500 during giant "
+        f"prefills (LP-0MVP7525P008RXMF AC3)"
+    )
+
+
+def local_dispatch_outcome_line(
+    moment: datetime,
+    session: str,
+    *,
+    outcome: str = "local_accepted",
+    endpoint: str = "http://localhost:8080",
+    turn: str = "abcd1234",
+) -> str:
+    """A ``local_dispatch_outcome`` line (the per-dispatch outcome record)."""
+    return (
+        f"{_residual_ts(moment)} - INFO - local_dispatch_outcome session={session} "
+        f"prompt_fp=81c4d5a8fdcaced43fe8b3bedd9762aca63a3785c34e301800139684983b0bd2 "
+        f"outcome={outcome} endpoint={endpoint} turn={turn}"
+    )
+
+
+def prompt_progress_measured_line(
+    moment: datetime,
+    session: str,
+    *,
+    total: int = 13323,
+    cache: int = 7069,
+    processed: int | None = None,
+    time_ms: float = 1.0,
+    model: str = "Qwen3",
+) -> str:
+    """A ``prefill_progress_measured`` capture line."""
+    if processed is None:
+        processed = cache
+    ratio = (cache / total) if total else 0.0
+    return (
+        f"{_residual_ts(moment)} - INFO - prefill_progress_measured "
+        f"session={session} model={model} total={total} cache={cache} "
+        f"processed={processed} time_ms={time_ms:.1f} "
+        f"measured_cached_ratio={ratio:.4f} measured_new_tokens={total - cache} "
+        f"priced_new_tokens=1769"
+    )
+
+
+def prompt_progress_capture_skipped_line(
+    moment: datetime,
+    session: str,
+    *,
+    reason: str = "not_streaming",
+) -> str:
+    """A ``prompt_progress_capture_skipped`` line (why capture did not arm)."""
+    return (
+        f"{_residual_ts(moment)} - INFO - prompt_progress_capture_skipped "
+        f"session={session} reason={reason}"
+    )
+
+
+def prompt_progress_outbound_line(
+    moment: datetime,
+    session: str,
+    *,
+    pinned: bool = False,
+    return_progress: bool = True,
+    stream: bool = True,
+) -> str:
+    """A ``prompt_progress_outbound`` line (what the outbound body asked for)."""
+    return (
+        f"{_residual_ts(moment)} - INFO - prompt_progress_outbound "
+        f"session={session} pinned={'true' if pinned else 'false'} "
+        f"return_progress={'true' if return_progress else 'false'} "
+        f"stream={'true' if stream else 'false'}"
+    )
+
+
+def local_eviction_line(
+    moment: datetime,
+    session: str,
+    *,
+    reason: str = "tenancy_lease_expired",
+    slot: str = "none",
+    slot_owner_session: str | None = None,
+) -> str:
+    """A ``local_eviction`` ERROR line (the reclaim chokepoint)."""
+    owner = slot_owner_session or session
+    return (
+        f"{_residual_ts(moment)} - ERROR - local_eviction session={session} "
+        f"reason={reason} endpoint=http://localhost:8080 slot={slot} "
+        f"slot_owner_session={owner} tenants=none snapshot_planned=False "
+        f"endpoint=http://localhost:8080 event=local_eviction reason={reason} "
+        f"session_id={session} slot_id=None slot_owner_session={owner} "
+        f"snapshot_planned=false tenants=None"
+    )
+
+
+def stream_finished_local_line(
+    moment: datetime,
+    session: str,
+    *,
+    stream: bool = True,
+    model: str = "Qwen3",
+) -> str:
+    """A local ``Stream finished`` line; non-streaming carries ``stream=false``."""
+    stream_field = "" if stream else "stream=false "
+    return (
+        f"{_residual_ts(moment)} - INFO - Stream finished: reason=stop "
+        f"tokens=30000/200/30200 {stream_field}session={session} "
+        f"provider=local model={model} request=[{{'type': 'text', 'text': 'x'}}]"
+    )
+
+
+def stream_started_local_line(
+    moment: datetime,
+    session: str,
+    *,
+    model: str = "Qwen3",
+) -> str:
+    """A local ``Stream started`` line."""
+    return (
+        f"{_residual_ts(moment)} - INFO - Stream started: provider=local "
+        f"model={model} session={session} "
+        f"request=[{{'type': 'text', 'text': 'x'}}]"
+    )
+
+
+def write_proxy_log(
+    directory: Path,
+    lines: Sequence[str],
+    name: str = "proxy.log",
+) -> Path:
+    """Write ``lines`` (one log line each) to ``directory/<name>``; return it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text("\n".join(lines) + "\n")
+    return path
