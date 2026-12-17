@@ -715,13 +715,25 @@ def completion_row(
     band: str | None = None,
     target_tokens: int | None = None,
     fixture_tokens: int | None = None,
+    n_cache_reuse: int | None = None,
+    seed: int | None = None,
+    max_tokens: int = 1,
+    cache_prompt: bool = True,
+    capture_content: bool = False,
 ) -> dict[str, Any]:
     """One deterministic completion on the restored slot; records llama.cpp's timings.
 
-    ``max_tokens`` is 1 and the temperature 0, so the call is a prefill probe.
-    ``cache_prompt`` stays **enabled** (unlike the ubatch A/B, which disables it
-    to measure a real prefill): the restored KV prefix must be reusable or the
-    hit signal vanishes. *id_slot* pins the completion to the restored slot.
+    By default ``max_tokens`` is 1 and the temperature 0, so the call is a
+    prefill probe. ``cache_prompt`` stays **enabled** (unlike the ubatch A/B,
+    which disables it to measure a real prefill): the restored KV prefix must be
+    reusable or the hit signal vanishes. *id_slot* pins the completion to the
+    restored slot.
+
+    The cache-reuse measurement (LP-0MXI5Z0FA005QQGE) additionally passes the
+    per-request ``n_cache_reuse`` body field, a fixed ``seed``, a longer
+    ``max_tokens`` and ``capture_content`` so reuse-on and reuse-off completions
+    can be compared byte for byte. When ``n_cache_reuse`` is ``None`` the field
+    is omitted, preserving every pre-existing request shape.
     """
     row = _base_row(
         sequence=sequence,
@@ -734,13 +746,19 @@ def completion_row(
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 1,
+        "max_tokens": int(max_tokens),
         "temperature": 0.0,
         "stream": False,
-        "cache_prompt": True,
+        "cache_prompt": bool(cache_prompt),
     }
     if id_slot is not None:
         payload["id_slot"] = int(id_slot)
+    if n_cache_reuse is not None:
+        payload["n_cache_reuse"] = int(n_cache_reuse)
+        row["n_cache_reuse"] = int(n_cache_reuse)
+    if seed is not None:
+        payload["seed"] = int(seed)
+        row["seed"] = int(seed)
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
     started = time.monotonic()
     try:
@@ -769,6 +787,15 @@ def completion_row(
     row["prompt_ms"] = _first_number(timings, "prompt_ms")
     row["prompt_per_second"] = _first_number(timings, "prompt_per_second")
     row["cached_tokens"], row["cached_ratio"] = derive_cached(prompt_total, row["prompt_n"])
+    if capture_content:
+        choices = body.get("choices") if isinstance(body.get("choices"), list) else []
+        message = {}
+        if choices and isinstance(choices[0], dict):
+            maybe = choices[0].get("message")
+            if isinstance(maybe, dict):
+                message = maybe
+        row["content"] = message.get("content")
+        row["reasoning_content"] = message.get("reasoning_content")
     return row
 
 
@@ -1525,6 +1552,313 @@ def run_invalidation(
     ) | {"attempts_detail": attempts}
 
 
+def _fetch_build_info(client: httpx.Client, base_url: str) -> str | None:
+    """Read llama-server's ``build_info`` from ``/props`` (read-only, fail-open)."""
+    try:
+        response = client.get(f"{base_url.rstrip('/')}/props", timeout=5.0)
+        if getattr(response, "status_code", None) != 200:
+            return None
+        body = _request_json(response)
+        for key in ("build_info", "build"):
+            value = body.get(key)
+            if isinstance(value, str) and value:
+                return value
+    except Exception:
+        return None
+    return None
+
+
+def _cache_reuse_removed_mid_prompt(prompt: str) -> str:
+    """The chunk-reuse-positive shape: cached prompt = new prompt + extra span.
+
+    llama-server's chunk reuse walks the cached prompt looking for the *new*
+    prompt's remaining tokens.  A prompt whose head changed cannot match (the
+    new head's tokens are not in the cache); a cached prompt with an extra
+    middle span that the new prompt omits is what shifts and recovers the
+    matching suffix.  The span sits near the end so the matching suffix is a
+    few hundred tokens -- long enough for thresholds 64/256, short enough that
+    threshold 1024 must decline it.
+    """
+    cut = int(len(prompt) * 0.85)
+    extra = "\nREMOVED-MID-BLOCK " + " ".join(f"q{i}" for i in range(40)) + "\n"
+    return prompt[:cut] + extra + prompt[cut:]
+
+
+def _cache_reuse_skipped_completion(reason: str) -> dict[str, Any]:
+    return {
+        "outcome": OUTCOME_SKIPPED,
+        "error": _truncate(reason),
+        "prompt_n": None,
+        "prompt_total": None,
+        "prompt_ms": None,
+        "prompt_per_second": None,
+        "cached_tokens": None,
+        "cached_ratio": None,
+        "elapsed_s": None,
+        "content": None,
+        "reasoning_content": None,
+    }
+
+
+def run_cache_reuse(
+    *,
+    fixtures: Sequence[Fixture],
+    client: httpx.Client,
+    base_url: str = "http://127.0.0.1:8080",
+    slot_id: int = 0,
+    second_slot_id: int | None = None,
+    model: str = "Qwen",
+    timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
+    completion_timeout: float = 600.0,
+    run_label: str | None = None,
+    thresholds: Sequence[int] = (64, 256, 1024),
+    max_tokens: int = 16,
+    seed: int = 1234,
+    llama_log: Path | None = None,
+    build_info: str | None = None,
+) -> dict[str, Any]:
+    """Drive the ``n_cache_reuse`` sweep with an in-run reuse-off baseline.
+
+    Every (shape, threshold) pair is prepared from a clean, repeatable slot
+    state; the reuse-off baseline (threshold 0) is measured in the same run so
+    AC2 never compares across runs.  Each replay is one pinned completion with
+    a fixed seed and greedy temperature 0 (max_tokens > 1) whose output is
+    compared byte for byte between reuse-on and reuse-off (AC1).  Every replay
+    records the llama-server log byte span around it; log markers are parsed
+    and attributed to exactly one attempt (AC4).
+    """
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import cache_reuse as cache_reuse_module
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import cache_reuse as cache_reuse_module
+
+    attempts: list[dict[str, Any]] = []
+    spans: list[dict[str, Any]] = []
+
+    def _append_skipped(fixture: Fixture, shape: str) -> None:
+        common = {
+            "band": fixture.band.name,
+            "target_tokens": fixture.band.target_tokens,
+            "fixture_tokens": fixture.native_tokens,
+        }
+        attempts.append(
+            {
+                "sequence": len(attempts),
+                "shape": shape,
+                "slot_relation": cache_reuse_module.SKIPPED_NO_SECOND_SLOT,
+                "threshold": 0,
+                "variant": cache_reuse_module.REUSE_OFF,
+                "slot_id": None,
+                "source_slot_id": slot_id,
+                "prep": None,
+                "completion": _cache_reuse_skipped_completion("no_second_slot"),
+                "log_span": {"start": 0, "end": 0},
+                "markers": [],
+                **common,
+            }
+        )
+
+    def _run_variant(
+        fixture: Fixture,
+        shape: str,
+        source_prompt: str | None,
+        replay_prompt: str,
+        threshold: int,
+        variant: str,
+        target_slot: int,
+        source_slot: int,
+    ) -> None:
+        sequence = len(attempts)
+        common = {
+            "band": fixture.band.name,
+            "target_tokens": fixture.band.target_tokens,
+            "fixture_tokens": fixture.native_tokens,
+        }
+        slot_timeout = timeout_model.timeout_for(fixture.band.target_tokens)
+        prep: dict[str, Any] = {}
+        prep_ok = True
+
+        if shape == "cold_control":
+            erase = _erase_slot(
+                client, base_url=base_url, slot_id=target_slot,
+                timeout_s=slot_timeout, model=model, sequence=sequence, **common
+            )
+            prep["erase"] = erase
+            prep_ok = erase.get("outcome") == OUTCOME_OK
+        else:
+            filename = snapshot_filename(
+                fixture,
+                source_slot,
+                f"{run_label}-{shape}-{variant}-t{threshold}-{sequence}",
+            )
+            erase_source = _erase_slot(
+                client, base_url=base_url, slot_id=source_slot,
+                timeout_s=slot_timeout, model=model, sequence=sequence, **common
+            )
+            prefill = completion_row(
+                client, base_url=base_url, prompt=source_prompt or replay_prompt,
+                model=model, timeout_s=completion_timeout, id_slot=source_slot,
+                prompt_total_hint=fixture.native_tokens, sequence=sequence,
+                n_cache_reuse=0, **common,
+            )
+            save = slot_action_row(
+                client, base_url=base_url, slot_id=source_slot, action="save",
+                filename=filename, timeout_s=slot_timeout, model=model,
+                sequence=sequence, **common,
+            )
+            erase_target = _erase_slot(
+                client, base_url=base_url, slot_id=target_slot,
+                timeout_s=slot_timeout, model=model, sequence=sequence, **common
+            )
+            restore = slot_action_row(
+                client, base_url=base_url, slot_id=target_slot, action="restore",
+                filename=filename, timeout_s=slot_timeout, model=model,
+                sequence=sequence, **common,
+            )
+            prep = {
+                "erase_source": erase_source,
+                "prefill": prefill,
+                "save": save,
+                "erase_target": erase_target,
+                "restore": restore,
+            }
+            prep_ok = all(
+                step.get("outcome") == OUTCOME_OK
+                for step in (erase_source, prefill, save, erase_target, restore)
+            )
+
+        span_start = _log_size(llama_log)
+        if prep_ok:
+            completion = completion_row(
+                client,
+                base_url=base_url,
+                prompt=replay_prompt,
+                model=model,
+                timeout_s=completion_timeout,
+                id_slot=target_slot,
+                prompt_total_hint=fixture.native_tokens,
+                sequence=sequence,
+                n_cache_reuse=int(threshold),
+                seed=int(seed),
+                max_tokens=int(max_tokens),
+                cache_prompt=(shape != "cold_control"),
+                capture_content=True,
+                **common,
+            )
+        else:
+            failed = [name for name, row in prep.items() if row.get("outcome") != OUTCOME_OK]
+            completion = _cache_reuse_skipped_completion(
+                f"prep_failed: {', '.join(failed) or 'unknown'}"
+            )
+        span_end = _log_size(llama_log)
+
+        attempt = {
+            "sequence": sequence,
+            "shape": shape,
+            "slot_relation": (
+                cache_reuse_module.CROSS_SLOT
+                if shape == "cross_slot"
+                else cache_reuse_module.SAME_SLOT
+            ),
+            "threshold": int(threshold),
+            "variant": variant,
+            "slot_id": target_slot,
+            "source_slot_id": source_slot,
+            "prep": prep,
+            "completion": completion,
+            "log_span": {"start": span_start, "end": span_end},
+            "markers": [],
+            "replay_prompt": replay_prompt,
+            "prompt_sha256": sha256(replay_prompt.encode("utf-8")).hexdigest(),
+            **common,
+        }
+        attempts.append(attempt)
+        spans.append(
+            {
+                "attempt": sequence,
+                "start": span_start,
+                "end": span_end,
+                "slot_id": target_slot,
+            }
+        )
+
+    for fixture in fixtures:
+        base_prompt = render_prompt(
+            fixture.band.target_tokens, fixture.salt, len(fixture.text)
+        )
+        for shape in cache_reuse_module.SHAPES:
+            if shape == "cross_slot" and second_slot_id is None:
+                _append_skipped(fixture, shape)
+                continue
+            if shape == "exact_replay":
+                source_prompt, replay_prompt = base_prompt, base_prompt
+                target_slot, source_slot = slot_id, slot_id
+            elif shape == "one_turn_extension":
+                source_prompt, replay_prompt = base_prompt, _extension_prompt(base_prompt)
+                target_slot, source_slot = slot_id, slot_id
+            elif shape == "prefix_drift":
+                source_prompt, replay_prompt = base_prompt, _drift_prompt(base_prompt)
+                target_slot, source_slot = slot_id, slot_id
+            elif shape == "removed_mid_block":
+                source_prompt = _cache_reuse_removed_mid_prompt(base_prompt)
+                replay_prompt = base_prompt
+                target_slot, source_slot = slot_id, slot_id
+            elif shape == "cold_control":
+                source_prompt = None
+                replay_prompt = render_prompt(
+                    fixture.band.target_tokens,
+                    f"{fixture.salt}-cold-unseen",
+                    len(fixture.text),
+                )
+                target_slot, source_slot = slot_id, slot_id
+            else:  # cross_slot
+                source_prompt, replay_prompt = base_prompt, _extension_prompt(base_prompt)
+                target_slot, source_slot = int(second_slot_id), slot_id
+
+            for threshold, variant in (
+                [(0, cache_reuse_module.REUSE_OFF)]
+                + [(int(t), cache_reuse_module.REUSE_ON) for t in thresholds]
+            ):
+                _run_variant(
+                    fixture,
+                    shape,
+                    source_prompt,
+                    replay_prompt,
+                    threshold,
+                    variant,
+                    target_slot,
+                    source_slot,
+                )
+
+    marker_list: list[dict[str, Any]] = []
+    unattributed: list[dict[str, Any]] = []
+    if spans and llama_log:
+        region_start = min(span["start"] for span in spans)
+        region_end = max(span["end"] for span in spans)
+        text = _read_span(llama_log, region_start, region_end)
+        if text:
+            marker_list = cache_reuse_module.parse_markers(text)
+            for marker in marker_list:
+                marker["offset"] += region_start
+        attributed = cache_reuse_module.attribute(marker_list, spans)
+        unattributed = attributed["unattributed"]
+        for index, found in attributed["by_attempt"].items():
+            attempts[index]["markers"] = found
+
+    result = cache_reuse_module.summarise(
+        attempts,
+        thresholds=thresholds,
+        build_info=build_info,
+        unattributed_markers=len(unattributed),
+    )
+    result["unattributed_marker_details"] = unattributed
+    result["attempts_detail"] = [
+        {key: value for key, value in attempt.items() if key != "replay_prompt"}
+        for attempt in attempts
+    ]
+    return result
+
+
 def run_restore_pairs(
     *,
     fixtures: Sequence[Fixture],
@@ -1780,12 +2114,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--completion-timeout", type=float, default=600.0, help="Verification timeout, seconds")
     parser.add_argument(
         "--mode",
-        choices=("save", "restore", "invalidation", "memory", "restore-verify"),
+        choices=("save", "restore", "invalidation", "cache-reuse", "memory", "restore-verify"),
         default="restore-verify",
         help="save = size/cost table only (LP-0MVKU2ID0005FOJN); "
         "restore = paired cold-vs-restored hit-rate (LP-0MVKU2IOR000T1OD); "
         "invalidation = the five restore shapes + marker attribution "
         "(LP-0MVKU2J0T0023RRW); "
+        "cache-reuse = n_cache_reuse correctness gate, reuse fraction per shape "
+        "and threshold, shift cost, log-confirmed chunks "
+        "(LP-0MXI5Z0FA005QQGE); "
         "memory = footprint/page-cache pressure for N snapshots "
         "(LP-0MVKU49K1002FJ2X); "
         "restore-verify = the save/restore/verify run (default)",
@@ -1807,14 +2144,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--second-slot-id",
         type=int,
         default=None,
-        help="invalidation mode: slot used for the cross-slot shape "
+        help="invalidation/cache-reuse mode: slot used for the cross-slot shape "
         "(omitted => recorded as skipped:no_second_slot)",
     )
     parser.add_argument(
         "--llama-log",
         default=None,
-        help="invalidation mode: llama-server log to attribute markers from "
-        "(e.g. /var/log/llama-proxy/llama-server.log)",
+        help="invalidation/cache-reuse mode: llama-server log to attribute "
+        "markers from (e.g. /var/log/llama-proxy/llama-server.log)",
+    )
+    parser.add_argument(
+        "--thresholds",
+        default="64,256,1024",
+        help="cache-reuse mode: comma-separated n_cache_reuse thresholds to sweep "
+        "(default: 64,256,1024; 0 is always the in-run baseline)",
+    )
+    parser.add_argument(
+        "--reuse-max-tokens",
+        type=int,
+        default=16,
+        help="cache-reuse mode: completion tokens generated for the correctness "
+        "comparison (default: 16)",
+    )
+    parser.add_argument(
+        "--reuse-seed",
+        type=int,
+        default=1234,
+        help="cache-reuse mode: fixed sampling seed for the correctness comparison "
+        "(default: 1234)",
     )
     parser.add_argument(
         "--hit-threshold",
@@ -1992,6 +2349,65 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "error: prefix-drift credited a hit — the restore signal is "
                 "over-crediting, so the run is not trustworthy",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
+    if args.mode == "cache-reuse":
+        try:  # run as `python3 -m benchmarks.…` from proxy/
+            from benchmarks import cache_reuse as cache_reuse_module
+        except ImportError:  # repo root on sys.path
+            from proxy.benchmarks import cache_reuse as cache_reuse_module
+
+        try:
+            thresholds = cache_reuse_module.parse_thresholds(args.thresholds)
+        except ValueError as exc:
+            parser.error(str(exc))  # exits 2
+        with httpx.Client() as client:
+            build_info = _fetch_build_info(client, args.base_url)
+            result = run_cache_reuse(
+                fixtures=fixtures,
+                client=client,
+                base_url=args.base_url,
+                slot_id=args.slot_id,
+                second_slot_id=args.second_slot_id,
+                model=args.model,
+                timeout_model=timeout_model,
+                completion_timeout=args.completion_timeout,
+                run_label=run_label,
+                thresholds=thresholds,
+                max_tokens=args.reuse_max_tokens,
+                seed=args.reuse_seed,
+                llama_log=Path(args.llama_log) if args.llama_log else None,
+                build_info=build_info,
+            )
+        result.update(
+            {
+                "run_label": run_label,
+                "generated_at": _now(),
+                "base_url": args.base_url,
+                "model": args.model,
+                "slot_id": int(args.slot_id),
+                "second_slot_id": args.second_slot_id,
+                "salt": salt,
+                "llama_log": args.llama_log,
+                "build_info": build_info,
+                "max_tokens": args.reuse_max_tokens,
+                "seed": args.reuse_seed,
+            }
+        )
+        directory = cache_reuse_module.write_artifact(result, args.output_dir, run_label)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(cache_reuse_module.render_markdown(result))
+            print(f"raw results: {directory / 'cache_reuse.json'}")
+        if not (result.get("correctness") or {}).get("ok", False):
+            print(
+                "error: cache-reuse correctness gate failed — reuse-on and reuse-off "
+                "completions diverged (or could not be verified); offending prompt "
+                "recorded in the artifact",
                 file=sys.stderr,
             )
             return 1

@@ -486,6 +486,63 @@ read from the snapshot's own `n_written` echo, not inferred. The module is an
 analysis tool: no production module imports it (guard test), and its import
 graph stays stdlib + `httpx` (no request-path module is pulled in).
 
+### Chunked cache reuse mode (`--mode cache-reuse`)
+
+LP-0MXI5Z0FA005QQGE measures llama-server's per-request `n_cache_reuse`
+chunked KV reuse on the hybrid build without changing launch config or
+routing. The driver is the same harness; the pure arithmetic lives in
+`proxy/benchmarks/cache_reuse.py`.
+
+```bash
+cd proxy
+python3 -m benchmarks.slot_save_restore_benchmark --mode cache-reuse \
+    --base-url http://127.0.0.1:8080 --slot-id 0 --second-slot-id 1 \
+    --model Qwen --bands 4096 --thresholds 64,256,1024 \
+    --llama-log /var/log/llama-proxy/llama-server.log \
+    --run-label cache-reuse-2026-12-17
+```
+
+What it measures, in order:
+
+1. **Correctness gate (AC1).** For every shape and threshold, a pinned
+   completion (temperature 0, fixed seed, `max_tokens` > 1) is run with
+   `n_cache_reuse=0` and with the threshold; the generated content and
+   reasoning content must be identical. Any mismatch (or a comparison that
+   could not be made) fails the run, exits non-zero and records the offending
+   prompt plus its sha256 in the artifact.
+2. **Reuse fraction (AC2).** Per `(shape, target_tokens, threshold)` cell,
+   cached-token terms are reported against the reuse-off baseline measured in
+   the same run (never across runs). The baseline is rebuilt from a clean slot
+   state for every threshold.
+3. **Shift cost (AC3).** Mean/median baseline prompt time (the re-prefill
+   cost), reuse-on prompt time (shift + residual prefill), avoided re-prefill
+   time, estimated shift overhead and net prompt time saved are reported side by
+   side.
+4. **Log-confirmed chunks (AC4).** Every replay records the llama-server log
+   byte span around the request; `reusing chunk with size N, shifting KV
+   cache ...` lines are parsed with their offsets and slot id and attributed to
+   exactly one attempt. Unattributed markers are surfaced in the artifact.
+5. **Go/no-go (AC5).** The recommendation names the chosen threshold and the
+   evidence, or records the failure mode (`correctness_gate_failed`,
+   `no_chunk_reuse_observed`, `shift_cost_exceeds_savings`) so it is not
+   retried blindly.
+
+Shapes: the invalidation item's `exact_replay`, `one_turn_extension`,
+`prefix_drift`, `cold_control` and `cross_slot`, plus `removed_mid_block` — the
+chunk-reuse-positive shape where the cached prompt carries an extra middle span
+the new prompt omits, so llama-server advances past the span and shifts the
+matching suffix into place. `prefix_drift` changes the head of the new prompt
+(the new head's tokens are not in the cached prompt), so it tests whether
+chunked reuse helps that shape at all rather than assuming it does.
+
+Artifacts: `results/<run-label>/cache_reuse.json` and
+`cache-reuse-report.md`; the llama-server `build_info` is read from `/props`
+and recorded in the artifact. The run is read-only against
+`/var/log/llama-proxy/` and changes no launch config or routing. The first
+measured run (build `b13115-98c7da373`) returned NO-GO with failure mode
+`cache_reuse_unsupported` (M-RoPE makes `get_can_shift()` false); see
+`docs/dev/chunked-cache-reuse.md`.
+
 ## Gating Policy
 
 The following thresholds define minimum acceptable criteria for candidate
