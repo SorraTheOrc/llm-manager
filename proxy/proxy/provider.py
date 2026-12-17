@@ -5007,6 +5007,11 @@ def _log_residency_decision(
     (``fresh`` / ``aged`` / ``absent`` / ``poll_failed`` / ``poll_timeout`` /
     ``poll_skipped``), so a stale or absent view is attributable from the line
     alone instead of correlated with an unrelated ``status_request`` sample.
+    The decided policy (LP-0MXBECO6U003HK6O, documented in
+    LP-0MXBECPK70033O2U) keeps the 5 s residency ceiling strict — an aged
+    snapshot still yields ``unavailable:stale_view`` and never a measured
+    ratio — and hardens the refresh path instead, so a ``poll_timeout`` /
+    ``poll_failed`` / ``poll_skipped`` outcome explains why the snapshot aged.
     """
     try:
         n_past = getattr(facts, "n_past_actual", None)

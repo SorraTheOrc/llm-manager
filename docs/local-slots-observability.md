@@ -80,6 +80,76 @@ the ceiling suites back-date through
 `proxy/tests/clock_test_utils.py`, which freezes the clock under test at a
 positive base so the fabricated age stays real on any host uptime.
 
+## The second ceiling: residency measurement freshness (5 s)
+
+The same `/slots` snapshot backs a second, much stricter freshness bound. The
+two ceilings are deliberately different knobs for two different consumers:
+
+| Consumer | Ceiling | Default | Where it is defined |
+|---|---|---|---|
+| Status surface (`/llama/local/status`, `/health`) | `local_slots_max_snapshot_age_seconds` | **300 s** = `max(120, 10 × STATUS_POLL_CADENCE_SECONDS)` | `observability.local_slots_max_snapshot_age_seconds()` in `proxy/proxy/observability.py` (config `server.local_slots_max_snapshot_age_seconds`, env `LOCAL_SLOTS_MAX_SNAPSHOT_AGE_SECONDS`) |
+| Residency-aware local admission | `RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS` | **5.0 s** | module constant in `proxy/proxy/residency.py` |
+
+**Why they differ.** The 5 s residency ceiling gates a *measurement*: the
+admission ladder prefers a prompt on the slot's `context_tokens` from the
+snapshot, and an old measurement is not honest evidence of what is resident on
+the GPU. Past 5 s the residency view (`residency.get_residency_view()`) reports
+`known is False` and the ladder **fails open** to the session-ownership rungs
+instead of fabricating a reuse ratio. The 300 s status-surface ceiling only
+gates the *presentation* of the slot surface (never claiming live availability
+from a fossil list); it is a presentation safety line that tolerates the 30 s
+status cadence, so tightening it to 5 s would turn a transiently stale status
+poll into a hard local outage. The residency ceiling and the decision-line
+provenance are documented in
+[proxy/docs/routing.md](../proxy/docs/routing.md) beside the measurement
+vocabulary (`residency_snapshot_age_s=` / `residency_refresh_outcome=`).
+
+### The single writer of the snapshot and its stamp
+
+`observability._periodic_broadcast_loop()` is the **sole writer** of the
+snapshot cache (`observability._last_slot_details_cache`) and its freshness
+stamp (`observability._last_slot_details_at`), through
+`observability._resolve_slot_details_for_enrichment()`. Each loop iteration
+queries `/slots` and passes the result through that helper, which advances the
+stamp **only on a successful fresh query**; a failed query keeps the last-known
+cache and leaves the stamp untouched, so the snapshot keeps ageing. Admission
+reads the cache and stamp read-only via `proxy.residency.get_residency_view()`
+— never a synchronous `/slots` query.
+
+### Failure modes that leave the stamp unadvanced
+
+Every failed refresh leaves both the cache and the stamp untouched, so the
+snapshot ages past the 5 s residency ceiling and the next decision reports
+`residency_source=unknown`, `measurement=unavailable:stale_view`,
+`reuse_ratio=none`. The decision line's `residency_refresh_outcome=` names the
+mechanism (`observability.RESIDENCY_REFRESH_OUTCOME_VOCABULARY`):
+
+| Failure mode | `residency_refresh_outcome=` | What happened |
+|---|---|---|
+| timeout | `poll_timeout` | the `/slots` poll timed out (llama-server busy, or the router held the request behind a prefill) |
+| empty response | `poll_failed` | the poll returned an empty/failed response (non-200, malformed body, empty slot list) |
+| server not running | no new attempt recorded (the stamp ages; the outcome stays the last recorded outcome, or `aged` / `absent` when none was recorded) | llama-server is not running, so the loop issues no `/slots` poll and the stamp is never advanced |
+| skip sentinel | `poll_skipped` | `_resolve_local_slots_target()` returned the `(None, None)` sentinel (e.g. the model is not loaded), so no `/slots` request was issued |
+
+The two remaining vocabulary values describe the stamp at decision time rather
+than a failed attempt: `fresh` (stamp inside the 5 s ceiling) and `aged` (stamp
+older than the ceiling after a successful refresh), plus `absent` (no snapshot
+was ever sampled).
+
+### Refresh-path robustness (shipped, `LP-0MXBECO6U003HK6O`)
+
+The attribution of the `unavailable:stale_view` residual pinned a stalled
+refresh path (`refresh_stalled`, 83.1 % of 1,257 decisions) as the dominant
+mechanism against the deliberate 5 s ceiling (`ttl_ceiling`, 15.0 %). The
+decided policy — shipped — keeps the 5 s residency ceiling strict (an aged
+snapshot still never yields a measured ratio) and hardens the refresh path
+instead: each `/slots` poll attempt's timeout is bounded to half of the
+remaining freshness budget (`observability._slots_poll_attempt_timeout()`,
+clamped to `[0.5 s, 5.0 s]`), so a failed or slow poll always leaves room for
+the next poll to land inside the ceiling. Once the ceiling is already blown
+(or no snapshot stamp exists), the full 5.0 s best-effort cap applies. A failed
+poll still never advances the stamp.
+
 ## Visibility on `/health`
 
 A stale slot surface is a serving deficiency, so it is visible on `/health`

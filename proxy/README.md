@@ -2319,6 +2319,8 @@ Response:
 | `budget_priority` | `string \| null` | The priority the published queue-wait budget applies to (`default`); a `high` priority session never queues, so its queue budget is `0` and `prefill_admission_budget_seconds` is what bounds it. `null` when no queue-wait budget is published (v11, LP-0MXAH59SM005A8LL). |
 | `status_schema_version`   | `int`         | Payload schema version (currently `11`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, `9` added `slots_field_sources`, `slots_metrics_available` and the ETA freshness markers and made `/props` the geometry authority when `/slots` cannot answer, `10` added the per-host `local_lease_hosts` map, and `11` added `prefill_admission_budget_seconds` beside the queue-wait budget, its `prefill_queue_wait_budget_seconds` alias and the `budget_priority` label, so no field is removed or reinterpreted). |
 
+`slots_max_snapshot_age_seconds` bounds the status surface's presentation only: local admission's residency measurement has its own, much stricter 5.0 s ceiling (`RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS` in `proxy/residency.py`) — both ceilings, why they differ and the refresh-path failure modes are documented in [docs/local-slots-observability.md](../docs/local-slots-observability.md).
+
 **Performance:**
 
 The endpoint is designed to remain responsive even under load. The underlying

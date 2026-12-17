@@ -1353,6 +1353,39 @@ Every class is named with an explicit `none` when empty, and a window with no
 residuals prints an explicit `no residual` line rather than an empty table.
 The per-class counts sum to the existing per-reason counts for the window.
 
+**Reproducing the attribution standalone (`attribute_residency_residuals.py`, LP-0MXBECPK70033O2U).**
+The report's attribution block is produced by a standalone classifier that can
+be run over any log corpus:
+
+```bash
+python3 .pi/skills/proxy-usage-analysis/scripts/attribute_residency_residuals.py \
+    --log-dir ~/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/raw \
+    --start '2026-11-30 23:42:00' --until '2026-12-01 23:42:00'
+```
+
+- **Input directory (`--log-dir`, default `/var/log/llama-proxy`):** scans
+  `<dir>/proxy.log*`, plain and gzipped, rotation-aware. `--start` / `--until`
+  bound the window (`YYYY-MM-DD HH:MM:SS`, local time); omitting them scans the
+  whole corpus.
+- **Output:** a Markdown summary by default, and JSON with `--json`; add
+  `--rows` to include the per-observation rows (`stale_view` rows carry `ts`,
+  `session`, `class`, `age_band`, `snapshot_age_seconds`, `child_port_fallback`;
+  `no_prior_measurement` rows carry `ts`, `session`, `class`).
+- **How to read the tables:** the `stale_view` table counts each decision in
+  exactly one class (`no_snapshot`, `ttl_ceiling`, `refresh_stalled`,
+  `child_port_fallback`, `unclassified`; every class is named even when zero)
+  beside its share; the **Age bands** table places those decisions by snapshot
+  age (`no_snapshot`, `5-10s`, `10-60s`, `>60s`, `unknown`); the
+  `slots_child_port_unavailable` **hypothesis verdict** contrasts coinciding
+  child-port fallback decisions against the snapshot-age-ceiling mechanism
+  (`ttl_ceiling` + `refresh_stalled`). The `no_prior_measurement` table counts
+  each session in exactly one class (`first_turn_only`, `never_streamed`,
+  `no_progress_event`, `cleared_by_reclaim`, `capture_disabled`,
+  `unclassified`) with sessions, decisions and share. A high `refresh_stalled`
+  share is a refresh-path defect (`LP-0MXBECO6U003HK6O` shipped the fix);
+  `ttl_ceiling` is the deliberate 5 s residency ceiling; `first_turn_only` is
+  expected first-turn traffic.
+
 Interpretation: a higher measured-ratio share, more resident admits and fewer
 evicted denials, refusals and skips all read as retention improving; an
 increasing wasted-prefill or post-acceptance-eviction figure is a defect

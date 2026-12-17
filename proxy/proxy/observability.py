@@ -716,6 +716,16 @@ def local_slots_max_snapshot_age_seconds(config: dict | None = None) -> float:
     An unparseable, non-positive or absent value falls through to the next
     source, so a bad setting **never** disables the bound or raises inside the
     status endpoint — the ceiling is a safety limit, not a preference.
+
+    This is the status-surface *presentation* ceiling (default
+    ``max(120, 10 × STATUS_POLL_CADENCE_SECONDS)`` = 300 s): it bounds what
+    ``/llama/local/status`` and ``/health`` may present as live. It is
+    deliberately looser than the 5 s residency *measurement* ceiling
+    (:data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`), which gates
+    whether admission may trust the snapshot's ``context_tokens`` and fails
+    open to unknown past it — see ``docs/local-slots-observability.md``
+    (LP-0MXBECPK70033O2U; decided policy LP-0MXBECO6U003HK6O keeps the 5 s
+    ceiling strict and hardens the refresh path instead).
     """
     server_cfg = {}
     if isinstance(config, dict):
@@ -2688,7 +2698,10 @@ Set only when a fresh ``/slots`` query populated
 # Budget-aware ``/slots`` poll timeout (LP-0MXBECO6U003HK6O, Option 2)
 #
 # ``_periodic_broadcast_loop`` is the single writer of ``_last_slot_details_at``
-# (through ``_resolve_slot_details_for_enrichment``). A poll that times out
+# (through ``_resolve_slot_details_for_enrichment``) — documented in
+# LP-0MXBECPK70033O2U (docs/local-slots-observability.md) together with the
+# four failure modes that leave the stamp unadvanced (timeout, empty
+# response, skip sentinel, server not running). A poll that times out
 # consumes its whole timeout without advancing the stamp, so the pre-fix loop
 # (1 s sleep + 5 s poll timeout + 1 s sleep) aged the snapshot past the 5 s
 # residency ceiling after a single failed poll -- the ``refresh_stalled``

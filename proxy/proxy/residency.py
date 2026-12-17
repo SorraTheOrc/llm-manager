@@ -6,7 +6,8 @@ already answer that:
 
 - ``observability._last_slot_details_cache`` — the last successful ``/slots``
   detail snapshot, refreshed ~1 s by ``_periodic_broadcast_loop()``
-  (TTL-coalesced, 5 s failure backoff), stamped with
+  (TTL-coalesced; the per-attempt poll timeout is bounded to half the
+  remaining freshness budget, LP-0MXBECO6U003HK6O), stamped with
   ``observability._last_slot_details_at``;
 - ``session._slot_owners`` — the authoritative ``(endpoint, slot_id) ->
   session_id`` ownership registry.
@@ -46,6 +47,19 @@ from dataclasses import dataclass
 #: to be trusted. The snapshot is refreshed about once a second; a few seconds
 #: of slack keeps decisions honest without turning a transiently stale cache
 #: into a hard local outage (fail-open: the view reports ``known is False``).
+#:
+#: This is deliberately **stricter** than the status surface's presentation
+#: ceiling (``observability.local_slots_max_snapshot_age_seconds``, default
+#: 300 s): this bound gates a *measurement* the admission ladder prices a
+#: prompt against (an old measurement must fail open to unknown, never become
+#: a fabricated ratio), while the 300 s ceiling only gates what
+#: ``/llama/local/status`` and ``/health`` may present as live (see
+#: ``docs/local-slots-observability.md``).
+#:
+#: Decided policy (LP-0MXBECO6U003HK6O, documented in LP-0MXBECPK70033O2U):
+#: keep this 5 s ceiling strict — do not relax it to let an aged snapshot
+#: still resolve ownership rungs — and harden the refresh path instead (each
+#: ``/slots`` poll attempt is bounded to half the remaining freshness budget).
 RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS: float = 5.0
 
 
