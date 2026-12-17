@@ -831,19 +831,24 @@ def test_priced_new_tokens_is_the_documented_tail_of_the_decision_line():
     line working. What each rung reports (live price, predicted price, or
     ``none``) is stated too, so the field cannot be read as a fabricated ``0``
     for an unpriced refusal. Since LP-0MXB3EN05005IIVL the refusal-only
-    ``residency_cause=`` is the final tail, appended after ``new_tokens=``, so
-    the deployed ``new_tokens`` token keeps its position.
+    ``residency_cause=`` follows ``new_tokens=``, and the two decision-time
+    provenance fields (LP-0MXBECMTA006JU7R) are the final tail, so the deployed
+    ``new_tokens`` token keeps its position.
     """
     line = _observability_grammar_line()
 
     assert " new_tokens=<n|none>" in line
-    # The additive fields keep their append order; ``residency_cause=`` is the
-    # refusal-only tail added after the priced count.
+    # The additive fields keep their append order; ``residency_cause=`` follows
+    # the priced count, and the provenance fields are appended last.
     assert line.index("admission_overhead_ms=") < line.index("slot_candidate=")
     assert line.index("slot_candidate=") < line.index("new_tokens=")
     assert line.index("new_tokens=") < line.index("residency_cause=")
+    assert line.index("residency_cause=") < line.index("residency_snapshot_age_s=")
+    assert line.index("residency_snapshot_age_s=") < line.index(
+        "residency_refresh_outcome="
+    )
     assert line.rstrip("`.").endswith(
-        "residency_cause=<foreign_lease|not_resident|measured_zero>"
+        "residency_refresh_outcome=<fresh|aged|absent|poll_failed|poll_timeout|poll_skipped>"
     )
 
     text = ROUTING_DOC.read_text(encoding="utf-8")

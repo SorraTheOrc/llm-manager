@@ -4725,6 +4725,12 @@ def test_overhead_budget_verdict_uses_the_measured_p95():
 #: on every decision line, so the dispatch's pin is countable per window.
 SLOT_PIN_FIELD = "id_slot_pinned"
 
+#: Decision-time residency provenance (LP-0MXBECMTA006JU7R): the two final
+#: additive suffix fields, appended after every pre-existing key (and after
+#: the warmth tail) on every decision line.
+SNAPSHOT_AGE_FIELD = "residency_snapshot_age_s"
+REFRESH_OUTCOME_FIELD = "residency_refresh_outcome"
+
 DECISION_LINE_KEYS = (
     "provider",
     "model",
@@ -4749,6 +4755,10 @@ DECISION_LINE_KEYS = (
     # the deployed tail like every other additive field.
     "dispatch_estimated_tokens",
     "pricing_basis",
+    # LP-0MXBECMTA006JU7R: decision-time snapshot age + refresh outcome,
+    # appended after every existing suffix key.
+    SNAPSHOT_AGE_FIELD,
+    REFRESH_OUTCOME_FIELD,
 )
 
 
@@ -4866,17 +4876,22 @@ def test_decision_line_grammar_is_pinned_for_admit_and_refuse(
     # The priced count stays the deployed tail of the base grammar; the
     # refusal appends ``residency_cause=`` after it, and the pricing basis is
     # appended after the slot-affinity field on every line
-    # (LP-0MXI6I6WP007C1XD AC2).
-    assert admitted[-1] == "pricing_basis"
-    assert admitted[-2] == "dispatch_estimated_tokens"
-    assert admitted[-3] == SLOT_PIN_FIELD
-    assert admitted[-4] == "new_tokens"
-    assert admitted[-5] == "slot_candidate"
-    assert refused[-5] == "new_tokens"
-    assert refused[-4] == RESIDENCY_CAUSE_FIELD
-    assert refused[-3] == SLOT_PIN_FIELD
-    assert refused[-2] == "dispatch_estimated_tokens"
-    assert refused[-1] == "pricing_basis"
+    # (LP-0MXI6I6WP007C1XD AC2). The two provenance fields are appended last
+    # (LP-0MXBECMTA006JU7R).
+    assert admitted[-3] == "pricing_basis"
+    assert admitted[-4] == "dispatch_estimated_tokens"
+    assert admitted[-5] == SLOT_PIN_FIELD
+    assert admitted[-6] == "new_tokens"
+    assert admitted[-7] == "slot_candidate"
+    assert admitted[-2] == SNAPSHOT_AGE_FIELD
+    assert admitted[-1] == REFRESH_OUTCOME_FIELD
+    assert refused[-7] == "new_tokens"
+    assert refused[-6] == RESIDENCY_CAUSE_FIELD
+    assert refused[-5] == SLOT_PIN_FIELD
+    assert refused[-4] == "dispatch_estimated_tokens"
+    assert refused[-3] == "pricing_basis"
+    assert refused[-2] == SNAPSHOT_AGE_FIELD
+    assert refused[-1] == REFRESH_OUTCOME_FIELD
 
 
 def test_decision_line_reports_no_price_when_no_rung_priced(caplog, monkeypatch):
@@ -4980,12 +4995,14 @@ RESIDENCY_CAUSE_VOCABULARY = (
 #: exactly one appended key (the refusal cause), then the slot-affinity field,
 #: which is last on every line — pinned here so the tail stays fixed.
 DECISION_LINE_KEYS_REFUSAL = (
-    # Drop the three appended fields (pin + the two pricing fields), then
-    # re-append the refusal tail in emission order
-    # (LP-0MXI6I6WP007C1XD AC2 moved the pricing fields last).
-    list(DECISION_LINE_KEYS)[:-3]
+    # Drop the five appended fields (pin + the two pricing fields + the two
+    # provenance fields), then re-append the refusal tail in emission order
+    # (LP-0MXI6I6WP007C1XD AC2 moved the pricing fields last;
+    # LP-0MXBECMTA006JU7R appended the provenance fields after them).
+    list(DECISION_LINE_KEYS)[:-5]
     + [RESIDENCY_CAUSE_FIELD, SLOT_PIN_FIELD,
-       "dispatch_estimated_tokens", "pricing_basis"]
+       "dispatch_estimated_tokens", "pricing_basis",
+       SNAPSHOT_AGE_FIELD, REFRESH_OUTCOME_FIELD]
 )
 
 #: Pending `test_resident_prefix_*` pins -> owning item(s). Empty since
@@ -5213,8 +5230,8 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
     line = _decision_line(caplog)
     keys = _decision_keys(line)
     # The *deployed* grammar is the base keys without the appended tail
-    # (pin + the two pricing fields).
-    baseline = list(DECISION_LINE_KEYS)[:-3]
+    # (pin + the two pricing fields + the two provenance fields).
+    baseline = list(DECISION_LINE_KEYS)[:-5]
     assert keys[: len(baseline)] == baseline, (
         "a pre-existing decision-line key moved, was renamed or was dropped"
     )
@@ -5234,6 +5251,10 @@ def test_residency_attribution_is_additive(caplog, monkeypatch):
     # the dispatched delta or the full conversation.
     expected_extras.append("dispatch_estimated_tokens")
     expected_extras.append("pricing_basis")
+    # Decision-time residency provenance, appended last
+    # (LP-0MXBECMTA006JU7R).
+    expected_extras.append(SNAPSHOT_AGE_FIELD)
+    expected_extras.append(REFRESH_OUTCOME_FIELD)
     assert extras == expected_extras, (
         "only the documented appended fields may follow the deployed tail, "
         f"got {extras}"

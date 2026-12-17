@@ -383,6 +383,10 @@ def test_existing_keys_keep_their_order_and_new_keys_are_appended(
         # after the slot-affinity field.
         "dispatch_estimated_tokens",
         "pricing_basis",
+        # LP-0MXBECMTA006JU7R: decision-time residency provenance appended
+        # last, after every pre-existing suffix key.
+        "residency_snapshot_age_s",
+        "residency_refresh_outcome",
     ], line
 
 

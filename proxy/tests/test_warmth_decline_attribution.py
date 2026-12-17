@@ -95,7 +95,14 @@ def test_the_fields_are_appended_last(caplog):
 
     line = caplog.text.strip()
     keys = [p.split("=")[0] for p in line.split() if "=" in p]
-    assert keys[-3:] == ["warmth_credit", "warmth_own_ratio", "warmth_decline"]
+    assert keys[-5:] == [
+        "warmth_credit",
+        "warmth_own_ratio",
+        "warmth_decline",
+        # LP-0MXBECMTA006JU7R: provenance fields follow the warmth tail.
+        "residency_snapshot_age_s",
+        "residency_refresh_outcome",
+    ]
     assert "pricing_basis" in keys and keys.index("pricing_basis") < keys.index(
         "warmth_credit"
     )

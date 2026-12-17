@@ -93,10 +93,13 @@ from proxy.local_route_starvation import (
 # this module could drift from it.
 from proxy.measured_cache_abort import MEASURED_CACHE_DEFICIT_REASON, _coerce_enabled
 from proxy.observability import (
+    RESIDENCY_REFRESH_OUTCOME_ABSENT,
+    RESIDENCY_REFRESH_OUTCOME_VOCABULARY,
     _arm_local_backend_unreachable,
     _is_connection_refused,
     _local_backend_unreachable_remaining_seconds,
     _record_backend_signal,
+    residency_refresh_outcome,
 )
 from proxy.priority import (
     PRIORITY_HIGH,
@@ -3589,6 +3592,12 @@ class ResidentPrefixFacts:
     slot_owner_session: str | None
     source: str
     view_known: bool = False
+    #: ``residency_snapshot_age_s=`` provenance (LP-0MXBECMTA006JU7R): the age
+    #: of the residency view this decision was actually measured against, from
+    #: the same :attr:`proxy.residency.ResidencyView.snapshot_age` the ladder
+    #: read. ``None`` when no snapshot exists (never ``0.0``, which would read
+    #: as a snapshot taken at decision time).
+    snapshot_age: float | None = None
     #: ``measurement=`` provenance: ``MEASUREMENT_MEASURED`` when the ratio
     #: came from a real measurement, otherwise one of the closed
     #: ``unavailable:<reason>`` values (see :func:`measurement_reason`).
@@ -3834,6 +3843,37 @@ def _closed_no_slot_cause(cause: str | None) -> str | None:
     if isinstance(cause, str) and cause in NO_SLOT_CAUSE_VOCABULARY:
         return cause
     return NO_SLOT_CAUSE_FIRST_DISPATCH
+
+
+def _closed_refresh_outcome(outcome: str | None) -> str:
+    """Normalise *outcome* into the closed ``residency_refresh_outcome=`` set.
+
+    The published field is always exactly one value from
+    :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY` (imported from
+    ``proxy.observability``, the record's owner). A future producer's
+    unrecognised or missing value reports ``absent`` — no refresh evidence —
+    so the vocabulary cannot widen silently.
+    """
+    if isinstance(outcome, str) and outcome in RESIDENCY_REFRESH_OUTCOME_VOCABULARY:
+        return outcome
+    return RESIDENCY_REFRESH_OUTCOME_ABSENT
+
+
+def _closed_residency_snapshot_age(age) -> str:
+    """Render the decision-time snapshot age as ``<seconds 3dp>`` or ``none``.
+
+    Derived from the same :attr:`proxy.residency.ResidencyView.snapshot_age`
+    the ladder read (carried on ``ResidentPrefixFacts.snapshot_age``). A
+    missing/None age — no snapshot exists, or the residency gate is disabled —
+    reports ``none`` and never ``0.000``, which would read as a snapshot taken
+    at decision time (the opposite of "never sampled").
+    """
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return "none"
+    value = float(age)
+    if not math.isfinite(value) or value < 0.0:
+        return "none"
+    return f"{value:.3f}"
 
 
 def _no_slot_attribution(
@@ -4378,6 +4418,23 @@ def resolve_resident_prefix(
         if refreshed is not None:
             view = refreshed
 
+    # LP-0MXBECMTA006JU7R: the snapshot age the decision actually used —
+    # derived from the same ``ResidencyView.snapshot_age`` the ladder read
+    # (after at most one re-read). ``None`` when no snapshot exists; never a
+    # fabricated ``0.0``.
+    snapshot_age: float | None = None
+    try:
+        raw_snapshot_age = getattr(view, "snapshot_age", None)
+        if (
+            not isinstance(raw_snapshot_age, bool)
+            and isinstance(raw_snapshot_age, (int, float))
+            and math.isfinite(float(raw_snapshot_age))
+            and float(raw_snapshot_age) >= 0.0
+        ):
+            snapshot_age = float(raw_snapshot_age)
+    except Exception:
+        snapshot_age = None
+
     known = bool(getattr(view, "known", False))
     slot = None
     if view is not None and known:
@@ -4428,6 +4485,7 @@ def resolve_resident_prefix(
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_MEASURED,
                 view_known=known,
+                snapshot_age=snapshot_age,
                 measurement=MEASUREMENT_MEASURED,
             )
 
@@ -4460,6 +4518,7 @@ def resolve_resident_prefix(
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
                 view_known=known,
+                snapshot_age=snapshot_age,
                 measurement=MEASUREMENT_MEASURED,
             )
 
@@ -4498,6 +4557,7 @@ def resolve_resident_prefix(
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_RECORDED_PREFIX,
                 view_known=known,
+                snapshot_age=snapshot_age,
                 measurement=MEASUREMENT_MEASURED,
             )
 
@@ -4552,6 +4612,7 @@ def resolve_resident_prefix(
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_CROSS_SESSION,
                 view_known=known,
+                snapshot_age=snapshot_age,
                 measurement=MEASUREMENT_MEASURED,
             )
 
@@ -4582,6 +4643,7 @@ def resolve_resident_prefix(
             slot_owner_session=owner or session_id,
             source=RESIDENCY_SOURCE_ROUTING_CREDIT,
             view_known=known,
+            snapshot_age=snapshot_age,
             measurement=MEASUREMENT_MEASURED,
         )
 
@@ -4597,6 +4659,7 @@ def resolve_resident_prefix(
             slot_owner_session=owner or session_id,
             source=RESIDENCY_SOURCE_MEASURED,
             view_known=known,
+            snapshot_age=snapshot_age,
             measurement=MEASUREMENT_MEASURED,
         )
 
@@ -4608,6 +4671,7 @@ def resolve_resident_prefix(
             slot_owner_session=owner or session_id,
             source=RESIDENCY_SOURCE_SESSION_SLOT,
             view_known=known,
+            snapshot_age=snapshot_age,
             measurement=measurement_reason(
                 RESIDENCY_SOURCE_SESSION_SLOT,
                 view_known=known,
@@ -4639,6 +4703,7 @@ def resolve_resident_prefix(
         slot_owner_session=owner,
         source=source,
         view_known=known,
+        snapshot_age=snapshot_age,
         # A fresh view with no slot of this session's is a *measured* zero
         # (``no_slot``); an absent/stale view is genuinely unknown
         # (``stale_view``).
@@ -4929,6 +4994,19 @@ def _log_residency_decision(
     ladder has no residency facts (``measurement=unavailable:stale_view``) and
     logs neither field. Both fields are additive suffixes after the deployed
     grammar, so positional consumers keep working.
+
+    ``residency_snapshot_age_s=`` and ``residency_refresh_outcome=``
+    (LP-0MXBECMTA006JU7R) are the final additive suffix, after every existing
+    suffix key (including ``warmth_decline=``). The first reports the age of
+    the residency snapshot this decision actually used, from the same
+    ``ResidencyView.snapshot_age`` the ladder read: a number in seconds (three
+    decimals), or ``none`` when no snapshot exists or the gate is disabled
+    (never ``0.000``, which would read as a snapshot taken at decision time).
+    The second reports the outcome of the most recent snapshot refresh from
+    the closed vocabulary :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY`
+    (``fresh`` / ``aged`` / ``absent`` / ``poll_failed`` / ``poll_timeout`` /
+    ``poll_skipped``), so a stale or absent view is attributable from the line
+    alone instead of correlated with an unrelated ``status_request`` sample.
     """
     try:
         n_past = getattr(facts, "n_past_actual", None)
@@ -5058,6 +5136,25 @@ def _log_residency_decision(
             if warmth_credit is not None and warmth_decline is not None
             else ""
         )
+        # Decision-time provenance (LP-0MXBECMTA006JU7R): the age of the
+        # residency snapshot the decision actually used (from the same
+        # ``ResidencyView.snapshot_age`` the ladder read; ``none`` when no
+        # snapshot exists or the ladder is disabled — never ``0.000``) and the
+        # outcome of the most recent snapshot refresh from the closed
+        # vocabulary in ``proxy.observability``. Both are appended after the
+        # deployed tail and after the warmth suffix, so every pre-existing key
+        # keeps its relative order and positional consumers keep working.
+        snapshot_age_field = _closed_residency_snapshot_age(
+            getattr(facts, "snapshot_age", None)
+        )
+        try:
+            refresh_outcome = _closed_refresh_outcome(residency_refresh_outcome())
+        except Exception:
+            refresh_outcome = RESIDENCY_REFRESH_OUTCOME_ABSENT
+        provenance_suffix = (
+            f" residency_snapshot_age_s={snapshot_age_field}"
+            f" residency_refresh_outcome={refresh_outcome}"
+        )
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
@@ -5066,7 +5163,7 @@ def _log_residency_decision(
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
             "slot_candidate=%s new_tokens=%s"
             + cause_suffix + no_slot_suffix + pin_suffix + pricing_suffix
-            + warmth_suffix,
+            + warmth_suffix + provenance_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",

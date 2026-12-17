@@ -2265,7 +2265,7 @@ client restores warm instead of prefilling cold, and the shared
 ### Observability
 
 Every decision logs
-`routing_resident_prefix provider=… model=… decision=<admit|resident_prefix_insufficient|tenant_limit|large_context_bypass|unmeasured_residency_cold> n_past_actual=… estimated_tokens=… reuse_ratio=… slot_owner_session=… residency_source=<measured|measured_last_dispatch|session_slot|non_resident|unknown> measurement=<measured|unavailable:no_slot|unavailable:no_prior_measurement|unavailable:stale_view|unavailable:capture_disabled> min_ratio=… tenants=… occupants=… session=… threshold_applied=<cold|warm|none> threshold_value=<n|none> admission_overhead_ms=<ms|none> slot_candidate=<n|none> new_tokens=<n|none> residency_cause=<foreign_lease|not_resident|measured_zero>`.
+`routing_resident_prefix provider=… model=… decision=<admit|resident_prefix_insufficient|tenant_limit|large_context_bypass|unmeasured_residency_cold> n_past_actual=… estimated_tokens=… reuse_ratio=… slot_owner_session=… residency_source=<measured|measured_last_dispatch|session_slot|non_resident|unknown> measurement=<measured|unavailable:no_slot|unavailable:no_prior_measurement|unavailable:stale_view|unavailable:capture_disabled> min_ratio=… tenants=… occupants=… session=… threshold_applied=<cold|warm|none> threshold_value=<n|none> admission_overhead_ms=<ms|none> slot_candidate=<n|none> new_tokens=<n|none> residency_cause=<foreign_lease|not_resident|measured_zero> residency_snapshot_age_s=<seconds|none> residency_refresh_outcome=<fresh|aged|absent|poll_failed|poll_timeout|poll_skipped>`.
 
 `slot_candidate=` (LP-0MW959RRO008AAH9 AC10a) is the slot
 candidate-first admission assigned before this verdict, i.e. the slot the
@@ -2378,6 +2378,34 @@ So a local admission of a >38 000-token prompt is attributable from the line
 alone: `threshold_applied=cold` with a small `n_past_actual` is a cold-priced
 admission, while `threshold_applied=warm` is a measured-resident prompt that
 would otherwise have been refused by the cold cap.
+
+**Decision-time residency provenance (`LP-0MXBECMTA006JU7R`).** Two additive
+suffix fields, appended after every pre-existing key (including the warmth
+tail), say how old the residency snapshot the decision was taken against was
+and what the most recent refresh attempt did. Neither is a routing input and
+no synchronous `/slots` query is added to the admission path:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `residency_snapshot_age_s=` | `<seconds>` (3 decimals) or `none` | age of the snapshot the decision actually used, from the same `ResidencyView.snapshot_age` the ladder read; `none` when no snapshot exists or the residency gate is disabled (`local_resident_prefix_min_ratio: 0`) — never `0.000`, which would read as a fresh snapshot |
+| `residency_refresh_outcome=` | `fresh` / `aged` / `absent` / `poll_failed` / `poll_timeout` / `poll_skipped` | outcome of the most recent snapshot refresh (`observability.RESIDENCY_REFRESH_OUTCOME_VOCABULARY`): `fresh` = stamp advanced inside the 5 s residency ceiling, `aged` = stamp older than the ceiling, `absent` = never sampled, `poll_failed` = poll returned an empty/failed response, `poll_timeout` = poll timed out, `poll_skipped` = `_resolve_local_slots_target` returned the `(None, None)` skip sentinel (no `/slots` request issued) |
+
+Both fields come from the closed vocabularies in `proxy.observability` and
+`proxy.provider`; an out-of-vocabulary refresh outcome is normalised to
+`absent`, so the vocabulary cannot widen silently.
+
+**Why `no_slot` happened (`no_slot_cause=`).** Every
+`measurement=unavailable:no_slot` line carries one value from the closed
+vocabulary `provider.NO_SLOT_CAUSE_VOCABULARY`:
+
+| `no_slot_cause=` | Meaning |
+|---|---|
+| `first_dispatch` | the session had no slot yet and a slot was free (first dispatch of a turn, or no slot bookkeeping) |
+| `pool_exhausted` | every slot of the configured pool is registered as held by another session; the line also names `no_slot_holders=<session>@slot<id>:<age>s,…` |
+| `reassigned_in_turn` | a candidate was acquired before the verdict and the registry no longer held it when the residency facts were resolved |
+
+In the 2026-12-10 3 h window the `no_prior_measurement` residual hit **zero**
+and `unavailable:no_slot` accounted for 99.1 % of unmeasured decisions.
 
 **How much latency the admission added (`LP-0MW959R5S009WDM8`).**
 Candidate-first admission put two steps on the request hot path — the slot

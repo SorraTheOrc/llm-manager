@@ -387,6 +387,11 @@ async def status_events():
 
         # --- Per-slot data query (best-effort) ---
         slot_details = []
+        # LP-0MXBECMTA006JU7R: the refresh attempt's outcome (timeout / empty /
+        # skip sentinel / success) is recorded below, so a decision line can
+        # report why its snapshot was not refreshed.
+        detail_status: dict = {}
+        refresh_skipped = False
         if llama_status.get("llama_server_running"):
             try:
                 server_cfg = srv.config.get("server", {})
@@ -413,12 +418,14 @@ async def status_events():
                 # to /slots when busy generating tokens.
                 if llama_port is None:
                     slot_details = []
+                    refresh_skipped = True
                 else:
                     slot_details = await _query_slots_detail(
                         llama_port, timeout=5.0, model=model_name,
+                        status_out=detail_status,
                     )
             except Exception:
-                pass
+                slot_details = []
         # Preserve last known slot data when query fails or llama-server
         # is too busy to respond (ReadTimeout during token generation).
         # Use the shared module-level cache from _periodic_broadcast_loop()
@@ -428,9 +435,16 @@ async def status_events():
         # endpoint is unresponsive during busy generation.
         from proxy.observability import (
             _enrich_slot_details_with_progress,
+            _record_slots_refresh_result,
             _resolve_slot_details_for_enrichment,
             _update_slot_progress_from_log,
         )
+        if llama_status.get("llama_server_running"):
+            _record_slots_refresh_result(
+                slot_details,
+                status_out=detail_status,
+                skipped=refresh_skipped,
+            )
         _update_slot_progress_from_log()
         # Enrich a detached copy so the shared fallback cache keeps the
         # pristine /slots values (LP-0MVECWYWK000U3E1, AC2).

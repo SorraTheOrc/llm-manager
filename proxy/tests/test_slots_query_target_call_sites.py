@@ -537,7 +537,7 @@ class TestSseInitialPayloadCallSite:
         )
         seen = {}
 
-        async def spy_detail(port, timeout=2.0, model=None, _client=None):
+        async def spy_detail(port, timeout=2.0, model=None, _client=None, status_out=None):
             seen["port"] = port
             return [{"slot_id": 0, "is_processing": False, "n_decoded": 0}]
 
@@ -584,7 +584,7 @@ class TestSseInitialPayloadCallSite:
         )
         seen = {}
 
-        async def spy_detail(port, timeout=2.0, model=None, _client=None):
+        async def spy_detail(port, timeout=2.0, model=None, _client=None, status_out=None):
             seen["port"] = port
             return [{"slot_id": 0, "is_processing": False, "n_decoded": 0}]
 

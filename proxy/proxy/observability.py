@@ -2684,6 +2684,178 @@ Set only when a fresh ``/slots`` query populated
 """
 
 
+# ===================================================================
+# Residency refresh-outcome record (LP-0MXBECMTA006JU7R)
+#
+# The decision line's ``residency_snapshot_age_s=`` says how old the snapshot
+# was; this record says *why* — the outcome of the most recent refresh attempt
+# that feeds ``_last_slot_details_cache`` / ``_last_slot_details_at``. It is
+# the small module-level record updated by the refresh path
+# (``_periodic_broadcast_loop`` and the SSE initial payload), read by
+# ``proxy.provider._log_residency_decision`` and mapped onto a closed
+# vocabulary so a failed poll is distinguishable from an aged snapshot.
+#
+# Fail-open by contract: the refresh path must never break because a metric
+# recorder failed, so every function here swallows its own faults and the
+# published value is always a member of
+# :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY`.
+# ===================================================================
+
+#: The snapshot stamp advanced inside the residency age ceiling.
+RESIDENCY_REFRESH_OUTCOME_FRESH = "fresh"
+#: A snapshot exists but its stamp is older than the residency age ceiling.
+RESIDENCY_REFRESH_OUTCOME_AGED = "aged"
+#: Never sampled (no snapshot stamp / no snapshot).
+RESIDENCY_REFRESH_OUTCOME_ABSENT = "absent"
+#: The most recent poll returned an empty/failed response.
+RESIDENCY_REFRESH_OUTCOME_POLL_FAILED = "poll_failed"
+#: The most recent poll timed out.
+RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT = "poll_timeout"
+#: The most recent poll was skipped by the ``_resolve_local_slots_target``
+#: ``(None, None)`` sentinel — no ``/slots`` request was issued.
+RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED = "poll_skipped"
+
+#: The whole closed vocabulary of ``residency_refresh_outcome=`` values.
+RESIDENCY_REFRESH_OUTCOME_VOCABULARY: tuple[str, ...] = (
+    RESIDENCY_REFRESH_OUTCOME_FRESH,
+    RESIDENCY_REFRESH_OUTCOME_AGED,
+    RESIDENCY_REFRESH_OUTCOME_ABSENT,
+    RESIDENCY_REFRESH_OUTCOME_POLL_FAILED,
+    RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT,
+    RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED,
+)
+
+#: Internal refresh-attempt outcomes accepted by
+#: :func:`record_slots_refresh_outcome`. A successful attempt is rendered as
+#: ``fresh`` or ``aged`` from the snapshot stamp at decision time; the failure
+#: attempts map 1:1 onto their published tokens.
+SLOTS_REFRESH_ATTEMPT_SUCCESS = "success"
+SLOTS_REFRESH_ATTEMPT_TIMEOUT = "timeout"
+SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE = "empty_response"
+SLOTS_REFRESH_ATTEMPT_SKIPPED = "skipped"
+SLOTS_REFRESH_ATTEMPT_VOCABULARY: tuple[str, ...] = (
+    SLOTS_REFRESH_ATTEMPT_SUCCESS,
+    SLOTS_REFRESH_ATTEMPT_TIMEOUT,
+    SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE,
+    SLOTS_REFRESH_ATTEMPT_SKIPPED,
+)
+
+_REFRESH_OUTCOME_LOCK = threading.Lock()
+_last_slots_refresh_attempt: str | None = None
+
+
+def record_slots_refresh_outcome(outcome: str | None) -> None:
+    """Record the outcome of the most recent refresh attempt (fail-open).
+
+    *outcome* is one of :data:`SLOTS_REFRESH_ATTEMPT_VOCABULARY` (``success``
+    / ``timeout`` / ``empty_response`` / ``skipped``); ``None`` clears the
+    record. An unrecognised value is ignored rather than stored, so a typo or
+    a future producer cannot widen the vocabulary; a fault in the recorder is
+    swallowed so the refresh path can never fail on observability.
+    """
+    global _last_slots_refresh_attempt
+    try:
+        if outcome is None:
+            with _REFRESH_OUTCOME_LOCK:
+                _last_slots_refresh_attempt = None
+        elif outcome in SLOTS_REFRESH_ATTEMPT_VOCABULARY:
+            with _REFRESH_OUTCOME_LOCK:
+                _last_slots_refresh_attempt = outcome
+    except Exception:
+        pass
+
+
+def last_slots_refresh_attempt() -> str | None:
+    """The recorded refresh-attempt outcome, or ``None`` (fail-open)."""
+    try:
+        with _REFRESH_OUTCOME_LOCK:
+            return _last_slots_refresh_attempt
+    except Exception:
+        return None
+
+
+def reset_slots_refresh_outcome() -> None:
+    """Clear the refresh-outcome record (test isolation)."""
+    record_slots_refresh_outcome(None)
+
+
+def _record_slots_refresh_result(
+    slot_details,
+    *,
+    status_out=None,
+    skipped: bool = False,
+) -> None:
+    """Classify one refresh attempt's result and record its outcome.
+
+    Distinguishes the four refresh-path outcomes the decision line reports:
+
+    - ``skipped`` (the resolver's ``(None, None)`` skip sentinel — no request);
+    - a non-empty detail list ⇒ ``success``;
+    - an empty list whose ``status_out`` reason is ``timeout`` ⇒ ``timeout``;
+    - any other empty list (HTTP/connection error, invalid payload, empty
+      slot list) ⇒ ``empty_response``.
+
+    Never raises: observability must not become a refresh failure mode.
+    """
+    try:
+        if skipped:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_SKIPPED)
+            return
+        if slot_details:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_SUCCESS)
+            return
+        reason = None
+        if isinstance(status_out, dict):
+            reason = status_out.get("reason")
+        if reason == "timeout":
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_TIMEOUT)
+        else:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE)
+    except Exception:
+        pass
+
+
+def residency_refresh_outcome(*, now: float | None = None) -> str:
+    """The closed-vocabulary ``residency_refresh_outcome=`` for a decision.
+
+    Derived from the recorded refresh attempt plus the snapshot stamp:
+
+    - the last attempt's failure reasons map directly (``poll_timeout`` /
+      ``poll_failed`` / ``poll_skipped``), because they explain *why* the
+      snapshot is not being refreshed;
+    - a successful attempt (or no recorded attempt, e.g. a snapshot installed
+      directly) is aged against :data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`:
+      inside the ceiling ⇒ ``fresh``, older ⇒ ``aged``, missing stamp/cache
+      ⇒ ``absent``.
+
+    *now* freezes the monotonic clock for deterministic tests. Never raises and
+    always returns a member of
+    :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY` (``absent`` on any fault).
+    """
+    try:
+        attempt = last_slots_refresh_attempt()
+        if attempt == SLOTS_REFRESH_ATTEMPT_TIMEOUT:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT
+        if attempt == SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_FAILED
+        if attempt == SLOTS_REFRESH_ATTEMPT_SKIPPED:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED
+        if not _last_slot_details_cache:
+            return RESIDENCY_REFRESH_OUTCOME_ABSENT
+        stamp = float(_last_slot_details_at or 0.0)
+        if stamp <= 0.0:
+            return RESIDENCY_REFRESH_OUTCOME_ABSENT
+        from proxy.residency import RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS
+
+        current = time.monotonic() if now is None else float(now)
+        age = max(0.0, current - stamp)
+        if age <= RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS:
+            return RESIDENCY_REFRESH_OUTCOME_FRESH
+        return RESIDENCY_REFRESH_OUTCOME_AGED
+    except Exception:
+        return RESIDENCY_REFRESH_OUTCOME_ABSENT
+
+
 # ---------------------------------------------------------------------------
 # Request ↔ llama task association (LP-0MW959RRO008AAH9, parent AC10)
 #
@@ -4559,6 +4731,12 @@ async def _periodic_broadcast_loop():
                 slot_details: list[dict] = []
                 server_running = llama_status.get("llama_server_running")
                 if server_running:
+                    # LP-0MXBECMTA006JU7R: the refresh attempt's outcome is
+                    # recorded (timeout vs empty response vs skip sentinel vs
+                    # success) so a decision line can report why its snapshot
+                    # was not refreshed. Fail-open: the recorder never raises.
+                    detail_status: dict = {}
+                    refresh_skipped = False
                     try:
                         server_cfg = srv.config.get("server", {})
                         llama_port = int(server_cfg.get("llama_server_port", 8080) or 8080)
@@ -4596,12 +4774,19 @@ async def _periodic_broadcast_loop():
                         # (LP-0MVJML600003CQ6Y, AC5).
                         if llama_port is None:
                             slot_details = []
+                            refresh_skipped = True
                         else:
                             slot_details = await _query_slots_detail(
                                 llama_port, timeout=5.0, model=model_name,
+                                status_out=detail_status,
                             )
                     except Exception:
-                        pass
+                        slot_details = []
+                    _record_slots_refresh_result(
+                        slot_details,
+                        status_out=detail_status,
+                        skipped=refresh_skipped,
+                    )
 
                 # Read llama-server log for supplemental progress data
                 _update_slot_progress_from_log()
