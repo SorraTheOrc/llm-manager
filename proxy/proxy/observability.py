@@ -2684,6 +2684,63 @@ Set only when a fresh ``/slots`` query populated
 """
 
 
+# ---------------------------------------------------------------------------
+# Budget-aware ``/slots`` poll timeout (LP-0MXBECO6U003HK6O, Option 2)
+#
+# ``_periodic_broadcast_loop`` is the single writer of ``_last_slot_details_at``
+# (through ``_resolve_slot_details_for_enrichment``). A poll that times out
+# consumes its whole timeout without advancing the stamp, so the pre-fix loop
+# (1 s sleep + 5 s poll timeout + 1 s sleep) aged the snapshot past the 5 s
+# residency ceiling after a single failed poll -- the ``refresh_stalled``
+# attribution class (1,045 of 1,257 ``unavailable:stale_view`` decisions,
+# 83.1 %).
+#
+# Each attempt's timeout is now bounded to half the remaining trust budget, so
+# a failed or slow poll always leaves room for the next poll to land inside the
+# ceiling. A failed poll never advances the stamp (no fabricated freshness),
+# and once the ceiling is already blown the loop falls back to one full-cap
+# best-effort attempt per iteration (natural backoff: a hard-down backend is
+# polled at the slow cadence instead of hammered).
+# ---------------------------------------------------------------------------
+
+#: Per-attempt cap for a ``/slots`` poll (the pre-fix inline 5.0 s timeout;
+#: used when the freshness budget is already exhausted or no stamp exists yet).
+_SLOTS_POLL_TIMEOUT_SECONDS: float = 5.0
+
+#: Minimum worth-attempting poll budget; below this an attempt cannot land
+#: useful data inside the ceiling and the full-cap best-effort attempt is used.
+_SLOTS_POLL_MIN_ATTEMPT_SECONDS: float = 0.5
+
+
+def _slots_poll_attempt_timeout() -> float:
+    """Timeout (seconds) for the next ``/slots`` poll attempt.
+
+    Bounded to half of the remaining residency freshness budget so that a
+    timed-out attempt still leaves room for the following poll to land inside
+    :data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`. When the
+    ceiling is already blown (or no snapshot stamp exists yet) the full
+    per-attempt cap is used best-effort: a successful poll fully restores
+    freshness either way. Fail-open: never raises and never returns less than
+    :data:`_SLOTS_POLL_MIN_ATTEMPT_SECONDS` while the ceiling is intact.
+    """
+    try:
+        from proxy.residency import RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS
+
+        stamp = float(_last_slot_details_at or 0.0)
+        if _last_slot_details_cache and stamp > 0.0:
+            remaining = RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS - (
+                time.monotonic() - stamp
+            )
+            if remaining > _SLOTS_POLL_MIN_ATTEMPT_SECONDS:
+                return max(
+                    _SLOTS_POLL_MIN_ATTEMPT_SECONDS,
+                    min(_SLOTS_POLL_TIMEOUT_SECONDS, remaining / 2.0),
+                )
+    except Exception:
+        pass
+    return _SLOTS_POLL_TIMEOUT_SECONDS
+
+
 # ===================================================================
 # Residency refresh-outcome record (LP-0MXBECMTA006JU7R)
 #
@@ -4776,8 +4833,15 @@ async def _periodic_broadcast_loop():
                             slot_details = []
                             refresh_skipped = True
                         else:
+                            # LP-0MXBECO6U003HK6O: the attempt's timeout is
+                            # bounded to the remaining freshness budget so a
+                            # failed or slow poll cannot leave the snapshot
+                            # unadvanced past the residency ceiling while a
+                            # successful fetch is still obtainable.
                             slot_details = await _query_slots_detail(
-                                llama_port, timeout=5.0, model=model_name,
+                                llama_port,
+                                timeout=_slots_poll_attempt_timeout(),
+                                model=model_name,
                                 status_out=detail_status,
                             )
                     except Exception:

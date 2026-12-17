@@ -2394,6 +2394,36 @@ Both fields come from the closed vocabularies in `proxy.observability` and
 `proxy.provider`; an out-of-vocabulary refresh outcome is normalised to
 `absent`, so the vocabulary cannot widen silently.
 
+**Refresh-path robustness (`LP-0MXBECO6U003HK6O`).** The residual addressed is
+the `stale_view` class: the archived post-deploy attribution
+(`LP-0MXBECM5500583EP`) pinned **`refresh_stalled` as the dominant mechanism** —
+1,045 of the 1,257 `unavailable:stale_view` decisions (83.1 %: 804 in the
+10-60 s snapshot-age band, 241 older than 60 s), against 188 (15.0 %) in the
+deliberate `ttl_ceiling` band and zero `slots_child_port_unavailable`.
+`_periodic_broadcast_loop()` is the single writer of the snapshot stamp, and a
+poll that timed out used to consume its whole 5 s timeout without advancing it,
+while the loop also sleeps 1 s between polls — so one failed poll aged the
+snapshot past the 5 s residency ceiling even when a successful fetch was
+obtainable on the next attempt.
+
+Each `/slots` poll attempt's timeout is now bounded to half of the remaining
+residency freshness budget (`observability._slots_poll_attempt_timeout`, clamped
+to `[0.5 s, 5.0 s]`): with a fresh snapshot the loop polls with up to 2.5 s, and
+the closer the snapshot is to the ceiling the shorter the attempt, so a failed
+or slow poll always leaves room for the next poll to land inside the ceiling.
+Once the ceiling is already blown (or no snapshot stamp exists yet) the
+full 5 s cap is used best-effort — a successful poll fully restores freshness,
+and a hard-down backend is polled at the slow cadence instead of hammered.
+
+This changes the refresh path only:
+
+- no synchronous `/slots` call is added to any admission path (admission still
+  reads the cached snapshot through `proxy.residency.get_residency_view()`);
+- a failed poll never advances the stamp, and an aged or absent snapshot still
+  yields `residency_source=unknown` / `measurement=unavailable:stale_view` with
+  `reuse_ratio=none` — never a numeric ratio on the `measured` rung;
+- the `residency_refresh_outcome=` vocabulary is unchanged.
+
 **Why `no_slot` happened (`no_slot_cause=`).** Every
 `measurement=unavailable:no_slot` line carries one value from the closed
 vocabulary `provider.NO_SLOT_CAUSE_VOCABULARY`:

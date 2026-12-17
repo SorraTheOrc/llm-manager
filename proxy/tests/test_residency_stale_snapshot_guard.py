@@ -24,10 +24,16 @@ synthetic slots. It asserts the snapshot stamp advances on the following
 attempt *within* the ceiling (so a decision after the timeout is not served a
 stale snapshot while a successful fetch is obtainable).
 
-This behaviour lands in the fix child LP-0MXBECO6U003HK6O, so the test carries
-``xfail(strict=True)`` naming that child: the suite stays green while the red
-witness is recorded, and the strict marker turns XPASS as soon as the fix
-lands, forcing its removal. Do not weaken the assertion to keep it green.
+This behaviour lands in the fix child LP-0MXBECO6U003HK6O, so the test
+originally carried ``xfail(strict=True)`` naming that child (the suite stayed
+green while the red witness was recorded, and the strict marker turned XPASS
+as soon as the fix landed). The fix landed in LP-0MXBECO6U003HK6O (Option 2,
+budget-aware refresh poll timeout): the broadcast loop now bounds each
+``/slots`` attempt's timeout to half the remaining residency freshness budget
+(``observability._slots_poll_attempt_timeout``), so one timed-out poll can no
+longer consume the whole ceiling. The marker has been removed and the red→
+green transition is recorded on the fix item. Do not weaken the assertion to
+keep it green.
 
 Guard A — never fabricate a measurement (green pre- and post-change)
 --------------------------------------------------------------------
@@ -120,13 +126,6 @@ def frozen_clock(monkeypatch):
     return clock
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "red-first guard for attribution class refresh_stalled; the "
-        f"refresh-robustness fix lands in {FIX_CHILD}"
-    ),
-)
 @pytest.mark.asyncio
 async def test_one_slots_poll_timeout_refreshes_within_the_ceiling(
     frozen_clock, monkeypatch
@@ -222,6 +221,118 @@ async def test_one_slots_poll_timeout_refreshes_within_the_ceiling(
     view = get_residency_view(now=clock["now"])
     assert view.known is True
     assert observability.residency_refresh_outcome(now=clock["now"]) == "fresh"
+
+
+def test_attempt_timeout_bounded_by_remaining_freshness_budget(frozen_clock):
+    """The poll timeout is half the remaining freshness budget, capped.
+
+    Pins the mechanics behind the refresh_stalled fix (LP-0MXBECO6U003HK6O):
+    a fresh snapshot keeps a useful timeout, an ageing snapshot gets a shorter
+    one so the next poll can land inside the ceiling, and a blown ceiling (or
+    no snapshot at all) falls back to the full best-effort cap.
+    """
+    observability._last_slot_details_cache[:] = [_slot(0, EST_TOKENS)]
+    # age 1.0 -> remaining 4.0 -> half = 2.0
+    observability._last_slot_details_at = frozen_clock["now"] - 1.0
+    assert observability._slots_poll_attempt_timeout() == pytest.approx(2.0)
+    # age 2.5 -> remaining 2.5 -> half = 1.25
+    observability._last_slot_details_at = frozen_clock["now"] - 2.5
+    assert observability._slots_poll_attempt_timeout() == pytest.approx(1.25)
+    # age 4.0 -> remaining 1.0 -> half = 0.5 (the floor)
+    observability._last_slot_details_at = frozen_clock["now"] - 4.0
+    assert observability._slots_poll_attempt_timeout() == pytest.approx(0.5)
+    # age 4.6 -> remaining 0.4 is below the floor -> full best-effort cap
+    observability._last_slot_details_at = frozen_clock["now"] - 4.6
+    assert observability._slots_poll_attempt_timeout() == pytest.approx(5.0)
+    # never sampled -> full best-effort cap
+    observability._last_slot_details_cache[:] = []
+    observability._last_slot_details_at = 0.0
+    assert observability._slots_poll_attempt_timeout() == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_failed_polls_decay_the_timeout_and_never_advance_the_stamp(
+    frozen_clock, monkeypatch
+):
+    """A poll that keeps failing never fabricates freshness.
+
+    Drives three loop iterations with a poll that always times out: the
+    attempt timeouts shrink as the freshness budget drains (2.0 -> 0.5), the
+    ceiling-blown fallback is the full 5.0 cap, the snapshot stamp never
+    moves, and the view degrades to unknown rather than claiming a fresh
+    measurement.
+    """
+    clock = frozen_clock
+    initial_stamp = clock["now"]
+    observability._last_slot_details_cache[:] = [_slot(0, EST_TOKENS)]
+    observability._last_slot_details_at = initial_stamp
+
+    srv = SimpleNamespace(
+        config={"server": {"llama_server_port": 8080}},
+        current_model=MODEL,
+        request_counts={},
+        token_counts={"total_sent": 0, "total_recv": 0},
+        counts_lock=_ALock(),
+        token_lock=_ALock(),
+        per_model_queries_lock=_ALock(),
+        per_model_queries={},
+        sse_clients=set(),
+        periodic_broadcast_task=None,
+        llama_process=MagicMock(pid=41395),
+        logger=SimpleNamespace(
+            warning=lambda *a, **k: None, debug=lambda *a, **k: None
+        ),
+    )
+
+    poll_timeouts: list[float] = []
+
+    async def always_timeout(port, timeout=5.0, model=None, **kwargs):
+        poll_timeouts.append(float(timeout))
+        clock["now"] += float(timeout)
+        status_out = kwargs.get("status_out")
+        if isinstance(status_out, dict):
+            status_out["reason"] = "timeout"
+        return []
+
+    sleep_calls = {"n": 0}
+
+    async def fake_sleep(seconds):
+        sleep_calls["n"] += 1
+        if sleep_calls["n"] >= 4:
+            raise asyncio.CancelledError()
+        clock["now"] += float(seconds)
+
+    import proxy.router_helpers as router_helpers
+
+    with monkeypatch.context() as m:
+        m.setattr(observability, "_srv", lambda: srv)
+        m.setattr(
+            observability,
+            "query_llama_status",
+            AsyncMock(return_value={"llama_server_running": True}),
+        )
+        m.setattr(
+            router_helpers,
+            "_resolve_local_slots_target",
+            lambda *a, **k: (None, 8080),
+        )
+        m.setattr(observability, "_query_slots_detail", always_timeout)
+        m.setattr(observability, "_update_slot_progress_from_log", lambda: None)
+        m.setattr(
+            observability,
+            "_enrich_slot_details_with_progress",
+            lambda details, srv=None: None,
+        )
+        m.setattr(observability, "log_tail_clients", [])
+        m.setattr(asyncio, "sleep", fake_sleep)
+        await observability._periodic_broadcast_loop()
+
+    assert poll_timeouts == pytest.approx([2.0, 0.5, 5.0])
+    assert observability._last_slot_details_at == initial_stamp, (
+        "a failed poll must never advance the snapshot stamp"
+    )
+    assert observability.residency_refresh_outcome(now=clock["now"]) == "poll_timeout"
+    assert get_residency_view(now=clock["now"]).known is False
 
 
 def test_aged_snapshot_never_yields_a_measured_ratio(caplog, frozen_clock, monkeypatch):
