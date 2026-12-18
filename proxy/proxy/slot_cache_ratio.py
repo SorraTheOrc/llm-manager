@@ -625,24 +625,61 @@ def _adopt_engine_snapshot(
             # Already paired (another seed won the race, or the proxy saved it):
             # never rewrite, just read it.
             return read_slot_ratio_sidecar(slot_filename)
-        from proxy.provider import get_recorded_prompt_prefix
+        from proxy.provider import (
+            get_recorded_prompt_prefix,
+            get_sidecar_prefix_measurement,
+        )
 
+        # Candidate measured counts, most trusted first. The *routing* prefix
+        # may have been corrected to zero by the divergence ceiling
+        # (`_apply_divergence_ceiling`) even though the dispatch measured the
+        # whole prompt into the slot; the uncapped sidecar measurement keeps
+        # the measured prompt and its fingerprints (LP-0MXB3EIRL00627QL). With
+        # ``local_residency_sidecar_full_coverage_enabled`` on, use it as the
+        # fallback so an engine-written snapshot is not stranded as
+        # ``missing_sidecar`` (this item, AC1).
+        candidates: list[tuple[int, Any, str]] = []
         recorded = get_recorded_prompt_prefix(model_name, session_id)
-        if not recorded:
-            _skip("no_trustworthy_count")
-            return None
-        tokens, fingerprints = recorded
+        if recorded:
+            try:
+                rec_tokens = int(recorded[0] or 0)
+            except (TypeError, ValueError):
+                rec_tokens = 0
+            if rec_tokens > 0:
+                candidates.append((rec_tokens, recorded[1], "recorded"))
         try:
-            tokens = int(tokens or 0)
-        except (TypeError, ValueError):
+            if full_coverage_enabled(server_config):
+                uncapped = get_sidecar_prefix_measurement(model_name, session_id)
+                if uncapped:
+                    try:
+                        uncapped_tokens = int(uncapped[0] or 0)
+                    except (TypeError, ValueError):
+                        uncapped_tokens = 0
+                    if uncapped_tokens > 0 and uncapped != (
+                        recorded[0] if recorded else None,
+                        recorded[1] if recorded else None,
+                    ):
+                        candidates.append(
+                            (uncapped_tokens, uncapped[1], "sidecar")
+                        )
+        except Exception:
+            pass
+        if not candidates:
             _skip("no_trustworthy_count")
             return None
-        if tokens <= 0:
-            _skip("no_trustworthy_count")
+        incoming_fingerprints = message_fingerprints(messages)
+        chosen = None
+        mismatch = False
+        for tokens, fingerprints, _label in candidates:
+            if not prefix_matches(fingerprints, incoming_fingerprints):
+                mismatch = True
+                continue
+            chosen = (tokens, fingerprints)
+            break
+        if chosen is None:
+            _skip("prefix_mismatch" if mismatch else "no_trustworthy_count")
             return None
-        if not prefix_matches(fingerprints, message_fingerprints(messages)):
-            _skip("prefix_mismatch")
-            return None
+        tokens, fingerprints = chosen
         written = write_slot_ratio_sidecar(
             slot_filename,
             session_id=session_id,

@@ -169,7 +169,15 @@ local dispatch's measured capture (`router._observe_prompt_progress`, plus the
 early-abort branch so an aborted dispatch still corrects the model) with the
 dispatch's measured `total` / `cache`. When the deficit is at or above
 `server.local_divergence_feedback_min_deficit_ratio` (default `0.25`, the same
-floor the early abort uses):
+floor the early abort uses) **and** the admission itself predicted at least that
+much reuse (`(total − priced_new_tokens) / total >= min_deficit_ratio`), the
+measured truth is fed back. A cold-priced turn (`cache=0` but the admission
+already priced nearly the whole prompt as new) is not a divergence: its prompt
+is now resident, so its full measured prefix is recorded for the next turn
+instead of being capped to zero (LP-0MXRHC78N009URL9). Without this guard every
+cold first local turn zeroed its own recorded prefix and left the returning
+session refused as `measured` `n_past_actual=0` with no later dispatch to
+rewrite the basis. Then:
 
 1. the session's measured ratio becomes the measured `cache / total` (written
    ahead of the usage block, so an aborted turn is corrected too);

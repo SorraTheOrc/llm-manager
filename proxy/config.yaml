@@ -1630,8 +1630,14 @@ server:
   #   ``prompt_progress`` total; with this key on it is recorded as the sidecar
   #   measurement so the router save pairs from a measurement rather than only
   #   the token estimate.
+  # - **Engine-written adoption and eviction timeout sizing.** When the routing
+  #   prefix was zeroed by the divergence ceiling, seed-time adoption falls back
+  #   to the uncapped measurement (LP-0MXRHC78N009URL9), and the eviction save
+  #   sizes its adaptive timeout from it instead of the 3 s base.
   #
-  # Neither path invents a ``cached_tokens`` value: both use a measurement
+  # Completion and deferred save paths also write a sidecar from the same
+  # trustworthy count (never an estimate on the eviction path). Neither path
+  # invents a ``cached_tokens`` value: both use a measurement
   # (the usage block's ``prompt_tokens`` or llama-server's measured
   # ``n_tokens``) paired with the session's recorded message fingerprints. A
   # session with no trustworthy measurement still saves its snapshot, writes no
@@ -3492,7 +3498,12 @@ server:
   # shape at 55,492 tokens, evicted at 180.1 s.
   #
   # Feedback applied on a divergence (measured deficit at or above the ratio
-  # below):
+  # below, AND the admission predicted at least that much reuse:
+  # ``(total - priced_new_tokens) / total >= min_deficit_ratio``). A cold-priced
+  # turn is therefore not a divergence: its prompt was just prefilled and is
+  # now resident, so the full measured prefix is recorded and the returning
+  # session can earn recorded-prefix credit before a live-zero refusal
+  # (LP-0MXRHC78N009URL9):
   #   * the session's measured ratio becomes the measured ``cache / total``;
   #   * the next turn's prefix credit is capped at the ``cache`` tokens the
   #     dispatch proved resident, so the corrected price is the measured work
@@ -3653,6 +3664,9 @@ server:
   # snapshots covered a median 12 % of the prompt. An entry older than this TTL
   # is abandoned with `reason=ttl` so an uncaptured snapshot is counted rather
   # than silently lost. ``0`` abandons immediately (a pure measurement mode).
+  # The flush sizes each retry with the adaptive timeout above (from the
+  # recorded estimate) and reconciles a timed-out save whose snapshot is stable
+  # on disk (LP-0MXRHC78N009URL9).
   session_slot_deferred_save_ttl_seconds: 900
   # Refresh the session's KV snapshot after each SERVED LOCAL TURN
   # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of the
@@ -3661,7 +3675,10 @@ server:
   # admission guard then priced the rest of the prompt cold. The save runs
   # detached from the response path, through the same planner an eviction uses
   # (pool size, busy gate, context cap, circuit breaker), and never fails a
-  # response. Set to false for the eviction-only behaviour byte-for-byte.
+  # response. A successful completion save pairs its routing-ratio sidecar
+  # like the eviction/router writers, so served-turn snapshots are seedable
+  # (LP-0MXRHC78N009URL9). Set to false for the eviction-only behaviour
+  # byte-for-byte.
   session_slot_completion_save_enabled: true
   # Minimum seconds between completion saves for one session. A save costs
   # 0.13-0.58 s p50 at 38-100k tokens (LP-0MVKU2ID0005FOJN), so a busy session

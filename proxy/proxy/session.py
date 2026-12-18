@@ -1088,34 +1088,164 @@ async def _save_slot_snapshot(
     )
 
 
-def _recorded_eviction_prompt_tokens(session_id: str | None) -> int:
-    """Recorded prompt tokens for an evicted session (``0`` when unknown).
+#: How long the timeout reconciliation waits for a timed-out save's file to
+#: stop growing before deciding it is incomplete. Bounded on purpose: a save
+#: path must never block the request pipeline (LP-0MX69A1OG008IOLF).
+_RECONCILE_STABILITY_SECONDS = 0.25
 
-    The eviction save path has no request body, so ``_build_slot_context``
-    cannot estimate the slot's context size itself. Without an estimate the
-    adaptive timeout degrades to the static base
-    (``session_slot_timeout_seconds``, 3.0 s deployed) and every large
-    snapshot ReadTimeouts: 93 of 94 save failures in the 2026-10-29..31 window
-    were eviction saves logged at ``timeout=3.0s``, including 11 with zero
-    active queries (LP-0MVVX6RM3001P4EY). The session's recorded measured
-    prefix is the same trustworthy token count the sidecar writer uses, so
-    the eviction plan feeds it into the existing adaptive formula rather than
-    introducing a new tuning value. Returns ``0`` when nothing is recorded,
-    which keeps the base timeout for a genuinely unknown context.
+
+def reconcile_timed_out_save(filename: str | None) -> int | None:
+    """Bytes on disk when a timed-out save demonstrably completed, else ``None``.
+
+    llama-server joins the basename onto its own cache directory, and the proxy's
+    save call is the only thing that writes it, so a present, non-empty and
+    **size-stable** file means the write finished even though the HTTP response
+    never arrived. Anything else (absent, empty, still growing, unreadable)
+    returns ``None`` so the caller leaves today's behaviour untouched and records
+    the abandonment instead.
+    """
+    if not filename:
+        return None
+    path = Path(filename)
+    if not path.is_absolute():
+        # A basename is resolved by llama-server; without the configured save
+        # directory there is nothing to check, so do not guess.
+        return None
+    try:
+        first = path.stat().st_size
+        if first <= 0:
+            return None
+        time.sleep(_RECONCILE_STABILITY_SECONDS)
+        second = path.stat().st_size
+    except OSError:
+        return None
+    if second != first or second <= 0:
+        return None
+    return second
+
+
+def _reconcile_slot_save_after_timeout(
+    slot_id: int | None,
+    filename: str | None,
+    session_id: str | None,
+    source: str,
+) -> bool:
+    """Reconcile a client-side save timeout against the snapshot on disk.
+
+    Shared by the completion, deferred and eviction save paths; the router has
+    the same check inline. Only a timeout failure is reconciled, and only a
+    present, non-empty, size-stable snapshot counts as saved
+    (LP-0MX69A1OG008IOLF).
+    """
+    if slot_id is None or not filename:
+        return False
+    try:
+        if not slot_call_failed_with_timeout("save", int(slot_id)):
+            return False
+    except Exception:
+        return False
+    reconciled = reconcile_timed_out_save(filename)
+    short = session_id[:8] if session_id else "unknown"
+    if reconciled:
+        logger.info(
+            "slot_save reconciled session=%s slot=%s "
+            "reason=read_timeout_but_snapshot_present size=%s source=%s",
+            short,
+            slot_id,
+            reconciled,
+            source,
+        )
+        return True
+    logger.info(
+        "slot_save abandoned session=%s slot=%s "
+        "reason=read_timeout_and_no_stable_snapshot source=%s",
+        short,
+        slot_id,
+        source,
+    )
+    return False
+
+
+def _slot_timeout_for_estimate(
+    server_config: dict | None, estimated_tokens: int | None
+) -> float:
+    """The configured adaptive save/restore timeout for a context estimate.
+
+    ``base + session_slot_timeout_per_token_seconds * estimated`` capped at
+    ``session_slot_max_timeout_seconds``. With no estimate (or no per-token
+    knob) the static base is returned unchanged, matching
+    ``_build_slot_context``.
+    """
+    cfg = server_config if isinstance(server_config, dict) else {}
+    try:
+        base = float(cfg.get("session_slot_timeout_seconds", 3.0) or 3.0)
+    except (TypeError, ValueError):
+        base = 3.0
+    try:
+        per_token = float(cfg.get("session_slot_timeout_per_token_seconds", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        per_token = 0.0
+    try:
+        estimate = int(estimated_tokens or 0)
+    except (TypeError, ValueError):
+        estimate = 0
+    if per_token <= 0.0 or estimate <= 0:
+        return base
+    try:
+        max_timeout = float(cfg.get("session_slot_max_timeout_seconds", 60.0) or 60.0)
+    except (TypeError, ValueError):
+        max_timeout = 60.0
+    return min(base + per_token * estimate, max_timeout)
+
+
+def _recorded_eviction_prompt_tokens(
+    session_id: str | None, server_config: dict | None = None
+) -> int:
+    """Measured prompt tokens for an evicted/completed session (``0`` unknown).
+
+    The save paths with no request body cannot estimate the slot's context size
+    themselves. Without an estimate the adaptive timeout degrades to the static
+    base (``session_slot_timeout_seconds``, 3.0 s deployed) and large snapshots
+    ReadTimeout (LP-0MVVX6RM3001P4EY). The session's recorded measured prefix
+    is the same trustworthy token count the sidecar writer uses, so the save
+    plan feeds it into the existing adaptive formula rather than introducing a
+    new tuning value.
+
+    When a post-measurement divergence corrected the routing prefix to zero
+    (``_apply_divergence_ceiling``) the snapshot still holds the whole measured
+    prompt, so — with ``local_residency_sidecar_full_coverage_enabled`` on — the
+    uncapped sidecar measurement is the fallback, exactly as the sidecar writer
+    does (LP-0MXB3EIRL00627QL). That stops a fully-prefilled slot from being
+    saved with the 3 s base timeout and stranding the snapshot. Returns ``0``
+    when nothing is measured, keeping the base timeout for an unknown context.
     """
     if not session_id:
         return 0
     try:
-        from proxy.provider import get_recorded_prompt_prefix
+        from proxy.provider import (
+            get_recorded_prompt_prefix,
+            get_sidecar_prefix_measurement,
+        )
 
         model = getattr(_srv(), "current_model", None)
         if not model:
             return 0
         recorded = get_recorded_prompt_prefix(model, session_id)
-        if not recorded:
-            return 0
-        tokens, _fingerprints = recorded
-        return int(tokens or 0)
+        if recorded:
+            tokens, _fingerprints = recorded
+            value = int(tokens or 0)
+            if value > 0:
+                return value
+        try:
+            from proxy.slot_cache_ratio import full_coverage_enabled
+
+            if full_coverage_enabled(server_config):
+                uncapped = get_sidecar_prefix_measurement(model, session_id)
+                if uncapped:
+                    return int(uncapped[0] or 0)
+        except Exception:
+            pass
+        return 0
     except Exception:
         return 0
 
@@ -1151,7 +1281,9 @@ def plan_eviction_snapshot(
             session_id,
             None,
             endpoint=endpoint,
-            estimated_tokens=_recorded_eviction_prompt_tokens(session_id),
+            estimated_tokens=_recorded_eviction_prompt_tokens(
+                session_id, server_config
+            ),
         )
     except Exception:
         return None
@@ -1269,7 +1401,23 @@ async def save_slot_on_turn_completion(
             source="completion",
             session_id=session_id,
         )
+        if not saved:
+            saved = _reconcile_slot_save_after_timeout(
+                slot_id, filename, session_id, "completion"
+            )
         if saved:
+            # Pair the refreshed snapshot with its routing-ratio sidecar
+            # (LP-0MXB3EIRL00627QL / this item): a completion save used to
+            # write only the .bin, leaving every served-turn snapshot
+            # unseedable (`missing_sidecar`).
+            _write_eviction_sidecar(
+                session_id,
+                model,
+                filename,
+                slot_id=slot_id,
+                server_config=server_config,
+                source="completion",
+            )
             # Retain the refreshed snapshot in the bounded LRU pool
             # (LP-0MXNUGC3H006THEC): bounded by entry count and disk budget,
             # evicting LRU entries together with their .ratio.json sidecars.
@@ -1280,7 +1428,9 @@ async def save_slot_on_turn_completion(
                     session_id,
                     filename,
                     server_config,
-                    tokens=_recorded_eviction_prompt_tokens(session_id),
+                    tokens=_recorded_eviction_prompt_tokens(
+                        session_id, server_config
+                    ),
                 )
             except Exception:
                 pass
@@ -1361,9 +1511,12 @@ async def flush_deferred_slot_saves(
                 if not slot_dir:
                     report["pending"] += 1
                     continue
-                timeout = float(
-                    server_config.get("session_slot_timeout_seconds", 3.0) or 3.0
-                )
+                _deferred_estimate = entry.get("estimated_tokens")
+                if not _deferred_estimate:
+                    _deferred_estimate = _recorded_eviction_prompt_tokens(
+                        session_id, server_config
+                    )
+                timeout = _slot_timeout_for_estimate(server_config, _deferred_estimate)
                 filename = _slot_filename_for_session(session_id, slot_dir)
                 server_cfg = server_config or {}
                 llama_port = int(server_cfg.get("llama_server_port", 8080) or 8080)
@@ -1378,12 +1531,24 @@ async def flush_deferred_slot_saves(
                     source="deferred",
                     session_id=session_id,
                 )
+                if not saved:
+                    saved = _reconcile_slot_save_after_timeout(
+                        slot_id, filename, session_id, "deferred"
+                    )
             except Exception:
                 logger.debug("deferred slot save failed", exc_info=True)
                 report["pending"] += 1
                 continue
             _deferred_slot_saves.pop(key, None)
             if saved:
+                _write_eviction_sidecar(
+                    session_id,
+                    model,
+                    filename,
+                    slot_id=slot_id,
+                    server_config=server_config,
+                    source="deferred",
+                )
                 try:
                     from proxy.virtual_slot_scheduler import note_snapshot_saved
 
@@ -1391,7 +1556,9 @@ async def flush_deferred_slot_saves(
                         session_id,
                         filename,
                         server_config,
-                        tokens=_recorded_eviction_prompt_tokens(session_id),
+                        tokens=_recorded_eviction_prompt_tokens(
+                            session_id, server_config
+                        ),
                     )
                 except Exception:
                     pass
@@ -1469,6 +1636,10 @@ async def save_evicted_session_snapshot(
             source="eviction",
             session_id=session_id,
         )
+        if not saved:
+            saved = _reconcile_slot_save_after_timeout(
+                slot_id, filename, session_id, "eviction"
+            )
         report["saved"] = bool(saved)
         try:
             logger.info(
@@ -1487,6 +1658,7 @@ async def save_evicted_session_snapshot(
                 filename,
                 slot_id=slot_id,
                 server_config=server_config,
+                source="eviction",
             )
             # Retain the snapshot in the bounded LRU pool only after its
             # sidecar exists, so the pool records the measured token count and
@@ -1498,7 +1670,9 @@ async def save_evicted_session_snapshot(
                     session_id,
                     filename,
                     server_config,
-                    tokens=_recorded_eviction_prompt_tokens(session_id),
+                    tokens=_recorded_eviction_prompt_tokens(
+                        session_id, server_config
+                    ),
                 )
             except Exception:
                 pass
@@ -1558,6 +1732,7 @@ def _write_eviction_sidecar(
     slot_filename: str | None,
     slot_id: int | None = None,
     server_config: dict | None = None,
+    source: str = "eviction",
 ) -> None:
     """Pair an eviction-saved snapshot with its routing-ratio sidecar.
 
@@ -1591,8 +1766,9 @@ def _write_eviction_sidecar(
         if recorded is None:
             logger.info(
                 "slot_sidecar_write_skipped reason=no_trustworthy_count "
-                "source=eviction pairing=no_sidecar_source session=%s "
+                "source=%s pairing=no_sidecar_source session=%s "
                 "slot=%s model=%s",
+                source,
                 session_id[:8],
                 slot_id,
                 model,
@@ -1616,7 +1792,8 @@ def _write_eviction_sidecar(
             # attributable cause at all.
             logger.info(
                 "slot_sidecar_write_failed reason=write_returned_false "
-                "source=eviction pairing=no_sidecar session=%s slot=%s model=%s",
+                "source=%s pairing=no_sidecar session=%s slot=%s model=%s",
+                source,
                 session_id[:8],
                 slot_id,
                 model,
@@ -1627,8 +1804,9 @@ def _write_eviction_sidecar(
         # snapshots went unexplained (LP-0MXIXXGIU001MEBY AC1).
         logger.info(
             "slot_sidecar_write_failed reason=exception error=%s "
-            "source=eviction pairing=no_sidecar session=%s slot=%s model=%s",
+            "source=%s pairing=no_sidecar session=%s slot=%s model=%s",
             type(exc).__name__,
+            source,
             session_id[:8] if session_id else "unknown",
             slot_id,
             model,
@@ -2682,7 +2860,7 @@ def _build_slot_context(
         record_deferred_slot_save(
             session_id,
             slot_id,
-            estimated_tokens=estimated_tokens,
+            estimated_tokens=estimated,
             server_config=server_config,
             endpoint=endpoint,
         )

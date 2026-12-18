@@ -1321,6 +1321,28 @@ def record_measured_divergence(
         if deficit_ratio < min_ratio:
             return None
 
+        # Only an *optimistic* admission can be disproved by the measurement.
+        # A cold-priced turn (admission already charged almost the whole
+        # prompt as new) has no predicted reuse to correct: the prompt it just
+        # prefilled is now resident and must become the next turn's recorded
+        # prefix. Treating that cold prefill as a divergence capped the fresh
+        # record to ``cache=0`` and left returning local-history sessions
+        # refused as ``measured`` ``n_past_actual=0`` even though their
+        # snapshot was on disk (this item, AC2). The threshold is the same
+        # ``min_deficit_ratio``: if the admission itself predicted less reuse
+        # than the divergence threshold, there is nothing material to correct.
+        if priced_new_tokens is not None:
+            try:
+                priced = float(priced_new_tokens)
+            except (TypeError, ValueError):
+                priced = None
+            if priced is not None and math.isfinite(priced) and priced >= 0.0:
+                predicted_cached_ratio = max(
+                    0.0, (float(total_tokens) - priced) / float(total_tokens)
+                )
+                if predicted_cached_ratio < min_ratio:
+                    return None
+
         now = time.monotonic()
         correction = DivergenceCorrection(
             reusable_tokens=cache_tokens,

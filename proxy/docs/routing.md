@@ -1102,11 +1102,14 @@ each snapshot (`slot_<session>.bin` → `slot_<session>.bin.ratio.json`):
 
 - **Writer** — after a *successful* `slot_save`, the proxy records the
   prompt-token count that is now resident in the saved KV cache plus a SHA-256
-  fingerprint of every message in the request. Both save paths write it: the
-  request-completion path and the session **eviction** path, and both couple
-  the sidecar's lifetime to the snapshot's (see
+  fingerprint of every message in the request. **All** save paths write it —
+  the request path, the turn-completion path, the deferred retry and the
+  session **eviction** path — and each couples the sidecar's lifetime to the
+  snapshot's (see
   [Lifecycle coupling](#snapshot--sidecar-lifecycle-coupling-lp-0mvk0e80c009huqc)
-  below).
+  below). A client-side save timeout is reconciled against a stable snapshot
+  on disk and paired the same way (LP-0MX69A1OG008IOLF,
+  LP-0MXRHC78N009URL9).
 - **Reader** — before the cold-cache gate reads the ratio, the snapshot's
   sidecar is validated and used to seed it:
 
@@ -1288,6 +1291,50 @@ order of trustworthiness:
 The eviction path has no request body, so it only ever uses rules 2 and 2b: a
 session that has never produced a measured local turn gets no sidecar from an
 eviction save.
+
+### Warm-prefix credit coverage for local-history sessions (LP-0MXRHC78N009URL9)
+
+Three gaps still stranded a returning local-history session's credit after the
+writer fixes above:
+
+1. **Completion and deferred saves wrote no sidecar.** Only the request and
+   eviction writers paired their snapshot; the turn-completion save
+   (`save_slot_on_turn_completion`) and the busy-deferred retry
+   (`flush_deferred_slot_saves`) wrote the `.bin` alone. Both now pair the
+   sidecar exactly like eviction (from the recorded prefix, else the uncapped
+   measurement), before the snapshot is retained in the LRU pool.
+2. **Deferred saves used the static 3 s base timeout.** The deferral now
+   records the computed estimate and the flush sizes the call with the same
+   adaptive formula (`base + per_token × estimate`, capped); a timed-out call
+   whose snapshot is present, non-empty and size-stable is reconciled instead
+   of reported lost. The eviction/completion token estimator also falls back to
+   the uncapped sidecar measurement when a divergence capped the routing prefix
+   to zero, so the save gets the adaptive timeout rather than the 3 s base
+   (measured baseline: 69 deferred timeouts, 46 of them at `timeout=3.0s`).
+3. **Engine-written adoption ignored the uncapped measurement.** A snapshot the
+   engine wrote at seed time was adopted only from
+   `get_recorded_prompt_prefix`; when a divergence ceiling had zeroed that
+   routing value the seed reported `no_trustworthy_count` even though the
+   uncapped measurement described the same prompt. With
+   `local_residency_sidecar_full_coverage_enabled` on, adoption now falls back
+   to `get_sidecar_prefix_measurement` (same prefix-match rule, never an
+   invented count). The rollback key restores the pre-change skip.
+
+**Recorded-prefix ordering and the interleaved-session path.** A divergence
+correction now fires only when the admission actually predicted material reuse
+(`(total − priced_new_tokens) / total >= local_divergence_feedback_min_deficit_ratio`).
+A cold-priced turn (`cache=0`) is not an "optimistic prediction disproved": its
+whole prompt was just prefilled and is now resident, so `record_prompt_prefix`
+keeps the full measured record instead of capping it to zero. Previously every
+cold first local turn was zeroed, and because the next turn was then refused
+as `resident_prefix_insufficient` with `residency_source=measured
+n_past_actual=0`, no later dispatch rewrote the record — the session stayed
+stuck. With the record kept, a returning session — including one whose slot was
+taken by another session in between (`_forget_previous_tenant` clears the
+measured prefill, not the recorded prefix) — is priced from
+`recorded_prefix` (or the seeded sidecar's `routing_credit`) before the
+live-zero refusal. A genuinely optimistic divergence (55k prompt priced at 173
+new tokens, measured cache 0) still corrects the next turn exactly as before.
 
 ### Sidecar writer full coverage (LP-0MXB3EIRL00627QL)
 
@@ -2149,6 +2196,12 @@ to re-inherit:
   55,492-token prompt with 200 resident tokens is priced at ≈55k new tokens,
   not the `new_tokens=172` the model had predicted, and so falls under the
   38,000 cold threshold (and under the unmeasured-cold rule);
+- it is recorded only for an **optimistic** admission: the predicted cached
+  share `(total − priced_new_tokens) / total` must be at least the same
+  `min_deficit_ratio`. A cold-priced turn is not a divergence — the prompt it
+  just prefilled is now resident, so its full measured prefix stays recorded
+  and the next turn can earn recorded-prefix credit instead of a permanent
+  live-zero refusal (LP-0MXRHC78N009URL9);
 - the correction is **bounded**: at most
   `local_divergence_feedback_max_turns` recorded dispatches (default `1`) and
   at most `local_divergence_feedback_max_age_seconds` (default `900`), so a

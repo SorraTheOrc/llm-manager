@@ -5,7 +5,7 @@ LP-0MXKZ90O3006FP1I. Two writers put `slot_<session>.bin` files into
 
 | writer | triggered by | writes a sidecar? |
 |---|---|---|
-| **the proxy** | its own `POST /slots/{id}?action=save` (dispatch `slot_save`, or the eviction save) | **yes** — from a trustworthy token count |
+| **the proxy** | its own `POST /slots/{id}?action=save` (router/request, turn-completion, deferred retry, or eviction save) | **yes** — from a trustworthy token count |
 | **llama-server** | its own context-checkpoint machinery, enabled by `--slot-save-path` (set in `models.ini` under `[global]`) | **no** — the proxy never sees the write |
 
 llama.cpp logs the second continuously as `slot save_slot_ch: … appended N
@@ -47,7 +47,15 @@ count it already trusts, before reporting `missing_sidecar`:
 
 1. `provider.get_recorded_prompt_prefix(model, session)` — accepted only when its
    message fingerprints still prefix-match the incoming conversation;
-2. otherwise nothing.
+2. else, with `local_residency_sidecar_full_coverage_enabled` on, the uncapped
+   sidecar measurement (`provider.get_sidecar_prefix_measurement`) — the same
+   measured prompt when the divergence ceiling zeroed the routing prefix
+   (LP-0MXRHC78N009URL9); its fingerprints must still prefix-match;
+3. otherwise nothing.
+
+The proxy's own save paths (router, completion, deferred retry and eviction)
+all pair the sidecar, and a client-side save timeout reconciles a stable
+snapshot before pairing it (LP-0MXRHC78N009URL9).
 
 Guards, because this runs on the routing path:
 

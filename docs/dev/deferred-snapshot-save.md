@@ -15,7 +15,12 @@ When the load-aware gate skips a save because another session is streaming:
    pending entry whose pool now reports no active session, through the *same*
    save path an eviction uses (so the context cap, circuit breaker and filename
    convention still apply), logging `slot_persistence_deferred_completed
-   session=… slot=… age_s=…`;
+   session=… slot=… age_s=…`. The deferral records the computed token estimate
+   and the flush sizes the call with the adaptive timeout (`base + per_token ×
+   estimate`, capped), not the static 3 s base — measured before the fix, 69
+   deferred saves timed out at `timeout=3.0s`. A timed-out call whose snapshot
+   is present, non-empty and size-stable is reconciled and paired with its
+   sidecar rather than abandoned as lost (LP-0MXRHC78N009URL9);
 3. **never lose it silently** — an entry past
    `session_slot_deferred_save_ttl_seconds` (default 900) is dropped with
    `slot_persistence_deferred_abandoned reason=ttl`, and a definite save failure
@@ -37,8 +42,11 @@ which is exactly the isolation failure this rule removed.
 ## Failure semantics
 
 A save that **raises** leaves the entry pending (it is logged and retried next
-window); a save that **returns False** abandons it. The distinction keeps a
-transient error retryable while a definite refusal is counted.
+window); a save that **returns False** abandons it unless the failure class is a
+client-side timeout and the snapshot is present and size-stable on disk, in
+which case reconciliation treats it as saved and pairs the sidecar. The
+distinction keeps a transient error retryable while a definite refusal is
+counted.
 
 ## What this does not do
 
