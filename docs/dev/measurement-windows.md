@@ -3,17 +3,27 @@
 **Work item:** LP-0MVWC0FAT0018PMW — *Coordinate restart-free 24 h measurement
 windows across concurrent verification items*
 **Kind:** process / record (no code change, no scheduling knob)
-**Last refreshed:** **2026-12-17T21:55Z — the residency refresh-path fix
+**Last refreshed:** **2026-12-18T22:20Z — the fresh post-fix 24 h window
+`2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for LP-0MXBECQ8Z001UGBO closed
+restart-free and was measured (§ 3.4): all three residency shares improved
+(`measured_ratio_share_measurable` 8.58 % → 99.9 % (3,422 / 3,425),
+`stale_view` 19.6 % → 0.06 % (3 / 5,035), `no_prior_measurement` 24.1 % → 0.02 %
+(1 / 5,035); dominant cause `refresh_stalled` 83.1 % of `stale_view` → 0 %,
+verdict improved / consistent with the refresh-path mechanism).** An attributed
+operator restart at **2026-12-18T21:59:59Z** (pid `1287165`, loaded build
+`e1498d5b7`, `reason=operator-requested restart after fresh post-fix 24 h window
+LP-0MXBECQ8Z001UGBO closed … — deploys dev e1498d5b7 …`) landed **4 m 59 s
+after** the window closed and therefore did **not** void it; it is the current
+anchor (§ 2) and restarted `llama-server`. Record:
+[`residency-retention-postfix-window-2026-12-17-to-12-18.md`](residency-retention-postfix-window-2026-12-17-to-12-18.md).
+Before that: **2026-12-17T21:55Z — the residency refresh-path fix
 (`1c213ffca`, LP-0MXBECO6U003HK6O) deployed by LP-0MXS3FKOP0067Z1W in a single
 attributed restart (`2026-12-17T21:54:38Z`, pid `742459`, loaded build
-`b34c4f407`, clean main checkout; llama-server preserved).** This opens the
+`b34c4f407`, clean main checkout; llama-server preserved).** This opened the
 fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for
-**LP-0MXBECQ8Z001UGBO** (`startOn` set to the window end) — see § 3.1j. The
-previous anchor (pid `210335`, loaded build `f5da2238a`, 2026-12-17T00:53:16Z)
-held the pre-fix build and ran ~21 h 01 m restart-free. No window of V3's or the
-AC5/AC1 arms is affected (they remain deferred to 2026-12-17T22:00:00Z). **Do not
-restart the proxy inside `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z`** (a
-second `Proxy restart attribution` inside it invalidates the window).
+**LP-0MXBECQ8Z001UGBO** (§ 3.1j). The prior anchor (pid `210335`, loaded build
+`f5da2238a`, 2026-12-17T00:53:16Z) held the pre-fix build and ran ~21 h 01 m
+restart-free.
 Before that: **2026-12-08T22:15Z — producer decision: the local-`qwen3` disablement is
 INTENDED and TEMPORARY; measurement deferred 9 days.** The 2026-12-07 arm was
 swept away by two unattributed restarts 59 minutes before it closed, on a tree
@@ -169,17 +179,17 @@ Two consequences drive everything else in this file:
 
 | Fact | Value |
 |---|---|
-| Running proxy | pid **742459**, `ps -o lstart` **2026-12-17T21:54:36Z** (started 2026-12-17T21:54:38Z) |
-| Restart attribution | `source=manual actor=unknown reason=LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca — opens post-fix measurement window LP-0MXBECQ8Z001UGBO` — **attributed**; startup log `/tmp/proxy-startup-20261217T215436Z-742353.log` holds exactly one `Proxy restart attribution` / `Application startup complete` pair |
-| Loaded build | checkout tip at launch = **`b34c4f407`** (2026-12-17T21:35:23Z; main checkout clean); contains the residency refresh-path fix `1c213ffca` (LP-0MXBECO6U003HK6O), report attribution `c4d1caa36` (LP-0MXBECOW0007Q1PJ), docs `b34c4f407` (LP-0MXBECPK70033O2U) |
-| Behaviour changes in the delta | `1c213ffca` Option 2 refresh-path hardening — `_periodic_broadcast_loop()` polls `/slots` with a budget-aware timeout (half the remaining 5.0 s residency freshness budget, clamped to [0.5 s, 5.0 s]) in `proxy/observability.py`; `c4d1caa36` report attribution; `b34c4f407` docs. The delta over the previous loaded build `f5da2238a` also carries the earlier `dev` commits merged between 2026-12-16T16:30Z and 2026-12-17T21:35Z |
-| llama-server | **preserved** (pid `3744891`, up since 2026-12-15T20:19:34Z) — warm KV / prompt cache kept |
-| Checkout tip at refresh | `b34c4f407` |
-| Window start | **`2026-12-17T21:55:00Z`** — fresh post-fix 24 h window for **LP-0MXBECQ8Z001UGBO** (§ 3.1j); start = first whole minute after the attribution (§ 3.4 lesson) |
-| Earliest a fresh 24 h window can close | **`2026-12-18T21:55:00Z`** |
-| Earliest the 7-day window (V3) can close | none armed; V3 measurement deferred to **2026-12-17T22:00:00Z** (§ 3.1h) |
-| Restart-free so far | 2026-12-17T21:54:38Z → now. The previous anchor (pid `210335`, loaded build `f5da2238a`, `reason=deploy f5da2238a: LP-0MXPF1E2N0025YFP, LP-0MXP2NSSP004ELU0, LP-0MXBBYCR8005SCNH, LP-0MXBBYHQJ004P07H, LP-0MXKM6FHG003LJK1, LP-0MX5CN15F003KJUR, LP-0MWM8BQ5H008N3WF`) ran 2026-12-17T00:53:16Z → 2026-12-17T21:54:38Z (**~21 h 01 m**) |
-| Windows opened / settled by this anchor | **Opened:** **LP-0MXBECQ8Z001UGBO** fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` (§ 3.1j), `startOn` set to the end with a `startOn clearing condition:` comment. V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and `LP-0MXF3MD9I004QM3G` (AC1) remain **deferred to 2026-12-17T22:00:00Z** by the 2026-12-08 producer decision |
+| Running proxy | pid **1287165**, `ps -o lstart` **2026-12-18T21:59:57Z** (startup logged 2026-12-18T21:59:59Z) |
+| Restart attribution | `source=manual actor=unknown reason=operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed (2026-12-17T21:55Z -> 2026-12-18T21:55Z) — deploys dev e1498d5b7 (LP-0MXRHC70A0063RQW min-ratio 0.45 + LP-0MXRHC78N009URL9 warm-prefix credit coverage)` — **attributed** |
+| Loaded build | checkout tip at launch = **`e1498d5b7`** (2026-12-18T20:27:26Z; main checkout clean); contains the residency min-ratio tune `local_resident_prefix_min_ratio: 0.45` (LP-0MXRHC70A0063RQW) and the warm-prefix credit-coverage fix (LP-0MXRHC78N009URL9) |
+| Behaviour changes in the delta | The loaded build moves from `b34c4f407` (which included the residency refresh-path fix `1c213ffca`) to `e1498d5b7`: `min_ratio` 0.50 → 0.45, warm-prefix credit coverage, plus the other `dev` commits merged between 2026-12-17T21:35:23Z and 2026-12-18T22:00Z (e.g. LP-0MXRHA*, LP-0MXRHC*). The 24 h window measured in § 3.4 ran entirely on the old loaded build `b34c4f407` and was not affected by this restart (it landed after the window closed) |
+| llama-server | **restarted** with the proxy (new pids at 2026-12-18T22:00Z: 1287310 router, 1287399 embeddings, 1287400 Qwen) — warm KV / prompt cache **not** preserved |
+| Checkout tip at refresh | `e1498d5b7` |
+| Window start | **none armed by this refresh.** The fresh 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for **LP-0MXBECQ8Z001UGBO** (§ 3.1j) closed restart-free and was measured (§ 3.4); this new anchor opens no arm from this item |
+| Earliest a fresh 24 h window can close | **`2026-12-19T22:00:00Z`** (first whole minute after the 21:59:59Z restart, +24 h) |
+| Earliest the 7-day window (V3) can close | none armed; V3 measurement deferred to **2026-12-17T22:00:00Z** (§ 3.1h), unaffected by this refresh's note |
+| Restart-free so far | 2026-12-18T21:59:59Z → now. The previous anchor (pid `742459`, loaded build `b34c4f407`, `reason=LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca …`) ran 2026-12-17T21:54:38Z → 2026-12-18T21:59:59Z (~24 h 05 m) restart-free, closing the LP-0MXBECQ8Z001UGBO window at 21:55:00Z before the next restart |
+| Windows opened / settled by this anchor | **Settled:** **LP-0MXBECQ8Z001UGBO**'s fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` (§ 3.1j) closed restart-free and was measured (§ 3.4): all three shares improved, dominant cause `refresh_stalled` 83.1 % → 0 % of `stale_view` (verdict improved). **Opened:** none from this item. V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and `LP-0MXF3MD9I004QM3G` (AC1) remain **deferred to 2026-12-17T22:00:00Z** by the 2026-12-08 producer decision |
 | Supplementary archive (not the LP-0MVZ9U8E7007AXPL measured arm) | `~/proxy-usage-reports/residency-24h-2026-11-30_to-2026-12-01/raw` — the closed 24 h window `2026-11-30 14:47:00 → 2026-12-01 14:47:00` (8 segments: 6 `proxy.log*` incl. `proxy.log.2026-11-30_{14,20}` and `proxy.log.2026-12-01_{02,08,14}` + `proxy.log-2026-12-01_00.gz`, and `llama-server.log-2026-11-30/12-01.gz`), `SHA256SUMS` written, coverage **24.0 h (100 %)**. This is **not** the arm LP-0MVZ9U8E7007AXPL measured (that was its original `23:42` arm, § 3.4); kept as supplementary raw evidence only |
 | Evidence archive for the closed 2026-11-27 windows | `~/proxy-usage-reports/residency-retention-2026-11-29/raw` — 16 segments (`proxy.log*` including the pre-restart rotation `proxy.log.2026-11-29_234135`, plus `llama-server.log-2026-11-27/28/29`) with `SHA256SUMS` verified by `gzip -t` + byte compare. Coverage check for `2026-11-27 21:25:00 → 2026-11-29 23:41:35`: **50.26 h measured of 50.28 h (99.9 %)**, two sub-minute seams (4 s at 21:25:25→21:25:29 and 17 s at 2026-11-28 03:25:17→03:25:34) |
 
@@ -190,10 +200,14 @@ Two consequences drive everything else in this file:
 > re-armed to this anchor in § 3.1 and the evidence for that day is a truncated
 > run, not a measurement.
 
-> ⛔ **Do not restart inside `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z`** —
-> the fresh post-fix 24 h window opened by the 2026-12-17T21:54:38Z anchor
-> (§ 3.1j) for LP-0MXBECQ8Z001UGBO. A restart inside it invalidates the window;
-> never restart without `--reason "<item id>: <what>"` (§ 4.5).
+> ✅ **The `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` window is closed and
+> measured.** It ran restart-free: no `Starting LLama Proxy Server` / `Proxy
+> restart attribution` / `Logging initialised` / `Shutting down` marker inside
+> it. The next restart (`2026-12-18T21:59:59Z`, pid `1287165`, attributed to the
+> operator after the window closed) landed **4 m 59 s after** the window closed
+> and did not void it; the window is measured in § 3.4 (all three shares
+> improved; LP-0MXBECQ8Z001UGBO). Never restart without
+> `--reason "<item id>: <what>"` (§ 4.5).
 >
 > The earlier 2026-12-07 arm was truncated 59 minutes before it closed by
 > **two unattributed restarts** (2026-12-08T20:26:39Z, 2026-12-08T20:27:29Z)
@@ -287,11 +301,12 @@ run **without** `--reason`; the rest name their deploy:
 | **2026-12-04T16:25:02** | **151857** | **anchor of the 2026-12-04T16:30Z refresh (§ 2)** — `reason=LP-0MX91FJF10023JRN: deploy never-started release gate (babdafd08, LP-0MX91FB4U003EV5J local_dispatch_queue_wait_budget_seconds=45 + prefill_queue_wait_exceeded) — opens V3 7-day window LP-0MWM0CRPQ000E2LJ`; **llama-server restarted** (new pid 151937 at 16:25:08Z — the merged-config hash changed with the gate's new config key, so the warm KV/prompt cache did **not** survive); loaded build `babdafd08`. The delta over `3ed9f5cc8` carries **exactly one abort-path behaviour change — the gate** — plus one bounded status-endpoint commit (`fb439a478`, merged into `dev` before this item started; `GET /llama/local/status` fail-open reports the configured pool instead of 3 and no decision reads it). **V3 is armed for real here** (§ 3.1f): window `2026-12-04T16:26:00Z → 2026-12-11T16:26:00Z`. Previous anchor (pid 8234) ran **7 h 09 m 07 s** restart-free with no live window armed |
 
 | **2026-12-17T00:53:16** | **210335** | **previous anchor at the 2026-12-17 refresh** — `reason=deploy f5da2238a: LP-0MXPF1E2N0025YFP, LP-0MXP2NSSP004ELU0, LP-0MXBBYCR8005SCNH, LP-0MXBBYHQJ004P07H, LP-0MXKM6FHG003LJK1, LP-0MX5CN15F003KJUR, LP-0MWM8BQ5H008N3WF`; loaded build `f5da2238a`; ran **~21 h 01 m** restart-free (→ 2026-12-17T21:54:38Z) |
+| **2026-12-18T21:59:59** | **1287165** | **anchor of the 2026-12-18T22:20Z refresh (§ 2)** — `reason=operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed (2026-12-17T21:55Z -> 2026-12-18T21:55Z) — deploys dev e1498d5b7 (LP-0MXRHC70A0063RQW min-ratio 0.45 + LP-0MXRHC78N009URL9 warm-prefix credit coverage)`; **landed 4 m 59 s after the window closed**, so it did not void the measured window (LP-0MXBECQ8Z001UGBO, § 3.4); **llama-server restarted** with the proxy — warm KV / prompt cache not preserved; loaded build `e1498d5b7` |
 | **2026-12-17T21:54:38** | **742459** | **anchor of the 2026-12-17T21:55Z refresh (§ 2)** — `reason=LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca — opens post-fix measurement window LP-0MXBECQ8Z001UGBO`; main checkout clean at `b34c4f407`; **llama-server preserved** (pid 3744891, up since 2026-12-15T20:19:34Z — warm KV/prompt cache kept); loaded build `b34c4f407` (carries `1c213ffca`, `c4d1caa36`, `b34c4f407`); startup log `/tmp/proxy-startup-20261217T215436Z-742353.log`; opens the fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for LP-0MXBECQ8Z001UGBO (§ 3.1j) |
 
 ---
 
-## 3. The calendar — open measurement items (live snapshot 2026-12-17T21:55Z)
+## 3. The calendar — open measurement items (live snapshot 2026-12-18T22:20Z)
 
 ### 3.1 Items that require a restart-free ≥ 24 h window
 
@@ -577,7 +592,7 @@ up since 2026-12-15T20:19:34Z); health probe at deploy showed `status=healthy`,
 
 | Item | Window it needs | State after the 2026-12-17T21:54:38Z deploy | Action |
 |---|---|---|---|
-| **LP-0MXBECQ8Z001UGBO** (fresh 24 h re-measurement of the three residency shares) | **≥ 24 h** restart-free post-fix | **Opened** — window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` (start = first whole minute after the attribution, per § 3.4); `startOn` set to the window end with a `startOn clearing condition:` comment | Measure from the recorded anchor; **do not restart the proxy inside the window** |
+| **LP-0MXBECQ8Z001UGBO** (fresh 24 h re-measurement of the three residency shares) | **≥ 24 h** restart-free post-fix | **Measured** — window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` closed restart-free (0 in-window restart markers, 24.0 h coverage complete, 6 proxy segments); `measured_ratio_share_measurable` **8.58 % → 99.9 %** (3,422 / 3,425), `stale_view` **19.6 % → 0.06 %** (3 / 5,035), `no_prior_measurement` **24.1 % → 0.02 %** (1 / 5,035); dominant cause `refresh_stalled` **83.1 % of `stale_view` → 0 %**, verdict **improved** / consistent with the refresh-path mechanism. `startOn` cleared | **No action** — record: [`residency-retention-postfix-window-2026-12-17-to-12-18.md`](residency-retention-postfix-window-2026-12-17-to-12-18.md) (see § 3.4) |
 | **LP-0MWM0CRPQ000E2LJ** (V3, 7-day restart-free) | 7-day restart-free | No arm open (§ 3.1h took none); the restart settles nothing | No re-arm — `startOn` remains `2026-12-17T22:00:00Z` |
 | **LP-0MXB3EPG5006BEKC**, **LP-0MXF3MD9I004QM3G** (24 h post-deploy AC5/AC1) | ≥ 24 h post-deploy | Unaffected — still armed for `2026-12-17T22:00:00Z` | No action |
 
@@ -585,6 +600,7 @@ up since 2026-12-15T20:19:34Z); health probe at deploy showed `status=healthy`,
 
 | Item | Window (UTC) | Anchor / loaded build | Outcome |
 |---|---|---|---|
+| **LP-0MXBECQ8Z001UGBO** (fresh 24 h post-fix re-measurement of the three residency shares) | `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` — 24.0 h, **coverage complete, no gaps** (`covered_fraction` 0.9999), six proxy segments + `llama-server` logs archived with verified `SHA256SUMS`, **0** in-window `Starting LLama Proxy Server` / `Proxy restart attribution` / `Logging initialised` / `Shutting down` markers; next restart `2026-12-18T21:59:59Z` pid 1287165 landed 4 m 59 s **after** the window closed | anchor restart `2026-12-17T21:54:38Z` pid 742459, loaded build `b34c4f407` (carries refresh-path fix `1c213ffca`, LP-0MXBECO6U003HK6O), `llama-server` preserved (pid 3744891, since 2026-12-15T20:19:34Z); config `cold=38000 warm=300000 ctx=655360 slots=2` | **Measured — all three shares improved.** `measured_ratio_share_measurable` **8.58 % (118 / 1,375) → 99.9 % (3,422 / 3,425)** (+91.3 pp); `stale_view` share of decisions **19.6 % (1,257 / 6,425) → 0.06 % (3 / 5,035)** (−19.54 pp); `no_prior_measurement` **24.1 % (1,546 / 6,425) → 0.02 % (1 / 5,035)** (−24.08 pp). Dominant cause `refresh_stalled` (of `stale_view`) **83.1 % (1,045 / 1,257) → 0 % (0 / 3)** — verdict **improved**, consistent with the refresh-path mechanism; no contradiction, no new open finding. Residual `stale_view` 3 = `child_port_fallback` / `poll_timeout` (5–10 s band) with 287 child-port fallback warnings active; `no_slot` / `pool_exhausted` 1,609 (31.96 % of decisions, 99.8 % of unmeasured) is the report's dominant residual category, linked to LP-0MXHML0OJ0045WL6. Report: `~/proxy-usage-reports/residency-retention-postfix-2026-12-18/report.md`; raw archive: `~/proxy-usage-reports/residency-retention-postfix-2026-12-18/raw`. Record: [`residency-retention-postfix-window-2026-12-17-to-12-18.md`](residency-retention-postfix-window-2026-12-17-to-12-18.md) |
 | **LP-0MVZ9U8E7007AXPL** (residency-retention 24 h post-deploy) | `2026-11-30T23:42:00Z → 2026-12-01T23:42:00Z` — 24.0 h, **100 % covered, no gaps**, six log segments, **0** in-window restart markers | deploy `2026-11-29T23:41:37Z` pid 4126901, loaded build `e37e3da30`; measurement anchor restart `2026-11-30T14:46:24Z` pid 230038, loaded build `2373b5181` | **Window VALID, primary metric MET.** Local tokens **37,954,924 → 57,620,812 (+51.8 %**, input +52.5 % / output −7.9 %); **GPU busy 66.4 % → 45.7 % (−20.7 pp, not met)**; local busy 41.7 % → 44.4 %. Validity: AC4(a) **met at 8.58 %** (118 / 1,375) on the producer-confirmed *measurable* denominator — 1.84 % over all 6,425 decisions is published as context; (b)/(c)/(d) pass (no effective config change, local streams without usage 11 → 4, no outage). Supporting: evictions 254 → 115, skips 7,764 → 3,528, wasted prefill 796,993 → 104,109, resident admits 49 → 1,627; **within-budget refusals rose 429 → 766** and local unanswered turns 3 → 329 (ReadError) — both follow-ups. Record: [`residency-retention-postdeploy-window-2026-11-30-to-12-01.md`](residency-retention-postdeploy-window-2026-11-30-to-12-01.md) |
 | **LP-0MVN44XB0009M33K** (re-arm #6, AC4 resident-prefix) | `2026-11-16T15:21:00Z → 2026-11-17T15:21:00Z` — 24.0 h, 100 % covered, five log segments | restart `2026-11-16T15:20:47Z` pid 3720326 (`reason=LP-0MW7V14DN007F127: group-2 validation restart`); loaded build `79f53ac1` | **PASS** (both AC6 gates): scheduling-attributed cancellations 22 → **0**, `residency_measured_decisions` 0 → **252**. Qualifier: 14:24:42Z–15:21Z had the local route closed by an orphaned prefill marker (`LP-0MWKWGLRT003AUG4`). Record: `slot-thrashing-investigation/findings.md` § *2026-11-17 Addendum (re-arm #6)* |
 | **LP-0MVN44XB0009M33K** (re-arm #7, AC4 resident-prefix + AC6 gates) | `2026-11-27T21:26:00Z → 2026-11-28T21:26:00Z` — 24.0 h, **100 % covered, no gaps**, six log segments, **0** in-window restart markers | restart `2026-11-27T21:25:28Z` pid 2883701 (`reason=LP-0MWM0CPQN009SHJR retry-outcome deploy — opens V2 window LP-0MWM0CQDM004M2BQ, >=48h restart-free`); loaded build `c9c3a2f` | **PASS**, both gates unqualified: scheduling-attributed cancellations 22 → **0** (0 of 8 events); longest **stalled** lease-refusal window **58 s**, longest window of any class 124 s, 0 over the 180 s bound, 0 unattributed; **0** orphaned-marker denial lines (`records_total=0` + `prefill_in_flight>0`), so the re-arm #6 wedge qualifier is closed. `residency_measured_decisions` 145 of 6,927. Gate (ii) measured by `proxy/scripts/analyse_local_lease_refusal_windows.py`. Record: `slot-thrashing-investigation/findings.md` § *2026-11-28 Addendum (re-arm #7)* |

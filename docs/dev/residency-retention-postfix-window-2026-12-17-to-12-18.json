@@ -1,0 +1,307 @@
+{
+  "meta": {
+    "work_item": "LP-0MXBECQ8Z001UGBO",
+    "parent_item": "LP-0MX5CMQY1005FDLM",
+    "generated_at": "2026-12-18T22:15:00Z",
+    "window_start": "2026-12-17 21:55:00",
+    "window_end": "2026-12-18 21:55:00",
+    "window_hours": 24.0,
+    "log_dir": "/var/log/llama-proxy",
+    "cli": ".pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py --log-dir /var/log/llama-proxy --start \"2026-12-17 21:55:00\" --end \"2026-12-18 21:55:00\" --output-dir ~/proxy-usage-reports/residency-retention-postfix-2026-12-18 --no-metrics-update --no-discord --json",
+    "report_path": "/home/rgardler/proxy-usage-reports/residency-retention-postfix-2026-12-18/report.md",
+    "summary_path": "/home/rgardler/proxy-usage-reports/residency-retention-postfix-2026-12-18/summary.json",
+    "raw_archive": "/home/rgardler/proxy-usage-reports/residency-retention-postfix-2026-12-18/raw",
+    "raw_segments": [
+      "proxy.log-2026-12-18_00",
+      "proxy.log.2026-12-17_21",
+      "proxy.log.2026-12-18_03",
+      "proxy.log.2026-12-18_09",
+      "proxy.log.2026-12-18_15",
+      "proxy.log.2026-12-18_215952",
+      "llama-server.log-2026-12-17.gz",
+      "llama-server.log-2026-12-18"
+    ],
+    "raw_sha256sums": "/home/rgardler/proxy-usage-reports/residency-retention-postfix-2026-12-18/raw/SHA256SUMS",
+    "reference_window": "2026-11-30 23:42:00 -> 2026-12-01 23:42:00",
+    "deploy_anchor": {
+      "process_start": "2026-12-17T21:54:36Z",
+      "startup_logged": "2026-12-17T21:54:38Z",
+      "pid": 742459,
+      "loaded_build": "b34c4f407",
+      "fix_commit": "1c213ffca",
+      "fix_item": "LP-0MXBECO6U003HK6O",
+      "deploy_item": "LP-0MXS3FKOP0067Z1W",
+      "restart_reason": "LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca \u2014 opens post-fix measurement window LP-0MXBECQ8Z001UGBO",
+      "llama_server_preserved_pid": 3744891,
+      "llama_server_since": "2026-12-15T20:19:34Z",
+      "config_thresholds": "cold=38000 warm=300000 (ctx=655360 slots=2 per_slot_cap=323584 economic_ceiling=300000)"
+    },
+    "post_window_restart": {
+      "startup_logged": "2026-12-18T21:59:59Z",
+      "pid": 1287165,
+      "reason": "operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed (2026-12-17T21:55Z -> 2026-12-18T21:55Z) \u2014 deploys dev e1498d5b7 (LP-0MXRHC70A0063RQW min-ratio 0.45 + LP-0MXRHC78N009URL9 warm-prefix credit coverage)"
+    }
+  },
+  "reference_values": {
+    "measured_ratio_share_measurable": {
+      "pct": 8.58,
+      "measured": 118,
+      "measurable": 1375,
+      "window": "2026-11-30 23:42:00 -> 2026-12-01 23:42:00"
+    },
+    "stale_view": {
+      "share_of_decisions_pct": 19.6,
+      "decisions": 1257,
+      "decisions_total": 6425
+    },
+    "no_prior_measurement": {
+      "share_of_decisions_pct": 24.1,
+      "decisions": 1546,
+      "decisions_total": 6425
+    },
+    "dominant_cause": {
+      "residual": "stale_view",
+      "class": "refresh_stalled",
+      "decisions": 1045,
+      "share_of_stale_view_pct": 83.1
+    }
+  },
+  "validity": {
+    "measured_share_measurable_pct": 99.9124,
+    "measured_share_gate_pct": 5.0,
+    "gate_met": true,
+    "measured_share_all_pct": 67.9643,
+    "denominator": "measurable decisions only (no_slot and no_prior_measurement excluded)",
+    "restart_free": true,
+    "proxy_restarts_in_window": 0,
+    "backend_restarts_in_window": 0,
+    "log_coverage": {
+      "complete": true,
+      "covered_fraction": 0.9999,
+      "measured_hours": 24.0,
+      "window_hours": 24.0,
+      "gaps": []
+    },
+    "slots_stale": {
+      "count": 3,
+      "denominator": 29499,
+      "passed": true,
+      "rate": 0.0001,
+      "status_polls": 29499,
+      "target": 0.05
+    },
+    "local_streams_without_usage": 116,
+    "wasted_compute_caveat": "llama-server log coverage is 'mismatch' (13206 backend segments joined against 154 releases): the per-release and backend figures are indicative, not exact"
+  },
+  "residency": {
+    "decisions": 5035,
+    "measured": 3422,
+    "measurable": 3425,
+    "unmeasurable": 1610,
+    "measured_share_pct": 67.9643,
+    "measured_share_measurable_pct": 99.9124,
+    "unmeasured_reasons": {
+      "unavailable:no_prior_measurement": 1,
+      "unavailable:no_slot": 1609,
+      "unavailable:stale_view": 3
+    },
+    "unmeasured_reason_shares_of_decisions_pct": {
+      "unavailable:no_prior_measurement": 0.0199,
+      "unavailable:no_slot": 31.9563,
+      "unavailable:stale_view": 0.0596
+    },
+    "resident_admits": 1651,
+    "evicted_denials": 3250,
+    "tenant_limit_denials": 115
+  },
+  "movement": {
+    "measured_ratio_share_measurable": {
+      "reference_pct": 8.58,
+      "this_pct": 99.9124,
+      "delta_pp": 91.3324,
+      "verdict": "improved"
+    },
+    "stale_view": {
+      "reference_pct": 19.6,
+      "this_pct": 0.0596,
+      "reference_decisions": 1257,
+      "this_decisions": 3,
+      "delta_pp": -19.5404,
+      "verdict": "improved"
+    },
+    "no_prior_measurement": {
+      "reference_pct": 24.1,
+      "this_pct": 0.0199,
+      "reference_decisions": 1546,
+      "this_decisions": 1,
+      "delta_pp": -24.0801,
+      "verdict": "improved"
+    },
+    "dominant_cause": {
+      "cause": "refresh_stalled",
+      "residual": "stale_view",
+      "reference_decisions": 1045,
+      "this_decisions": 0,
+      "reference_share_of_stale_view_pct": 83.1,
+      "this_share_of_stale_view_pct": 0.0,
+      "verdict": "improved",
+      "consistent_with_mechanism": true
+    }
+  },
+  "attribution": {
+    "stale_view": {
+      "decisions": 3,
+      "by_class": {
+        "child_port_fallback": {
+          "decisions": 3,
+          "share": 1.0
+        },
+        "no_snapshot": {
+          "decisions": 0,
+          "share": 0.0
+        },
+        "refresh_stalled": {
+          "decisions": 0,
+          "share": 0.0
+        },
+        "ttl_ceiling": {
+          "decisions": 0,
+          "share": 0.0
+        },
+        "unclassified": {
+          "decisions": 0,
+          "share": 0.0
+        }
+      },
+      "by_age_band": {
+        "10-60s": 0,
+        "5-10s": 3,
+        ">60s": 0,
+        "no_snapshot": 0,
+        "unknown": 0
+      },
+      "by_refresh_outcome": {
+        "absent": 0,
+        "aged": 0,
+        "fresh": 0,
+        "poll_failed": 0,
+        "poll_skipped": 0,
+        "poll_timeout": 3,
+        "unrecorded": 0
+      },
+      "child_port_fallback_warnings_in_window": 287
+    },
+    "no_prior_measurement": {
+      "by_class": {
+        "capture_disabled": {
+          "decisions": 0,
+          "sessions": 0,
+          "share": 0.0
+        },
+        "cleared_by_reclaim": {
+          "decisions": 0,
+          "sessions": 0,
+          "share": 0.0
+        },
+        "first_turn_only": {
+          "decisions": 0,
+          "sessions": 0,
+          "share": 0.0
+        },
+        "never_streamed": {
+          "decisions": 0,
+          "sessions": 0,
+          "share": 0.0
+        },
+        "no_progress_event": {
+          "decisions": 0,
+          "sessions": 0,
+          "share": 0.0
+        },
+        "unclassified": {
+          "decisions": 1,
+          "sessions": 1,
+          "share": 1.0
+        }
+      },
+      "decisions": 1,
+      "sessions": 1,
+      "zero": false
+    },
+    "no_slot_causes": {
+      "first_dispatch": 0,
+      "pool_exhausted": 1609,
+      "reassigned_in_turn": 0
+    },
+    "no_slot_cause_shares": {
+      "first_dispatch": 0.0,
+      "pool_exhausted": 1.0,
+      "reassigned_in_turn": 0.0
+    },
+    "dominant_residual_cause": {
+      "cause": "pool_exhausted",
+      "decisions": 1609,
+      "disposition": "linked",
+      "disposition_detail": "every slot was held by another session; tracked by the slot-ownership item",
+      "linked_work_item": "LP-0MXHML0OJ0045WL6",
+      "residual": "no_slot",
+      "sentence": "**Dominant residual cause:** `pool_exhausted` in `no_slot` (1,609 decision(s), 99.8 % of unmeasured decisions) \u2014 **linked work item** LP-0MXHML0OJ0045WL6 \u2014 every slot was held by another session; tracked by the slot-ownership item.",
+      "share": 0.9975201487910725
+    }
+  },
+  "residency_effectiveness": {
+    "evicted_denials": 3250,
+    "gpu_busy_share": 71.8,
+    "local_input_tokens": 104006355,
+    "local_output_tokens": 1329860,
+    "local_tokens_processed": 105336215,
+    "measurable_decisions": 3425,
+    "measured_decisions": 3422,
+    "measured_ratio_gate": 0.05,
+    "measured_ratio_gate_met": true,
+    "measured_ratio_share": 0.6796425024826217,
+    "measured_ratio_share_measurable": 0.9991240875912408,
+    "post_acceptance_evictions": 154,
+    "post_acceptance_evictions_by_reason": {
+      "measured_cache_deficit": 69,
+      "prefill_eta_exceeded": 85
+    },
+    "residency_decisions": 5035,
+    "resident_admits": 1651,
+    "resident_prefix_insufficient_skips": 1849,
+    "slot_pool_exhaustion_share": 1.0,
+    "unmeasurable_decisions": 1610,
+    "unmeasured_reasons": {
+      "unavailable:no_prior_measurement": 1,
+      "unavailable:no_slot": 1609,
+      "unavailable:stale_view": 3
+    },
+    "wasted_prefill_tokens": 0,
+    "within_budget_refusals": 204
+  },
+  "supporting": {
+    "post_acceptance_evictions": 154,
+    "post_acceptance_evictions_by_reason": {
+      "measured_cache_deficit": 69,
+      "prefill_eta_exceeded": 85
+    },
+    "wasted_prefill_tokens": 0,
+    "resident_prefix_insufficient_skips": 1849,
+    "within_budget_refusals": 204,
+    "resident_admits": 1651,
+    "evicted_denials": 3250,
+    "local_tokens_processed": 105336215,
+    "gpu_busy_share": 71.8,
+    "local_busy": {
+      "busy_pct": 79.7,
+      "busy_seconds": 68817.8,
+      "definition": "dispatch_to_finish"
+    },
+    "volume": {
+      "total_requests": 11188,
+      "sessions": 266,
+      "local_requests": 2993,
+      "remote_requests": 8195
+    }
+  }
+}
