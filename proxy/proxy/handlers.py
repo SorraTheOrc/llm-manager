@@ -2394,6 +2394,11 @@ async def reserve_local_slot(request: Request):
     except Exception:
         measured_n_past, residency_measured = None, None
 
+    # Pending-ticket idempotency (LP-0MXRHA6FE004T3X6): identify the calling
+    # host so a retry of the same reserve request reuses its outstanding
+    # ticket instead of minting another (the body's session_id still wins).
+    client = getattr(request, "client", None)
+    client_key = getattr(client, "host", None) or None
     status, payload = admission_reserve.reserve(
         body,
         config,
@@ -2407,6 +2412,7 @@ async def reserve_local_slot(request: Request):
         total_slots=current_concurrency[1],
         measured_n_past=measured_n_past,
         residency_measured=residency_measured,
+        client_key=client_key,
     )
     headers: dict[str, str] = {
         "Cache-Control": "no-store",

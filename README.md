@@ -244,7 +244,10 @@ Per-priority contention-queue tuning (cost vs latency)
 capacity should claim it *before* sending: `POST /llama/local/reserve` returns
 the occupancy-aware admission verdict and, on `admit`, a single-use ticket the
 request presents as `X-Local-Reservation: <id>`; a ticketed request dispatches
-**without re-checking and without queueing**. `X-Local-Preference`
+**without re-checking and without queueing**. Repeating the same reserve
+request while its ticket is still pending returns the same ticket
+(`reused: true`) instead of minting another, so per-tick retries cannot turn
+into a ticket grant storm. `X-Local-Preference`
 (`prefer-local` / `local-preferred` / `remote-ok`) states what the client wants
 when local capacity is unavailable. That reservation handshake is the primary
 cooperative path — see [`proxy/docs/routing.md`](proxy/docs/routing.md).

@@ -3586,6 +3586,15 @@ POST /llama/local/reserve
   `retry_after_s` is the overshoot.
 - `DELETE /llama/local/reserve/<id>` cancels an outstanding ticket and
   releases its gate claim, so the next ticket can be issued.
+- **Pending-ticket idempotency** (LP-0MXRHA6FE004T3X6): a repeated `POST`
+  for the same caller/session and request signature returns the outstanding
+  unused ticket (`200 {"admit": true, "reservation_id": "<same>",
+  "reused": true}`) instead of minting another, refreshing its TTL. The key is
+  released on claim or cancel and lapses after a sliding
+  `PENDING_REUSE_WINDOW_SECONDS` (600 s) without a repeat. Reuses are logged as
+  `local_admission_reserve reused=true` — distinct from the grant line
+  `local_admission_reserve admit=true` — so grant counts track real dispatches
+  instead of a per-tick retry storm.
 - `dry_run: true` returns the verdict without claiming (the admission
   preamble).
 - A stale, expired, cancelled or mismatched ticket is ignored: the request

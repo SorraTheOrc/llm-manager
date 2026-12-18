@@ -52,7 +52,7 @@ from __future__ import annotations
 import logging
 import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from proxy.prefill_eta import (
@@ -81,6 +81,14 @@ REASON_SLOT_FLOOR = "min_free_slots_unmet"
 #: Default and maximum ticket lifetime (seconds).
 DEFAULT_RESERVE_TTL_SECONDS = 10
 MAX_RESERVE_TTL_SECONDS = 60
+
+#: Sliding window (seconds) during which repeated ``reserve`` calls for the
+#: SAME caller and request signature reuse one pending (unused) ticket instead
+#: of minting a new one (LP-0MXRHA6FE004T3X6). The window is refreshed by every
+#: repeat, so a per-tick retry storm collapses onto a single pending ticket
+#: while it is unconsumed, yet a caller that goes away leaves the ticket to
+#: expire normally and the key lapses after this window.
+PENDING_REUSE_WINDOW_SECONDS = 600
 
 #: Canonical ``X-Local-Preference`` values (AC2 of the work item).
 #:
@@ -585,6 +593,13 @@ class Reservation:
     session_id: str | None
     created_at: float = field(default_factory=time.monotonic)
     ttl_seconds: float = DEFAULT_RESERVE_TTL_SECONDS
+    #: Caller + request-signature key for pending-ticket idempotency; ``None``
+    #: for callers without an identity (direct/test calls keep today's
+    #: mint-per-call behaviour).
+    idempotency_key: str | None = None
+    #: Last time this ticket was returned to (or minted for) its caller; the
+    #: sliding reuse window is measured from here.
+    last_requested_at: float = field(default_factory=time.monotonic)
 
     @property
     def expires_at(self) -> float:
@@ -598,6 +613,11 @@ class Reservation:
 _reservations: dict[str, Reservation] = {}
 #: ``session_id -> ticket_id`` of that session's most recent claimed ticket.
 _session_reservation: dict[str, str] = {}
+#: Pending-ticket idempotency (LP-0MXRHA6FE004T3X6): the last reservation for
+#: a caller + request-signature key, kept after expiry so a slow retry can
+#: revive the SAME ticket until the sliding reuse window lapses.
+_pending_by_key: dict[str, str] = {}
+_pending_tickets: dict[str, Reservation] = {}
 #: Observed-but-unused tickets (AC monitoring: "reserved-but-unused").
 _issued = 0
 _used = 0
@@ -610,6 +630,8 @@ def reset() -> None:
     global _issued, _used, _cancelled, _expired
     _reservations.clear()
     _session_reservation.clear()
+    _pending_by_key.clear()
+    _pending_tickets.clear()
     _issued = _used = _cancelled = _expired = 0
 
 
@@ -624,8 +646,30 @@ def stats() -> dict[str, int]:
     }
 
 
+def _drop_pending(ticket_id: str) -> None:
+    """Forget the pending-idempotency record for *ticket_id*."""
+    reservation = _pending_tickets.pop(ticket_id, None)
+    if reservation is not None and reservation.idempotency_key is not None:
+        if _pending_by_key.get(reservation.idempotency_key) == ticket_id:
+            del _pending_by_key[reservation.idempotency_key]
+
+
+def _prune_pending(now: float) -> None:
+    """Drop stale pending records whose ticket is no longer active."""
+    for ticket_id, reservation in list(_pending_tickets.items()):
+        if ticket_id in _reservations:
+            continue
+        if now - reservation.last_requested_at > PENDING_REUSE_WINDOW_SECONDS:
+            _drop_pending(ticket_id)
+
+
 def _prune_expired(now: float | None = None) -> None:
-    """Drop expired tickets (and their session pointers)."""
+    """Drop expired tickets (and their session pointers).
+
+    The pending-idempotency record is kept (until the sliding reuse window
+    lapses) so a repeated reserve call can revive the SAME ticket instead of
+    minting another one (LP-0MXRHA6FE004T3X6).
+    """
     global _expired
     now = time.monotonic() if now is None else now
     for ticket_id, reservation in list(_reservations.items()):
@@ -635,11 +679,46 @@ def _prune_expired(now: float | None = None) -> None:
             sid = reservation.session_id
             if sid and _session_reservation.get(sid) == ticket_id:
                 del _session_reservation[sid]
+    _prune_pending(now)
 
 
 def _new_ticket_id() -> str:
     """Unpredictable ticket ID (security constraint: never guessable)."""
     return secrets.token_hex(24)
+
+
+def _reservation_idempotency_key(
+    *,
+    session_id: str | None,
+    client_key: str | None,
+    model: str | None,
+    priority: str | None,
+    estimated_tokens: int,
+    kind: str | None,
+    min_free_slots: int,
+) -> str | None:
+    """Identify a caller's pending reservation request.
+
+    A session id is the strongest identity. Otherwise the caller host plus the
+    request signature (model / priority / token estimate / dispatch class) is
+    used, so a dispatcher retrying the SAME candidate collapses onto one
+    pending ticket while a different candidate or host still gets its own.
+    Callers with no identity (direct unit calls) keep mint-per-call behaviour.
+    """
+    if session_id:
+        return f"session:{session_id}"
+    if not client_key:
+        return None
+    return "|".join(
+        (
+            f"client:{client_key}",
+            f"model:{model or ''}",
+            f"priority:{priority or ''}",
+            f"tokens:{estimated_tokens}",
+            f"kind:{kind or ''}",
+            f"min_free_slots:{min_free_slots}",
+        )
+    )
 
 
 def _normalise_kind(raw: Any) -> str | None:
@@ -743,6 +822,7 @@ def reserve(
     total_slots: int = 0,
     measured_n_past: int | None = None,
     residency_measured: bool | None = None,
+    client_key: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate and (unless refused / dry-run) claim a reservation ticket.
 
@@ -774,6 +854,11 @@ def reserve(
     cold by the probe. Absent them (``None``), the pre-existing rule is kept
     byte-for-byte: only a live reading counts as measured, and the whole prompt
     is priced cold otherwise.
+
+    *client_key* identifies the calling host for pending-ticket idempotency
+    (LP-0MXRHA6FE004T3X6): a repeated request for the SAME caller and request
+    signature returns the outstanding unused ticket (``reused: true``) while
+    that ticket is pending, refreshing its TTL instead of minting another.
     """
     _prune_expired()
     if not isinstance(body, dict):
@@ -980,6 +1065,67 @@ def reserve(
             **class_fields,
         }
 
+    global _issued, _expired
+    idempotency_key = _reservation_idempotency_key(
+        session_id=session_id,
+        client_key=client_key,
+        model=model,
+        priority=priority,
+        estimated_tokens=estimated_tokens,
+        kind=kind_applied,
+        min_free_slots=min_free_slots_applied,
+    )
+    now = time.monotonic()
+    if idempotency_key is not None:
+        pending_id = _pending_by_key.get(idempotency_key)
+        pending = _pending_tickets.get(pending_id) if pending_id else None
+        if pending is not None and (
+            now - pending.last_requested_at <= PENDING_REUSE_WINDOW_SECONDS
+        ):
+            was_active = pending.ticket_id in _reservations
+            refreshed = replace(
+                pending,
+                estimated_tokens=estimated_tokens,
+                cached_ratio=cached_ratio,
+                priority=priority,
+                provider=model,
+                session_id=session_id,
+                created_at=now,
+                ttl_seconds=float(ttl),
+                last_requested_at=now,
+            )
+            _reservations[refreshed.ticket_id] = refreshed
+            _pending_tickets[refreshed.ticket_id] = refreshed
+            if session_id:
+                _session_reservation[session_id] = refreshed.ticket_id
+            if not was_active and _expired > 0:
+                # The pending ticket had expired and been counted; reviving it
+                # under the same id means it is no longer an expired ticket.
+                _expired -= 1
+            logger.info(
+                "local_admission_reserve reused=true ticket=%s projected_wait_s=%.1f "
+                "ttl_s=%d tokens=%d busy_slots=%d session=%s",
+                refreshed.ticket_id,
+                projected,
+                ttl,
+                estimated_tokens,
+                decision.busy_slots,
+                session_id or "unknown",
+            )
+            return 200, {
+                "admit": True,
+                "reservation_id": refreshed.ticket_id,
+                "reused": True,
+                "projected_wait_s": round(projected, 1),
+                "ttl_s": ttl,
+                "cached_ratio": round(cached_ratio, 4),
+                "cached_ratio_source": cached_ratio_source,
+                **pricing_fields,
+                **class_fields,
+            }
+        if pending is not None:
+            _drop_pending(pending.ticket_id)
+
     ticket_id = _new_ticket_id()
     reservation = Reservation(
         ticket_id=ticket_id,
@@ -988,12 +1134,17 @@ def reserve(
         priority=priority,
         provider=model,
         session_id=session_id,
+        created_at=now,
         ttl_seconds=float(ttl),
+        idempotency_key=idempotency_key,
+        last_requested_at=now,
     )
     _reservations[ticket_id] = reservation
+    if idempotency_key is not None:
+        _pending_by_key[idempotency_key] = ticket_id
+        _pending_tickets[ticket_id] = reservation
     if session_id:
         _session_reservation[session_id] = ticket_id
-    global _issued
     _issued += 1
     logger.info(
         "local_admission_reserve admit=true ticket=%s projected_wait_s=%.1f "
@@ -1102,14 +1253,17 @@ def claim(ticket_id: str | None) -> Reservation | None:
     _prune_expired()
     reservation = _reservations.pop(ticket_id, None)
     if reservation is None:
+        _drop_pending(ticket_id)
         return None
     if reservation.is_expired():
         _expired += 1
+        _drop_pending(ticket_id)
         return None
     _used += 1
     sid = reservation.session_id
     if sid and _session_reservation.get(sid) == ticket_id:
         del _session_reservation[sid]
+    _drop_pending(ticket_id)
     return reservation
 
 
@@ -1119,6 +1273,7 @@ def cancel(ticket_id: str) -> tuple[int, dict[str, Any]]:
     _prune_expired()
     reservation = _reservations.pop(ticket_id, None)
     if reservation is None:
+        _drop_pending(ticket_id)
         return 404, {
             "error": "reservation_not_found",
             "reservation_id": ticket_id,
@@ -1128,6 +1283,7 @@ def cancel(ticket_id: str) -> tuple[int, dict[str, Any]]:
     sid = reservation.session_id
     if sid and _session_reservation.get(sid) == ticket_id:
         del _session_reservation[sid]
+    _drop_pending(ticket_id)
     logger.info(
         "local_admission_reserve cancelled ticket=%s session=%s",
         ticket_id,
