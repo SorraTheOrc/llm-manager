@@ -2061,7 +2061,9 @@ not-yet-existing assignment:
 1. **Hard context cap** — `context_too_large` when the prompt exceeds the warm
    threshold. Unchanged, never overridable (the prompt cannot fit the KV slot).
 2. **Resident-prefix gate** — admit only when the session's *measured* reusable
-   prefix is at least `local_resident_prefix_min_ratio` of the prompt;
+   prefix is at least `local_resident_prefix_min_ratio` of the prompt (shipped
+   `0.45`, tuned from `0.50` by `LP-0MXRHC70A0063RQW`; rollback is a one-line
+   config revert to `0.5`);
    otherwise skip local with `resident_prefix_insufficient` and fall through the
    chain as `large_context_bypass` does today. A prompt above the cold threshold
    with **no** measurement at all (`residency_source=unknown`) is treated as
@@ -2083,7 +2085,7 @@ not-yet-existing assignment:
 
 ```yaml
 server:
-  local_resident_prefix_min_ratio: 0.5   # 0 disables the residency gate
+  local_resident_prefix_min_ratio: 0.45  # 0 disables the residency gate; 0.5 is the pre-tune rollback
   local_unmeasured_residency_cold_enabled: true  # false restores the predicted-ratio fallback
   local_session_tenants: 2               # default: the slot count; 0 disables
   local_session_tenancy_idle_seconds: 180 # 180 s think-gap hold (LP-0MVZ9TQX4000DPTS AC1)

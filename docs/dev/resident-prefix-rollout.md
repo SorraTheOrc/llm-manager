@@ -8,7 +8,7 @@ rung-by-rung behaviour: `proxy/docs/routing.md` →
 
 | Knob (`server:`) | Shipped | `0` means | Notes |
 |---|---|---|---|
-| `local_resident_prefix_min_ratio` | `0.5` | residency gate disabled (predicted-ratio decision as before) | the broad rollback switch |
+| `local_resident_prefix_min_ratio` | `0.45` (tuned from `0.50`, `LP-0MXRHC70A0063RQW`) | residency gate disabled (predicted-ratio decision as before) | the broad rollback switch; one-line config revert to `0.5` for the pre-tune threshold |
 | `local_unmeasured_residency_cold_enabled` | `true` | `false`/`0`/`off` restore the predicted-ratio fallback when nothing was measured | the narrow rollback switch (`LP-0MW81DFML006O5KL` / `LP-0MW81DJZ60049X5W`) |
 | `local_session_tenants` | derived = `session_slot_pool_size` (`2` today; the key ships absent) | tenancy bound disabled | same-session re-entry always allowed |
 | `local_session_tenancy_idle_seconds` | `180` (producer-confirmed think-gap hold) | — (non-positive/missing falls back to the 180 s default) | never longer than the 180 s no-progress watchdog; well inside the 900 s lease ceiling |

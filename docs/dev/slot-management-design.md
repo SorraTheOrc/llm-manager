@@ -823,7 +823,7 @@ Approach A plus the occupancy work that followed it:
   open one rung at a time rather than denying local on absent data.
 - **Resident-prefix gate**: a large prompt is admitted locally only when the
   session's measured reusable prefix is at least
-  `local_resident_prefix_min_ratio` (default 0.5) of it. This is the
+  `local_resident_prefix_min_ratio` (default 0.45, tuned from 0.50) of it. This is the
   per-session affinity objective of §2.1, enforced at admission instead of by
   reserving a slot for the session's whole lifetime.
 - **Measurement source per decision** (`LP-0MVT2PY3J00077W6`): the resident

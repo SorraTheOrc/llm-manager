@@ -1577,8 +1577,16 @@ server:
   #   LP-0MVN3KMGI009BZ0D once shipped) is evaluated against the *measured*
   #   new-token count rather than the predicted one.
   #
-  # Default: 0.5 (50 % of the prompt must still be resident).
-  local_resident_prefix_min_ratio: 0.5
+  # Default: 0.45 (shipped default — 45 % of the prompt must still be
+  # resident), tuned from 0.50 by LP-0MXRHC70A0063RQW: admits near-threshold
+  # large prompts
+  # (measured reuse ratio 0.45-0.50 whose priced new_tokens fit the rung-4
+  # cold cap, `local_large_context_cold_cache_threshold`: 38 000) at rung 2
+  # instead of refusing them `resident_prefix_insufficient`, without relaxing
+  # the rung-4 cap or the 2-slot geometry. ROLLBACK — one line: set
+  # `local_resident_prefix_min_ratio: 0.5` (the pre-tune value); no code
+  # revert.
+  local_resident_prefix_min_ratio: 0.45
 
   # Unmeasured is COLD (LP-0MW81DFML006O5KL) and its SINGLE rollback
   # (LP-0MW81DJZ60049X5W). When no measurement of the session's reusable prefix

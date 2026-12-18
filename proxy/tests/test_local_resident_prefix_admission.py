@@ -268,6 +268,89 @@ def test_one_token_below_boundary_rejects(monkeypatch):
     assert reason == SKIP_RESIDENT_PREFIX
 
 
+# ---------------------------------------------------------------------------
+# AC1 (LP-0MXRHC70A0063RQW) — shipped 0.45 boundary and rung-4 interaction
+# ---------------------------------------------------------------------------
+
+def _shipped_min_ratio() -> float:
+    """Resolve ``local_resident_prefix_min_ratio`` from the shipped config."""
+    with open(CONFIG_PATH) as handle:
+        config = yaml.safe_load(handle) or {}
+    return provider._effective_resident_prefix_min_ratio(config)
+
+
+def test_shipped_min_ratio_is_0_45():
+    """The shipped config pins the tuned threshold, not just a code default."""
+    assert _shipped_min_ratio() == pytest.approx(0.45)
+
+
+def test_shipped_ratio_in_0_45_to_0_50_within_cold_cap_admits_rung_2(monkeypatch):
+    """A 0.45-0.50 ratio whose live new_tokens fit 38 000 is admitted locally."""
+    view = _view(
+        slots=[_slot(0, 27_000)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 27 000 / 60 000 = 0.45 exactly; new_tokens = 33 000 <= 38 000 cold cap.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=60_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert (skip, reason) == (False, None)
+
+
+def test_shipped_ratio_below_0_45_still_refused_resident_prefix_insufficient(
+    monkeypatch,
+):
+    """A 0.4499 ratio is refused at rung 2 even though it fits the cold cap."""
+    view = _view(
+        slots=[_slot(0, 26_999)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 26 999 / 60 000 < 0.45; new_tokens = 33 001 <= 38 000, so the refusal is
+    # the residency rung, not the rung-4 cold cap.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=60_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert skip is True
+    assert reason == SKIP_RESIDENT_PREFIX
+
+
+def test_shipped_ratio_above_0_45_over_cold_cap_still_takes_rung_4_refusal(
+    monkeypatch,
+):
+    """Passing the 0.45 ratio does not bypass the 38 000 rung-4 cold cap."""
+    view = _view(
+        slots=[_slot(0, 46_000)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 46 000 / 100 000 = 0.46 >= 0.45, but new_tokens = 54 000 > 38 000.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=100_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert skip is True
+    assert reason == "large_context_bypass"
+
+
 def test_zero_min_ratio_disables_gate(monkeypatch):
     """``local_resident_prefix_min_ratio: 0`` restores the predicted-ratio ladder."""
     view = _view(
