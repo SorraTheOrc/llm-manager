@@ -1030,6 +1030,16 @@ produced — the proxy holds no second ETA implementation.
   floor refusal.
 - The dispatch-class fields are **additive**: a caller that sends neither
   `kind` nor `min_free_slots` gets the same verdict as before.
+- A **high-priority temporal wait is waitable** (LP-0MXRHA5NO0051675): the
+  downtime mapping sends a critical work item as `priority=high` (never
+  queues), so its queue-wait budget is `0`. A `high` probe whose own prefill
+  fits the prefill deadline is admitted when the free prefill gate and a slot
+  are free (the free slot absorbs it); when an occupied prefill gate pushes
+  the projected wait over the bound, the refusal is
+  `reason=eta_exceeds_budget` with the enforced bound as `budget_s` (non-zero)
+  and a bounded `retry_after_s` — never `prefill_eta_exceeds_deadline` with
+  `budget_s=0.0`. Oversized prompts keep the existing reason vocabulary
+  (`prefill_budget_exceeded`, `prefill_eta_exceeds_capacity`, …).
 
 This is the proxy half of the seam *proxy owns “is there capacity?”, consumer
 owns “is this work allowed?”*. Host-side and worklog-side facts (pane budget,

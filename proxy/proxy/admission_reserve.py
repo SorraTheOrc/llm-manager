@@ -61,6 +61,7 @@ from proxy.prefill_eta import (
     _server_config,
     evaluate_admission,
     suggested_retry_after_seconds,
+    wait_budget_seconds,
 )
 
 logger = logging.getLogger("llama-proxy")
@@ -881,8 +882,19 @@ def reserve(
     )
 
     if not decision.admit:
+        # The retry hint is the real overshoot over the enforced bound. A
+        # never-queue class (``high``) now reports the enforced bound as its
+        # budget on a temporal deferral (LP-0MXRHA5NO0051675), so its hint is
+        # derived from the projected wait; every queueing priority keeps the
+        # historical eta-minus-queue-budget formula byte-for-byte.
+        hint_wait = decision.eta_prefill_seconds
+        if (
+            float(decision.budget_seconds or 0.0) > 0.0
+            and wait_budget_seconds(config, priority) <= 0.0
+        ):
+            hint_wait = projected
         retry_after = suggested_retry_after_seconds(
-            decision.eta_prefill_seconds, decision.budget_seconds
+            hint_wait, decision.budget_seconds
         )
         logger.info(
             "local_admission_reserve admit=false reason=%s projected_wait_s=%.1f "

@@ -3340,6 +3340,21 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   high-priority dispatches (6 of them already priced above the deadline when
   they were admitted). A `high` prompt that fits both time bounds admits
   exactly as before.
+- **High-priority waits are waitable, not `budget_s=0.0` refusals**
+  (LP-0MXRHA5NO0051675): when a `high` (never-queue) request's OWN prefill
+  fits the deadline and its deadline-relative safety budget, but the projected
+  wait is pushed over the bound by an occupied prefill gate ahead of it, the
+  refusal is a temporal deferral — `reason=eta_exceeds_budget` with the
+  enforced bound (the deadline-relative safety budget, else the deadline)
+  reported as `budget_s` and a bounded `retry_after_s` derived from the real
+  overshoot (`ceil(projected_wait - bound)`, capped). A refusal whose own
+  prefill breaks the bound keeps `prefill_eta_exceeds_deadline` /
+  `prefill_eta_exceeds_safety_budget`, and oversized prompts keep
+  `prefill_budget_exceeded` / `prefill_eta_exceeds_capacity`. When the
+  occupancy probe observed the prefill gate FREE (`in_flight_prefills=0`) and
+  a slot is free, the measured occupant hold of a stale/marker-less record is
+  not charged under the free-gate rung, so a probe whose own prefill fits the
+  deadline is admitted. `low`/`medium` behaviour is unchanged.
 - **Refusal is immediate and visible**: the request falls through to the next
   provider without waiting. If the whole chain is exhausted, the client
   receives a `429` with `X-Local-Admission: reject` /

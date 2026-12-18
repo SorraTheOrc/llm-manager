@@ -2939,13 +2939,29 @@ def evaluate_admission(
         if guard_cfg.free_gate_deadline_budget
         else occupancy
     )
+    # Gate-consistency reconciliation (LP-0MXRHA5NO0051675): the measured
+    # occupant term is the remaining service of the in-flight PREFILLS. Under
+    # the free-gate rung the symmetric occupancy is already priced against the
+    # observed prefill gate (``gate_occupancy``), and a never-queue class
+    # (``high``: no queue budget) with an explicitly observed FREE gate
+    # (``in_flight_prefills == 0``) has no prefill ahead of it — a stale or
+    # marker-less foreign record must not price the free slot out of a
+    # dispatch probe the gate observation says can start now.
+    measured_occupancy_seconds = occupant_prefill_seconds
+    if (
+        not has_queue_budget
+        and guard_cfg.free_gate_deadline_budget
+        and in_flight_prefills is not None
+        and gate_occupancy == 0
+    ):
+        measured_occupancy_seconds = 0.0
     projected = projected_wait_seconds(
         model,
         prompt_tokens,
         priced_ratio,
         wait_occupancy,
         config,
-        occupant_prefill_seconds=occupant_prefill_seconds,
+        occupant_prefill_seconds=measured_occupancy_seconds,
         contended=_contended,
         occupant_verified_idle=occupant_verified_idle,
     )
@@ -3024,6 +3040,28 @@ def evaluate_admission(
     ):
         reason = REASON_DEADLINE_CAPACITY
         admit = guard_cfg.policy == POLICY_OBSERVE
+    # Never-queue temporal deferral (LP-0MXRHA5NO0051675): ``high`` has no
+    # queue-wait budget, so its historical ``budget_seconds`` is 0.0. When the
+    # request's OWN prefill fits the deadline and its deadline-relative safety
+    # budget but the projected wait (own prefill + the occupied gate ahead of
+    # it) breaks the enforced bound, the refusal is a temporary WAIT rather
+    # than a property of the prompt: report the waitable temporal reason with
+    # the enforced bound as the budget, so a caller derives a real bounded
+    # retry timer from the overshoot instead of seeing
+    # ``prefill_eta_exceeds_deadline`` with ``budget_s=0.0`` (2026-12-17 02:35
+    # dispatch-probe refusals). A prompt whose OWN prefill breaks the bound
+    # keeps the existing deadline/safety reason — waiting cannot heal it.
+    if (
+        not has_queue_budget
+        and reason
+        in ("prefill_eta_exceeds_deadline", "prefill_eta_exceeds_safety_budget")
+        and (deadline <= 0.0 or eta < deadline)
+        and (deadline_budget <= 0.0 or eta <= deadline_budget)
+    ):
+        reason = "eta_exceeds_budget"
+        positive_bounds = [b for b in (deadline, deadline_budget) if b > 0.0]
+        if positive_bounds:
+            budget = min(positive_bounds)
     return AdmissionDecision(
         admit=admit,
         reason=reason,
