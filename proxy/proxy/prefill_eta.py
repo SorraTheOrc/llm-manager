@@ -189,11 +189,16 @@ not try.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import tempfile
+import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger("llama-proxy")
 
@@ -502,14 +507,335 @@ _last_prompt_tokens: dict[str, int] = {}
 #: robust source of the published reference (LP-0MVSD5RJW008F1IB AC4).
 _recent_prompt_tokens: dict[str, deque] = {}
 
+# ---------------------------------------------------------------------------
+# Calibration persistence across restarts (LP-0MXRHA4W70039U80 AC1)
+# ---------------------------------------------------------------------------
+
+#: Environment override for the calibration snapshot file, mirroring
+#: ``LLAMA_PROXY_PROVIDER_STATE_FILE`` in ``proxy/provider.py``.
+PREFILL_ETA_STATE_FILE_ENV = "LLAMA_PROXY_PREFILL_ETA_STATE_FILE"
+
+#: Schema version of the persisted calibration snapshot. A foreign version is
+#: ignored (never migrated): a newer proxy writes a newer file, and an older
+#: proxy must not half-read it — it starts from the bounded cold prior instead
+#: (AC2), exactly like a clean start.
+CALIBRATION_STATE_VERSION = 1
+
+#: Minimum wall interval between automatic snapshot writes. The calibration
+#: windows are rolling histories of up to :data:`WINDOW_SAMPLES` samples per
+#: ``(model, bucket)`` accumulated over many hours, so a restart loses at most
+#: the samples recorded inside this interval — a bounded fraction of the
+#: history the admission guard is calibrated from.
+PERSIST_MIN_INTERVAL_SECONDS = 30.0
+
+#: Target calibration snapshot file. ``None`` until the proxy configures it at
+#: startup (:func:`configure_calibration_state`), which disables persistence
+#: so library/test use never writes a stray state file.
+_state_file: Path | None = None
+#: Monotonic time of the last snapshot write (throttling state).
+_last_state_write: float = 0.0
+
+
+def default_calibration_state_file() -> Path:
+    """Default persisted prefill-ETA calibration snapshot path.
+
+    Defaults to ``proxy/prefill-eta-state.json`` (beside
+    ``proxy/provider-state.json`` and ``proxy/grandfathering-state.json``).
+    Override with the ``LLAMA_PROXY_PREFILL_ETA_STATE_FILE`` environment
+    variable.
+    """
+    override = os.environ.get(PREFILL_ETA_STATE_FILE_ENV)
+    if override:
+        return Path(override)
+    return Path(__file__).parent.parent / "prefill-eta-state.json"
+
+
+def configure_calibration_state(path: str | Path | None) -> Path | None:
+    """Set (or clear, with ``None``) the calibration snapshot target.
+
+    The proxy calls this at startup with :func:`default_calibration_state_file`
+    before :func:`load_calibration_state`; ``None`` disables persistence
+    entirely (the library/test default, so a test that never configures a
+    snapshot writes nothing). Returns the effective path.
+    """
+    global _state_file
+    if path is None:
+        _state_file = None
+        return None
+    target = Path(path)
+    _state_file = target
+    return target
+
+
+def _serialise_windows(
+    windows: dict[tuple[str, int], deque],
+) -> dict[str, dict[str, list[list[float]]]]:
+    """``{model: {bucket: [[coded, new, ms], ...]}}`` for *windows*."""
+    serialised: dict[str, dict[str, list[list[float]]]] = {}
+    for (model, bucket), samples in windows.items():
+        entries = [[int(coded), int(new), float(ms)] for coded, new, ms in samples]
+        serialised.setdefault(model, {})[str(bucket)] = entries
+    return serialised
+
+
+def save_calibration_state(
+    path: str | Path | None = None, *, force: bool = False
+) -> bool:
+    """Persist the calibration windows to *path* (atomic, throttled).
+
+    Serialises the three rolling windows (``_samples``, ``_contended_samples``,
+    ``_cold_samples``) plus the reference-prompt history (``_last_prompt_tokens``
+    / ``_recent_prompt_tokens``, so the published reference survives a restart
+    too) to a versioned JSON document, written via a temp file in the target
+    directory plus ``os.replace`` so a concurrent reader never observes a
+    partial file. The default target is the value configured by
+    :func:`configure_calibration_state` (the startup path); until one is set
+    this is a no-op returning ``False``.
+
+    Writes are throttled to one per :data:`PERSIST_MIN_INTERVAL_SECONDS` unless
+    *force* is set (tests and shutdown-style snapshots use ``force``). A
+    snapshot only ever makes a restart strictly *more* calibrated than a fresh
+    process, so the small throttled write on the dispatch path is by design
+    (mirroring the provider-state cold-path write).
+
+    Returns ``True`` when a snapshot was written.
+
+    Raises:
+        OSError/ValueError: on a failed write — callers persist best-effort
+            via :func:`persist_calibration_state_best_effort` and never let
+            the error reach the routing/dispatch path.
+    """
+    global _last_state_write
+    target = Path(path) if path is not None else _state_file
+    if target is None:
+        return False
+    now = time.monotonic()
+    if not force and now - _last_state_write < PERSIST_MIN_INTERVAL_SECONDS:
+        return False
+    payload = {
+        "version": CALIBRATION_STATE_VERSION,
+        "saved_at": time.time(),
+        "samples": _serialise_windows(_samples),
+        "contended_samples": _serialise_windows(_contended_samples),
+        "cold_samples": _serialise_windows(_cold_samples),
+        "last_prompt_tokens": {m: int(t) for m, t in _last_prompt_tokens.items()},
+        "recent_prompt_tokens": {
+            m: [int(t) for t in history]
+            for m, history in _recent_prompt_tokens.items()
+        },
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _last_state_write = now
+    logger.debug("prefill-eta-state: wrote calibration snapshot to %s", target)
+    return True
+
+
+def _parse_sample_entries(raw: object) -> list[tuple[int, int, float]]:
+    """Coerce persisted ``[coded, new, ms]`` lists, dropping bad entries.
+
+    A malformed entry is skipped while valid siblings survive, so one corrupt
+    row never discards a whole window.
+    """
+    if not isinstance(raw, list):
+        return []
+    entries: list[tuple[int, int, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        coded, new, ms = item
+        if isinstance(coded, bool) or isinstance(new, bool):
+            continue
+        if not isinstance(coded, (int, float)) or not isinstance(new, (int, float)):
+            continue
+        try:
+            ms_float = float(ms)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ms_float) or ms_float <= 0.0:
+            continue
+        c = int(coded)
+        n = int(new)
+        if c < 0 or n < 0:
+            continue
+        entries.append((c, n, ms_float))
+    return entries
+
+
+def _restore_windows(
+    raw: object, windows: dict[tuple[str, int], deque]
+) -> int:
+    """Install validated ``(model, bucket)`` windows from *raw*; count restored."""
+    if not isinstance(raw, dict):
+        return 0
+    restored = 0
+    for model, buckets in raw.items():
+        if not isinstance(model, str) or not isinstance(buckets, dict):
+            continue
+        for bucket_str, samples in buckets.items():
+            try:
+                bucket = int(bucket_str)
+            except (TypeError, ValueError):
+                continue
+            entries = _parse_sample_entries(samples)[:WINDOW_SAMPLES]
+            if not entries:
+                continue
+            windows[(model, bucket)] = deque(entries, maxlen=WINDOW_SAMPLES)
+            restored += 1
+    return restored
+
+
+def _restore_reference_history(raw: dict) -> None:
+    """Restore ``_last_prompt_tokens`` / ``_recent_prompt_tokens`` from *raw*."""
+    _last_prompt_tokens.clear()
+    raw_last = raw.get("last_prompt_tokens")
+    if isinstance(raw_last, dict):
+        for model, tokens in raw_last.items():
+            if not isinstance(model, str) or isinstance(tokens, bool):
+                continue
+            if not isinstance(tokens, (int, float)):
+                continue
+            value = int(tokens)
+            if value > 0:
+                _last_prompt_tokens[model] = value
+    _recent_prompt_tokens.clear()
+    raw_recent = raw.get("recent_prompt_tokens")
+    if isinstance(raw_recent, dict):
+        for model, history in raw_recent.items():
+            if not isinstance(model, str) or not isinstance(history, list):
+                continue
+            values: list[int] = []
+            for tokens in history:
+                if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+                    continue
+                value = int(tokens)
+                if value > 0:
+                    values.append(value)
+            values = values[-REFERENCE_HISTORY_SAMPLES:]
+            if values:
+                _recent_prompt_tokens[model] = deque(
+                    values, maxlen=REFERENCE_HISTORY_SAMPLES
+                )
+
+
+def load_calibration_state(path: str | Path | None = None) -> tuple[int, int]:
+    """Restore calibration windows and reference history from disk.
+
+    Reads the snapshot written by :func:`save_calibration_state` and **replaces**
+    (never merges) the module-level windows, so a reload is deterministic and a
+    stale in-memory window cannot survive it. Sample triples are validated and
+    truncated to :data:`WINDOW_SAMPLES`; the reference history is truncated to
+    :data:`REFERENCE_HISTORY_SAMPLES`.
+
+    Corruption tolerance (mirrors ``load_provider_state``): a missing,
+    unreadable, malformed, non-object or foreign-version file logs a message
+    and restores nothing — calibration then starts from the bounded cold prior
+    (AC2), never from guessed coefficients. This function never raises.
+
+    Returns ``(restored_mixed, restored_cold)`` — the number of
+    ``(model, bucket)`` windows restored into ``_samples`` +
+    ``_contended_samples``, and into ``_cold_samples``.
+    """
+    target = Path(path) if path is not None else _state_file
+    if target is None:
+        return (0, 0)
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        logger.info(
+            "prefill-eta-state: no calibration snapshot at %s; starting from "
+            "the fresh-process cold prior",
+            target,
+        )
+        return (0, 0)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "prefill-eta-state: ignoring unreadable snapshot %s: %s",
+            target,
+            exc,
+        )
+        return (0, 0)
+    if not isinstance(raw, dict):
+        logger.warning(
+            "prefill-eta-state: ignoring malformed snapshot %s (top-level "
+            "payload is not an object)",
+            target,
+        )
+        return (0, 0)
+    if raw.get("version") != CALIBRATION_STATE_VERSION:
+        logger.warning(
+            "prefill-eta-state: ignoring snapshot %s with version %r "
+            "(expected %d) — foreign file, starting from the fresh-process "
+            "cold prior",
+            target,
+            raw.get("version"),
+            CALIBRATION_STATE_VERSION,
+        )
+        return (0, 0)
+    samples: dict[tuple[str, int], deque] = {}
+    contended: dict[tuple[str, int], deque] = {}
+    cold: dict[tuple[str, int], deque] = {}
+    restored_mixed = _restore_windows(raw.get("samples"), samples)
+    restored_mixed += _restore_windows(raw.get("contended_samples"), contended)
+    restored_cold = _restore_windows(raw.get("cold_samples"), cold)
+    _samples.clear()
+    _samples.update(samples)
+    _contended_samples.clear()
+    _contended_samples.update(contended)
+    _cold_samples.clear()
+    _cold_samples.update(cold)
+    _restore_reference_history(raw)
+    logger.info(
+        "prefill-eta-state: restored %d mixed and %d cold calibration windows "
+        "from %s",
+        restored_mixed,
+        restored_cold,
+        target,
+    )
+    return (restored_mixed, restored_cold)
+
+
+def persist_calibration_state_best_effort(*, force: bool = False) -> bool:
+    """Persist the calibration snapshot, swallowing (but logging) failures.
+
+    Called from the sample recorders on the dispatch path. A failed persist
+    only means the process's calibration is lost on the next restart — no
+    worse than the pre-persistence behaviour — so it must never raise into the
+    stream.
+    """
+    try:
+        return save_calibration_state(force=force)
+    except Exception:
+        logger.warning(
+            "prefill-eta-state: failed to persist calibration snapshot",
+            exc_info=True,
+        )
+        return False
+
 
 def reset() -> None:
     """Clear all calibration state (test helper / config reload)."""
+    global _last_state_write
     _samples.clear()
     _contended_samples.clear()
     _cold_samples.clear()
     _last_prompt_tokens.clear()
     _recent_prompt_tokens.clear()
+    # A reset process is a fresh process: the next automatic snapshot must
+    # not be throttled by a pre-reset write.
+    _last_state_write = 0.0
 
 
 def bucket_for(prompt_tokens: int) -> int:
@@ -988,6 +1314,10 @@ def record_dispatch_sample(
         history.append(tokens)
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_dispatch_sample failed", exc_info=True)
+    # The rolling window changed: keep the snapshot current (throttled, so a
+    # dispatch flood cannot hammer the disk; a restart loses at most the recent
+    # window's tail). Best-effort — a failed write never reaches the stream.
+    persist_calibration_state_best_effort()
 
 
 def record_cold_measured_sample(
@@ -1059,6 +1389,8 @@ def record_cold_measured_sample(
         history.append(tokens)
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_cold_measured_sample failed", exc_info=True)
+    # The cold window changed: keep the snapshot current (throttled, best-effort).
+    persist_calibration_state_best_effort()
 
 
 def record_abandoned_prefill_sample(
@@ -1153,6 +1485,8 @@ def record_abandoned_prefill_sample(
             history = deque(maxlen=REFERENCE_HISTORY_SAMPLES)
             _recent_prompt_tokens[model_key] = history
         history.append(total)
+        # A cold sample entered the window: keep the snapshot current.
+        persist_calibration_state_best_effort()
         return True
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_abandoned_prefill_sample failed", exc_info=True)

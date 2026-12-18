@@ -1215,12 +1215,46 @@ def _startup_restore_provider_state() -> tuple[int, int]:
         return (0, 0)
 
 
+def _startup_restore_prefill_eta_calibration() -> tuple[int, int]:
+    """Restore persisted prefill-ETA calibration windows (LP-0MXRHA4W70039U80 AC1).
+
+    Configures the module's snapshot target (or leaves persistence disabled
+    when the env override resolves an unusable path) and reloads the sample
+    windows so a restart keeps the admission guard calibrated — the 2026-12-17
+    00:53 restart wiped the windows and repriced every dispatch probe with the
+    cold prior. Best-effort: the loader is corruption-tolerant and never
+    raises, and this wrapper additionally swallows any unexpected error so a
+    bad state file can never block proxy startup.
+
+    Returns:
+        ``(restored_mixed, restored_cold)`` window counts; ``(0, 0)`` when the
+        restore fails or no snapshot exists.
+    """
+    try:
+        from proxy.prefill_eta import (
+            configure_calibration_state,
+            default_calibration_state_file,
+            load_calibration_state,
+        )
+
+        configure_calibration_state(default_calibration_state_file())
+        return load_calibration_state()
+    except Exception:
+        logger.warning(
+            "Failed to restore prefill-ETA calibration; starting from the "
+            "fresh-process cold prior",
+            exc_info=True,
+        )
+        return (0, 0)
+
+
 def _startup_launch_persistence_tasks():
     """Load persisted counts and spawn background persist/broadcast loops."""
     global counts_persist_task, tokens_persist_task, periodic_broadcast_task
     load_counts()
     load_token_counts()
     _startup_restore_provider_state()
+    _startup_restore_prefill_eta_calibration()
     try:
         loop = asyncio.get_running_loop()
         if counts_persist_task is None:

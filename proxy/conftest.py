@@ -272,6 +272,29 @@ def _isolate_provider_availability_state(tmp_path, monkeypatch):
     provider._usage_limit_last_probe.clear()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_prefill_eta_calibration_state(tmp_path, monkeypatch):
+    """Isolate the persisted prefill-ETA calibration snapshot between tests.
+
+    The calibration windows are snapshotted to ``proxy/prefill-eta-state.json``
+    as samples are recorded and reloaded at startup (LP-0MXRHA4W70039U80), so a
+    test that records a sample or exercises the startup hook must never touch
+    the real runtime file. Point the env override at a per-test temporary path
+    and leave persistence unconfigured (the library default) unless a test
+    explicitly configures it — the in-memory windows are left alone so tests
+    that seed calibration keep working unchanged.
+    """
+    import proxy.prefill_eta as prefill_eta
+
+    monkeypatch.setenv(
+        prefill_eta.PREFILL_ETA_STATE_FILE_ENV,
+        str(tmp_path / "prefill-eta-state.json"),
+    )
+    prefill_eta.configure_calibration_state(None)
+    yield
+    prefill_eta.configure_calibration_state(None)
+
+
 def _find_live_e2e_summary_data() -> tuple[dict[str, Any] | None, str | None]:
     """Locate live E2E summary payload and best available text rendering."""
     module_names = (

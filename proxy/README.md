@@ -1645,6 +1645,7 @@ before now, wrapping circularly" rule.
 | `ANTHROPIC_API_KEY` | API key for Anthropic |
 | `PROXY_PORT` | Override proxy web server port (default: 8000 prod, 8001 dev) |
 | `LLAMA_PROXY_PROVIDER_STATE_FILE` | Override the provider-availability state file (default: `proxy/provider-state.json`). Used by tests; `_provider_unavailable_until` and the explicit-duration `_usage_reset_at` quarantine (plus its `usage_reset_window` metadata) are persisted here (guessed quarantines are not) |
+| `LLAMA_PROXY_PREFILL_ETA_STATE_FILE` | Override the prefill-ETA calibration snapshot file (default: `proxy/prefill-eta-state.json`). The rolling calibration windows and reference-prompt history are written here (throttled, atomically) and reloaded at startup so a proxy restart does not drop to the uncalibrated cold prior (LP-0MXRHA4W70039U80) |
 | `LLAMA_PROXY_USAGE_LIMIT_GUESS_CAP_SECONDS` | Cap (seconds) applied to a guessed (period-name-only) usage-limit quarantine; default 24h. Overridden by `server.usage_limit_guess_cap_seconds` |
 | `LLAMA_SERVER_PORT` | Override llama-server backend port (default: 8080 prod, 8081 dev) |
 | `PORT` | Override backend port (alias for LLAMA_SERVER_PORT) |
@@ -3713,6 +3714,7 @@ Logs are written with time-based rotation:
 | `request_counts.json` | Persisted request counters (endpoint keys) | Updated periodically and on reset |
 | `token_counts.json` | Persisted token counters (endpoint keys + totals) | Updated periodically and on reset |
 | `provider-state.json` | Persisted provider cooldowns and usage-limit account quarantine (with the per-account quota `usage_reset_window`) (beside `proxy/.mode`, **not** in the log directory) | Rewritten atomically on each availability change; expired entries pruned; restored at startup |
+| `prefill-eta-state.json` | Persisted prefill-ETA calibration snapshot: the rolling solitary/contended/cold sample windows and the reference-prompt history (beside `proxy/.mode`, **not** in the log directory) (LP-0MXRHA4W70039U80) | Rewritten atomically (throttled to one write per 30 s) as samples are recorded; restored at startup so a restart keeps `prefill_eta_calibrated`/`deadline_capacity_calibrated` true |
 
 ### Proxy Log Settings
 - **Rotation**: Every 6 hours

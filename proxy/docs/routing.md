@@ -3298,6 +3298,31 @@ the guard enforces can never drift apart (LP-0MVICD2YW004DJPV).
   `local_admission_guard_min_samples` (5) observations a bucket, the guard is
   inert — today's queueing behaviour is byte-for-byte unchanged. It can never
   refuse on a guess.
+- **Calibration survives restarts** (LP-0MXRHA4W70039U80, AC1): the rolling
+  windows (`_samples` / `_contended_samples` / `_cold_samples`) plus the
+  reference-prompt history live only in process memory, so a proxy restart
+  used to wipe them and repriced every dispatch with the cold prior — the
+  2026-12-17 00:53 incident, where `prefill_eta_calibrated` flipped to
+  `false` and `deadline_capacity_tokens` fell 109,484 → 46,153. Each recorded
+  sample now also writes (throttled to one snapshot per 30 s) a versioned
+  snapshot to `proxy/prefill-eta-state.json` (beside `provider-state.json`;
+  path override `LLAMA_PROXY_PREFILL_ETA_STATE_FILE`), atomically (temp file
+  + `os.replace`), and the proxy reloads it at startup
+  (`prefill-eta-state: restored N mixed and M cold calibration windows`). A
+  missing/unreadable/malformed/foreign-version file restores nothing and
+  never blocks startup — the process simply starts from the bounded cold
+  prior below. Rollback: point `LLAMA_PROXY_PREFILL_ETA_STATE_FILE` at an
+  unusable path (`/dev/null`) to disable persistence.
+- **Bounded uncalibrated cold prior** (LP-0MXRHA4W70039U80, AC2): a fresh
+  process with no snapshot prices from the **bounded default** rate
+  (0.5 ms/cached + 3.9 ms/fresh token ≈ 254 tok/s) and the guard stays
+  **fail-open** — an uncalibrated price is inert, can only admit, and never
+  manufactures a `prefill_eta_exceeds_deadline` refusal (the flat cold-prefill
+  token cap is the single calibration-independent bound and still applies).
+  The 2026-12-17 00:53 dispatch probe (`estimated_tokens=9600`, idle pool) is
+  therefore admitted even on a clean start, and
+  `deadline_capacity_tokens` publishes 46,153 (informational,
+  `deadline_capacity_calibrated=false`) instead of starving the GPU.
 - **Cache-warm stays local**: a 90 %-cached 100k prompt costs
   `0.9*100k*0.5 ms + 0.1*100k*3.9 ms ≈ 84 s` of its own prefill and is
   admitted behind a *free* gate, while the same prompt cache-cold costs
