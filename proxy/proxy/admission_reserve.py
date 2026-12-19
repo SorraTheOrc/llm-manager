@@ -1198,8 +1198,13 @@ def _resolve_cached_ratio(
     else ``"body"`` (the caller's own ``cached_ratio``) or ``"none"`` when
     the body carried no ratio at all.
 
+    The measurement is the slot's **cached prefix** (``cached_prefix_tokens``:
+    ``n_prompt_tokens_cache``, else ``n_past``), never
+    ``n_prompt_tokens_processed`` — newly prefilled tokens are not reusable
+    (LP-0MXUAJQS60060IO4).
+
     Fail-open by construction: an unknown/stale view, a session that owns no
-    slot, or a slot that did not report ``context_tokens`` all leave the
+    slot, or a slot that did not report a cached-prefix field all leave the
     caller's ratio in place (LP-0MVN1IQTF0037WTG AC1 fallback ladder).
     """
     if not session_id or estimated_tokens <= 0:
@@ -1210,12 +1215,12 @@ def _resolve_cached_ratio(
         view = get_residency_view()
         if not view.known:
             return body_ratio, ("body" if body_ratio > 0.0 else "none")
-        context_tokens = view.context_tokens_for_session(session_id)
+        cached_prefix = view.cached_prefix_tokens_for_session(session_id)
     except Exception:
         return body_ratio, ("body" if body_ratio > 0.0 else "none")
-    if context_tokens is None:
+    if cached_prefix is None:
         return body_ratio, ("body" if body_ratio > 0.0 else "none")
-    reusable = min(int(context_tokens), int(estimated_tokens))
+    reusable = min(int(cached_prefix), int(estimated_tokens))
     return min(1.0, max(0.0, reusable / float(estimated_tokens))), "live"
 
 

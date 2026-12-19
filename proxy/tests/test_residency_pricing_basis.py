@@ -56,6 +56,8 @@ class _Slot:
     def __init__(self, session_id: str, context_tokens: int | None):
         self.owner_session = session_id
         self.context_tokens = context_tokens
+        # LP-0MXUAJQS60060IO4: the fixture value is the resident prefix.
+        self.cached_prefix_tokens = context_tokens
         self.is_processing = False
 
 

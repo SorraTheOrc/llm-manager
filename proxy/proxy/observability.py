@@ -34,7 +34,9 @@ HTTP JSON parsing and URL building patterns found in both
   known capacity instead of ``total_slots=0``.
 - ``_query_slots_detail(llama_port, timeout, model)`` — Query the ``/slots``
   endpoint with an optional ``model`` query parameter, returning a list of
-  per-slot dicts with keys ``slot_id``, ``is_processing``, and ``n_decoded``.
+  per-slot dicts with keys ``slot_id``, ``is_processing``, ``n_decoded``,
+  ``context_tokens`` (prefill progress) and ``cached_prefix_tokens``
+  (resident prefix; LP-0MXUAJQS60060IO4).
   Both query helpers derive their values from one shared payload via
   ``derive_slots_from_payload()`` (LP-0MVVXGLTM008ROJ9).
 - ``_query_slots_progress(llama_port, timeout, model)`` — Query the ``/slots``
@@ -1411,7 +1413,9 @@ def derive_slots_from_payload(
 
     The per-slot dict shape is unchanged from the previous detail query
     (``slot_id``, ``is_processing``, ``n_decoded``, ``context_tokens``,
-    ``id_task``) so payload parity holds for consumers (AC4).
+    ``id_task``) plus the additive ``cached_prefix_tokens`` resident-prefix
+    measurement (LP-0MXUAJQS60060IO4), so payload parity holds for consumers
+    (AC4).
     """
     if not isinstance(payload, list):
         return None
@@ -1434,6 +1438,7 @@ def derive_slots_from_payload(
                 "n_decoded": n_decoded,
                 "context_tokens": _slot_context_tokens(raw),
                 "id_task": raw.get("id_task"),
+                "cached_prefix_tokens": _slot_cached_prefix_tokens(raw),
             }
         )
     total = len(slots)
@@ -2224,7 +2229,7 @@ def _record_slots_query_failure(reason: str) -> None:
 
 
 def _slot_context_tokens(slot: dict) -> int | None:
-    """Return the slot's current context-token usage (prompt progress).
+    """Return the slot's current **prefill progress** (tokens processed).
 
     The maximum of the slot's ``n_past`` and ``n_prompt_tokens_processed``
     fields when present (older llama.cpp builds that still report per-slot
@@ -2233,6 +2238,11 @@ def _slot_context_tokens(slot: dict) -> int | None:
     (LP-0MSUO5Z0K007HBSS), so ``None`` is the *honest* value on modern
     builds — the caller must not fabricate a context size (LP-0MVGDUVGE0024YAI
     AC3/AC7: null ETA rather than a misleading estimate).
+
+    This is **not** the resident (cached) prefix size: on the deployed build
+    ``n_prompt_tokens_processed`` is the count of *newly prefilled* tokens
+    (LP-0MXUAJQS60060IO4). Residency reads
+    :func:`_slot_cached_prefix_tokens` instead.
     """
     candidates = [
         c
@@ -2240,6 +2250,28 @@ def _slot_context_tokens(slot: dict) -> int | None:
         if isinstance(c, (int, float)) and c >= 0
     ]
     return int(max(candidates)) if candidates else None
+
+
+def _slot_cached_prefix_tokens(slot: dict) -> int | None:
+    """Return the slot's resident (cached) prefix size, or ``None``.
+
+    Prefers ``n_prompt_tokens_cache`` — the count llama-server reports as
+    served from its prompt cache — and falls back to ``n_past`` on older
+    builds that report no cache field. ``n_prompt_tokens_processed`` is
+    deliberately **not** a candidate: it counts newly prefilled tokens, not
+    the resident prefix (LP-0MXUAJQS60060IO4). ``None`` is the honest
+    *unknown* (a build that reports neither field) and must never be read as
+    a zero-size prefix.
+    """
+    for key in ("n_prompt_tokens_cache", "n_past"):
+        value = slot.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value >= 0
+        ):
+            return int(value)
+    return None
 
 
 async def _query_slots_detail(
@@ -2291,6 +2323,12 @@ async def _query_slots_detail(
       :func:`slot_task_id_from_cache` to attribute a dispatch to a backend
       task (LP-0MW959RRO008AAH9 AC10b). Appended last so the pre-existing
       keys keep their positions.
+    - ``cached_prefix_tokens`` (int or ``None``) — the resident (cached)
+      prefix size (:func:`_slot_cached_prefix_tokens`: ``n_prompt_tokens_cache``
+      else ``n_past``, ``None`` when unknown), kept separate from the
+      prefill-progress ``context_tokens`` so the admission ladder never reads
+      newly prefilled tokens as resident (LP-0MXUAJQS60060IO4). Appended last
+      so the pre-existing keys keep their positions.
 
     Returns an empty list on any failure (HTTP error, connection error,
     timeout, or unexpected response shape).

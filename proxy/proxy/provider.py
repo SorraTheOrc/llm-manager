@@ -3549,7 +3549,7 @@ IDLE_OVERRIDABLE_SKIP_REASONS: tuple[str, ...] = (
 )
 
 #: Provenance of a residency measurement, reported in the admission log line.
-RESIDENCY_SOURCE_MEASURED = "measured"       # live context_tokens from /slots
+RESIDENCY_SOURCE_MEASURED = "measured"       # live cached prefix from /slots
 RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH = "measured_last_dispatch"
 #: A live slot measured exactly 0 but the session has a **recorded prefix**
 #: whose message fingerprints still prefix-match the incoming conversation, so
@@ -3585,7 +3585,7 @@ WARMTH_DECLINE_REASONS = (
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
-#: ``context_tokens`` (LP-0MVT2PY3J00077W6).
+#: cached-prefix field (LP-0MVT2PY3J00077W6).
 RESIDENCY_SOURCE_SESSION_SLOT = "session_slot"  # owns the slot, size unknown
 RESIDENCY_SOURCE_NON_RESIDENT = "non_resident"  # owns no slot (view is fresh)
 RESIDENCY_SOURCE_UNKNOWN = "unknown"            # no fresh view and no ownership
@@ -3739,7 +3739,7 @@ def measurement_reason(
 
     Deterministic precedence (LP-0MVT2Q1SD009JLKD), first match wins:
 
-    1. a **measured** source (live ``context_tokens`` or the last measured
+    1. a **measured** source (live cached prefix or the last measured
        dispatch) ⇒ ``measured`` — a real measurement needs no reason, and the
        capture rollback never re-labels one;
     2. a **slot-owning** session (``session_slot``) ⇒
@@ -4395,7 +4395,7 @@ def _measured_last_dispatch_total(
 
     llama-server's own ``prompt_progress`` ``total`` is the only measurement of
     the session's prefix available on a build that reports no per-slot
-    ``context_tokens``. Purely in-process (no ``/slots`` query, so the >15 s
+    cached-prefix field. Purely in-process (no ``/slots`` query, so the >15 s
     ``/slots`` hold cannot stall admission — ``LP-0MUXTW4MD003TVIC``).
 
     Fail-open by contract: a missing model/session, a missing store entry, a
@@ -4435,14 +4435,16 @@ def resolve_resident_prefix(
 
     The fallback ladder (never a hard local outage):
 
-    1. ``context_tokens`` known ⇒ measured ratio
-       ``min(context_tokens, estimated_tokens) / estimated_tokens``;
-    2. ``context_tokens`` unknown but the session owns a live slot *and* a
+    1. the slot's **cached prefix** (``cached_prefix_tokens`` —
+       ``n_prompt_tokens_cache``, else ``n_past``; never
+       ``n_prompt_tokens_processed``, LP-0MXUAJQS60060IO4) known ⇒ measured
+       ratio ``min(cached_prefix, estimated_tokens) / estimated_tokens``;
+    2. cached prefix unknown but the session owns a live slot *and* a
        prior local dispatch was measured ⇒ measured ratio from that dispatch's
        ``total`` (``measured_last_dispatch``: the deployed llama.cpp b8782
-       build reports no per-slot ``context_tokens``, so rung 1 is unreachable
+       build reports no per-slot cached-prefix field, so rung 1 is unreachable
        there — LP-0MVT2PY3J00077W6);
-    3. ``context_tokens`` and the store unknown but the session owns the slot ⇒
+    3. cached prefix and the store unknown but the session owns the slot ⇒
        treat as resident (the restore path: the slot holds this session's
        prefix but nothing measures its size);
     4. neither ⇒ non-resident (the caller then falls back to today's
@@ -4540,7 +4542,14 @@ def resolve_resident_prefix(
         except Exception:
             slot = None
 
-    context_tokens = getattr(slot, "context_tokens", None) if slot is not None else None
+    # LP-0MXUAJQS60060IO4: the residency measurement is the slot's **cached
+    # prefix** (``n_prompt_tokens_cache``, else ``n_past``), never
+    # ``n_prompt_tokens_processed`` — on the deployed build that field is the
+    # count of *newly prefilled* tokens (4 on a 34 219-token prompt), which
+    # priced a warm prompt as a cold stranger. Unknown stays unknown.
+    cached_prefix = (
+        getattr(slot, "cached_prefix_tokens", None) if slot is not None else None
+    )
     owner = getattr(slot, "owner_session", None) if slot is not None else None
     if slot is not None and owner is None:
         owner = _session_owns_slot(session_id, endpoint)
@@ -4555,11 +4564,11 @@ def resolve_resident_prefix(
     # restorable prefix. The zero is remembered and returned unchanged if no
     # recorded rung can answer, which keeps ``residency_cause=measured_zero``
     # honest for a genuinely cold session.
-    zero_measured_context = context_tokens is not None and int(context_tokens) == 0
+    zero_measured_context = cached_prefix is not None and int(cached_prefix) == 0
 
     _own_ratio_measured = None
-    if context_tokens is not None and not zero_measured_context and estimated_tokens > 0:
-        reusable = min(int(context_tokens), int(estimated_tokens))
+    if cached_prefix is not None and not zero_measured_context and estimated_tokens > 0:
+        reusable = min(int(cached_prefix), int(estimated_tokens))
         _own_ratio_measured = min(1.0, max(0.0, reusable / float(estimated_tokens)))
         # Rung 1 normally answers immediately. It defers only when the shared
         # prompt cache is measurably BETTER for this prompt than the session's own
@@ -4577,7 +4586,7 @@ def resolve_resident_prefix(
             _warm_better = False
         if not _warm_better:
             return ResidentPrefixFacts(
-                n_past_actual=int(context_tokens),
+                n_past_actual=int(cached_prefix),
                 reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_MEASURED,
@@ -4683,10 +4692,10 @@ def resolve_resident_prefix(
     # the ladder — there is no upstream `facts` to consult.
     _warmth_trigger_ratio = float(warmth_trigger_min_ratio or 0.0)
     _own_ratio_for_warmth = 0.0
-    if context_tokens is not None and estimated_tokens > 0:
+    if cached_prefix is not None and estimated_tokens > 0:
         try:
             _own_ratio_for_warmth = min(
-                1.0, max(0.0, min(int(context_tokens), int(estimated_tokens))
+                1.0, max(0.0, min(int(cached_prefix), int(estimated_tokens))
                          / float(estimated_tokens))
             )
         except (TypeError, ValueError):
@@ -4811,7 +4820,7 @@ def resolve_resident_prefix(
 #: Residency sources whose ``n_past_actual`` the ETA may price from
 #: (LP-0MWRQ6LSV009DVP4 AC1, widened by LP-0MXHMXRI0009E2QK).
 #:
-#: ``measured`` is a live ``context_tokens`` reading; ``measured_last_dispatch``
+#: ``measured`` is a live cached-prefix reading; ``measured_last_dispatch``
 #: is the ``(model, session)`` store. Both observe what is resident.
 #:
 #: ``routing_credit`` is included because it is the ratio the routing decision
@@ -5138,7 +5147,8 @@ def _log_residency_decision(
         # slot (``n_past_actual=none``) and make ``proxy-usage-analysis`` count
         # a non-measurement in its "measured ratio" denominator and in the
         # resident/evicted ratio rows (LP-0MVNPZY22008B536). A genuine
-        # measured 0 (a slot reporting ``context_tokens=0``) still logs 0.0000.
+        # measured 0 (a slot reporting ``cached_prefix_tokens=0``) still logs
+        # 0.0000.
         measured_ratio = n_past is not None and isinstance(reuse, (int, float))
         # Additive provenance field, immediately after ``residency_source=``
         # (LP-0MVT2PY3J00077W6): a measured decision says so; a decision that
@@ -5474,7 +5484,8 @@ def _should_skip_local_verdict(
        sidecar ratio and logs ``admit_predicted`` / ``skip_predicted`` again
        (LP-0MW81DJZ60049X5W);
     3. **resident-prefix gate** — admit only when the session's *measured*
-       reusable prefix (live `/slots` `context_tokens`, else the session's last
+       reusable prefix (live `/slots` cached prefix — `n_prompt_tokens_cache`,
+       else `n_past`; LP-0MXUAJQS60060IO4 — else the session's last
        measured dispatch — see `resolve_resident_prefix`) is at least
        `resident_prefix_min_ratio` of the prompt, else skip with
        `resident_prefix_insufficient`; a *measured zero* (fresh view, no slot

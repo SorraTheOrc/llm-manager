@@ -131,6 +131,8 @@ class TestDirectModelInstancePolling:
             "n_decoded": 0,
             "context_tokens": None,
             "id_task": None,
+            # LP-0MXUAJQS60060IO4: the additive resident-prefix field.
+            "cached_prefix_tokens": None,
         }
         assert detail[1] == {
             "slot_id": 1,
@@ -138,6 +140,7 @@ class TestDirectModelInstancePolling:
             "n_decoded": 42,
             "context_tokens": None,
             "id_task": None,
+            "cached_prefix_tokens": None,
         }
 
     def test_direct_polling_parses_progress(self):

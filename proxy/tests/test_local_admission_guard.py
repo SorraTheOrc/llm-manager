@@ -4188,8 +4188,9 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
 # derive_slots_from_payload() snapshot derivation: the recorded warm case must
 # dispatch locally, never remote.
 #
-# Red-first: the marker names the fix children; the implementing child removes
-# it, and a strict XPASS then fails until they do.
+# LP-0MXUAJQS60060IO4: the misread fix (the cached prefix is the resident
+# prefix, never n_prompt_tokens_processed) landed, so this regression is now a
+# plain green test; the xfail marker that named the fix children is removed.
 # ---------------------------------------------------------------------------
 
 RECORDED_WARM_SESSION = "herdr-1797618818-2668634-11120"
@@ -4198,15 +4199,6 @@ RECORDED_WARM_NEW_TOKENS = 4
 RECORDED_WARM_CACHED_TOKENS = RECORDED_WARM_TOKENS - RECORDED_WARM_NEW_TOKENS
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "LP-0MXUAJQS60060IO4 / LP-0MXUAJRHO005ROMN: the deployed /slots "
-        "snapshot reads n_prompt_tokens_processed as the resident prefix, so "
-        "the recorded warm prompt is priced 34215 cold tokens and bounced "
-        "remote"
-    ),
-)
 @pytest.mark.asyncio
 async def test_recorded_warm_prompt_slot_snapshot_dispatches_local(
     mixed_model_config, caplog
@@ -4301,3 +4293,202 @@ async def test_recorded_warm_prompt_slot_snapshot_dispatches_local(
     assert "cache_state=warm" in messages
     assert "new_tokens=4 " in messages
     assert "reason=prefill_budget_exceeded" not in messages
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXUAJQS60060IO4 — the resident prefix is the cached prefix, never
+# n_prompt_tokens_processed
+#
+# The deployed llama.cpp build reports the prompt state as
+# ``n_prompt_tokens`` / ``n_prompt_tokens_cache`` / ``n_prompt_tokens_processed``
+# and no ``n_past``. Reading ``n_prompt_tokens_processed`` (newly prefilled
+# tokens) as the resident prefix priced a warm 34 219-token prompt at 34 215
+# cold tokens; the ladder must read ``n_prompt_tokens_cache`` (falling back to
+# ``n_past`` on older builds) and treat unknown as unknown. Prefill-progress
+# reporting keeps its own field, unchanged.
+# ---------------------------------------------------------------------------
+
+DEPLOYED_WARM_PAYLOAD = [
+    {
+        "id": 0,
+        "is_processing": True,
+        "n_prompt_tokens": RECORDED_WARM_TOKENS,
+        "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+        "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+    }
+]
+
+
+@pytest.fixture
+def _isolate_slot_snapshot():
+    """Save/restore the cached ``/slots`` snapshot and ownership registry."""
+    previous_cache = list(observability._last_slot_details_cache)
+    previous_at = observability._last_slot_details_at
+    previous_owners = dict(session_registry._slot_owners)
+    try:
+        yield
+    finally:
+        observability._last_slot_details_cache[:] = previous_cache
+        observability._last_slot_details_at = previous_at
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners.update(previous_owners)
+
+
+def _install_slots_snapshot(payload: list, owner_session: str) -> dict:
+    """Derive *payload* through the real snapshot path and install it."""
+    derived = observability.derive_slots_from_payload(payload)
+    assert derived is not None
+    _available, _total, slots = derived
+    observability._last_slot_details_cache[:] = [dict(s) for s in slots]
+    observability._last_slot_details_at = time.monotonic() - 0.5
+    session_registry._slot_owners.clear()
+    session_registry._slot_owners[("", 0)] = owner_session
+    return slots[0]
+
+
+def test_derived_snapshot_separates_cached_prefix_from_progress(
+    _isolate_slot_snapshot,
+):
+    """AC1/AC2: the snapshot carries the cached prefix as its own field.
+
+    ``cached_prefix_tokens`` is ``n_prompt_tokens_cache`` (34 215), while
+    ``context_tokens`` keeps the prefill-progress semantics (4) — the two
+    quantities are no longer overloaded onto one field.
+    """
+    slot = _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+    assert slot["cached_prefix_tokens"] == RECORDED_WARM_CACHED_TOKENS
+    assert slot["context_tokens"] == RECORDED_WARM_NEW_TOKENS
+
+
+def test_resolve_resident_prefix_prices_cached_prefix_not_processed(
+    _isolate_slot_snapshot,
+):
+    """AC1/AC3: the ladder returns the cached-prefix count, not the
+    processed count, and the recorded case prices ~4 new tokens.
+    """
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    facts = provider.resolve_resident_prefix(
+        RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == RECORDED_WARM_CACHED_TOKENS, (
+        "the resident prefix must be n_prompt_tokens_cache "
+        f"({RECORDED_WARM_CACHED_TOKENS}), not n_prompt_tokens_processed "
+        f"({RECORDED_WARM_NEW_TOKENS})"
+    )
+    assert facts.reuse_ratio == pytest.approx(
+        RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS
+    )
+    # The recorded regression's price: ~4 new tokens, never 34 215.
+    priced_new_tokens = RECORDED_WARM_TOKENS - min(
+        facts.n_past_actual, RECORDED_WARM_TOKENS
+    )
+    assert priced_new_tokens == RECORDED_WARM_NEW_TOKENS
+
+
+def test_resolve_resident_prefix_eta_pricing_uses_cached_prefix(
+    _isolate_slot_snapshot,
+):
+    """The admission guard's ETA prices from the cached-prefix measurement."""
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    measured_n_past, facts = provider._resolve_eta_residency(
+        None, RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert measured_n_past == RECORDED_WARM_CACHED_TOKENS
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+
+
+def test_unknown_cached_prefix_stays_unknown(_isolate_slot_snapshot):
+    """A build reporting only ``n_prompt_tokens_processed`` leaves the
+    prefix **unknown**: rung 1 must not fire on the processed count.
+    """
+    _install_slots_snapshot(
+        [
+            {
+                "id": 0,
+                "is_processing": True,
+                "n_prompt_tokens": RECORDED_WARM_TOKENS,
+                "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+            }
+        ],
+        RECORDED_WARM_SESSION,
+    )
+
+    facts = provider.resolve_resident_prefix(
+        RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    # Unknown size + live ownership: the restore-path rung, never a measured
+    # 4-token prefix.
+    assert facts.source == provider.RESIDENCY_SOURCE_SESSION_SLOT
+    assert facts.n_past_actual is None
+
+
+def test_cached_prefix_falls_back_to_n_past(_isolate_slot_snapshot):
+    """An older build with ``n_past`` and no cache field still measures."""
+    _install_slots_snapshot([{"id": 0, "n_past": 500}], "sess-old-build")
+
+    facts = provider.resolve_resident_prefix("sess-old-build", 1_000)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 500
+
+
+def test_prefill_progress_source_semantics_unchanged():
+    """AC2: the progress consumer keeps ``max(n_past, n_prompt_tokens_processed)``."""
+    assert (
+        observability._slot_context_tokens(
+            {"n_past": 10, "n_prompt_tokens_processed": 4}
+        )
+        == 10
+    )
+    # Deployed shape: progress is the processed count, as before.
+    assert (
+        observability._slot_context_tokens(
+            {
+                "n_prompt_tokens": RECORDED_WARM_TOKENS,
+                "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+                "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+            }
+        )
+        == RECORDED_WARM_NEW_TOKENS
+    )
+    assert observability._slot_context_tokens({}) is None
+
+
+def test_cached_prefix_source_preference():
+    """AC1: the cached-prefix source prefers the cache field, then ``n_past``,
+    and never the processed count.
+    """
+    assert (
+        observability._slot_cached_prefix_tokens(
+            {"n_prompt_tokens_cache": 7, "n_past": 3}
+        )
+        == 7
+    )
+    assert observability._slot_cached_prefix_tokens({"n_past": 3}) == 3
+    assert (
+        observability._slot_cached_prefix_tokens(
+            {"n_prompt_tokens_processed": 4}
+        )
+        is None
+    )
+    assert observability._slot_cached_prefix_tokens({}) is None
+
+
+def test_admission_reserve_live_pricing_uses_cached_prefix(_isolate_slot_snapshot):
+    """The reservation path prices the reusable prefix from the cached prefix."""
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    ratio, source = admission_reserve._resolve_cached_ratio(
+        0.0, RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert source == "live"
+    assert ratio == pytest.approx(
+        RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS
+    )

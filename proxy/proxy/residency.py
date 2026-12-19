@@ -70,17 +70,25 @@ class SlotResidency:
     endpoint: str
     slot_id: int
     owner_session: str | None
+    #: Prefill progress (``max(n_past, n_prompt_tokens_processed)``) — NOT the
+    #: resident prefix; kept for progress consumers
+    #: (LP-0MXUAJQS60060IO4).
     context_tokens: int | None
     is_processing: bool
     #: The snapshot's decoded-token count (``next_token.n_decoded``). ``None``
     #: when the build does not publish it; ``0``/``None`` while processing is
     #: prompt prefill, ``> 0`` is decode (see ``infer_slot_phase``).
     n_decoded: int | None = None
+    #: The resident (cached) prefix size the snapshot reports
+    #: (``n_prompt_tokens_cache``, else ``n_past``; ``None`` = unknown).
+    #: This is the residency measurement — never ``n_prompt_tokens_processed``
+    #: (LP-0MXUAJQS60060IO4).
+    cached_prefix_tokens: int | None = None
 
     @property
     def reusable(self) -> int | None:
         """Alias making the AC1/AC5 field name explicit at call sites."""
-        return self.context_tokens
+        return self.cached_prefix_tokens
 
     @property
     def prefilling(self) -> bool:
@@ -125,14 +133,25 @@ class ResidencyView:
     def context_tokens_for_session(
         self, session_id: str | None, endpoint: str | None = None
     ) -> int | None:
-        """Return the session's measured reusable prefix, or ``None``.
+        """Return the session's reported prefill progress, or ``None``.
 
-        ``None`` means *unknown*: either the session owns no slot or the
-        owning slot did not report ``context_tokens`` (llama.cpp b8782 dropped
-        ``n_past``), which the admission ladder must not read as zero.
+        This is **not** the resident prefix (LP-0MXUAJQS60060IO4); residency
+        pricing uses :meth:`cached_prefix_tokens_for_session`.
         """
         slot = self.slot_for_session(session_id, endpoint=endpoint)
         return None if slot is None else slot.context_tokens
+
+    def cached_prefix_tokens_for_session(
+        self, session_id: str | None, endpoint: str | None = None
+    ) -> int | None:
+        """Return the session's measured reusable prefix, or ``None``.
+
+        ``None`` means *unknown*: either the session owns no slot or the
+        owning slot reported no cached-prefix field (``n_prompt_tokens_cache``
+        or ``n_past``), which the admission ladder must not read as zero.
+        """
+        slot = self.slot_for_session(session_id, endpoint=endpoint)
+        return None if slot is None else slot.cached_prefix_tokens
 
     # -- per-slot ----------------------------------------------------------
     def owner_of_slot(self, slot_id: int, endpoint: str | None = None) -> str | None:
@@ -245,6 +264,14 @@ def get_residency_view(
             if isinstance(raw_ctx, (int, float)) and raw_ctx >= 0
             else None
         )
+        raw_cached = entry.get("cached_prefix_tokens")
+        cached_prefix_tokens = (
+            int(raw_cached)
+            if isinstance(raw_cached, (int, float))
+            and not isinstance(raw_cached, bool)
+            and raw_cached >= 0
+            else None
+        )
         raw_decoded = entry.get("n_decoded")
         n_decoded = (
             int(raw_decoded)
@@ -260,6 +287,7 @@ def get_residency_view(
                 context_tokens=context_tokens,
                 is_processing=bool(entry.get("is_processing", False)),
                 n_decoded=n_decoded,
+                cached_prefix_tokens=cached_prefix_tokens,
             )
         )
 

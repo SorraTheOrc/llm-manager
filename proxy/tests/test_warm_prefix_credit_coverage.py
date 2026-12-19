@@ -371,6 +371,8 @@ def test_true_optimistic_divergence_still_corrects_and_caps_the_record():
 class _Slot:
     def __init__(self, context_tokens, owner):
         self.context_tokens = context_tokens
+        # LP-0MXUAJQS60060IO4: the fixture value is the resident prefix.
+        self.cached_prefix_tokens = context_tokens
         self.owner_session = owner
         self.is_processing = False
 

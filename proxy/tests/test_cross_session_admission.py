@@ -23,6 +23,8 @@ CONVERSATION = [
 class _Slot:
     def __init__(self, context_tokens):
         self.context_tokens = context_tokens
+        # LP-0MXUAJQS60060IO4: the fixture value is the resident prefix.
+        self.cached_prefix_tokens = context_tokens
         self.owner_session = SESSION
         self.is_processing = False
 

@@ -82,6 +82,9 @@ def _slot(
         "is_processing": processing,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
     entry["id_task"] = id_task
     return entry
