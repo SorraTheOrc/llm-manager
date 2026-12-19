@@ -3,7 +3,22 @@
 **Work item:** LP-0MVWC0FAT0018PMW — *Coordinate restart-free 24 h measurement
 windows across concurrent verification items*
 **Kind:** process / record (no code change, no scheduling knob)
-**Last refreshed:** **2026-12-18T22:20Z — the fresh post-fix 24 h window
+**Last refreshed:** **2026-12-19T22:10Z — the warm-prompt admission-guard fix
+(LP-0MXUAIZFZ004KO2E: `9166f487b` `3853361ad` `79e56c30d` `6caafbae1`
+`58d861ec6`) deployed by LP-0MXUPU8CY001RBTH in a single attributed restart
+(`2026-12-19T22:05:00Z`, pid `1803076`, loaded build `58d861ec6`, clean main
+checkout; llama-server preserved pid `1287310`) — batched at the operator's
+"restart at 22:05" direction with the conservative unmeasured-residency pricing
+LP-0MWM0CT2J006H0RX (`5233dab02`, LP-0MXU99WT60079XBW) already on `dev`.** This
+opens the fresh post-deploy 24 h window `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z`
+for **LP-0MXUAJSX2006C3ZT** (`startOn` set to the window end) — see § 3.1k; the
+same window serves the batched LP-0MWM0CT2J006H0RX validation child
+`LP-0MXU9A2RY006CGQS`. The previous anchor (pid `1287165`, loaded build
+`e1498d5b7`, 2026-12-18T21:59:59Z) ran 24 h 05 m 01 s restart-free
+(2026-12-18T21:59:59Z → 2026-12-19T22:05:00Z) and its windows closed before this
+restart. **Do not restart the proxy inside `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z`**
+(a second `Proxy restart attribution` inside it invalidates the window).
+Before that: **2026-12-18T22:20Z — the fresh post-fix 24 h window
 `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for LP-0MXBECQ8Z001UGBO closed
 restart-free and was measured (§ 3.4): all three residency shares improved
 (`measured_ratio_share_measurable` 8.58 % → 99.9 % (3,422 / 3,425),
@@ -179,17 +194,17 @@ Two consequences drive everything else in this file:
 
 | Fact | Value |
 |---|---|
-| Running proxy | pid **1287165**, `ps -o lstart` **2026-12-18T21:59:57Z** (startup logged 2026-12-18T21:59:59Z) |
-| Restart attribution | `source=manual actor=unknown reason=operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed (2026-12-17T21:55Z -> 2026-12-18T21:55Z) — deploys dev e1498d5b7 (LP-0MXRHC70A0063RQW min-ratio 0.45 + LP-0MXRHC78N009URL9 warm-prefix credit coverage)` — **attributed** |
-| Loaded build | checkout tip at launch = **`e1498d5b7`** (2026-12-18T20:27:26Z; main checkout clean); contains the residency min-ratio tune `local_resident_prefix_min_ratio: 0.45` (LP-0MXRHC70A0063RQW) and the warm-prefix credit-coverage fix (LP-0MXRHC78N009URL9) |
-| Behaviour changes in the delta | The loaded build moves from `b34c4f407` (which included the residency refresh-path fix `1c213ffca`) to `e1498d5b7`: `min_ratio` 0.50 → 0.45, warm-prefix credit coverage, plus the other `dev` commits merged between 2026-12-17T21:35:23Z and 2026-12-18T22:00Z (e.g. LP-0MXRHA*, LP-0MXRHC*). The 24 h window measured in § 3.4 ran entirely on the old loaded build `b34c4f407` and was not affected by this restart (it landed after the window closed) |
-| llama-server | **restarted** with the proxy (new pids at 2026-12-18T22:00Z: 1287310 router, 1287399 embeddings, 1287400 Qwen) — warm KV / prompt cache **not** preserved |
-| Checkout tip at refresh | `e1498d5b7` |
-| Window start | **none armed by this refresh.** The fresh 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for **LP-0MXBECQ8Z001UGBO** (§ 3.1j) closed restart-free and was measured (§ 3.4); this new anchor opens no arm from this item |
-| Earliest a fresh 24 h window can close | **`2026-12-19T22:00:00Z`** (first whole minute after the 21:59:59Z restart, +24 h) |
+| Running proxy | pid **1803076**, `ps -o lstart` **2026-12-19T22:05:05Z** (startup logged 2026-12-19T22:05:07Z; listening on :8000) |
+| Restart attribution | `source=manual actor=unknown reason=LP-0MXUPU8CY001RBTH: deploy warm-prompt admission-guard fix (LP-0MXUAIZFZ004KO2E, 5 commits) — opens post-deploy 24 h window LP-0MXUAJSX2006C3ZT; batched with LP-0MXU99WT60079XBW (loads LP-0MWM0CT2J006H0RX)` — **attributed**; startup log `/tmp/proxy-startup-20261219T220505Z-1802965.log` holds exactly one `Proxy restart attribution` / `Application startup complete` pair |
+| Loaded build | checkout tip at launch = **`58d861ec6`** (2026-12-19T16:28:52Z; main checkout clean); carries the warm-prompt admission-guard epic LP-0MXUAIZFZ004KO2E and LP-0MWM0CT2J006H0RX `5233dab02` |
+| Behaviour changes in the delta | The loaded build moves from `e1498d5b7` to `58d861ec6` (`e1498d5b7..HEAD`, 10 commits): the warm-prompt admission-guard epic's five fix commits (`9166f487b` regression tests + warm→remote metric, `3853361ad` precise rejection logging, `79e56c30d` residency `n_prompt_tokens_cache` misread fix, `6caafbae1` deadline price/capacity basis consistency, `58d861ec6` gate/guard warm-prompt reconcile) **and** LP-0MWM0CT2J006H0RX `5233dab02` (conservative unmeasured-residency pricing) — two behaviour changes batched in one restart per the operator's "restart at 22:05" direction — plus docs/measurement-only commits `4bf26dbfb` (LP-0MXBECQ8Z001UGBO), `f3b970c96` (LP-0MWM0CRPQ000E2LJ), `f6455bfbc` (LP-0MWM0CSDL008RB1E), `b1333a3a8` (LP-0MWM0CTPX002K0Z3) |
+| llama-server | **preserved** (pid `1287310`, up since 2026-12-18T22:00:01Z) — warm KV / prompt cache kept (`unchanged local backend config`) |
+| Checkout tip at refresh | `58d861ec6` |
+| Window start | **`2026-12-19T22:06:00Z`** — fresh post-deploy 24 h window for **LP-0MXUAJSX2006C3ZT** (§ 3.1k), start = first whole minute after the attribution (§ 3.4 lesson); the same window serves the batched LP-0MWM0CT2J006H0RX validation child `LP-0MXU9A2RY006CGQS` |
+| Earliest a fresh 24 h window can close | **`2026-12-20T22:06:00Z`** (first whole minute after the 2026-12-19T22:05:07Z attribution, +24 h) |
 | Earliest the 7-day window (V3) can close | none armed; V3 measurement deferred to **2026-12-17T22:00:00Z** (§ 3.1h), unaffected by this refresh's note |
-| Restart-free so far | 2026-12-18T21:59:59Z → now. The previous anchor (pid `742459`, loaded build `b34c4f407`, `reason=LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca …`) ran 2026-12-17T21:54:38Z → 2026-12-18T21:59:59Z (~24 h 05 m) restart-free, closing the LP-0MXBECQ8Z001UGBO window at 21:55:00Z before the next restart |
-| Windows opened / settled by this anchor | **Settled:** **LP-0MXBECQ8Z001UGBO**'s fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` (§ 3.1j) closed restart-free and was measured (§ 3.4): all three shares improved, dominant cause `refresh_stalled` 83.1 % → 0 % of `stale_view` (verdict improved). **Opened:** none from this item. V3 `LP-0MWM0CRPQ000E2LJ`, `LP-0MXB3EPG5006BEKC` (AC5) and `LP-0MXF3MD9I004QM3G` (AC1) remain **deferred to 2026-12-17T22:00:00Z** by the 2026-12-08 producer decision |
+| Restart-free so far | 2026-12-19T22:05:00Z → now. The previous anchor (pid `1287165`, loaded build `e1498d5b7`, `reason=operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed …`) ran 2026-12-18T21:59:59Z → 2026-12-19T22:05:00Z (**24 h 05 m 01 s**) restart-free — its 24 h window closed at 2026-12-19T22:00:00Z before this restart |
+| Windows opened / settled by this anchor | **Opened:** **LP-0MXUAJSX2006C3ZT** fresh post-deploy 24 h window `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z` (§ 3.1k), `startOn` set to the window end with a `startOn clearing condition:` comment; the same window is declared for the batched LP-0MWM0CT2J006H0RX validation child `LP-0MXU9A2RY006CGQS`. **Settled:** none — the previous anchor ran 24 h 05 m 01 s restart-free and its window closed before this restart (§ 3.4) |
 | Supplementary archive (not the LP-0MVZ9U8E7007AXPL measured arm) | `~/proxy-usage-reports/residency-24h-2026-11-30_to-2026-12-01/raw` — the closed 24 h window `2026-11-30 14:47:00 → 2026-12-01 14:47:00` (8 segments: 6 `proxy.log*` incl. `proxy.log.2026-11-30_{14,20}` and `proxy.log.2026-12-01_{02,08,14}` + `proxy.log-2026-12-01_00.gz`, and `llama-server.log-2026-11-30/12-01.gz`), `SHA256SUMS` written, coverage **24.0 h (100 %)**. This is **not** the arm LP-0MVZ9U8E7007AXPL measured (that was its original `23:42` arm, § 3.4); kept as supplementary raw evidence only |
 | Evidence archive for the closed 2026-11-27 windows | `~/proxy-usage-reports/residency-retention-2026-11-29/raw` — 16 segments (`proxy.log*` including the pre-restart rotation `proxy.log.2026-11-29_234135`, plus `llama-server.log-2026-11-27/28/29`) with `SHA256SUMS` verified by `gzip -t` + byte compare. Coverage check for `2026-11-27 21:25:00 → 2026-11-29 23:41:35`: **50.26 h measured of 50.28 h (99.9 %)**, two sub-minute seams (4 s at 21:25:25→21:25:29 and 17 s at 2026-11-28 03:25:17→03:25:34) |
 
@@ -200,6 +215,12 @@ Two consequences drive everything else in this file:
 > re-armed to this anchor in § 3.1 and the evidence for that day is a truncated
 > run, not a measurement.
 
+> ⛔ **Do not restart inside `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z`** —
+> the fresh post-deploy 24 h window opened by the 2026-12-19T22:05:00Z anchor
+> (§ 3.1k) for LP-0MXUAJSX2006C3ZT (and the batched LP-0MWM0CT2J006H0RX
+> validation child LP-0MXU9A2RY006CGQS). A restart inside it invalidates the
+> window; never restart without `--reason "<item id>: <what>"` (§ 4.5).
+>
 > ✅ **The `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` window is closed and
 > measured.** It ran restart-free: no `Starting LLama Proxy Server` / `Proxy
 > restart attribution` / `Logging initialised` / `Shutting down` marker inside
@@ -302,11 +323,12 @@ run **without** `--reason`; the rest name their deploy:
 
 | **2026-12-17T00:53:16** | **210335** | **previous anchor at the 2026-12-17 refresh** — `reason=deploy f5da2238a: LP-0MXPF1E2N0025YFP, LP-0MXP2NSSP004ELU0, LP-0MXBBYCR8005SCNH, LP-0MXBBYHQJ004P07H, LP-0MXKM6FHG003LJK1, LP-0MX5CN15F003KJUR, LP-0MWM8BQ5H008N3WF`; loaded build `f5da2238a`; ran **~21 h 01 m** restart-free (→ 2026-12-17T21:54:38Z) |
 | **2026-12-18T21:59:59** | **1287165** | **anchor of the 2026-12-18T22:20Z refresh (§ 2)** — `reason=operator-requested restart after fresh post-fix 24 h window LP-0MXBECQ8Z001UGBO closed (2026-12-17T21:55Z -> 2026-12-18T21:55Z) — deploys dev e1498d5b7 (LP-0MXRHC70A0063RQW min-ratio 0.45 + LP-0MXRHC78N009URL9 warm-prefix credit coverage)`; **landed 4 m 59 s after the window closed**, so it did not void the measured window (LP-0MXBECQ8Z001UGBO, § 3.4); **llama-server restarted** with the proxy — warm KV / prompt cache not preserved; loaded build `e1498d5b7` |
+| **2026-12-19T22:05:00** | **1803076** | **anchor of the 2026-12-19T22:10Z refresh (§ 2)** — `reason=LP-0MXUPU8CY001RBTH: deploy warm-prompt admission-guard fix (LP-0MXUAIZFZ004KO2E, 5 commits) — opens post-deploy 24 h window LP-0MXUAJSX2006C3ZT; batched with LP-0MXU99WT60079XBW (loads LP-0MWM0CT2J006H0RX)`; attribution timestamp 2026-12-19T22:05:07Z; main checkout clean at `58d861ec6`; **llama-server preserved** (pid `1287310`, up since 2026-12-18T22:00:01Z — warm KV/prompt cache kept); loaded build `58d861ec6`; startup log `/tmp/proxy-startup-20261219T220505Z-1802965.log`; opens the fresh post-deploy 24 h window `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z` for LP-0MXUAJSX2006C3ZT (§ 3.1k) |
 | **2026-12-17T21:54:38** | **742459** | **anchor of the 2026-12-17T21:55Z refresh (§ 2)** — `reason=LP-0MXS3FKOP0067Z1W: deploy residency refresh-path fix 1c213ffca — opens post-fix measurement window LP-0MXBECQ8Z001UGBO`; main checkout clean at `b34c4f407`; **llama-server preserved** (pid 3744891, up since 2026-12-15T20:19:34Z — warm KV/prompt cache kept); loaded build `b34c4f407` (carries `1c213ffca`, `c4d1caa36`, `b34c4f407`); startup log `/tmp/proxy-startup-20261217T215436Z-742353.log`; opens the fresh post-fix 24 h window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` for LP-0MXBECQ8Z001UGBO (§ 3.1j) |
 
 ---
 
-## 3. The calendar — open measurement items (live snapshot 2026-12-18T22:20Z)
+## 3. The calendar — open measurement items (live snapshot 2026-12-19T22:10Z)
 
 ### 3.1 Items that require a restart-free ≥ 24 h window
 
@@ -604,6 +626,34 @@ up since 2026-12-15T20:19:34Z); health probe at deploy showed `status=healthy`,
 | Item | Window it needs | State after the 2026-12-17T21:54:38Z deploy | Action |
 |---|---|---|---|
 | **LP-0MXBECQ8Z001UGBO** (fresh 24 h re-measurement of the three residency shares) | **≥ 24 h** restart-free post-fix | **Measured** — window `2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` closed restart-free (0 in-window restart markers, 24.0 h coverage complete, 6 proxy segments); `measured_ratio_share_measurable` **8.58 % → 99.9 %** (3,422 / 3,425), `stale_view` **19.6 % → 0.06 %** (3 / 5,035), `no_prior_measurement` **24.1 % → 0.02 %** (1 / 5,035); dominant cause `refresh_stalled` **83.1 % of `stale_view` → 0 %**, verdict **improved** / consistent with the refresh-path mechanism. `startOn` cleared | **No action** — record: [`residency-retention-postfix-window-2026-12-17-to-12-18.md`](residency-retention-postfix-window-2026-12-17-to-12-18.md) (see § 3.4) |
+| **LP-0MWM0CRPQ000E2LJ** (V3, 7-day restart-free) | 7-day restart-free | No arm open (§ 3.1h took none); the restart settles nothing | No re-arm — `startOn` remains `2026-12-17T22:00:00Z` |
+| **LP-0MXB3EPG5006BEKC**, **LP-0MXF3MD9I004QM3G** (24 h post-deploy AC5/AC1) | ≥ 24 h post-deploy | Unaffected — still armed for `2026-12-17T22:00:00Z` | No action |
+
+### 3.1k The 2026-12-19T22:05:00Z anchor — the warm-prompt admission-guard deploy (batched with LP-0MWM0CT2J006H0RX)
+
+The `2026-12-19T22:05:00Z` restart (attribution `2026-12-19T22:05:07Z`, pid
+`1803076`, loaded build `58d861ec6`, clean main checkout) deployed the
+warm-prompt admission-guard fixes of epic **LP-0MXUAIZFZ004KO2E** (`9166f487b`
+LP-0MXUB6XBL009R0HK, `3853361ad` LP-0MXUAJQ0I0089QB8, `79e56c30d`
+LP-0MXUAJQS60060IO4, `6caafbae1` LP-0MXUAJS6G005RHW3, `58d861ec6`
+LP-0MXUAJRHO005ROMN) and, batched in the same restart at the operator's
+"restart at 22:05" direction, the conservative unmeasured-residency pricing
+**LP-0MWM0CT2J006H0RX** (`5233dab02`, deploy item LP-0MXU99WT60079XBW). The
+deploy was carried out by **LP-0MXUPU8CY001RBTH** after the 2026-12-19T22:00:00Z
+gate (the previous anchor's 24 h window had closed).
+
+Provenance: `Proxy restart attribution: source=manual actor=unknown
+reason=LP-0MXUPU8CY001RBTH: …` in startup log
+`/tmp/proxy-startup-20261219T220505Z-1802965.log` (one attribution /
+`Application startup complete` pair); `llama-server` preserved (pid `1287310`,
+up since 2026-12-18T22:00:01Z); health probe at deploy showed `status=healthy`,
+`llama_server_running=true`, `tts_server_running=true`,
+`tts_server_healthy=true`, `slots_stale=false`.
+
+| Item | Window it needs | State after the 2026-12-19T22:05:00Z deploy | Action |
+|---|---|---|---|
+| **LP-0MXUAJSX2006C3ZT** (post-deploy 24 h verification for warm-prompt remote fallbacks) | **≥ 24 h** restart-free post-deploy | **Opened** — window `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z` (start = first whole minute after the attribution, per § 3.4); `startOn` set to the window end with a `startOn clearing condition:` comment | Measure from the recorded anchor after the window closes; **do not restart the proxy inside the window** |
+| **LP-0MXU9A2RY006CGQS** (batched LP-0MWM0CT2J006H0RX ≥ 24 h validation) | **≥ 24 h** restart-free post-deploy | Shares the same window `2026-12-19T22:06:00Z → 2026-12-20T22:06:00Z`; its deploy item LP-0MXU99WT60079XBW is superseded by this batched restart and must be closed/amended by the producer | No separate window needed; measure the same window once unblocked |
 | **LP-0MWM0CRPQ000E2LJ** (V3, 7-day restart-free) | 7-day restart-free | No arm open (§ 3.1h took none); the restart settles nothing | No re-arm — `startOn` remains `2026-12-17T22:00:00Z` |
 | **LP-0MXB3EPG5006BEKC**, **LP-0MXF3MD9I004QM3G** (24 h post-deploy AC5/AC1) | ≥ 24 h post-deploy | Unaffected — still armed for `2026-12-17T22:00:00Z` | No action |
 
