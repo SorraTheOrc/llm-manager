@@ -541,6 +541,17 @@ in the working tree is either committed or reverted **and** the restart that
 loads it carries `--reason "<item id>: <what>"` (§ 4.5). A restart-free window on
 an uncommitted config certifies nothing.
 
+**Outcome (2026-12-18) — finding, no arm.** The config was committed (local
+`qwen` dispatch enabled for `plan`/`author`) and the `2026-12-17T21:54:38Z`
+restart was attributed (`LP-0MXS3FKOP0067Z1W`). V3's declared 7-day arm stayed
+void, and no ≥ 7-day restart-free span existed at run time (longest retained
+gap 24.35 h), so the live regime was recorded as a 24 h finding on
+`2026-12-17T21:55:00Z → 2026-12-18T21:55:00Z` (loaded build `b34c4f407`): P1
+never-started share 35.06 % (not met), P2/P3/P5/P6/P7 met, P4 26.75 % outside
+the band and attributed to the co-loaded cheap-refusal conversion. Record:
+[`prefill-deadline-residual-v3-never-started-7d.md`](prefill-deadline-residual-v3-never-started-7d.md).
+No re-arm taken.
+
 ### 3.1i The 2026-12-10T20:59:40Z anchor — the residency slot-ownership deploy
 
 The `2026-12-10T20:59:40Z` restart (pid `853824`, loaded build

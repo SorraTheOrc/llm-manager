@@ -1,0 +1,209 @@
+{
+  "work_item": "LP-0MWM0CRPQ000E2LJ",
+  "title": "V3 never-started 7-day window: voided arm, live-regime finding",
+  "kind": "finding",
+  "generated": "2026-12-19",
+  "band_source": "docs/dev/never-started-regression-band-2026-12-04.json",
+  "declared_window": {
+    "start": "2026-12-07 21:25:00",
+    "end": "2026-12-14 21:25:00",
+    "hours": 168.0,
+    "anchor_restart": "2026-12-07T21:23:59Z",
+    "anchor_pid": 3076712,
+    "anchor_loaded_build": "1059511f2"
+  },
+  "certification": {
+    "declared_start": "2026-12-07 21:25:00",
+    "declared_end": "2026-12-14 21:25:00",
+    "status": "void",
+    "certified": false,
+    "declared_arm_ran_hours": 23.03,
+    "truncating_restarts": [
+      "2026-12-07T21:23:59 (prior arm: truncated the 2026-12-04T16:26:00Z arm at 3 d 4 h 59 m)",
+      "2026-12-08T20:26:39 (unattributed; superseded 50 s later)",
+      "2026-12-08T20:27:29 (unattributed; pid 3878400; loaded build b0ecf599d with uncommitted config)"
+    ],
+    "reason": "The declared 7-day arm was truncated 23 h 01 m in by the two unattributed 2026-12-08 restarts. Per docs/dev/measurement-windows.md § 1 a partial window never yields a PASS; per § 3.1h the producer decision of 2026-12-08T22:15Z deferred the run to startOn 2026-12-17T22:00:00Z with no re-arm, to measure the then-live regime and state it explicitly.",
+    "longest_restart_free_hours_at_runtime": 24.35,
+    "longest_restart_free_gap": "2026-12-16 00:31:59.810 -> 2026-12-17 00:53:16.547 (longest gap between consecutive retained Proxy restart attribution lines, 2026-12-12T16:44:19Z .. 2026-12-18T21:59:59Z; the 7-day span is 168 h, 6.9x longer)",
+    "earliest_retained_restart_marker": "2026-12-12 16:44:19.471",
+    "retained_restart_markers": 35
+  },
+  "window": {
+    "start": "2026-12-17 21:55:00",
+    "end": "2026-12-18 21:55:00",
+    "hours": 24.0,
+    "loaded_build": "b34c4f407",
+    "gate_commit": "babdafd08",
+    "gate_commit_is_ancestor": true,
+    "anchor_restart": "2026-12-17T21:54:38Z",
+    "anchor_pid": 742459,
+    "restarts_in_window": 0,
+    "local_dispatch_enabled": true,
+    "note": "The separate 24 h restart-free window 2026-12-17T21:55:00Z -> 2026-12-18T21:55:00Z (anchor 2026-12-17T21:54:38Z, pid 742459, loaded build b34c4f407) is used only as a live-regime finding; it is NOT a 7-day certification. Its post-window restart (2026-12-18T21:59:59Z, pid 1287165) landed 4 m 59 s after it closed."
+  },
+  "commands": {
+    "residual": "python3 proxy/scripts/analyse_prefill_deadline_residual.py --start \"2026-12-17 21:55:00\" --end \"2026-12-18 21:55:00\" --deadline-seconds 180 --json --output /tmp/v3-residual.json",
+    "mechanism": "python3 proxy/scripts/analyse_never_started_mechanism.py --start \"2026-12-17 21:55:00\" --end \"2026-12-18 21:55:00\" --json --output /tmp/v3-mechanism.json",
+    "usage": "python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py --log-dir /var/log/llama-proxy --llama-log-dir /var/log/llama-proxy --start \"2026-12-17 21:55:00\" --end \"2026-12-18 21:55:00\" --output-dir /tmp/v3-usage --no-discord --no-metrics-update --json --quiet",
+    "admission": "python3 scripts/prefill_admission_conversion.py --since \"2026-12-17 21:55:00\" --until \"2026-12-18 21:55:00\" --json"
+  },
+  "figures": {
+    "P1": {
+      "events": 54,
+      "post_acceptance_evictions": 154,
+      "share_pct": 35.06,
+      "by_reason": {
+        "measured_cache_deficit": 51,
+        "prefill_eta_exceeded": 3
+      },
+      "stall_seconds": 61.7,
+      "stall_seconds_per_hour": 2.571
+    },
+    "P2": {
+      "user_stall_seconds": 1852.6,
+      "hours": 24.0,
+      "stall_seconds_per_hour": 77.192,
+      "events": 154
+    },
+    "P3": {
+      "events": 0,
+      "per_hour": 0.0
+    },
+    "P4": {
+      "local_requests": 2993,
+      "total_requests": 11188,
+      "remote_requests": 8195,
+      "local_share_pct": 26.75,
+      "remote_fallback_events": 6111
+    },
+    "P5": {
+      "refusals": 1478,
+      "total_requests": 11188,
+      "refusal_rate_pct": 13.21,
+      "admits": 2615
+    },
+    "P6": {
+      "user_class_aborts": 154
+    },
+    "P7": {
+      "events": 154,
+      "events_with_release_context": 154,
+      "events_without_release_context": 0,
+      "prefill_queue_wait_exceeded_events": 0,
+      "fell_or_relabelled": "The never-started class did not fall and was not relabelled into prefill_queue_wait_exceeded: it rose to 35.06 % (54 of 154), driven by 51 short-latency measured_cache_deficit events (p50 0.2 s, max 29.9 s)."
+    }
+  },
+  "band_evaluation": {
+    "P1": {
+      "boundary": "≤ 15.64 %",
+      "reading_pct": 35.06,
+      "verdict": "not_met"
+    },
+    "P2": {
+      "boundary": "≤ 180.692 s/h",
+      "reading_s_per_h": 77.192,
+      "verdict": "met"
+    },
+    "P3": {
+      "boundary": "≤ 0.138/h",
+      "reading_per_h": 0.0,
+      "verdict": "met"
+    },
+    "P4": {
+      "boundary": "14.91 % – 24.91 %",
+      "reading_pct": 26.75,
+      "verdict": "finding_outside_band"
+    },
+    "P5": {
+      "boundary": "≤ 21.05 %",
+      "reading_pct": 13.21,
+      "verdict": "met"
+    },
+    "P6": {
+      "boundary": "≥ 10 user-class aborts",
+      "reading": 154,
+      "verdict": "met"
+    },
+    "P7": {
+      "boundary": "contract holds; prefill_queue_wait_exceeded its own bucket",
+      "contract_holds": true,
+      "verdict": "met"
+    }
+  },
+  "side_by_side": {
+    "W4_pre_fix": {
+      "window": "2026-12-02 21:45:00 -> 2026-12-03 21:45:00",
+      "loaded_build": "6b036f043",
+      "P1_share_pct": 10.64,
+      "P1_events": 10,
+      "P1_evictions": 94,
+      "P1_stall_seconds": 1148.9,
+      "P2_s_per_h": 159.992,
+      "P3_per_h": 0.083,
+      "P4_local_share_pct": 19.906,
+      "P5_refusal_rate_pct": 16.0524,
+      "P6_user_class_aborts": 67
+    },
+    "pre_lever_control": {
+      "window": "2026-12-02 00:03:00 -> 2026-12-02 21:44:00",
+      "loaded_build": "0121e6a26",
+      "P1_share_pct": 12.35,
+      "P2_s_per_h": 180.692,
+      "P3_per_h": 0.138,
+      "P4_local_share_pct": 17.9676,
+      "P5_refusal_rate_pct": 20.8936
+    },
+    "V1_label_split": {
+      "window": "2026-11-26 10:18:00 -> 2026-11-27 10:18:00",
+      "loaded_build": "989358278",
+      "P1_share_pct": 9.18,
+      "P1_events": 9,
+      "P1_evictions": 98,
+      "P2_s_per_h": 88.567,
+      "P3_per_h": 0.0,
+      "P6_user_class_aborts": 51
+    }
+  },
+  "mechanism": {
+    "post_acceptance_aborts": 154,
+    "never_started_population": 66,
+    "evidenced_never_started": 54,
+    "unattributable_never_started": 12,
+    "evidenced_by_reason": {
+      "measured_cache_deficit": 51,
+      "prefill_eta_exceeded": 3
+    },
+    "evidenced_elapsed_s": {
+      "p50": 0.2,
+      "max": 29.9,
+      "count": 54
+    },
+    "evidenced_by_mechanism": {
+      "queue_wait_behind_other_prefill": 8,
+      "blind_progress_signal": 0,
+      "admission_could_not_complete": 6,
+      "unclassifiable": 40
+    },
+    "w4_contrast": {
+      "never_started_stall_seconds": 1148.9,
+      "never_started_events": 10,
+      "evidenced_never_started": 10,
+      "unattributable_never_started": 68
+    }
+  },
+  "admission_volume": {
+    "totals": {
+      "admits": 3634,
+      "rejects": 1478,
+      "evictions": 154,
+      "converted_sessions": 187,
+      "conversion_share": 0.974,
+      "abandoned_share": 0.1901
+    }
+  },
+  "attribution": {
+    "confound": "Loaded build b34c4f407 carries the co-loaded cheap-refusal conversion (LP-0MX4UR1ET006Q4XF) and the residency/admission changes merged between babdafd08 and the 2026-12-17 anchor. P4 above the 24.91 % ceiling and the local-admission volume are attributed to that co-loaded regime, not to the never-started gate.",
+    "P4_attribution": "P4 26.75 % is 1.84 pp above the 24.91 % ceiling; the co-loaded cheap-refusal conversion is intended to raise local share, so this is a co-loaded-regime movement and a band re-derivation is raised on the item rather than a clean V3 result."
+  }
+}
