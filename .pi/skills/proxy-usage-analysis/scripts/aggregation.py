@@ -766,6 +766,11 @@ class AnalysisResult:
     # applied (``false`` in ``observe`` mode), and the projected prefill ETA /
     # wait budget in seconds.
     local_admission_events: list[LogEvent] = field(default_factory=list)
+    # Local routing-gate decisions (LP-0MXUB6XBL009R0HK): one event per
+    # ``routing_check`` line in window, carrying the gate's warm evidence
+    # (``cache_state`` / ``new_tokens``) for the warm→remote fallback metric.
+    # Kept out of every pre-existing counter, so those fields stay unchanged.
+    routing_check_events: list[LogEvent] = field(default_factory=list)
     # Status-poll payload events (LP-0MVGR2OXT0096OGK M3): one event per
     # ``status_request`` line inside the window, carrying the calibrated
     # ``prefill_eta_seconds`` prediction and the published ``capacity_hint``.
@@ -2456,6 +2461,7 @@ def aggregate(
     contention_dispatch_events: list[LogEvent] = []
     contention_fallback_events: list[LogEvent] = []
     local_admission_events: list[LogEvent] = []
+    routing_check_events: list[LogEvent] = []
     status_request_events: list[LogEvent] = []
     idle_admit_events: list[LogEvent] = []
     residency_events: list[LogEvent] = []
@@ -2552,6 +2558,14 @@ def aggregate(
             local_stream_events.append(ev)
         if ev.kind == "ttft" and ev.provider in (None, LOCAL_PROVIDER):
             local_ttft_events.append(ev)
+        if ev.kind == "routing_check":
+            # Routing-gate evidence (LP-0MXUB6XBL009R0HK) feeds only the
+            # additive warm→remote metric; collected in-window and skipped
+            # before any pre-existing counter/line tally so those outputs are
+            # unchanged.
+            if window_start <= ev.ts <= window_end:
+                routing_check_events.append(ev)
+            continue
         if not (window_start <= ev.ts <= window_end):
             continue
         total_lines += 1
@@ -2829,6 +2843,7 @@ def aggregate(
         contention_dispatch_events=contention_dispatch_events,
         contention_fallback_events=contention_fallback_events,
         local_admission_events=local_admission_events,
+        routing_check_events=routing_check_events,
         status_request_events=status_request_events,
         capacity_signals=capacity_signal_aggregate,
         denial_attributions=denial_attributions,

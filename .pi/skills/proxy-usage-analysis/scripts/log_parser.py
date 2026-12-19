@@ -406,6 +406,13 @@ ROUTING_IDLE_ADMIT = "routing_idle_admit"
 # meaning, and they reappear verbatim when the documented rollback
 # (``local_unmeasured_residency_cold_enabled: false``) is in force.
 ROUTING_RESIDENT_PREFIX = "routing_resident_prefix"
+# Local routing gate decision (LP-0MXUB6XBL009R0HK): the proxy logs one
+# ``routing_check provider=... model=... estimated_tokens=<n> ... new_tokens=<n>
+# cached_ratio=<f> cache_state=<warm|cold|restored|unknown> ... session=<id>``
+# per local routing decision. Parsed into its own kind so the warm→remote
+# fallback metric can join the gate's warm evidence to a session's local→remote
+# move; it feeds no existing counter (existing output fields stay unchanged).
+ROUTING_CHECK = "routing_check"
 # Shared post-acceptance eviction event (LP-0MVN1IQTF0037WTG AC6,
 # LP-0MVN3KMGI009BZ0D AC7): ``local_eviction session=... reason=<vocab>
 # endpoint=... slot=<n|none> slot_owner_session=... tenants=...
@@ -1264,6 +1271,20 @@ def _parse_log_line(line: str) -> LogEvent | None:
                 True if RE_TOKENS_MISSING.search(msg) else None
             ),
             turn=_turn_from(msg),
+        )
+    if msg.startswith(ROUTING_CHECK + " "):
+        return LogEvent(
+            "routing_check",
+            ts,
+            provider=_first(RE_PROVIDER, msg),
+            model=_first(RE_MODEL, msg),
+            session=_session_from(msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            cached_ratio=_float(RE_CACHED_RATIO, msg),
+            cache_state=_first(RE_CACHE_STATE, msg),
+            turn=_turn_from(msg),
+            raw=line,
         )
     if msg.startswith(FALLBACK):
         m2 = RE_FALLBACK.search(msg)

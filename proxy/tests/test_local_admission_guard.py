@@ -62,7 +62,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import proxy.observability as observability
 import proxy.provider as provider
+import proxy.session as session_registry
 import pytest
 from fastapi import Response
 from test_prefill_eta_warm_fit import (
@@ -4162,3 +4164,140 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
         prefill_eta.MAX_CODED_MS_PER_TOKEN, abs=1e-3
     )
     assert coded_tokens * coded_ms / 1000.0 > 0.8 * eta_s
+
+# ---------------------------------------------------------------------------
+# Recorded warm-prompt regression (LP-0MXUB6XBL009R0HK, parent
+# LP-0MXUAIZFZ004KO2E)
+#
+# 2026-12-18 18:36:09 session herdr-1797618818-2668634-11120:
+#   routing_check provider=local-qwen model=Qwen estimated_tokens=34219
+#     new_tokens=4 cached_ratio=1.00 cache_state=warm
+#   local_admission_guard decision=reject reason=prefill_budget_exceeded
+#     new_tokens=34215 budget_tokens=25000 capacity_basis=cold
+#     deadline_capacity_tokens=unknown eta_pricing_basis=measured
+#     eta_pricing_ratio=0.0001
+#   local_admission_guard_direct_fallback ... reason=prefill_budget_exceeded
+#     free_slot=true → routing to next provider
+#
+# The deployed llama.cpp /slots snapshot reports no n_past and carries the
+# cached prefix separately: n_prompt_tokens=34219,
+# n_prompt_tokens_cache=34215, n_prompt_tokens_processed=4. Reading the
+# processed count as the resident prefix priced 34215 new tokens against the
+# 25 000 flat cap and bounced a warm prompt remote. This test replays the
+# provider path end-to-end with that exact payload, built through the real
+# derive_slots_from_payload() snapshot derivation: the recorded warm case must
+# dispatch locally, never remote.
+#
+# Red-first: the marker names the fix children; the implementing child removes
+# it, and a strict XPASS then fails until they do.
+# ---------------------------------------------------------------------------
+
+RECORDED_WARM_SESSION = "herdr-1797618818-2668634-11120"
+RECORDED_WARM_TOKENS = 34_219
+RECORDED_WARM_NEW_TOKENS = 4
+RECORDED_WARM_CACHED_TOKENS = RECORDED_WARM_TOKENS - RECORDED_WARM_NEW_TOKENS
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "LP-0MXUAJQS60060IO4 / LP-0MXUAJRHO005ROMN: the deployed /slots "
+        "snapshot reads n_prompt_tokens_processed as the resident prefix, so "
+        "the recorded warm prompt is priced 34215 cold tokens and bounced "
+        "remote"
+    ),
+)
+@pytest.mark.asyncio
+async def test_recorded_warm_prompt_slot_snapshot_dispatches_local(
+    mixed_model_config, caplog
+):
+    """End-to-end replay of the recorded 18:36:09 warm prompt.
+
+    A warm ``routing_check`` (estimated 34219, new_tokens 4, cache_state=warm)
+    paired with the deployed ``/slots`` shape (``n_prompt_tokens=34219``,
+    ``n_prompt_tokens_cache=34215``, ``n_prompt_tokens_processed=4``) must be
+    admitted locally by the admission guard — no ``prefill_budget_exceeded``
+    refusal and no remote dispatch.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):  # pragma: no cover - must never run
+        calls.append("remote")
+        return _ok_response()
+
+    payload = [
+        {
+            "id": 0,
+            "is_processing": True,
+            "n_prompt_tokens": RECORDED_WARM_TOKENS,
+            "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+            "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+        }
+    ]
+    derived = observability.derive_slots_from_payload(payload)
+    assert derived is not None
+    _available, _total, slots = derived
+
+    previous_cache = list(observability._last_slot_details_cache)
+    previous_at = observability._last_slot_details_at
+    previous_owners = dict(session_registry._slot_owners)
+    try:
+        observability._last_slot_details_cache[:] = [dict(s) for s in slots]
+        observability._last_slot_details_at = time.monotonic() - 0.5
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners[("", 0)] = RECORDED_WARM_SESSION
+        with (
+            patch("proxy.router.proxy_to_local", _local),
+            patch("proxy.server.proxy_to_remote", _remote),
+            # Free slot: the direct-dispatch admission guard is the one the
+            # recorded case hit.
+            patch(
+                "proxy.provider._get_local_concurrency_info",
+                _MutableConcurrency(0, 1),
+            ),
+            patch("proxy.provider.request_priority", return_value="low"),
+            _guard_patches(
+                tokens=RECORDED_WARM_TOKENS,
+                cached_ratio=RECORDED_WARM_CACHED_TOKENS
+                / RECORDED_WARM_TOKENS,
+            ),
+        ):
+            result = await provider.proxy_with_fallback(
+                _DummyRequest(
+                    headers={
+                        "X-Local-Preference": "local-preferred",
+                        "x-session-id": RECORDED_WARM_SESSION,
+                    }
+                ),
+                "v1/chat/completions",
+                mixed_model_config,
+                # The recorded refusal carried the flat 25 000 cap
+                # (budget_tokens=25000), so the deadline raise is off.
+                _queue_cfg(
+                    local_cold_prefill_budget_tokens=25_000,
+                    local_free_pool_deadline_price=False,
+                ),
+            )
+    finally:
+        observability._last_slot_details_cache[:] = previous_cache
+        observability._last_slot_details_at = previous_at
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners.update(previous_owners)
+
+    assert result.status_code == 200, f"got {result.status_code}"
+    assert calls == ["local"], (
+        "a warm 34219-token prompt whose /slots snapshot reports "
+        f"n_prompt_tokens_cache={RECORDED_WARM_CACHED_TOKENS} and only "
+        f"{RECORDED_WARM_NEW_TOKENS} new tokens must dispatch locally, not "
+        f"remote; got {calls}"
+    )
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "routing_check " in messages
+    assert "cache_state=warm" in messages
+    assert "new_tokens=4 " in messages
+    assert "reason=prefill_budget_exceeded" not in messages

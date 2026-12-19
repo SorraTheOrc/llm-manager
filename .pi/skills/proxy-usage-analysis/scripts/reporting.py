@@ -5951,6 +5951,77 @@ def provider_context_skips_json(
     }
 
 
+#: A warm routing-gate request is "cheap" for the warm→remote fallback metric
+#: when the gate priced fewer new (uncached) tokens than this (the recorded
+#: regression case had new_tokens=4 on a ~34k prompt).
+WARM_REMOTE_NEW_TOKENS_THRESHOLD = 5_000
+
+
+def warm_to_remote_fallback_json(
+    summary: AnalysisResult,
+    *,
+    new_tokens_threshold: int = WARM_REMOTE_NEW_TOKENS_THRESHOLD,
+) -> dict:
+    """Sessions that started local then went remote on a warm, cheap request.
+
+    LP-0MXUB6XBL009R0HK. A session is counted once when it fell back (started
+    local and moved to remote — ``SessionStats.fell_back``) and, at or before
+    its remote-move timestamp, either:
+
+    - logged a ``routing_check`` with ``cache_state=warm`` and
+      ``0 <= new_tokens < new_tokens_threshold``; or
+    - logged a ``local_admission_guard decision=reject`` with
+      ``reason=prefill_budget_exceeded`` (the flat cold-prefill cap that
+      bounced the recorded warm prompt).
+
+    ``sessions`` is the union of the two causes; the split counts are reported
+    alongside and a session matching both appears once in each.
+    """
+    routing_checks: dict[str, list] = {}
+    for ev in getattr(summary, "routing_check_events", []) or []:
+        if ev.session:
+            routing_checks.setdefault(ev.session, []).append(ev)
+    budget_rejects: dict[str, list] = {}
+    for ev in getattr(summary, "local_admission_events", []) or []:
+        if (
+            ev.session
+            and getattr(ev, "decision", None) == "reject"
+            and (getattr(ev, "reason", None) or "") == "prefill_budget_exceeded"
+        ):
+            budget_rejects.setdefault(ev.session, []).append(ev)
+
+    warm_small: set[str] = set()
+    budget: set[str] = set()
+    for session_id, stats in summary.sessions.items():
+        if not getattr(stats, "fell_back", False):
+            continue
+        cutoff = getattr(stats, "remote_move_time", None)
+        for ev in routing_checks.get(session_id, []):
+            if cutoff is not None and ev.ts > cutoff:
+                continue
+            if (
+                getattr(ev, "cache_state", None) == "warm"
+                and ev.new_tokens is not None
+                and 0 <= ev.new_tokens < new_tokens_threshold
+            ):
+                warm_small.add(session_id)
+                break
+        for ev in budget_rejects.get(session_id, []):
+            if cutoff is not None and ev.ts > cutoff:
+                continue
+            budget.add(session_id)
+            break
+
+    matched = warm_small | budget
+    return {
+        "sessions": len(matched),
+        "warm_small_new_tokens_sessions": len(warm_small),
+        "prefill_budget_exceeded_sessions": len(budget),
+        "new_tokens_threshold": new_tokens_threshold,
+        "session_ids": sorted(matched),
+    }
+
+
 def summary_to_json(
     summary: AnalysisResult,
     mode_map: bucketing.ModeScheduleMap | None = None,
@@ -6025,6 +6096,11 @@ def summary_to_json(
         # at the contention-queue point, and how many of the refusals were
         # actually enforced (``enforced=false`` rows are an ``observe``
         # rollout, i.e. would-be refusals).
+        # Warm→remote fallback metric (LP-0MXUB6XBL009R0HK): ADDITIVE — the
+        # count of sessions that started local then went remote on warm,
+        # cheap-token evidence and/or a prefill_budget_exceeded refusal. No
+        # pre-existing key changes value or meaning.
+        "warm_to_remote_fallback": warm_to_remote_fallback_json(summary),
         "local_admission_reject": sum(
             1
             for e in getattr(summary, "local_admission_events", []) or []

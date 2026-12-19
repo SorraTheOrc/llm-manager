@@ -2909,6 +2909,65 @@ either case, and the deadline + safety bounds still refuse anything that could
 not finish. The log line carries `budget_s` (the resolved queue budget) and
 `bound_s` (the bound actually enforced), so the two can never be confused.
 
+### Recorded warm-prompt regression and the warm→remote metric (LP-0MXUB6XBL009R0HK)
+
+The recorded regression case (session `herdr-1797618818-2668634-11120`,
+2026-12-18 18:36:09) is a prompt the routing gate had just proven warm — only 4
+new tokens out of ~34k — that the admission guard then priced as a cold
+prompt and bounced remote:
+
+```text
+routing_check provider=local-qwen model=Qwen estimated_tokens=34219 new_tokens=4 cached_ratio=1.00 cache_state=warm
+local_admission_guard decision=reject reason=prefill_budget_exceeded new_tokens=34215 budget_tokens=25000 capacity_basis=cold deadline_capacity_tokens=unknown eta_pricing_basis=measured eta_pricing_ratio=0.0001
+local_admission_guard_direct_fallback ... reason=prefill_budget_exceeded free_slot=true → routing to next provider
+```
+
+The deployed llama.cpp `/slots` snapshot reports the cached prefix separately
+and no `n_past`:
+
+```text
+n_prompt_tokens=34219 n_prompt_tokens_cache=34215 n_prompt_tokens_processed=4
+```
+
+Reading `n_prompt_tokens_processed` (4) as the resident prefix made the guard
+price 34,215 cold tokens over the 25,000 flat cap. The end-to-end provider
+regression test
+`proxy/tests/test_local_admission_guard.py::test_recorded_warm_prompt_slot_snapshot_dispatches_local`
+replays that exact `/slots` payload through the real
+`derive_slots_from_payload()` snapshot derivation and asserts a local dispatch,
+not remote. It landed red-first under `xfail(strict=True)` naming the fix
+children (`LP-0MXUAJQS60060IO4`, `LP-0MXUAJRHO005ROMN`), which remove the
+marker when the fixes land.
+
+**Warm→remote fallback metric.** The proxy-usage analysis `--json` summary
+carries an additive top-level block (no existing field changes) counting
+sessions that started local then went remote where, at or before the move,
+either a `routing_check` had `cache_state=warm` with `new_tokens < 5,000`, or a
+`local_admission_guard decision=reject` carried
+`reason=prefill_budget_exceeded`. Run it for any window:
+
+```bash
+python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py \
+  --log-dir /var/log/llama-proxy --hours 24 --json \
+  | jq '.warm_to_remote_fallback'
+```
+
+The block reports the union count plus the per-cause split:
+
+```json
+{
+  "sessions": 2,
+  "warm_small_new_tokens_sessions": 1,
+  "prefill_budget_exceeded_sessions": 1,
+  "new_tokens_threshold": 5000,
+  "session_ids": ["sess-budget", "sess-warm"]
+}
+```
+
+Use `--start 'YYYY-MM-DD HH:MM:SS' --end 'YYYY-MM-DD HH:MM:SS'` instead of
+`--hours` for a fixed window (e.g. the 24 h after deploy). The metric should
+fall to `sessions: 0` once the admission-guard fixes are live.
+
 ### What the ETA cannot see: the cross-session prompt cache (LP-0MWRQ6ZID000HZAZ)
 
 The formula above prices **per-session KV residency, not llama-server's

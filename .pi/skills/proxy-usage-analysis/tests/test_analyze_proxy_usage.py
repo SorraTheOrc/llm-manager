@@ -363,7 +363,6 @@ class TestLogLineParsing:
     @pytest.mark.parametrize(
         "line",
         [
-            fixtures.ROUTING_CHECK_IGNORED,
             fixtures.SESSION_HEADER_IGNORED,
             fixtures.LEASE_RENEWED_IGNORED,
             fixtures.REQUEST_ROUTING_IGNORED,
