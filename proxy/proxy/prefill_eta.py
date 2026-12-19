@@ -2353,6 +2353,15 @@ class AdmissionDecision:
     #: deadline-derived capacity instead of the flat cold cap
     #: (LP-0MXMI4WQ7006KYS4 AC4: which bound was used is on the decision).
     free_pool_deadline_price: bool = False
+    #: Why the effective cold-prefill token cap is what it is
+    #: (LP-0MXUAJS6G005RHW3 AC2): ``BUDGET_CAP_REASON_*`` — the raised free-pool
+    #: deadline price when it fired, otherwise the guard that kept the flat
+    #: cap (``free_pool_price_disabled``, ``interactive_priority``,
+    #: ``prefill_gate_busy``, ``capacity_unresolved``,
+    #: ``capacity_not_above_flat_cap``, ``cap_disabled`` or ``policy_off``).
+    #: Never blank on a guard-decided request, so the line always says why a
+    #: refusal compared 25 000 instead of the deadline capacity.
+    budget_cap_reason: str = ""
     #: The cache ratio this decision actually priced ``new_tokens`` with
     #: (LP-0MWRQ6LSV009DVP4 AC2): the measured reuse ratio when
     #: ``eta_pricing_basis == measured``, else the predicted ratio. The stamp
@@ -2461,6 +2470,19 @@ def admission_budget_seconds(config: dict | None) -> float:
 #: **off** in code so the legacy flat cap is byte-identical unless a deployment
 #: opts in; the shipped ``proxy/config.yaml`` sets it true.
 FREE_POOL_DEADLINE_PRICE_KEY = "local_free_pool_deadline_price"
+
+#: Why the effective cold-prefill token cap was (or was not) raised to the
+#: deadline-derived capacity (LP-0MXUAJS6G005RHW3 AC2). Logged verbatim as
+#: ``budget_cap_reason=`` on every ``local_admission_guard`` decision line so a
+#: refusal comparing the flat 25 000 cap is attributable without guessing.
+BUDGET_CAP_REASON_RAISED = "free_pool_deadline_price"
+BUDGET_CAP_REASON_PRICE_DISABLED = "free_pool_price_disabled"
+BUDGET_CAP_REASON_INTERACTIVE = "interactive_priority"
+BUDGET_CAP_REASON_GATE_BUSY = "prefill_gate_busy"
+BUDGET_CAP_REASON_CAPACITY_UNRESOLVED = "capacity_unresolved"
+BUDGET_CAP_REASON_CAPACITY_NOT_ABOVE = "capacity_not_above_flat_cap"
+BUDGET_CAP_REASON_CAP_DISABLED = "cap_disabled"
+BUDGET_CAP_REASON_POLICY_OFF = "policy_off"
 
 
 def _free_pool_deadline_price_enabled(config: dict | None) -> bool:
@@ -2714,6 +2736,7 @@ def evaluate_admission(
     # log).
     budget_cap_tokens: int | None = None
     free_pool_deadline_price = False
+    budget_cap_reason = BUDGET_CAP_REASON_POLICY_OFF
 
     def _inert(reason: str, eta: float | None = None, budget: float | None = None,
                coeffs: Coefficients | None = None,
@@ -2752,6 +2775,7 @@ def evaluate_admission(
             cold_budget_tokens=cold_budget_tokens,
             pricing_basis=pricing_basis,
             free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             rate_bucket=adjudicated.rate_bucket if adjudicated else "solitary",
             contended_samples=(
@@ -2821,6 +2845,7 @@ def evaluate_admission(
             cold_budget_tokens=cold_budget_tokens,
             pricing_basis=pricing_basis,
             free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
@@ -2844,12 +2869,23 @@ def evaluate_admission(
     # 171 s at the logged cold rate), and measured 2026-12-14 every remaining
     # lost-local promotion was `too_large` while 68 % of size refusals happened
     # with `busy_slots=0` — a prefill started there blocks nothing. When the
-    # prefill gate is FREE and the caller is NON-INTERACTIVE, the deadline-derived
+    # PREFILL gate is FREE and the caller is NON-INTERACTIVE, the deadline-derived
     # price is the honest bound: it is what the deadline actually affords.
     #
+    # The gate test keys on the prefill gate (``in_flight_prefills`` and
+    # ``gate_occupancy``), NOT on ``busy_slots`` (LP-0MXUAJS6G005RHW3): a slot
+    # running a decode is busy but not prefilling — prefills are serialised and
+    # decoding is not — so it blocks no prefill gate. Requiring ``busy_slots=0``
+    # made the rung dead on every line with a decoder neighbour: production
+    # 2026-12-19 showed alternating lines on one session, `busy_slots=0` raising
+    # the cap to 46 153 and `busy_slots=1 in_flight_prefills=0 gate_occupancy=0`
+    # falling back to 25 000 and refusing 30 869-token prompts. A legacy caller
+    # that does not report ``in_flight_prefills`` keeps the old occupancy rule
+    # because ``gate_occupancy`` then equals ``busy_slots``.
+    #
     # Three guards keep it from becoming a general cap raise:
-    #  * only a free gate (``occupancy``, ``in_flight`` and ``gate_occupancy`` all
-    #    zero) — a contended request keeps the flat cap, so nothing is queued
+    #  * only a free prefill gate (`in_flight` and `gate_occupancy` zero) — a
+    #    genuinely prefill-busy request keeps the flat cap, so nothing is queued
     #    behind a bigger prefill;
     #  * only a non-interactive priority — ``high`` keeps the flat cap whatever
     #    the pool state;
@@ -2857,36 +2893,49 @@ def evaluate_admission(
     #    the cold window when calibrated, otherwise from the same default rate
     #    the guard prices cold prompts with (LP-0MXOF6MMF003ZGCB).
     # ``local_free_pool_deadline_price: false`` restores the flat cap everywhere.
+    #
+    # The deadline capacity is resolved once on every guard-decided request
+    # (LP-0MXUAJS6G005RHW3 AC1/AC2), even when the cap is NOT raised, so the
+    # decision line carries the number the flat cap was compared with and
+    # ``budget_cap_reason`` names the guard that kept it flat. Before this the
+    # refusal line reported `deadline_capacity_tokens=unknown budget_tokens=25000`
+    # whenever the raise did not fire, which read as "capacity unresolvable"
+    # whatever the real reason was.
     budget_cap_tokens = guard_cfg.cold_prefill_budget_tokens
-    if (
-        budget_cap_tokens > 0
-        and _free_pool_deadline_price_enabled(config)
-        and occupancy == 0
-        and in_flight == 0
-        and gate_occupancy == 0
-        and not _is_interactive_priority(priority)
-    ):
-        _capacity = deadline_capacity(model, prompt_tokens, config)
-        # LP-0MXOF6MMF003ZGCB: an UNCALIBRATED capacity is used here too. The
-        # cold window has never reached min_samples in this workload (max 3
-        # samples in the whole log history vs 5), so requiring calibration made
-        # this rule permanently dead. The rate an uncalibrated capacity uses is
-        # the default 3.9 ms/token — the same rate the guard already prices
-        # cold prompts with (`cold_ms_per_token=3.9000` on every cold line) — so
-        # this is the rate-consistent deadline price, not a guess. AC5 still
-        # holds in the other direction: `capacity_exceeded` requires
-        # `capacity.calibrated`, so an uncalibrated capacity can never *refuse*
-        # — it may only raise this cap, and only on a free, non-interactive gate.
-        if _capacity.tokens:
-            if int(_capacity.tokens) > budget_cap_tokens:
-                budget_cap_tokens = int(_capacity.tokens)
-                free_pool_deadline_price = True
-                # Keep the decision's capacity fields consistent with the cap
-                # it just used (LP-0MXON3884004OD66): `deadline_capacity_tokens`
-                # is otherwise filled by a later, separate computation that is
-                # skipped on this path, so the line said `budget_tokens=46153`
-                # beside `deadline_capacity_tokens=unknown`.
-                capacity = _capacity
+    _capacity = deadline_capacity(model, prompt_tokens, config)
+    capacity = _capacity
+    if budget_cap_tokens <= 0:
+        budget_cap_reason = BUDGET_CAP_REASON_CAP_DISABLED
+    elif not _free_pool_deadline_price_enabled(config):
+        budget_cap_reason = BUDGET_CAP_REASON_PRICE_DISABLED
+    elif _is_interactive_priority(priority):
+        budget_cap_reason = BUDGET_CAP_REASON_INTERACTIVE
+    elif in_flight != 0 or gate_occupancy != 0:
+        budget_cap_reason = BUDGET_CAP_REASON_GATE_BUSY
+    elif not _capacity.tokens:
+        budget_cap_reason = BUDGET_CAP_REASON_CAPACITY_UNRESOLVED
+    # LP-0MXOF6MMF003ZGCB: an UNCALIBRATED capacity is used here too. The
+    # cold window has never reached min_samples in this workload (max 3
+    # samples in the whole log history vs 5), so requiring calibration made
+    # this rule permanently dead. The rate an uncalibrated capacity uses is
+    # the default 3.9 ms/token — the same rate the guard already prices
+    # cold prompts with (`cold_ms_per_token=3.9000` on every cold line) — so
+    # this is the rate-consistent deadline price, not a guess. AC5 still
+    # holds in the other direction: `capacity_exceeded` requires
+    # `capacity.calibrated`, so an uncalibrated capacity can never *refuse*
+    # — it may only raise this cap, and only on a free, non-interactive gate.
+    elif int(_capacity.tokens) > budget_cap_tokens:
+        budget_cap_tokens = int(_capacity.tokens)
+        free_pool_deadline_price = True
+        budget_cap_reason = BUDGET_CAP_REASON_RAISED
+        # Keep the decision's capacity fields consistent with the cap
+        # it just used (LP-0MXON3884004OD66): `deadline_capacity_tokens`
+        # is otherwise filled by a later, separate computation that is
+        # skipped on this path, so the line said `budget_tokens=46153`
+        # beside `deadline_capacity_tokens=unknown`.
+        capacity = _capacity
+    else:
+        budget_cap_reason = BUDGET_CAP_REASON_CAPACITY_NOT_ABOVE
     if (
         budget_cap_tokens > 0
         and new_tokens > budget_cap_tokens
@@ -2920,7 +2969,9 @@ def evaluate_admission(
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            capacity_basis=capacity_basis,
             free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
         )
     # Deadline token capacity (LP-0MW957RB3000ER79). The bound is expressed in
     # cold tokens (``local_prefill_deadline_seconds * 1000 / cold_ms_per_token``)
@@ -2935,7 +2986,6 @@ def evaluate_admission(
     # so reporting the deadline is the truthful attribution.
     capacity_exceeded = False
     if residency_measured is not None:
-        capacity = deadline_capacity(model, prompt_tokens, config)
         try:
             whole_tokens = max(0, int(prompt_tokens or 0))
         except (TypeError, ValueError):
@@ -3116,6 +3166,7 @@ def evaluate_admission(
         cold_budget_tokens=cold_budget_tokens,
         pricing_basis=pricing_basis,
         free_pool_deadline_price=free_pool_deadline_price,
+        budget_cap_reason=budget_cap_reason,
         deadline_budget_seconds=deadline_budget,
         rate_bucket=coeffs.rate_bucket,
         contended_samples=coeffs.contended_samples,
@@ -3583,7 +3634,9 @@ def record_guard_decision(
         "free_slot=%s priority=%s policy=%s model=%s samples=%d provider=%s "
         "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s "
         "coded_tokens=%.1f coded_ms_per_token=%.4f "
-        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f",
+        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f "
+        "free_pool_deadline_price=%s budget_cap_reason=%s "
+        "deadline_capacity_calibrated=%s",
         verdict,
         reason_logged,
         reason_suffix,
@@ -3651,4 +3704,12 @@ def record_guard_decision(
         float(decision.coded_ms_per_token or 0.0),
         float(decision.prefill_ms_per_token or 0.0),
         float(decision.base_prefill_ms or 0.0),
+        # Which cap the guard actually used and why (LP-0MXUAJS6G005RHW3 AC2):
+        # additive, after every pre-existing field. `budget_cap_reason` names
+        # the guard that raised the flat cap to the deadline capacity or kept
+        # it flat; `deadline_capacity_calibrated` says whether that capacity
+        # came from a calibrated cold window or the default cold rate.
+        "true" if decision.free_pool_deadline_price else "false",
+        decision.budget_cap_reason or "unknown",
+        "true" if decision.deadline_capacity_calibrated else "false",
     )

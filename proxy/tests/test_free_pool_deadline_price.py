@@ -6,12 +6,17 @@ measured 2026-12-14 68 % of size refusals happened with `busy_slots=0` — a
 prefill started there blocks nothing. After `LP-0MXMHWQ77004W6LY` named every
 promotion, the entire lost-local class read `too_large`.
 
-The change is deliberately narrow: a **free** gate, a **non-interactive** caller
-and a **calibrated** cold bucket, or the flat cap stands.
+The change is deliberately narrow: a **free prefill gate**, a
+**non-interactive** caller and a resolvable cold capacity, or the flat cap
+stands. The gate is the PREFILL gate (`in_flight_prefills` /
+`gate_occupancy`), not `busy_slots` (`LP-0MXUAJS6G005RHW3`): a slot running a
+decode is busy but not prefilling. Every decision line names whether the cap
+was raised and, when it was not, which guard held it (`budget_cap_reason`).
 """
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -103,7 +108,10 @@ def test_a_free_pool_no_longer_refuses_the_band_the_deadline_affords():
 def test_the_same_prompt_is_refused_when_the_pool_is_busy_or_the_key_is_off():
     """The change is the free pool, not a wider cap: both controls still refuse."""
     _calibrate_cold(3.9)
-    assert _decide(_config(), tokens=30_000, busy=1).reason == "prefill_budget_exceeded"
+    assert (
+        _decide(_config(), tokens=30_000, busy=1, in_flight=1).reason
+        == "prefill_budget_exceeded"
+    )
     assert _decide(_config(free_pool_price=False), tokens=30_000).reason == "prefill_budget_exceeded"
 
 
@@ -129,11 +137,15 @@ def test_the_derived_number_is_used_not_a_constant():
 
 def test_high_priority_keeps_the_flat_cap_when_the_pool_is_free():
     _calibrate_cold(3.9)
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity is not None and capacity > 25_000
     decision = _decide(_config(), tokens=30_000, priority="high")
 
     assert decision.reason == "prefill_budget_exceeded"
     assert decision.budget_tokens == 25_000
     assert decision.free_pool_deadline_price is False
+    assert decision.budget_cap_reason == "interactive_priority"
+    assert decision.deadline_capacity_tokens == capacity
 
 
 @pytest.mark.parametrize("priority", ["medium", "low"])
@@ -151,11 +163,37 @@ def test_non_interactive_priorities_may_use_the_deadline_price(priority):
 
 @pytest.mark.parametrize("busy", [1, 2])
 def test_a_busy_pool_keeps_the_flat_cap(busy):
+    """A genuinely busy PREFILL gate keeps the flat cap (`in_flight>=1`)."""
     _calibrate_cold(3.9)
-    decision = _decide(_config(), tokens=30_000, busy=busy)
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity is not None and capacity > 25_000
+    decision = _decide(_config(), tokens=30_000, busy=busy, in_flight=1)
 
     assert decision.reason in ("prefill_budget_exceeded",)
     assert decision.budget_tokens == 25_000
+    assert decision.budget_cap_reason == "prefill_gate_busy"
+    assert decision.deadline_capacity_tokens == capacity
+
+
+def test_a_decoder_only_busy_slot_is_a_free_prefill_gate():
+    """LP-0MXUAJS6G005RHW3: a slot running a decode is not a busy prefill gate.
+
+    Production 2026-12-19 alternated between `busy_slots=0` (cap raised to
+    46 153) and `busy_slots=1 in_flight_prefills=0 gate_occupancy=0` (cap fell
+    back to 25 000) on the same session, refusing 30 869/32 036/36 178-token
+    prompts that fit the deadline it protects. Prefills are serialised and
+    decoding is not, so a decoder-only neighbour blocks no prefill gate.
+    """
+    _calibrate_cold(3.9)
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity is not None and capacity > 25_000
+    decision = _decide(_config(), tokens=30_000, busy=1)
+
+    assert decision.reason != "prefill_budget_exceeded"
+    assert decision.budget_tokens == capacity
+    assert decision.free_pool_deadline_price is True
+    assert decision.budget_cap_reason == "free_pool_deadline_price"
+    assert decision.deadline_capacity_tokens == capacity
 
 
 def test_an_in_flight_prefill_keeps_the_flat_cap():
@@ -163,6 +201,8 @@ def test_an_in_flight_prefill_keeps_the_flat_cap():
     decision = _decide(_config(), tokens=30_000, in_flight=1)
 
     assert decision.reason == "prefill_budget_exceeded"
+    assert decision.budget_tokens == 25_000
+    assert decision.budget_cap_reason == "prefill_gate_busy"
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +219,8 @@ def test_an_uncalibrated_bucket_uses_the_default_rate_capacity():
     assert decision.free_pool_deadline_price is True
     assert decision.budget_tokens > 25_000
     assert decision.reason != "prefill_budget_exceeded"
+    assert decision.deadline_capacity_calibrated is False
+    assert decision.budget_cap_reason == "free_pool_deadline_price"
 
 
 def test_an_uncalibrated_capacity_can_never_refuse():
@@ -195,6 +237,8 @@ def test_the_rollback_key_restores_the_flat_cap_everywhere():
     assert decision.reason == "prefill_budget_exceeded"
     assert decision.budget_tokens == 25_000
     assert decision.free_pool_deadline_price is False
+    assert decision.budget_cap_reason == "free_pool_price_disabled"
+    assert decision.deadline_capacity_tokens is not None
 
 
 def test_the_code_default_is_off():
@@ -253,3 +297,101 @@ def test_a_refused_free_pool_prompt_reports_the_capacity_it_compared():
     assert decision.deadline_capacity_tokens is not None
     assert decision.deadline_capacity_tokens >= decision.budget_tokens
     assert decision.cold_ms_per_token is not None
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXUAJS6G005RHW3 — the line names the cap and WHY it is what it is
+# ---------------------------------------------------------------------------
+
+
+def test_unresolvable_deadline_capacity_keeps_the_flat_cap_with_reason():
+    """No deadline means no capacity to price to; the flat cap holds and the
+    line says why instead of silently reporting an unexplained 25 000."""
+    _calibrate_cold(3.9)
+    decision = _decide(_config(local_prefill_deadline_seconds=0), tokens=30_000)
+
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.budget_tokens == 25_000
+    assert decision.deadline_capacity_tokens is None
+    assert decision.budget_cap_reason == "capacity_unresolved"
+
+
+def test_a_deadline_capacity_not_above_the_flat_cap_keeps_it_flat():
+    """The rung is raise-only: a slow cold rate that affords less than the flat
+    cap must not tighten the configured cap, and the reason says so."""
+    _calibrate_cold(8.0)  # ~19 230 tokens at 180 s: below the 25 000 flat cap
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity is not None and capacity <= 25_000
+    decision = _decide(_config(), tokens=30_000)
+
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.budget_tokens == 25_000
+    assert decision.deadline_capacity_tokens == capacity
+    assert decision.free_pool_deadline_price is False
+    assert decision.budget_cap_reason == "capacity_not_above_flat_cap"
+
+
+def test_the_decision_line_names_the_cap_and_why_it_was_or_was_not_raised(
+    caplog,
+):
+    """AC1/AC2: the decision line carries `budget_tokens` matching the cap
+    actually used, the resolved deadline capacity, and `budget_cap_reason`."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _calibrate_cold(3.9)
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity is not None and capacity > 25_000
+
+    def _line(decision, session):
+        prefill_eta.record_guard_decision(
+            decision, session_id=session, model=MODEL, priority="low"
+        )
+        return next(
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("local_admission_guard decision=")
+            and f"session={session}" in r.getMessage()
+        )
+
+    raised = _line(_decide(_config(), tokens=30_000), "raised")
+    assert f"budget_tokens={capacity}" in raised
+    assert f"deadline_capacity_tokens={capacity}" in raised
+    assert "free_pool_deadline_price=true" in raised
+    assert "budget_cap_reason=free_pool_deadline_price" in raised
+    assert "deadline_capacity_calibrated=true" in raised
+
+    interactive = _line(
+        _decide(_config(), tokens=30_000, priority="high"), "interactive"
+    )
+    assert "budget_tokens=25000" in interactive
+    assert f"deadline_capacity_tokens={capacity}" in interactive
+    assert "free_pool_deadline_price=false" in interactive
+    assert "budget_cap_reason=interactive_priority" in interactive
+
+    busy = _line(
+        _decide(_config(), tokens=30_000, busy=1, in_flight=1), "busy"
+    )
+    assert "budget_tokens=25000" in busy
+    assert f"deadline_capacity_tokens={capacity}" in busy
+    assert "free_pool_deadline_price=false" in busy
+    assert "budget_cap_reason=prefill_gate_busy" in busy
+
+
+def test_the_uncalibrated_raised_line_says_the_capacity_is_uncalibrated(
+    caplog,
+):
+    """The default-rate capacity raises the cap; the line also says it did not
+    come from a calibrated cold window, so the source is attributable."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    decision = _decide(_config(), tokens=30_000)
+    capacity = prefill_eta.deadline_capacity(MODEL, 30_000, _config()).tokens
+    assert capacity == 46_153  # 180 s / 3.9 ms default cold rate
+    prefill_eta.record_guard_decision(
+        decision, session_id="uncalibrated", model=MODEL, priority="low"
+    )
+    line = next(
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("local_admission_guard decision=")
+    )
+    assert f"budget_tokens={capacity}" in line
+    assert "free_pool_deadline_price=true" in line
+    assert "budget_cap_reason=free_pool_deadline_price" in line
+    assert "deadline_capacity_calibrated=false" in line

@@ -3692,6 +3692,73 @@ async def test_direct_dispatch_admits_exactly_the_capacity(
 
 
 @pytest.mark.asyncio
+async def test_free_pool_deadline_price_applies_with_a_decoder_only_neighbour(
+    mixed_model_config, caplog
+):
+    """LP-0MXUAJS6G005RHW3 AC1/AC2: the production alternating-line pattern.
+
+    On 2026-12-19 session 01a28d18-33e6-7208-9768-b8710c745ea9 was admitted on
+    `busy_slots=0` lines with `budget_tokens=46153` and refused on
+    `busy_slots=1 in_flight_prefills=0 gate_occupancy=0` lines with
+    `budget_tokens=25000 deadline_capacity_tokens=unknown` for 30 869-38 451
+    new-token prompts. A slot running a decode is not a busy prefill gate, so
+    the cap is raised to the deadline capacity and the guard line says both
+    the cap it used and why.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    config = _queue_cfg(
+        local_prefill_deadline_seconds=180,
+        contention_queue_max_wait_seconds=120,
+        local_admission_guard_eta_percentile_min_tokens=1_000_000,
+        local_cold_prefill_budget_tokens=25_000,
+        local_free_pool_deadline_price=True,
+    )
+    _seed_capacity_windows()
+    prompt = 30_000
+    capacity = _capacity_tokens(config, tokens=prompt)
+    assert 25_000 < prompt < capacity, (
+        "fixture must sit between the flat cap and the deadline capacity"
+    )
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):
+        calls.append("remote")
+        return _ok_response()
+
+    with (
+        patch("proxy.router.proxy_to_local", _local),
+        patch("proxy.server.proxy_to_remote", _remote),
+        # One free slot, one decoder occupying another; no prefill in flight.
+        patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(1, 2)),
+        patch("proxy.provider._local_gate_occupancy", return_value=(1, 0)),
+        patch("proxy.provider.request_priority", return_value="low"),
+        _guard_patches(tokens=prompt),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(), "v1/chat/completions", mixed_model_config, config,
+        )
+
+    assert result.status_code == 200
+    assert calls == ["local"], (
+        "a decoder-only neighbour blocks no prefill gate; the deadline cap must "
+        f"admit a {prompt}-token prompt, got {calls}"
+    )
+    line = next(
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("local_admission_guard decision=")
+    )
+    assert "busy_slots=1 in_flight_prefills=0 gate_occupancy=0" in line
+    assert f"budget_tokens={capacity}" in line
+    assert f"deadline_capacity_tokens={capacity}" in line
+    assert "free_pool_deadline_price=true" in line
+    assert "budget_cap_reason=free_pool_deadline_price" in line
+
+
+@pytest.mark.asyncio
 async def test_observe_policy_admits_the_capacity_refusal(
     mixed_model_config, caplog
 ):

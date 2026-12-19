@@ -18,26 +18,31 @@ started on a free gate blocks nothing.
 ## The rule
 
 ```python
-if flat_cap > 0 and enabled and occupancy == 0 and in_flight == 0
-   and gate_occupancy == 0 and not interactive(priority):
+if flat_cap > 0 and enabled and in_flight == 0 and gate_occupancy == 0
+   and not interactive(priority):
     capacity = deadline_capacity(model, prompt_tokens, config)
-    if capacity.calibrated and capacity.tokens > flat_cap:
+    if capacity.tokens > flat_cap:
         cap = capacity.tokens          # the deadline price, not a constant
 ```
 
 Three guards keep it from becoming a general cap raise:
 
-* **only a free gate** — `busy_slots`, `in_flight_prefills` and `gate_occupancy`
-  all zero; a contended request keeps the flat cap, so nothing is ever queued
-  behind a bigger prefill;
+* **only a free prefill gate** — `in_flight_prefills` and `gate_occupancy`
+  zero; a genuinely prefill-busy request keeps the flat cap, so nothing is ever
+  queued behind a bigger prefill. `busy_slots` alone does not block the raise
+  (`LP-0MXUAJS6G005RHW3`): a decoder-only neighbour holds no prefill gate, and
+  for a legacy caller without `in_flight_prefills`, `gate_occupancy` falls back
+  to `busy_slots` so the old occupancy rule still applies;
 * **only a non-interactive priority** — `high` keeps the flat cap in every pool
   state, because it is the latency-sensitive class the cap was sized for;
-* **only a calibrated cold bucket**, and the number used is the *derived* one: at
-  a slow rate (6.8 ms/token) the ceiling collapses back to ~25 000, which is why
-  a global cap raise would be the wrong lever.
+* **only a capacity above the flat cap**, and the number used is the *derived*
+  one: at a slow rate (6.8 ms/token) the ceiling collapses back to ~25 000, which
+  is why a global cap raise would be the wrong lever.
 
 The decision records both the effective budget (`budget_tokens`) and
-`free_pool_deadline_price=true`, so the log says which bound was used.
+`free_pool_deadline_price=true`, so the log says which bound was used; the
+`budget_cap_reason` field (and the flat-cap reasons in
+`proxy/docs/routing.md`) names the guard that kept or raised it.
 
 ## Rollback
 

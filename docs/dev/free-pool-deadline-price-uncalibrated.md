@@ -30,7 +30,8 @@ on every cold guard line in production. At the 180 s deadline that is
 
 The guardrails are unchanged:
 
-* only a **free** gate (`busy_slots`, `in_flight_prefills`, `gate_occupancy` all 0);
+* only a **free prefill gate** (`in_flight_prefills`, `gate_occupancy` 0; a
+  decoder-only neighbour does not hold the prefill gate — `LP-0MXUAJS6G005RHW3`);
 * only a **non-interactive** priority (`high` keeps the flat cap);
 * **AC5 still holds in the refusal direction**: `capacity_exceeded` requires
   `capacity.calibrated`, so an uncalibrated capacity can never *refuse* — it can

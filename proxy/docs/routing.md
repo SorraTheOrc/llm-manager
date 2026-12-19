@@ -4836,6 +4836,71 @@ An uncalibrated cold window never manufactures a refusal either: the published
 number is informational (`deadline_capacity_calibrated=false`) and the bound is
 not enforced.
 
+#### Free-pool deadline price (LP-0MXMI4WQ7006KYS4, LP-0MXOF6MMF003ZGCB, LP-0MXUAJS6G005RHW3)
+
+The flat `local_cold_prefill_budget_tokens` (shipped **25 000**) is ~1.8x
+tighter than the prefill deadline it protects (46 153 cold tokens at the
+shipped 180 s deadline and the 3.9 ms/token default cold rate). On a **free
+prefill gate** the deadline-derived capacity is the honest bound, because a
+prefill started there blocks no other prefill:
+
+- **Condition** (`local_free_pool_deadline_price`, shipped `true`):
+  - the **prefill gate is free** — `in_flight_prefills=0` and
+    `gate_occupancy=0`. A decoder-only neighbour (`busy_slots>=1` with no
+    prefill in flight) is **not** a busy prefill gate: prefills are serialised
+    and decoding is not. A legacy caller that does not report
+    `in_flight_prefills` keeps the old rule because `gate_occupancy` then
+    equals `busy_slots`;
+  - the priority is **non-interactive** (`priority` is not `high`);
+  - the deadline capacity is **resolvable** — `local_prefill_deadline_seconds`
+    > 0 and a usable cold rate. When the cold window is calibrated the fitted
+    rate (with conservatism/uplift) is used; when it is not, the same default
+    **3.9 ms/token** the guard already prices cold prompts with is used, so an
+    uncalibrated capacity still raises the cap (it can never *refuse* —
+    `prefill_eta_exceeds_capacity` requires a calibrated capacity);
+  - the derived capacity is **above the flat cap**: the rung is raise-only, so
+    a slow cold rate never tightens the configured cap below 25 000.
+- **What it does:** sets the effective `budget_tokens` to
+  `deadline_capacity_tokens` (`floor(local_prefill_deadline_seconds * 1000 /
+  cold_ms_per_token)` at the prompt's bucket); the flat cap comparison uses the
+  raised number, and the deadline / safety-budget bounds still fire as before.
+- **When the flat 25 000 cap still applies:** `local_free_pool_deadline_price:
+  false` (the code default; the shipped config opts in); `priority=high`;
+  a genuinely busy prefill gate (`in_flight_prefills>0` or
+  `gate_occupancy>0`); a busy-slot-only legacy caller (`busy_slots>0` with no
+  `in_flight_prefills` signal); an unresolvable capacity
+  (`local_prefill_deadline_seconds: 0` / unusable rate); a derived capacity
+  no larger than the flat cap; `local_cold_prefill_budget_tokens: 0` (cap
+  disabled).
+- **Rollback:** `local_free_pool_deadline_price: false` restores the flat cap
+  everywhere.
+
+**Reason fields on the decision line** (additive, after every pre-existing
+field): `budget_tokens=` is the cap actually compared, `deadline_capacity_tokens=`
+the resolved capacity (reported even when the flat cap held, so an
+`unknown` now means genuinely unresolvable rather than "the raise did not
+run"), `deadline_capacity_calibrated=true|false` says whether that capacity
+came from a calibrated cold window or the default rate, `free_pool_deadline_price=true|false`
+says whether the rung raised the cap, and `budget_cap_reason=` names the guard
+that decided:
+
+| `budget_cap_reason` | Meaning |
+|---|---|
+| `free_pool_deadline_price` | Free prefill gate + non-interactive priority: the cap was raised to `deadline_capacity_tokens` |
+| `interactive_priority` | `priority=high` keeps the flat cap in every pool state |
+| `prefill_gate_busy` | `in_flight_prefills>0` or `gate_occupancy>0` keeps the flat cap |
+| `free_pool_price_disabled` | `local_free_pool_deadline_price` is `false`/absent |
+| `capacity_unresolved` | No usable deadline capacity (`local_prefill_deadline_seconds: 0`, unusable rate) |
+| `capacity_not_above_flat_cap` | Capacity resolved but is not larger than the flat cap (raise-only) |
+| `cap_disabled` | `local_cold_prefill_budget_tokens: 0` (no flat cap to raise) |
+| `policy_off` | `local_admission_guard_policy: off`; the guard did not evaluate |
+
+A refusal line comparing 25 000 therefore reads its own explanation, e.g.
+`budget_tokens=25000 deadline_capacity_tokens=46153 capacity_basis=cold
+free_pool_deadline_price=false budget_cap_reason=interactive_priority ...`, and
+a raised line carries `budget_tokens=<capacity> deadline_capacity_tokens=<capacity>
+free_pool_deadline_price=true budget_cap_reason=free_pool_deadline_price`.
+
 Note: the existing `stream_heartbeat_interval_seconds` (default 10 s) emits
 `data: {"type":"heartbeat",…}` frames during prefill **after** the upstream
 SSE headers arrive. Frames *before* the headers (the strict prefill window)
