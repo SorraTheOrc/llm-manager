@@ -2968,6 +2968,55 @@ Use `--start 'YYYY-MM-DD HH:MM:SS' --end 'YYYY-MM-DD HH:MM:SS'` instead of
 `--hours` for a fixed window (e.g. the 24 h after deploy). The metric should
 fall to `sessions: 0` once the admission-guard fixes are live.
 
+### Gate/guard pricing reconciliation (LP-0MXUAJRHO005ROMN)
+
+The routing gate and the admission guard estimate `new_tokens` from different
+residency signals: the gate from its routing ratio (`expected_cached_ratio`,
+raised by measured cross-session warmth) and the guard from its resolved
+resident prefix (`resolve_resident_prefix`). They must not send a warm prompt
+remote simply because the guard's own measurement is implausibly small.
+
+**Contract.** The gate hands its evidence to the guard — `routing_cached_ratio`
+(including any cross-session warmth credit), `routing_new_tokens` and
+`cross_session_ratio` — on the direct free-slot guard, the queue guard, the
+idle-admit verdict and the pre-admission capacity probe. Inside
+`prefill_eta.evaluate_admission`:
+
+1. The guard first prices `new_tokens` from its own measured prefix (the
+   existing `measured_n_past` path).
+2. **Reconciliation fires only when the gate holds concrete warm evidence**
+   (`gate_cached_ratio >= 0.9`) **and** the guard actually resolved a measured
+   resident prefix (`eta_pricing_basis == measured`, `measured_n_past` not
+   `None`). If the guard's price charges more than one token above the gate's
+   (a one-token gap is integer rounding, not an implausibly small prefix), the
+   gate's ratio and `new_tokens` govern instead.
+3. **Unmeasured residency still prices whole-cold** (LP-0MWM0CT2J006H0RX): a
+   bare prior-turn/predicted ratio is not evidence, so without a resolved
+   measured prefix reconciliation never fires and the prompt stays cold-priced.
+   The `local_eta_pricing_basis: predicted` rollback also disables it
+   byte-for-byte.
+4. A gate ratio below 0.9 is a weak prediction, not concrete warmth, and never
+   overrides the guard measurement.
+
+**Which basis governed is on the log line.** Every `local_admission_guard`
+decision carries the additive fields `gate_cached_ratio=`, `gate_new_tokens=`,
+`guard_new_tokens=` and `new_tokens_source=<gate|guard>`, with the final
+`new_tokens=` beside them. So the recorded disagreement — gate
+`new_tokens=4` versus guard `new_tokens=34215` — is visible on both sides and
+attributable to the source that governed. Example after reconciliation:
+
+```text
+local_admission_guard decision=admit reason=within_budget ... new_tokens=4
+  ... gate_cached_ratio=1.0000 gate_new_tokens=4 guard_new_tokens=34215
+  new_tokens_source=gate
+```
+
+Regression evidence for the recorded case is pinned by
+`proxy/tests/test_local_admission_guard.py::test_gate_warm_reconciles_implausibly_small_guard_measured_prefix`,
+`::test_gate_warm_with_tiny_guard_measured_prefix_dispatches_local` and the
+cold/unmeasured counterpart
+`::test_unmeasured_residency_still_prices_cold_despite_warm_gate`.
+
 ### What the ETA cannot see: the cross-session prompt cache (LP-0MWRQ6ZID000HZAZ)
 
 The formula above prices **per-session KV residency, not llama-server's

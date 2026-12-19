@@ -823,6 +823,8 @@ def reserve(
     measured_n_past: int | None = None,
     residency_measured: bool | None = None,
     client_key: str | None = None,
+    gate_cached_ratio: float | None = None,
+    gate_new_tokens: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate and (unless refused / dry-run) claim a reservation ticket.
 
@@ -946,6 +948,11 @@ def reserve(
             else (cached_ratio_source == "live")
         ),
         measured_n_past=measured_n_past,
+        # Gate warmth evidence handed off by the probe caller
+        # (LP-0MXUAJRHO005ROMN): reconciles a gate-confirmed warm prompt
+        # against an implausibly small residency measurement.
+        gate_cached_ratio=gate_cached_ratio,
+        gate_new_tokens=gate_new_tokens,
     )
     pricing_fields = _pricing_fields(decision)
 

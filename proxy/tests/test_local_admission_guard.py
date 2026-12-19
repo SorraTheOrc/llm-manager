@@ -4559,3 +4559,160 @@ def test_admission_reserve_live_pricing_uses_cached_prefix(_isolate_slot_snapsho
     assert ratio == pytest.approx(
         RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS
     )
+
+
+# ---------------------------------------------------------------------------
+# Gate/guard pricing reconciliation (LP-0MXUAJRHO005ROMN)
+#
+# The routing gate can prove a prompt warm (`cached_ratio=1.00`,
+# `new_tokens=4`) while the admission guard's own measured prefix is
+# implausibly small (the recorded 4-token/34 215-cold split). Reconciliation
+# prices from the gate's warm evidence when that evidence is concrete
+# (`cached_ratio >= 0.9`) AND the guard resolved a measured prefix; a
+# genuinely unmeasured prompt still prices whole-cold (LP-0MWM0CT2J006H0RX).
+# ---------------------------------------------------------------------------
+
+def _gate_guard_config():
+    return _queue_cfg(
+        local_cold_prefill_budget_tokens=25_000,
+        local_free_pool_deadline_price=False,
+    )
+
+
+def test_gate_warm_reconciles_implausibly_small_guard_measured_prefix(caplog):
+    """AC1/AC3: gate-confirmed warm cache overrides a tiny measured prefix."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        1.0,
+        "low",
+        residency_measured=True,
+        measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        gate_cached_ratio=1.0,
+        gate_new_tokens=RECORDED_WARM_NEW_TOKENS,
+    )
+
+    assert decision.admit is True
+    assert decision.reason != "prefill_budget_exceeded"
+    assert decision.new_tokens == RECORDED_WARM_NEW_TOKENS
+    # Both estimators' prices stay on the decision.
+    assert decision.guard_new_tokens == RECORDED_WARM_CACHED_TOKENS
+    assert decision.gate_new_tokens == RECORDED_WARM_NEW_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GATE
+
+    prefill_eta.record_guard_decision(decision, model="Qwen3", priority="low")
+    line = "\n".join(
+        r.getMessage()
+        for r in caplog.records
+        if "local_admission_guard" in r.getMessage()
+    )
+    assert "new_tokens=4 " in line
+    assert f"gate_new_tokens={RECORDED_WARM_NEW_TOKENS}" in line
+    assert f"guard_new_tokens={RECORDED_WARM_CACHED_TOKENS}" in line
+    assert "new_tokens_source=gate" in line
+    assert "gate_cached_ratio=1.0000" in line
+
+
+def test_unmeasured_residency_still_prices_cold_despite_warm_gate():
+    """AC2: unmeasured residency keeps the LP-0MWM0CT2J006H0RX cold price."""
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        1.0,
+        "low",
+        residency_measured=False,
+        measured_n_past=None,
+        gate_cached_ratio=1.0,
+        gate_new_tokens=RECORDED_WARM_NEW_TOKENS,
+    )
+
+    assert decision.admit is False
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.new_tokens == RECORDED_WARM_TOKENS
+    assert decision.pricing_basis == prefill_eta.PRICING_BASIS_COLD_ASSUMED
+    assert decision.guard_new_tokens == RECORDED_WARM_TOKENS
+    assert decision.gate_new_tokens == RECORDED_WARM_NEW_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GUARD
+
+
+def test_gate_ratio_below_the_warm_threshold_does_not_reconcile():
+    """A weak gate ratio is not concrete warmth evidence (bare guess guard)."""
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        0.89,
+        "low",
+        residency_measured=True,
+        measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        gate_cached_ratio=0.89,
+        gate_new_tokens=int(RECORDED_WARM_TOKENS * 0.11),
+    )
+
+    assert decision.admit is False
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.guard_new_tokens == RECORDED_WARM_CACHED_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GUARD
+
+
+@pytest.mark.asyncio
+async def test_gate_warm_with_tiny_guard_measured_prefix_dispatches_local(
+    mixed_model_config, caplog
+):
+    """Recorded warm prompt end-to-end with a tiny guard measurement still local."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):  # pragma: no cover - must never run
+        calls.append("remote")
+        return _ok_response()
+
+    with (
+        patch("proxy.router.proxy_to_local", _local),
+        patch("proxy.server.proxy_to_remote", _remote),
+        patch(
+            "proxy.provider._get_local_concurrency_info",
+            _MutableConcurrency(0, 1),
+        ),
+        patch("proxy.provider.request_priority", return_value="low"),
+        # The gate trusts the recorded warm ratio, while the guard's own
+        # measured prefix covers only 4 tokens of the 34 219-token prompt.
+        _guard_patches(
+            tokens=RECORDED_WARM_TOKENS,
+            cached_ratio=RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS,
+            measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        ),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(
+                headers={
+                    "X-Local-Preference": "local-preferred",
+                    "x-session-id": RECORDED_WARM_SESSION,
+                }
+            ),
+            "v1/chat/completions",
+            mixed_model_config,
+            _gate_guard_config(),
+        )
+
+    assert result.status_code == 200, f"got {result.status_code}"
+    assert calls == ["local"], (
+        "a gate-confirmed warm prompt with an implausibly small guard "
+        f"measurement must dispatch locally, not remote; got {calls}"
+    )
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "reason=prefill_budget_exceeded" not in messages
+    assert "new_tokens_source=gate" in messages

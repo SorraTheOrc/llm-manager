@@ -5988,6 +5988,8 @@ def _evaluate_idle_admission_override(
     estimated_tokens: int,
     cached_ratio: float = 0.0,
     session_id: str | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ) -> dict | None:
     """Decide whether idle local capacity should serve a bypassed request.
 
@@ -6039,7 +6041,13 @@ def _evaluate_idle_admission_override(
         if idle_seconds < threshold:
             return None
         admission = _idle_admission_budget_verdict(
-            config, provider_cfg, estimated_tokens, cached_ratio, session_id
+            config,
+            provider_cfg,
+            estimated_tokens,
+            cached_ratio,
+            session_id,
+            routing_new_tokens=routing_new_tokens,
+            cross_session_ratio=cross_session_ratio,
         )
         return {
             "admitted": admission is None or bool(admission.admit),
@@ -6060,6 +6068,9 @@ def _idle_admission_budget_verdict(
     estimated_tokens: int,
     cached_ratio: float,
     session_id: str | None = None,
+    *,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ):
     """Run the shared cold-prefill admission guard for the idle bypass path.
 
@@ -6102,7 +6113,16 @@ def _idle_admission_budget_verdict(
             model_name, session_id, estimated_tokens,
             server_config=server_cfg,
             routing_cached_ratio=cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
+        try:
+            gate_new_tokens = (
+                max(0, int(routing_new_tokens))
+                if routing_new_tokens is not None
+                else max(0, int(estimated_tokens * (1.0 - float(cached_ratio or 0.0))))
+            )
+        except (TypeError, ValueError):
+            gate_new_tokens = None
         decision = prefill_eta.evaluate_admission(
             config,
             model_name,
@@ -6117,6 +6137,11 @@ def _idle_admission_budget_verdict(
             # guard prices conservatively (whole prompt cold).
             residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
+            # Same gate evidence the routing decision holds
+            # (LP-0MXUAJRHO005ROMN): reconciles a gate-confirmed warm prompt
+            # against an implausibly small guard measurement.
+            gate_cached_ratio=cached_ratio,
+            gate_new_tokens=gate_new_tokens,
         )
         # LP-0MVODJ3P6000AIUM AC1: return the decision for BOTH verdicts so
         # the idle-admit accept path can thread the ETA the guard actually
@@ -6162,6 +6187,9 @@ async def _maybe_admit_idle_lease_reuse(
     body_json,
     server_config: dict | None,
     request=None,
+    routing_cached_ratio: float | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[int, object] | None:
     """Price and admit a newcomer onto a verified-idle foreign lease.
 
@@ -6217,17 +6245,26 @@ async def _maybe_admit_idle_lease_reuse(
         if isinstance(provider_cfg, dict) else ""
     )
     try:
-        cached_ratio = expected_cached_ratio(
-            model_name,
-            session_id,
-            estimated_tokens,
-            body_json.get("messages") if isinstance(body_json, dict) else None,
-            server_config=server_config,
-        )
-    except Exception:
+        if routing_cached_ratio is not None:
+            cached_ratio = float(routing_cached_ratio)
+        else:
+            cached_ratio = expected_cached_ratio(
+                model_name,
+                session_id,
+                estimated_tokens,
+                body_json.get("messages") if isinstance(body_json, dict) else None,
+                server_config=server_config,
+            )
+    except (TypeError, ValueError):
         cached_ratio = 0.0
     decision = _idle_admission_budget_verdict(
-        config, provider_cfg, estimated_tokens, cached_ratio, session_id
+        config,
+        provider_cfg,
+        estimated_tokens,
+        cached_ratio,
+        session_id,
+        routing_new_tokens=routing_new_tokens,
+        cross_session_ratio=cross_session_ratio,
     )
     # ``None`` means the guard is inert because it could not price the prompt
     # at all (policy off, no budget knob, empty estimate): the conservative
@@ -11337,6 +11374,10 @@ async def _promote_too_large_local_request(
             # prediction and the guard prices the prompt conservatively.
             residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
+            # Gate warmth evidence (LP-0MXUAJRHO005ROMN): the same ratio and
+            # new-token price derived for the routing decision.
+            gate_cached_ratio=cached_ratio,
+            gate_new_tokens=new_tokens,
         )
     except Exception:  # pragma: no cover - defensive, mirrors the guard
         logger.debug("too-large verdict: admission guard failed", exc_info=True)
@@ -12453,6 +12494,9 @@ async def _prefill_admission_guard(
     free_slot: bool = False,
     capacity_admitted: bool = False,
     last_resort_admitted: bool = False,
+    routing_cached_ratio: float | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ):
     """Evaluate (and log) the prefill-ETA admission guard.
 
@@ -12523,13 +12567,33 @@ async def _prefill_admission_guard(
             else ""
         )
         server_cfg = config.get("server", config) if isinstance(config, dict) else {}
-        ratio = expected_cached_ratio(
-            model_name,
-            session_id,
-            estimated_tokens,
-            messages,
-            server_config=server_cfg,
-        )
+        if routing_cached_ratio is not None:
+            try:
+                ratio = min(1.0, max(0.0, float(routing_cached_ratio)))
+            except (TypeError, ValueError):
+                ratio = expected_cached_ratio(
+                    model_name,
+                    session_id,
+                    estimated_tokens,
+                    messages,
+                    server_config=server_cfg,
+                )
+        else:
+            ratio = expected_cached_ratio(
+                model_name,
+                session_id,
+                estimated_tokens,
+                messages,
+                server_config=server_cfg,
+            )
+        try:
+            gate_new_tokens = (
+                max(0, int(routing_new_tokens))
+                if routing_new_tokens is not None
+                else max(0, int(estimated_tokens * (1.0 - ratio)))
+            )
+        except (TypeError, ValueError):
+            gate_new_tokens = None
         # Measured-basis ETA pricing (LP-0MWRQ6LSV009DVP4 AC1): resolve the
         # session's measured resident prefix once, from the already-cached
         # residency view (never a synchronous /slots query). The measured
@@ -12546,6 +12610,9 @@ async def _prefill_admission_guard(
             # The ratio the routing decision already trusts: the gate prices
             # from it, so the guard must see it too (AC-R1.1).
             routing_cached_ratio=ratio,
+            # Cross-session warmth handed off by the routing gate, so the
+            # guard prices the same measured warmth (LP-0MXUAJRHO005ROMN).
+            cross_session_ratio=cross_session_ratio,
         )
         # Occupancy-aware verdict (LP-0MVICD2YW004DJPV): the wait a newcomer
         # actually faces is its own prefill *plus* the occupied gate ahead of
@@ -12605,6 +12672,9 @@ async def _prefill_admission_guard(
             # Measured resident prefix for the ETA price (LP-0MWRQ6LSV009DVP4
             # AC1); ``None`` prices conservatively in measured-basis mode.
             measured_n_past=measured_n_past,
+            # Gate warmth evidence for reconciliation (LP-0MXUAJRHO005ROMN).
+            gate_cached_ratio=ratio,
+            gate_new_tokens=gate_new_tokens,
         )
         if not decision.active:
             # An inert decision admits without adjudicating (an uncalibrated
@@ -19534,6 +19604,8 @@ async def _proxy_with_fallback_cycle(
                         _estimated_tokens,
                         _routing_cached_ratio,
                         _session_id,
+                        routing_new_tokens=_routing_new_tokens,
+                        cross_session_ratio=_cross_session_ratio,
                     )
                     if _idle_admit is not None and not _idle_admit.get(
                         "admitted", True
@@ -20004,6 +20076,12 @@ async def _proxy_with_fallback_cycle(
                     last_resort_admitted=bool(
                         getattr(request, LOCAL_LAST_RESORT_ATTR, None)
                     ),
+                    # Gate -> guard handoff (LP-0MXUAJRHO005ROMN): the same
+                    # ratio/new_tokens/cross-session warmth the routing gate
+                    # logged, so the guard cannot price a warm prompt cold.
+                    routing_cached_ratio=_routing_cached_ratio,
+                    routing_new_tokens=_routing_new_tokens,
+                    cross_session_ratio=_cross_session_ratio,
                 )
                 if _direct_admission is not None and not _direct_admission.admit:
                     # Deadline refusal (LP-0MVKUKEU80022C3U) keeps its own

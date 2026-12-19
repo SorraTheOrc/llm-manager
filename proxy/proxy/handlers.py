@@ -2370,6 +2370,7 @@ async def reserve_local_slot(request: Request):
         messages = None
     measured_n_past = None
     residency_measured = None
+    routing_ratio = 0.0
     try:
         model_name = cm or ""
         routing_ratio = provider_mod.expected_cached_ratio(
@@ -2413,6 +2414,11 @@ async def reserve_local_slot(request: Request):
         measured_n_past=measured_n_past,
         residency_measured=residency_measured,
         client_key=client_key,
+        # The gate ratio/new-token price this probe resolved above
+        # (LP-0MXUAJRHO005ROMN): forwarded so the probe reconciles exactly as
+        # the in-loop admission guard does.
+        gate_cached_ratio=routing_ratio,
+        gate_new_tokens=int(estimated_tokens * (1 - float(routing_ratio or 0.0))),
     )
     headers: dict[str, str] = {
         "Cache-Control": "no-store",

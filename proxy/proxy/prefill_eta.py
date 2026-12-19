@@ -265,6 +265,22 @@ PRICING_BASIS_MEASURED = "measured"
 PRICING_BASIS_PREDICTED = "predicted"
 PRICING_BASIS_COLD_ASSUMED = "cold_assumed"
 
+#: Minimum routing-gate cached ratio that counts as **gate-confirmed warm
+#: cache** for pricing reconciliation (LP-0MXUAJRHO005ROMN). Only a gate that
+#: already holds concrete warmth evidence (``cached_ratio >= 0.9``, e.g. the
+#: recorded ``cached_ratio=1.00 new_tokens=4 cache_state=warm`` line) may
+#: override a guard measurement; a weak or absent gate ratio never does.
+GATE_WARM_CACHE_RATIO = 0.9
+#: Minimum token-price disagreement for gate/guard reconciliation: an
+#: identical measured ratio can still differ by one token from the gate's
+#: integer truncation, which is rounding, not an implausibly small prefix.
+GATE_RECONCILE_MIN_TOKEN_GAP = 2
+#: Which estimator governed ``new_tokens`` on a decision
+#: (LP-0MXUAJRHO005ROMN AC3): ``gate`` when gate-confirmed warm evidence was
+#: reconciled over an implausibly small guard measurement, ``guard`` otherwise.
+NEW_TOKENS_SOURCE_GATE = "gate"
+NEW_TOKENS_SOURCE_GUARD = "guard"
+
 # ---------------------------------------------------------------------------
 # Defaults (evidence 2026-10-19/20 window: 254 new tok/s solitary ≈ 3.9 ms per
 # fresh token; a cache-served prefix costs a small fraction of that, 0.5 ms).
@@ -2368,6 +2384,20 @@ class AdmissionDecision:
     #: reads this so the dispatch record's ``cached_ratio`` / ``new_tokens``
     #: match the price ``prefill_eta_accuracy`` scores.
     eta_pricing_ratio: float | None = None
+    #: Routing-gate warmth evidence handed to the guard
+    #: (LP-0MXUAJRHO005ROMN): the gate's cached ratio and new-token price.
+    #: ``None`` when the caller supplied no gate evidence. Both estimators
+    #: stay on the decision so the log can show the disagreement and which
+    #: source governed.
+    gate_cached_ratio: float | None = None
+    gate_new_tokens: int | None = None
+    #: The guard's own price before any gate reconciliation — equals
+    #: ``new_tokens`` whenever the guard governed. Logged so the gate/guard
+    #: disagreement is auditable from the decision line alone.
+    guard_new_tokens: int = 0
+    #: ``gate`` | ``guard`` — which estimator's ``new_tokens`` governed this
+    #: decision (LP-0MXUAJRHO005ROMN AC3).
+    new_tokens_source: str = ""
     #: Per-request fixed prefill overhead (milliseconds) the own-prefill price
     #: included (LP-0MWLZGHN50003SKC). ``0.0`` on the legacy two-coefficient
     #: fallback and on inert decisions that never costed the prompt, so a
@@ -2528,6 +2558,8 @@ def evaluate_admission(
     capacity_admitted: bool = False,
     residency_measured: bool | None = None,
     measured_n_past: int | None = None,
+    gate_cached_ratio: float | None = None,
+    gate_new_tokens: int | None = None,
 ) -> AdmissionDecision:
     """Decide whether a local dispatch can finish inside the wait budget.
 
@@ -2627,6 +2659,17 @@ def evaluate_admission(
     (``eta_pricing_basis``) and the priced ratio (``eta_pricing_ratio``) so the
     stamped dispatch evidence and ``prefill_eta_accuracy`` score the enforced
     figure. ``predicted`` ignores both entirely (the byte-for-byte rollback).
+
+    *gate_cached_ratio* / *gate_new_tokens* are the routing gate's
+    confirmation for this same prompt (LP-0MXUAJRHO005ROMN): when the guard
+    resolved a measured prefix but its price is implausibly small against
+    gate-confirmed warm cache (gate ratio >= :data:`GATE_WARM_CACHE_RATIO`)
+    and charges more new tokens than the gate, the gate's price governs
+    instead. Reconciliation applies ONLY when the guard actually resolved a
+    measured resident prefix — an unmeasured prompt keeps the documentary
+    cold pricing (LP-0MWM0CT2J006H0RX), and the ``predicted`` rollback
+    disables it byte-for-byte. The decision reports both estimators'
+    ``new_tokens`` and which source governed.
     """
     guard_cfg = resolve_config(config)
     # Deadline token capacity (LP-0MW957RB3000ER79). Initialised inert and
@@ -2689,6 +2732,51 @@ def evaluate_admission(
             )
         except (TypeError, ValueError):
             new_tokens = 0
+    try:
+        prompt_token_count = max(0, int(prompt_tokens or 0))
+    except (TypeError, ValueError):
+        prompt_token_count = 0
+    # Gate/guard pricing reconciliation (LP-0MXUAJRHO005ROMN): a gate that has
+    # proven this prompt warm (cached_ratio >= 0.9) must not be disagreed with
+    # by a guard measurement that is implausibly small (e.g. the recorded
+    # 2026-12-18 case: gate new_tokens=4, guard measured prefix=4 tokens out
+    # of 34 219 => guard new_tokens=34 215 refused against the 25 000 cap).
+    # The guard's own residency signal still has to exist: an unmeasured
+    # prompt keeps cold pricing (LP-0MWM0CT2J006H0RX), and the predicted
+    # rollback ignores the measured basis entirely (byte-for-byte).
+    guard_new_tokens = new_tokens
+    gate_ratio_value: float | None = None
+    gate_new_value: int | None = None
+    new_tokens_source = NEW_TOKENS_SOURCE_GUARD
+    if gate_cached_ratio is not None:
+        try:
+            raw_gate_ratio = float(gate_cached_ratio)
+        except (TypeError, ValueError):
+            raw_gate_ratio = float("nan")
+        if math.isfinite(raw_gate_ratio):
+            gate_ratio_value = min(1.0, max(0.0, raw_gate_ratio))
+            if gate_new_tokens is not None:
+                try:
+                    gate_new_value = max(
+                        0, min(prompt_token_count, int(gate_new_tokens))
+                    )
+                except (TypeError, ValueError):
+                    gate_new_value = None
+            if gate_new_value is None:
+                gate_new_value = max(
+                    0, int(prompt_token_count * (1.0 - gate_ratio_value))
+                )
+    if (
+        eta_basis == ETA_PRICING_BASIS_MEASURED
+        and measured_n_past is not None
+        and gate_ratio_value is not None
+        and gate_ratio_value >= GATE_WARM_CACHE_RATIO
+        and gate_new_value is not None
+        and new_tokens > gate_new_value + GATE_RECONCILE_MIN_TOKEN_GAP
+    ):
+        priced_ratio = gate_ratio_value
+        new_tokens = gate_new_value
+        new_tokens_source = NEW_TOKENS_SOURCE_GATE
     # Pricing basis (LP-0MXHNW6BQ009JO2B AC2/AC5): derived from the existing
     # ``eta_pricing_basis`` / ``capacity_basis`` machinery — no second pricing
     # model. A measured prefix prices it; otherwise a residency the caller
@@ -2707,10 +2795,6 @@ def evaluate_admission(
     # intercept reconstruct ``eta_prefill_s`` from the decision and the log
     # line alone. Reported only where the prompt was actually costed (see the
     # ``AdmissionDecision`` field docs).
-    try:
-        prompt_token_count = max(0, int(prompt_tokens or 0))
-    except (TypeError, ValueError):
-        prompt_token_count = 0
     coded_tokens = prompt_token_count * priced_ratio
 
     try:
@@ -2792,6 +2876,10 @@ def evaluate_admission(
             ),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
             base_prefill_ms=(
                 adjudicated.base_prefill_ms if adjudicated else 0.0
             ),
@@ -2849,6 +2937,10 @@ def evaluate_admission(
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
             deadline_capacity_tokens=capacity.tokens,
             deadline_capacity_calibrated=capacity.calibrated,
             cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2969,6 +3061,10 @@ def evaluate_admission(
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
             capacity_basis=capacity_basis,
             free_pool_deadline_price=free_pool_deadline_price,
             budget_cap_reason=budget_cap_reason,
@@ -3175,6 +3271,10 @@ def evaluate_admission(
         occupant_verified_idle=projected.occupant_verified_idle,
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
+        gate_cached_ratio=gate_ratio_value,
+        gate_new_tokens=gate_new_value,
+        guard_new_tokens=guard_new_tokens,
+        new_tokens_source=new_tokens_source,
         base_prefill_ms=coeffs.base_prefill_ms,
         coded_tokens=coded_tokens,
         coded_ms_per_token=coeffs.coded_ms_per_token,
@@ -3636,7 +3736,9 @@ def record_guard_decision(
         "coded_tokens=%.1f coded_ms_per_token=%.4f "
         "prefill_ms_per_token=%.4f base_prefill_ms=%.4f "
         "free_pool_deadline_price=%s budget_cap_reason=%s "
-        "deadline_capacity_calibrated=%s",
+        "deadline_capacity_calibrated=%s "
+        "gate_cached_ratio=%s gate_new_tokens=%s guard_new_tokens=%d "
+        "new_tokens_source=%s",
         verdict,
         reason_logged,
         reason_suffix,
@@ -3712,4 +3814,20 @@ def record_guard_decision(
         "true" if decision.free_pool_deadline_price else "false",
         decision.budget_cap_reason or "unknown",
         "true" if decision.deadline_capacity_calibrated else "false",
+        # Gate/guard reconciliation evidence (LP-0MXUAJRHO005ROMN AC3):
+        # additive, after every pre-existing field. ``gate_new_tokens`` and
+        # ``guard_new_tokens`` show both estimators; ``new_tokens_source``
+        # names which one governed ``new_tokens`` on the same line.
+        (
+            f"{float(decision.gate_cached_ratio):.4f}"
+            if decision.gate_cached_ratio is not None
+            else "unknown"
+        ),
+        (
+            str(decision.gate_new_tokens)
+            if decision.gate_new_tokens is not None
+            else "unknown"
+        ),
+        int(decision.guard_new_tokens or 0),
+        decision.new_tokens_source or NEW_TOKENS_SOURCE_GUARD,
     )
