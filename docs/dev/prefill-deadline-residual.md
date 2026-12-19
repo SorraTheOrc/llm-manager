@@ -458,3 +458,22 @@ non-attribution block identical (`window`, `source`, `evictions`,
 identical except `attribution`, the new `occupancy_basis` and the new evidence
 fields listed in § 10.1.
 
+## 11. Residual gate redesign and per-reason phase cross-tab (LP-0MWM0CSDL008RB1E)
+
+The `(b2)` counted-pair certification criterion is retired (it was satisfied by
+relabelling in group 2) and replaced by the all-pre-first-byte-reasons gate at
+`proxy/scripts/prefill_residual_gate.py`; the criterion, thresholds and owning
+levers, published baselines with reproduction commands, the occupancy-basis
+consumption of LP-0MX5CBOE6007SFA0 and the comparability caveats are recorded
+in [prefill-residual-gate.md](prefill-residual-gate.md).
+
+Additive analyser surface: `release_context_split.by_reason[reason]` now
+also carries `by_task_started.{yes,no,unknown}`, each with the existing
+release-context aggregate plus `user_stall_seconds`,
+`user_stall_seconds_per_hour`, `audit_stall_seconds` and `user_p95`. This lets
+the gate split every reason into *before-start* (`task_started=no`) and
+*mid-prefill* (`task_started=yes`) without re-parsing raw logs; no pre-existing
+key is rewritten and no proxy behaviour, log field, threshold or restart is
+consumed.
+
+

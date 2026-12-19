@@ -1569,6 +1569,37 @@ def _task_id_reason_counts(events) -> dict:
     return dict(sorted(counts.items()))
 
 
+def _phase_aggregate(events, hours: float, population: int) -> dict:
+    """One reason x task_started cell for the residual gate (LP-0MWM0CSDL008RB1E).
+
+    The gate splits every reason into *before-start* (``task_started=no``) and
+    *mid-prefill* (``task_started=yes``) and publishes, per cell, the user-class
+    event base, the user stall cost and the user p95. This is additive to
+    :func:`_release_aggregate`: existing keys are unchanged, only the
+    per-session-class stall split and the user p95 are added so a consumer does
+    not have to re-parse the raw logs.
+    """
+    group = list(events)
+    user = [effect for effect in group if session_class(effect.session) == "user"]
+    audit = [effect for effect in group if session_class(effect.session) != "user"]
+    user_seconds = round(sum(float(effect.elapsed_s) for effect in user), 3)
+    audit_seconds = round(sum(float(effect.elapsed_s) for effect in audit), 3)
+    row = _release_aggregate(group, hours, population)
+    row.update(
+        {
+            "user_stall_seconds": user_seconds,
+            "user_stall_seconds_per_hour": (
+                round(user_seconds / hours, 3) if hours else 0.0
+            ),
+            "audit_stall_seconds": audit_seconds,
+            "user_p95": _percentiles(
+                (float(effect.elapsed_s) for effect in user), (95,)
+            )["p95"],
+        }
+    )
+    return row
+
+
 def release_context_split(evictions, hours: float) -> dict:
     """Classify a window's evictions by release context (V1 AC3).
 
@@ -1600,6 +1631,21 @@ def release_context_split(evictions, hours: float) -> dict:
             for effect in group
             if effect.task_id_reason == TASK_ID_REASON_NOT_STARTED
         )
+        # LP-0MWM0CSDL008RB1E AC1: per-reason before-start / mid-prefill cells,
+        # so the residual gate can measure every reason in both phases without
+        # re-reading the logs (additive; pre-existing keys untouched).
+        row["by_task_started"] = {
+            label: _phase_aggregate(
+                [
+                    effect
+                    for effect in group
+                    if _release_label(effect.task_started) == label
+                ],
+                hours,
+                population,
+            )
+            for label in ("yes", "no", "unknown")
+        }
         by_reason[str(reason)] = row
 
     by_task_started = {
