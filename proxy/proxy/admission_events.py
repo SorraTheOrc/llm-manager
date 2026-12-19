@@ -294,7 +294,37 @@ def record_eviction_after_acceptance(
     # pre-existing keys, so a deployed positional parser is unaffected; caller
     # evidence (``extra_fields``) still comes last.
     _release_context = _release_context_fields(record, llama_task_id)
-    _suffix = _format_extra_fields({**_release_context, **(extra_fields or {})})
+    # Forecast error (LP-0MWM0CT2J006H0RX AC4): the admission-time forecast
+    # against the observed elapsed time, so the accuracy of the price that let
+    # this prompt onto the GPU is readable from the eviction line itself and
+    # never has to be re-derived from two separate log records. Signed:
+    # positive = the actual wait overran the forecast (under-forecast, the
+    # stall-causing direction). ``unknown`` when the admission carried no
+    # usable positive forecast.
+    try:
+        _eta_for_error = (
+            float(eta_prefill_s) if eta_prefill_s is not None else None
+        )
+    except (TypeError, ValueError):
+        _eta_for_error = None
+    if _eta_for_error is not None and _eta_for_error > 0.0:
+        _forecast_error_s: object = round(
+            float(elapsed_s or 0.0) - _eta_for_error, 3
+        )
+        _forecast_error_ratio: object = round(
+            (float(elapsed_s or 0.0) - _eta_for_error) / _eta_for_error, 3
+        )
+    else:
+        _forecast_error_s = "unknown"
+        _forecast_error_ratio = "unknown"
+    _suffix = _format_extra_fields(
+        {
+            **_release_context,
+            "eta_forecast_error_s": _forecast_error_s,
+            "eta_forecast_error_ratio": _forecast_error_ratio,
+            **(extra_fields or {}),
+        }
+    )
     try:
         logger.error(
             "local_eviction_after_acceptance session=%s reason=%s "

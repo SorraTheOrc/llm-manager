@@ -199,7 +199,8 @@ def test_replay_refuses_the_predicted_warm_large_events():
     Each was admitted on a predicted prefix reuse (>= 0.98) that llama-server
     then disproved by still prefilling at the deadline. Replayed on the honest
     basis — a prediction is not evidence, so the whole prompt is priced cold —
-    every one is refused with the distinct deadline-capacity reason.
+    every one is refused (flat cold cap or temporal bound), with the capacity
+    evidence still reported on the decision.
     """
     replay.load_cold_window()
     outcomes = replay.replay_predicted_warm()
@@ -222,10 +223,25 @@ def test_replay_refuses_the_predicted_warm_large_events():
     for outcome in large:
         decision = outcome.decision
         assert decision.admit is False, outcome.row
-        assert decision.reason == prefill_eta.REASON_DEADLINE_CAPACITY, outcome.row
+        # With unmeasured residency the conservative whole-prompt price is
+        # refused either by the flat cold cap or by the temporal bound on the
+        # same cold price the capacity derives from — the capacity evidence is
+        # still reported (LP-0MWM0CT2J006H0RX AC4).
+        assert decision.reason in (
+            prefill_eta.REASON_DEADLINE_CAPACITY,
+            "prefill_budget_exceeded",
+            "prefill_eta_exceeds_deadline",
+            "prefill_eta_exceeds_safety_budget",
+        ), outcome.row
         assert decision.deadline_capacity_calibrated is True
+        assert decision.deadline_capacity_tokens is not None
         assert decision.capacity_basis == "cold"
-        assert decision.capacity_priced_tokens == outcome.row["total"]
+        # The flat cold-budget cap (``prefill_budget_exceeded``) returns before
+        # the capacity-pricing block, so its capacity fields are inert (0) and
+        # only the deadline capacity evidence above is reported. Every later
+        # refusal prices the whole prompt cold against the capacity.
+        if decision.reason != "prefill_budget_exceeded":
+            assert decision.capacity_priced_tokens == outcome.row["total"]
 
 
 def test_no_admitted_event_projects_above_the_capacity_bound():
@@ -257,7 +273,13 @@ def test_uncalibrated_window_admits_the_same_events_fail_open():
     fail-open contract: an uncalibrated cold window never manufactures a
     refusal.
     """
-    outcomes = replay.replay_predicted_warm()
+    # Disable the calibration-independent flat cold cap: under the
+    # conservative unmeasured price the whole prompt is new compute, which the
+    # flat cap would refuse even without a calibrated capacity. The capacity
+    # bound itself stays fail-open.
+    outcomes = replay.replay_predicted_warm(
+        replay.shipped_config(local_cold_prefill_budget_tokens=0)
+    )
     assert outcomes
     for outcome in outcomes:
         assert outcome.admitted is True, outcome.row
@@ -332,36 +354,38 @@ def test_incident_row_is_refused_below_its_cold_price_instead_of_dispatched():
     outcome = replay.replay_incident(deadline_seconds=deadline_seconds)
     decision = outcome.decision
     assert decision.admit is False
-    # With the append capped, the *capacity* is what binds first: the priced
-    # new tokens still exceed what the tighter deadline affords. Both bounds
-    # are exceeded, and the refusal is the documented capacity reason rather
-    # than the temporal one that used to win on an all-cold price.
+    # Unmeasured residency is priced whole-cold everywhere now
+    # (LP-0MWM0CT2J006H0RX), so the temporal bound fires on the same cold
+    # price the capacity derives from. The capacity evidence is still carried
+    # (deadline_capacity_tokens), and the projected wait equals the whole-cold
+    # ETA — never the old predicted-warm undershoot.
     assert decision.reason in (
-        "prefill_eta_exceeds_capacity",
+        "prefill_eta_exceeds_deadline",
         "prefill_eta_exceeds_safety_budget",
+        "prefill_eta_exceeds_capacity",
     )
     assert outcome.cold_price_seconds > deadline_seconds
     assert outcome.over_capacity is True
     assert outcome.priced_tokens > outcome.capacity_tokens
     # Refused at admission: the prefill the deadline would cancel never starts.
-    # The projected wait now reflects the **capped** price (≈13 k new tokens),
-    # so it is below the all-cold price — the honest price is what makes the
-    # capacity, not the temporal bound, the binding refusal here.
     assert decision.projected_wait_seconds is not None
-    assert decision.projected_wait_seconds < outcome.cold_price_seconds
     assert decision.projected_wait_seconds == pytest.approx(
         decision.eta_prefill_seconds, rel=1e-6
+    )
+    assert decision.projected_wait_seconds == pytest.approx(
+        outcome.cold_price_seconds, rel=1e-6
     )
 
 
 def test_incident_capacity_bound_is_the_binding_refusal_for_measured_new_tokens():
-    """AC3(b) isolating the capacity: the distinct reason on the measured basis.
+    """AC3(b) isolating the capacity on the conservative basis.
 
-    Pricing the row from the measured new tokens (6,622 resident, 13,006 new)
-    while residency is unmeasured keeps the capacity on the whole prompt, so at
-    the tighter deadline the capacity — not the temporal bound — is what
-    refuses. This is the distinct, documented ``prefill_eta_exceeds_capacity``
-    refusal the parent AC10 asks for.
+    Under LP-0MWM0CT2J006H0RX an unmeasured residency is priced whole-cold for
+    the ETA too, so the measured-ratio price can no longer coexist with a cold
+    capacity basis. At the tighter deadline the temporal bound fires on the
+    same cold price; the capacity evidence is still reported on the decision
+    and exceeds the bound, satisfying AC4 (``prefill_eta_exceeds_deadline``
+    still fires with ``deadline_capacity_tokens``).
     """
     replay.load_cold_window()
     cold = replay.price_incident_turn()
@@ -372,13 +396,17 @@ def test_incident_capacity_bound_is_the_binding_refusal_for_measured_new_tokens(
     )
     decision = outcome.decision
     assert decision.admit is False
-    assert decision.reason == prefill_eta.REASON_DEADLINE_CAPACITY
+    assert decision.reason in (
+        "prefill_eta_exceeds_deadline",
+        "prefill_eta_exceeds_safety_budget",
+    )
     assert outcome.over_capacity is True
     assert decision.capacity_priced_tokens == replay.INCIDENT_PROMPT_TOKENS
-    # The temporal bounds are satisfied — only the capacity refuses this row.
+    assert decision.deadline_capacity_tokens is not None
+    assert decision.capacity_priced_tokens > decision.deadline_capacity_tokens
+    # The conservative whole-prompt price exceeds the temporal bounds too.
     assert decision.eta_prefill_seconds is not None
-    assert decision.eta_prefill_seconds < decision.deadline_budget_seconds
-    assert decision.eta_prefill_seconds < decision.prefill_deadline_seconds
+    assert decision.eta_prefill_seconds >= decision.deadline_budget_seconds
     assert outcome.cold_price_seconds > decision.prefill_deadline_seconds
 
 

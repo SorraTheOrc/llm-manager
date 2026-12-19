@@ -202,22 +202,40 @@ class TestPrefillEtaGuard:
         }
 
     @pytest.mark.asyncio
-    async def test_guard_eta_reflects_prefix_credit(self):
-        """The wired guard costs the corrected new-token count."""
+    async def test_guard_prices_an_unmeasured_prefix_credit_conservatively(self):
+        """The wired guard costs an unmeasured prompt whole-cold.
+
+        LP-0MVI2XOTY made the *routing* ratio reflect the second-turn prefix
+        credit; LP-0MWM0CT2J006H0RX removed that predicted credit from the
+        guard's ETA pricing when no measured resident prefix exists — the
+        group-2 43 319-token dispatch was priced 99.5 % warm from a predicted
+        ratio and stalled the full deadline. The credit still drives
+        ``expected_cached_ratio`` (pinned above), but the wired guard prices
+        this unmeasured prompt at the conservative cold upper bound.
+        """
         self._calibrate()
         config = self._guard_config()
         provider_cfg = {"name": "local-qwen3", "llama_model": MODEL}
 
-        # Baseline: the guard costed as fully cache-cold (today's behaviour).
+        # Baseline: the guard costed as fully cache-cold.
         cold = prefill_eta.evaluate_admission(config, MODEL, 45028, 0.0, "medium")
 
         record_prompt_prefix(
             MODEL, SESSION, 41000, _msgs("read the file", "tool result")
         )
         update_cached_ratio(MODEL, SESSION, cached_tokens=0, prompt_tokens=41000)
+        assert (
+            expected_cached_ratio(
+                MODEL,
+                SESSION,
+                45028,
+                _msgs("read the file", "tool result", "next"),
+            )
+            > 0.0
+        )
 
-        # Wired path: turn 2 extends turn 1's message list, so the recorded
-        # prefix earns credit and the ETA drops below the budget.
+        # Wired path: the recorded prefix earns routing credit, but with no
+        # measured resident prefix the guard does not trust it for the ETA.
         corrected = await _prefill_admission_guard(
             config,
             provider_cfg,
@@ -230,5 +248,9 @@ class TestPrefillEtaGuard:
         assert cold.eta_prefill_seconds is not None
         assert cold.reason == "eta_exceeds_budget"
         assert corrected is not None and corrected.eta_prefill_seconds is not None
-        assert corrected.eta_prefill_seconds < cold.eta_prefill_seconds
-        assert corrected.reason == "within_budget"
+        assert corrected.eta_pricing_ratio == pytest.approx(0.0)
+        assert corrected.pricing_basis == prefill_eta.PRICING_BASIS_COLD_ASSUMED
+        assert corrected.eta_prefill_seconds == pytest.approx(
+            cold.eta_prefill_seconds
+        )
+        assert corrected.reason == "eta_exceeds_budget"

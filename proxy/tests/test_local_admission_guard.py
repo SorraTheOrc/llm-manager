@@ -168,26 +168,48 @@ def _seed_calibration(tokens: int = 100_000, ms_per_token: float = 3.9) -> None:
 
 @contextmanager
 def _guard_patches(
-    tokens: int, cached_ratio: float = 0.0, skip_reason: str | None = None
+    tokens: int,
+    cached_ratio: float = 0.0,
+    skip_reason: str | None = None,
+    measured_n_past: int | None = None,
 ):
     """Patch the estimate pipeline so the guard costs a known prompt size.
 
     *skip_reason* forces the local-eligibility gate to skip the local entry
     with that reason (used to reach the non-admission skip paths), and leaves
     today's ``(False, None)`` admission untouched when omitted.
+
+    *measured_n_past* stubs the residency resolver with a measured resident
+    prefix for this prompt (LP-0MWM0CT2J006H0RX): without it an unmeasured
+    prompt is priced conservatively whole-cold, so a warm-ETA fixture must
+    supply measured residency for the warm price it is asserting.
     """
-    with (
-        patch(
-            "proxy.provider._estimate_effective_prompt_tokens_for_routing",
-            new=AsyncMock(return_value=tokens),
-        ),
-        patch("proxy.provider._get_tokenizer_for_model", lambda *_: (None, 1.0)),
-        patch(
-            "proxy.provider._should_skip_local",
-            lambda *a, **k: (skip_reason is not None, skip_reason),
-        ),
-        patch("proxy.provider._get_cached_ratio", lambda *_: cached_ratio),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "proxy.provider._estimate_effective_prompt_tokens_for_routing",
+                new=AsyncMock(return_value=tokens),
+            )
+        )
+        stack.enter_context(
+            patch("proxy.provider._get_tokenizer_for_model", lambda *_: (None, 1.0))
+        )
+        stack.enter_context(
+            patch(
+                "proxy.provider._should_skip_local",
+                lambda *a, **k: (skip_reason is not None, skip_reason),
+            )
+        )
+        stack.enter_context(
+            patch("proxy.provider._get_cached_ratio", lambda *_: cached_ratio)
+        )
+        if measured_n_past is not None:
+            stack.enter_context(
+                patch(
+                    "proxy.provider._resolve_eta_residency",
+                    return_value=(measured_n_past, None),
+                )
+            )
         yield
 
 
@@ -360,7 +382,10 @@ async def test_warm_cache_prompt_is_admitted_and_queued(mixed_model_config, capl
         patch("proxy.server.proxy_to_remote", _remote),
         patch("proxy.provider._get_local_concurrency_info", concurrency),
         patch("proxy.provider.request_priority", return_value="low"),
-        _guard_patches(tokens=20_000, cached_ratio=0.9),
+        # A cache-warm prompt has a measured resident prefix (90 %); an
+        # unmeasured prompt is priced conservatively whole-cold instead
+        # (LP-0MWM0CT2J006H0RX).
+        _guard_patches(tokens=20_000, cached_ratio=0.9, measured_n_past=18_000),
     ):
         task = asyncio.create_task(
             provider.proxy_with_fallback(
@@ -3531,8 +3556,39 @@ def _capacity_cfg(**server_overrides) -> dict:
     The seeded cold window prices a 40k-token prompt at 3.9 * 1.2 = 4.68
     ms/token, so the capacity for the 90 s deadline is ~19 230 tokens —
     derived in each row, never hard-coded.
+
+    ``local_admission_guard_eta_percentile_min_tokens`` is raised above every
+    fixture prompt so the ETA uses the fast solitary calibration while the
+    capacity keeps the slow cold rate (LP-0MWM0CT2J006H0RX): with unmeasured
+    residency the conservative whole-cold price otherwise exceeds the deadline
+    on every capacity row, and the distinct capacity reason could not be
+    isolated.
     """
-    return _queue_cfg(local_prefill_deadline_seconds=90, **server_overrides)
+    return _queue_cfg(
+        local_prefill_deadline_seconds=90,
+        local_admission_guard_eta_percentile_min_tokens=1_000_000,
+        **server_overrides,
+    )
+
+
+def _seed_capacity_windows(
+    tokens: int = 40_000,
+    cold_ms_per_token: float = 3.9,
+    solitary_ms_per_token: float = 1.0,
+) -> None:
+    """Calibrate the cold (capacity) and solitary (ETA) windows apart.
+
+    The cold window sets the capacity (slow, 3.9 * 1.2 = 4.68 ms/token); the
+    solitary window prices the ETA (1.0 * 1.2 = 1.2 ms/token), so a prompt
+    above the capacity but inside the deadline isolates the capacity bound.
+    """
+    for _ in range(6):
+        prefill_eta.record_cold_measured_sample(
+            "Qwen3", tokens, 0.0, tokens, tokens * cold_ms_per_token
+        )
+        prefill_eta.record_dispatch_sample(
+            "Qwen3", tokens, 0.0, tokens * solitary_ms_per_token
+        )
 
 
 def _capacity_tokens(config: dict, tokens: int = 40_000) -> int:
@@ -3552,7 +3608,7 @@ async def test_direct_dispatch_capacity_refusal_falls_through_to_remote(
     not ``prefill_eta_exceeds_deadline``, because the predicted-warm ETA alone
     would have admitted it."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2  # still inside the same (16 384–65 536) bucket
@@ -3602,7 +3658,7 @@ async def test_direct_dispatch_admits_exactly_the_capacity(
     cold basis is admitted and dispatched locally (the comparison is ``>``),
     so an off-by-one cannot start refusing feasible prompts."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     calls: list[str] = []
@@ -3642,7 +3698,7 @@ async def test_observe_policy_admits_the_capacity_refusal(
     ``enforced=false``) and still dispatches locally — restoring today's
     routing while the number is validated in the log."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg(local_admission_guard_policy="observe")
     capacity = _capacity_tokens(config)
     calls: list[str] = []
@@ -3746,7 +3802,7 @@ async def test_pin_local_capacity_refusal_is_promoted_not_refused(
     the direct (free-slot) and the queue (busy-slot) paths that used to return
     the retryable deferrable 429 now serve remotely: ``200``, ``calls ==
     ["remote"]``, no local-admission refusal body and no retry timer."""
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -3807,7 +3863,7 @@ async def test_capacity_refusal_not_downgraded_by_coarse_fallback_reason(
     previously masked the capacity reason so the pin stayed and the refusal
     answered ``deferrable`` with a retry timer."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -3855,7 +3911,7 @@ async def test_capacity_refusal_payload_keeps_reason_and_no_timer():
     verdict and no retry timer — the payload contract the observed 429
     violated (it answered ``local_admission_guard`` / ``deferrable`` /
     ``retryable``)."""
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -4047,7 +4103,13 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
         # Free slot: the direct-dispatch guard is the one that emits the line.
         patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(0, 1)),
         patch("proxy.provider.request_priority", return_value="low"),
-        _guard_patches(tokens=PINNED_TOKENS, cached_ratio=PINNED_CACHED_RATIO),
+        _guard_patches(
+            tokens=PINNED_TOKENS,
+            cached_ratio=PINNED_CACHED_RATIO,
+            # Measured resident prefix: the warm price is pinned on evidence,
+            # not on the predicted ratio (LP-0MWM0CT2J006H0RX).
+            measured_n_past=PINNED_TOKENS - PINNED_NEW_TOKENS,
+        ),
     ):
         result = await provider.proxy_with_fallback(
             _DummyRequest(),

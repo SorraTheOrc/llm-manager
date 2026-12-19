@@ -2764,10 +2764,14 @@ server:
   # refused because last turn's prediction prized it as cold (measured
   # 2026-11-21: predicted p50 34.95 s vs observed p50 3.44 s, an 863 % median
   # error). A slot-owning session with no measured size (``session_slot``), and
-  # every unmeasured/absent/stale residency view, keep the predicted ratio — no
-  # measurement is inferred from absent data. ROLLBACK (parent AC6): set to
-  # ``predicted`` to restore the pre-change predicted-ratio pricing
-  # byte-for-byte at BOTH the guard and the stamped dispatch evidence.
+  # every unmeasured/absent/stale residency view, are priced at the
+  # conservative assumed ratio — the whole prompt cold
+  # (LP-0MWM0CT2J006H0RX): no measurement is inferred from absent data, and a
+  # predicted/credited warm ratio is not evidence (the group-2 43 319-token
+  # dispatch priced 99.5 % warm from a prior-turn ratio and stalled the full
+  # 180.1 s deadline). ROLLBACK (parent AC6): set to ``predicted`` to restore
+  # the pre-change predicted-ratio pricing byte-for-byte at BOTH the guard and
+  # the stamped dispatch evidence.
   local_eta_pricing_basis: measured
   # Prompt size used for the published estimate on /llama/local/status when
   # no dispatch has been observed yet for the current model. Aligned with the

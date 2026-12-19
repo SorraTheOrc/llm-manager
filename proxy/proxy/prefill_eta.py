@@ -241,6 +241,19 @@ VALID_ETA_PRICING_BASES = (ETA_PRICING_BASIS_MEASURED, ETA_PRICING_BASIS_PREDICT
 DEFAULT_ETA_PRICING_BASIS = ETA_PRICING_BASIS_MEASURED
 ETA_PRICING_BASIS_KEY = "local_eta_pricing_basis"
 
+#: Cached ratio assumed when residency is **unmeasured** for this prompt
+#: (LP-0MWM0CT2J006H0RX). Zero means the whole prompt is priced cold — the
+#: structurally conservative assumption, not a sample-tuned average: a
+#: predicted/credited ratio is not evidence that this prompt's prefix is
+#: resident, and assuming any positive ratio can under-forecast a genuinely
+#: cold prompt by an unbounded factor (group-2: 43 319 tokens priced 99.5 %
+#: warm -> 89.4 s forecast against a 180.1 s stall). This makes the signed
+#: under-forecast error bound explicit: for unmeasured prompts the forecast is
+#: the cold upper bound, so p95(observed - forecast) <= 0 by construction.
+#: Rollback: ``local_eta_pricing_basis: predicted`` restores the pre-change
+#: predicted-ratio pricing byte-for-byte.
+ASSUMED_UNMEASURED_CACHED_RATIO = 0.0
+
 #: Pricing-basis vocabulary stamped on every decision that priced a prompt
 #: (LP-0MXHNW6BQ009JO2B AC2/AC5, threaded through by LP-0MXN97TNG009A1KT AC3).
 #: ``measured`` — a measured resident prefix priced the new tokens;
@@ -2579,10 +2592,14 @@ def evaluate_admission(
     ``server.local_eta_pricing_basis`` is ``measured`` (the default) and it is
     not ``None``, ``new_tokens`` is priced from
     ``min(measured_n_past, prompt_tokens)`` — the real prefill work — instead
-    of the predicted ratio; the decision reports the basis
+    of the predicted ratio; when it is ``None`` and the caller marked the
+    residency unmeasured (``residency_measured is False``), the prompt is
+    priced at the conservative assumed ratio (whole prompt cold, the explicit
+    under-forecast bound) rather than the assumed-warm prediction
+    (LP-0MWM0CT2J006H0RX). The decision reports the basis
     (``eta_pricing_basis``) and the priced ratio (``eta_pricing_ratio``) so the
     stamped dispatch evidence and ``prefill_eta_accuracy`` score the enforced
-    figure. ``predicted`` ignores it entirely (the byte-for-byte rollback).
+    figure. ``predicted`` ignores both entirely (the byte-for-byte rollback).
     """
     guard_cfg = resolve_config(config)
     # Deadline token capacity (LP-0MW957RB3000ER79). Initialised inert and
@@ -2607,10 +2624,16 @@ def evaluate_admission(
     # prefix is supplied (the guard resolved it from the cached residency view)
     # and the configured basis is ``measured`` (default), price ``new_tokens``
     # from ``min(n_past_actual, estimated_tokens)`` instead of the predicted
-    # ratio. ``session_slot`` (``n_past_actual is None``) and every
-    # unmeasured/absent/stale view pass ``None`` and keep the predicted price.
-    # ``predicted`` (the rollback) ignores the measurement entirely, so the
-    # pre-change numbering is byte-for-byte.
+    # ratio. When residency is explicitly UNMEASURED for this prompt
+    # (``residency_measured is False`` and no measured prefix was resolved),
+    # price it at the conservative assumed ratio — the whole prompt cold
+    # (LP-0MWM0CT2J006H0RX) — instead of trusting an assumed-warm prediction: a
+    # predicted/credited ratio is not evidence (group-2's 43 319-token prompt
+    # was priced 99.5 % warm from a prior-turn ratio and stalled the full
+    # deadline). ``residency_measured is None`` is the legacy no-signal path and
+    # keeps the predicted ratio; ``predicted`` (the rollback) ignores the
+    # measurement and the conservative assumption entirely, so the pre-change
+    # numbering is byte-for-byte.
     priced_ratio = ratio
     eta_basis = ETA_PRICING_BASIS_PREDICTED
     priced_new_tokens: int | None = None
@@ -2628,6 +2651,8 @@ def evaluate_admission(
             priced_ratio = min(1.0, max(0.0, reusable / float(estimated)))
             priced_new_tokens = max(0, estimated - reusable)
             eta_basis = ETA_PRICING_BASIS_MEASURED
+        elif residency_measured is False:
+            priced_ratio = ASSUMED_UNMEASURED_CACHED_RATIO
     if priced_new_tokens is not None:
         new_tokens = priced_new_tokens
     else:

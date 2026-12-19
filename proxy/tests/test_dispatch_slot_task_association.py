@@ -432,6 +432,8 @@ def test_eviction_line_is_append_only(caplog):
         "queue_wait_s",
         "prompt_fp",
         "turn",
+        "eta_forecast_error_s",
+        "eta_forecast_error_ratio",
     ]
 
 

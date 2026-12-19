@@ -6023,17 +6023,13 @@ def _idle_admission_budget_verdict(
             estimated_tokens,
             cached_ratio,
             "medium",
-            # A residency the ETA resolver could price is measured FOR THIS
-            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
-            # prefix from a live view, a dispatch measurement, a
-            # fingerprint-proven recorded prefix, or a coverage-bounded
-            # restored credit. Without this the guard priced the whole
-            # prompt cold whenever the proof was not a live reading — 90 %
-            # of size rejections, and 100 % of them above 128k.
-            residency_measured=(
-                measured_n_past is not None
-                or _residency_is_measured(model_name, session_id)
-            ),
+            # Only a resident prefix actually resolved FOR THIS PROMPT is
+            # measured evidence (LP-0MWM0CT2J006H0RX): a prior-turn usage ratio
+            # (``_residency_is_measured``) is a prediction for the new prompt —
+            # the group-2 43 319-token dispatch was priced 99.5 % warm from one
+            # and stalled the full deadline. Without a resolved prefix the
+            # guard prices conservatively (whole prompt cold).
+            residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
         )
         # LP-0MVODJ3P6000AIUM AC1: return the decision for BOTH verdicts so
@@ -11181,17 +11177,10 @@ async def _promote_too_large_local_request(
             estimated,
             cached_ratio,
             priority,
-            # A residency the ETA resolver could price is measured FOR THIS
-            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
-            # prefix from a live view, a dispatch measurement, a
-            # fingerprint-proven recorded prefix, or a coverage-bounded
-            # restored credit. Without this the guard priced the whole
-            # prompt cold whenever the proof was not a live reading — 90 %
-            # of size rejections, and 100 % of them above 128k.
-            residency_measured=(
-                measured_n_past is not None
-                or _residency_is_measured(model_name, session_id)
-            ),
+            # Only a resident prefix resolved for this prompt is measured
+            # evidence (LP-0MWM0CT2J006H0RX); a prior-turn ratio alone is a
+            # prediction and the guard prices the prompt conservatively.
+            residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
         )
     except Exception:  # pragma: no cover - defensive, mirrors the guard
@@ -12432,19 +12421,13 @@ async def _prefill_admission_guard(
             # (no measurement, a predicted/credited ratio) is priced as a cold
             # whole prompt, so a predicted-warm prompt can never slip past the
             # capacity on optimism.
-            # A residency the ETA resolver could price is measured FOR THIS
-            # PRICING PURPOSE (LP-0MXHMXRI0009E2QK): the ladder proved the
-            # prefix from a live view, a dispatch measurement, a
-            # fingerprint-proven recorded prefix, or a coverage-bounded
-            # restored credit. Without this the guard priced the whole
-            # prompt cold whenever the proof was not a live reading — 90 %
-            # of size rejections, and 100 % of them above 128k.
-            residency_measured=(
-                measured_n_past is not None
-                or _residency_is_measured(model_name, session_id)
-            ),
+            # Only a resolved measured resident prefix is evidence for this
+            # prompt (LP-0MWM0CT2J006H0RX); ``_residency_is_measured`` covers a
+            # prior-turn ratio, which is a prediction, so without a prefix the
+            # guard prices conservatively (whole prompt cold).
+            residency_measured=(measured_n_past is not None),
             # Measured resident prefix for the ETA price (LP-0MWRQ6LSV009DVP4
-            # AC1); ``None`` keeps the predicted ratio.
+            # AC1); ``None`` prices conservatively in measured-basis mode.
             measured_n_past=measured_n_past,
         )
         if not decision.active:

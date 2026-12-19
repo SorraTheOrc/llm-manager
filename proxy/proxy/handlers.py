@@ -2387,10 +2387,10 @@ async def reserve_local_slot(request: Request):
             messages=messages,
             routing_cached_ratio=routing_ratio,
         )
-        residency_measured = (
-            measured_n_past is not None
-            or provider_mod._residency_is_measured(model_name, session_id)
-        )
+        # Only a resident prefix resolved for this prompt is measured
+        # evidence (LP-0MWM0CT2J006H0RX); a prior-turn ratio alone is a
+        # prediction and the guard prices the prompt conservatively.
+        residency_measured = measured_n_past is not None
     except Exception:
         measured_n_past, residency_measured = None, None
 
