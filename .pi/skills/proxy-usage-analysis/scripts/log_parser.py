@@ -116,6 +116,13 @@ RE_FALLBACK_ATTEMPT = re.compile(r"\battempt=(\d+)")
 RE_FALLBACK_BUDGET_LIMIT = re.compile(r"\blimit=(\d+)")
 RE_FALLBACK_BUDGET_REMAINING = re.compile(r"\bremaining=(\d+)")
 RE_FALLBACK_BUDGET_WAITED = re.compile(r"\bwaited=([\d.]+)")
+# Additive local-refusal evidence on a ``Fallback triggered`` line (new fields
+# are appended after ``reason=``/``session=``/``attempt=``, so older logs and
+# end-anchored consumer regexes keep working): ``governing_reason=`` names the
+# precise token behind the coarse fallback reason, and ``budget_tokens=`` the
+# bound the refusal compared. Absent on pre-change lines → ``None``.
+RE_FALLBACK_GOVERNING_REASON = re.compile(r"\bgoverning_reason=([\w_]+)")
+RE_FALLBACK_BUDGET_TOKENS = re.compile(r"\bbudget_tokens=(\d+)")
 # routing_skip_local reason sits between "reason=" and the "→" arrow.
 RE_ROUTING_SKIP_REASON = re.compile(r"\breason=([\w_]+)\s*→")
 # Provider context-ceiling skip fields (LP-0MVMBM1Y3001TPRT):
@@ -732,6 +739,13 @@ class LogEvent:
     budget_limit: int | None = None
     budget_remaining: int | None = None
     budget_waited: float | None = None
+    #: Precise governing reason behind a coarse fallback reason (``fallback``
+    #: kind only, additive). ``None`` on pre-change lines and non-refusal
+    #: fallbacks, never fabricated.
+    governing_reason: str | None = None
+    #: The token-bound the refusal compared (``fallback`` / guard kinds,
+    #: additive); ``None`` when the line predates it or no bound applies.
+    budget_tokens: int | None = None
     signal: str | None = None
     src_file: str | None = None
     # 1-based line number inside ``src_file`` (set by ``iter_events``); with
@@ -1304,6 +1318,12 @@ def _parse_log_line(line: str) -> LogEvent | None:
             budget_limit=_int(RE_FALLBACK_BUDGET_LIMIT, msg),
             budget_remaining=_int(RE_FALLBACK_BUDGET_REMAINING, msg),
             budget_waited=_float(RE_FALLBACK_BUDGET_WAITED, msg),
+            # Additive local-refusal evidence (governing reason + the token
+            # counts the refusal compared); ``None`` on pre-change lines.
+            governing_reason=_first(RE_FALLBACK_GOVERNING_REASON, msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            budget_tokens=_int(RE_FALLBACK_BUDGET_TOKENS, msg),
             turn=_turn_from(msg),
         )
     if msg.startswith(ROUTING_SKIP_PROVIDER_CONTEXT):
@@ -1445,6 +1465,8 @@ def _parse_log_line(line: str) -> LogEvent | None:
             # ``eta_occupancy_s``.
             occupant_hold_s=_first(RE_GUARD_OCCUPANT_HOLD, msg),
             new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            budget_tokens=_int(RE_FALLBACK_BUDGET_TOKENS, msg),
             # The pricing policy on the decision line (``reject`` / ``observe``
             # / ``off``): the matched prefill-ETA accuracy splits a rollout
             # window by it (LP-0MVSD5RJW008F1IB AC1).

@@ -2280,6 +2280,11 @@ class AdmissionDecision:
     #: New (uncached, to-be-prefilled) tokens priced by this decision
     #: (LP-0MVN4LBZ500281Z7).
     new_tokens: int = 0
+    #: The current context size (prompt estimate) this decision priced — the
+    #: ``estimated_tokens`` the routing probe handed the guard, so the decision
+    #: log line and the per-request outcome/fallback lines can name it beside
+    #: ``new_tokens`` / ``budget_tokens``.
+    estimated_tokens: int = 0
     #: Configured cold-prefill budget in new tokens (0 = cap disabled).
     budget_tokens: int = 0
     #: The *configured* ``local_cold_prefill_budget_tokens`` this decision was
@@ -2738,6 +2743,7 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
+            estimated_tokens=prompt_token_count,
             budget_tokens=(
                 budget_cap_tokens
                 if budget_cap_tokens is not None
@@ -2806,6 +2812,7 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
+            estimated_tokens=prompt_token_count,
             budget_tokens=(
                 budget_cap_tokens
                 if budget_cap_tokens is not None
@@ -2900,6 +2907,7 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
+            estimated_tokens=prompt_token_count,
             budget_tokens=budget_cap_tokens,
             cold_budget_tokens=cold_budget_tokens,
             pricing_basis=pricing_basis,
@@ -3103,6 +3111,7 @@ def evaluate_admission(
         gate_occupancy=gate_occupancy,
         prefill_deadline_seconds=deadline,
         new_tokens=new_tokens,
+        estimated_tokens=prompt_token_count,
         budget_tokens=budget_cap_tokens,
         cold_budget_tokens=cold_budget_tokens,
         pricing_basis=pricing_basis,
@@ -3566,7 +3575,7 @@ def record_guard_decision(
         "occupant_verified_idle=%s "
         "projected_wait_s=%.1f "
         "budget_s=%.1f bound_s=%.1f deadline_s=%.1f deadline_budget_s=%.1f "
-        "new_tokens=%d budget_tokens=%d "
+        "new_tokens=%d estimated_tokens=%d budget_tokens=%d "
         "deadline_capacity_tokens=%s capacity_basis=%s cold_ms_per_token=%s "
         "capacity_priced_tokens=%d "
         "rate_bucket=%s contended_samples=%d cold_samples=%d "
@@ -3599,6 +3608,7 @@ def record_guard_decision(
         float(decision.prefill_deadline_seconds or 0.0),
         float(decision.deadline_budget_seconds or 0.0),
         int(decision.new_tokens or 0),
+        int(decision.estimated_tokens or 0),
         int(decision.budget_tokens or 0),
         (
             str(decision.deadline_capacity_tokens)

@@ -793,19 +793,88 @@ def _fallback_budget_evidence(budget: Any) -> dict[str, Any] | None:
         return None
 
 
+#: Request attribute holding the precise governing reason behind a local
+#: refusal that the recorded fallback token names coarsely (``local_admission_guard``).
+LOCAL_GOVERNING_REASON_ATTR = "_local_governing_reason"
+
+#: Additive local-refusal evidence fields emitted on the per-request
+#: ``local_preference_resolved`` line and the ``Fallback triggered`` line.
+LOCAL_REFUSAL_LOG_FIELDS = (
+    "governing_reason",
+    "estimated_tokens",
+    "new_tokens",
+    "budget_tokens",
+)
+
+
+def _local_refusal_log_fields(
+    request,
+    *,
+    reason: str | None = None,
+    require_recorded_match: bool = False,
+) -> dict[str, Any]:
+    """Return the additive local-refusal fields for the log line being built.
+
+    The coarse ``local_admission_guard`` token stays in ``reason=`` for existing
+    consumers; ``governing_reason=`` names the precise token that actually
+    refused (``prefill_budget_exceeded``, ``eta_exceeds_budget_direct``, ...),
+    and the token counts the guard compared (``estimated_tokens`` /
+    ``new_tokens`` / ``budget_tokens``) travel alongside it so one line is
+    self-contained.
+
+    With *require_recorded_match* the fields are returned only when *reason* is
+    the reason recorded on the request — that keeps a remote-to-remote fallback
+    (e.g. ``reason=HTTP 502``) from claiming a local refusal recorded earlier in
+    the same turn. Best-effort: returns ``{}`` on any error.
+    """
+    try:
+        if request is None:
+            return {}
+        recorded = getattr(request, "_local_fallback_reason", None)
+        if require_recorded_match:
+            if not recorded or recorded != reason:
+                return {}
+            governing = getattr(request, LOCAL_GOVERNING_REASON_ATTR, None) or recorded
+        else:
+            if not reason or reason == "none":
+                return {}
+            governing = (
+                getattr(request, LOCAL_GOVERNING_REASON_ATTR, None)
+                or recorded
+                or reason
+            )
+        fields: dict[str, Any] = {"governing_reason": str(governing)}
+        evidence = getattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, None)
+        if isinstance(evidence, dict):
+            for key in ("estimated_tokens", "new_tokens", "budget_tokens"):
+                value = evidence.get(key)
+                if value is not None:
+                    try:
+                        fields[key] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+        return fields
+    except Exception:  # pragma: no cover - observability is best-effort
+        return {}
+
+
 def _fallback_evidence(
     session_id: str | None,
     reason: str | None,
     budget: dict[str, Any] | None = None,
+    request=None,
 ) -> str:
     """Build the trailing ``key=value`` evidence for a ``Fallback triggered`` line.
 
     Always carries ``session=`` (``unknown`` when the request had no session
     UUID) and ``attempt=``. When *reason* is budget-driven (``provider_budget_exhausted*``)
     and *budget* holds the snapshot, it also carries the budget evidence
-    (``limit=``/``remaining=``/``waited=``). Appended **after** ``reason=``,
-    which is why every end-anchored consumer regex was updated in the same
-    change (LP-0MVMBMSWR0036RES AC4).
+    (``limit=``/``remaining=``/``waited=``). When the fallback is a recorded
+    local refusal, the additive local-refusal evidence
+    (:func:`_local_refusal_log_fields`: ``governing_reason=`` plus the token
+    counts the refusal compared) follows, before the trailing ``turn=``.
+    Appended **after** ``reason=``, which is why every end-anchored consumer
+    regex was updated in the same change (LP-0MVMBMSWR0036RES AC4).
     """
     parts = [
         f"session={session_id or 'unknown'}",
@@ -815,6 +884,12 @@ def _fallback_evidence(
         parts.append(f"limit={budget.get('limit', 0)}")
         parts.append(f"remaining={budget.get('remaining', 0)}")
         parts.append(f"waited={float(budget.get('waited', 0.0)):.3f}")
+    local_fields = _local_refusal_log_fields(
+        request, reason=reason, require_recorded_match=True
+    )
+    for key in LOCAL_REFUSAL_LOG_FIELDS:
+        if key in local_fields:
+            parts.append(f"{key}={local_fields[key]}")
     # Per-turn correlation id (LP-0MVMBM467005BT4A AC1): carried on every
     # ``Fallback triggered`` line so the hop is attributable to one turn without
     # FIFO/nearest-line heuristics. Appended last so every existing field — and
@@ -10822,8 +10897,52 @@ def _deferral_escalation_applies(
     return True
 
 
+def _note_local_governing_reason(request, reason: str | None) -> None:
+    """Record (or clear) the precise reason behind a local refusal.
+
+    The coarse ``local_admission_guard`` token is kept for compatibility on
+    the recorded fallback reason, while this attribute carries the precise
+    governing token so the outcome and ``Fallback triggered`` lines can report
+    both without re-deriving it from another log line.
+    """
+    try:
+        setattr(request, LOCAL_GOVERNING_REASON_ATTR, reason)
+    except Exception:
+        pass
+
+
+def _note_local_decision_pricing(request, decision) -> None:
+    """Merge the token counts an admission decision compared onto *request*.
+
+    ``estimated_tokens`` (current context size), ``new_tokens`` (priced
+    uncached tokens) and ``budget_tokens`` (the bound) are carried verbatim
+    from the guard decision so the outcome and fallback lines report the same
+    numbers the refusal compared.
+    """
+    try:
+        if decision is None:
+            return
+        evidence: dict[str, int] = {}
+        for key in ("estimated_tokens", "new_tokens", "budget_tokens"):
+            value = getattr(decision, key, None)
+            if value is not None:
+                evidence[key] = int(value)
+        if not evidence:
+            return
+        existing = getattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, None)
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        merged.update(evidence)
+        setattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, merged)
+    except Exception:
+        pass
+
+
 def _note_local_fallback_reason(
-    request, reason: str | None, retry_after_s: int | float | None = None
+    request,
+    reason: str | None,
+    retry_after_s: int | float | None = None,
+    *,
+    governing_reason: str | None = None,
 ) -> None:
     """Record why local was not used, for ``X-Local-Fallback-Reason``.
 
@@ -10838,16 +10957,35 @@ def _note_local_fallback_reason(
     ETA formula (LP-0MVQ23B80009OZ9V AC1–AC4). It is always overwritten, so a
     later exit can never inherit a stale expiry; ``None`` clears it. Never
     raises: header bookkeeping must not break routing.
+
+    The precise governing reason is stamped alongside the coarse fallback
+    token: for ``local_admission_guard`` it comes from the admission decision
+    that refused the request, and the decision's token counts are merged into
+    the refusal evidence so the per-request outcome line is self-contained.
     """
     try:
         setattr(request, "_local_fallback_reason", reason)
         setattr(request, LOCAL_FALLBACK_RETRY_AFTER_ATTR, retry_after_s)
+        _note_local_governing_reason(request, reason)
+        if reason == "local_admission_guard":
+            decision = getattr(request, "_local_admission_decision", None)
+            precise = governing_reason or (
+                getattr(decision, "reason", None) if decision is not None else None
+            )
+            if precise:
+                _note_local_governing_reason(request, str(precise))
+            if decision is not None:
+                _note_local_decision_pricing(request, decision)
     except Exception:
         pass
 
 
 def _note_local_token_evidence(
-    request, *, new_tokens=None, budget_tokens=None
+    request,
+    *,
+    estimated_tokens=None,
+    new_tokens=None,
+    budget_tokens=None,
 ) -> None:
     """Record the token evidence a refused client needs to size a compaction.
 
@@ -10856,9 +10994,15 @@ def _note_local_token_evidence(
     ``context_too_large`` can carry the same evidence the admission guard
     emits instead of forcing the client to guess (LP-0MVNTT4X8009IO2X AC4).
     Missing values are omitted rather than reported as a misleading ``0``.
+
+    *estimated_tokens* is the current context size the routing probe priced;
+    it joins ``new_tokens``/``budget_tokens`` in the same evidence map so the
+    outcome and fallback lines can report all three.
     """
     evidence: dict[str, int] = {}
     try:
+        if estimated_tokens is not None:
+            evidence["estimated_tokens"] = int(estimated_tokens)
         if new_tokens is not None:
             evidence["new_tokens"] = int(new_tokens)
         if budget_tokens is not None:
@@ -11612,6 +11756,13 @@ def _log_local_preference_resolved(
     exhaustion (``outcome=exhausted``) without correlating per-skip lines
     (AC2).
 
+    For a local refusal that led to a remote fallback (or a refusal outcome),
+    the line additionally names the precise governing reason and the token
+    counts the refusal compared (``governing_reason=`` / ``estimated_tokens=`` /
+    ``new_tokens=`` / ``budget_tokens=``). New fields are additive: the
+    pre-existing ``reason=`` keeps its coarse token (e.g.
+    ``local_admission_guard``) so existing consumers keep parsing the line.
+
     Side-effect free by contract (AC4): wrapped in ``try/except`` and it never
     touches the response, so observability can never break or alter a request.
     """
@@ -11619,6 +11770,18 @@ def _log_local_preference_resolved(
         preference = _request_local_preference(request)
         outcome = _local_routing_outcome_for_response(response, request)
         reason = _local_routing_reason_for_response(response, request)
+        extra = ""
+        if (
+            reason != "none"
+            and outcome != LOCAL_ROUTING_OUTCOME_LOCAL
+        ):
+            fields = _local_refusal_log_fields(request, reason=reason)
+            if fields:
+                extra = " " + " ".join(
+                    f"{key}={fields[key]}"
+                    for key in LOCAL_REFUSAL_LOG_FIELDS
+                    if key in fields
+                )
         session_id = "unknown"
         try:
             from proxy.session import _resolve_session_id_header
@@ -11629,11 +11792,12 @@ def _log_local_preference_resolved(
         except Exception:
             session_id = "unknown"
         logger.info(
-            "local_preference_resolved preference=%s outcome=%s reason=%s "
+            "local_preference_resolved preference=%s outcome=%s reason=%s%s "
             "session=%s model=%s",
             preference,
             outcome,
             reason,
+            extra,
             session_id or "unknown",
             (model_config or {}).get("name") or "unknown",
         )
@@ -12066,6 +12230,7 @@ async def _stamp_local_routing_token_evidence(
         )
         _note_local_token_evidence(
             request,
+            estimated_tokens=estimated,
             new_tokens=int(estimated * (1 - ratio)),
             budget_tokens=_cold_prefill_budget_tokens(config),
         )
@@ -12517,6 +12682,11 @@ def _local_admission_evidence(decision: Any) -> dict[str, Any]:
     budget_tokens = getattr(decision, "budget_tokens", None)
     if budget_tokens is not None:
         evidence["budget_tokens"] = int(budget_tokens)
+    # Current context size (``estimated_tokens``) the guard compared, so the
+    # attempt and the outcome/fallback lines name all three numbers together.
+    estimated_tokens = getattr(decision, "estimated_tokens", None)
+    if estimated_tokens is not None:
+        evidence["estimated_tokens"] = int(estimated_tokens)
     # Deadline token capacity evidence (LP-0MW957RB3000ER79): a capacity
     # refusal carries the token counts the guard actually compared, so the
     # 429 body states the target size explicitly (like the flat cap does).
@@ -15336,6 +15506,7 @@ def _handle_streaming_success(
     path: str,
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response | None:
     """If *response* is a 2xx StreamingResponse, record the attempt, add
     the ``X-Provider`` header, log the fallback (if one occurred), and
@@ -15365,7 +15536,12 @@ def _handle_streaming_success(
             logger.info(
                 "Fallback triggered for model=%s, from=%s, to=%s, reason=%s%s",
                 path, prev_provider, provider_name, fallback_reason or "streaming",
-                _fallback_evidence(session_id, fallback_reason or "streaming", budget_evidence),
+                _fallback_evidence(
+                    session_id,
+                    fallback_reason or "streaming",
+                    budget_evidence,
+                    request=request,
+                ),
             )
         return result
     return None
@@ -15409,6 +15585,7 @@ def _build_fallback_success_response(
     status_override: str = "success",
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response:
     """Record a successful provider attempt, add the ``X-Provider`` header,
     log the fallback (if one occurred), and return the augmented response.
@@ -15438,7 +15615,12 @@ def _build_fallback_success_response(
             prev_provider,
             provider_name,
             fallback_reason or "unknown",
-            _fallback_evidence(session_id, fallback_reason or "unknown", budget_evidence),
+            _fallback_evidence(
+                session_id,
+                fallback_reason or "unknown",
+                budget_evidence,
+                request=request,
+            ),
         )
     return result
 
@@ -16283,6 +16465,7 @@ def _resolve_reasoning_content_promotion(
     body_text: str,
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response | None:
     """If the response body contains ``reasoning_content``, treat this
     empty-but-meaningful response as a success (promote it).  Records the
@@ -16326,7 +16509,10 @@ def _resolve_reasoning_content_promotion(
                 provider_name,
                 fallback_reason or "promoted_reasoning",
                 _fallback_evidence(
-                    session_id, fallback_reason or "promoted_reasoning", budget_evidence,
+                    session_id,
+                    fallback_reason or "promoted_reasoning",
+                    budget_evidence,
+                    request=request,
                 ),
             )
         return result
@@ -17914,6 +18100,7 @@ async def _proxy_with_remote_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path,
                 session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             if stream_result is not None:
                 if _pending_reroute:
@@ -18135,6 +18322,7 @@ async def _proxy_with_remote_fallback_cycle(
                         response, provider_name, provider_type, attempts,
                         prev_provider, fallback_reason, path, body_text,
                         session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                        request=request,
                     )
                     if promoted is not None:
                         # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
@@ -18173,6 +18361,7 @@ async def _proxy_with_remote_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path, body_text,
                 session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
             _add_resolved_model_header(result, provider_cfg)
@@ -18999,7 +19188,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_cq_reason
+                        )
                         continue
                     elif _cq_action == "refused_local_only":
                         # AC4 (LP-0MVIKPCSG002B0NL) / LP-0MVSHXTLS000VMLE: the
@@ -19583,6 +19774,7 @@ async def _proxy_with_fallback_cycle(
                     # was, so the client can compact instead of retrying.
                     _note_local_token_evidence(
                         request,
+                        estimated_tokens=_estimated_tokens,
                         new_tokens=_routing_new_tokens,
                         budget_tokens=_cold_prefill_budget_tokens(config),
                     )
@@ -19879,7 +20071,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_direct_reason
+                        )
                         # A local-only refusal is a *capacity/intent* outcome,
                         # not chain exhaustion (LP-0MVNTJJGX00375VQ AC1/AC2):
                         # the request never consulted the rest of the chain, so
@@ -19997,7 +20191,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_direct_reason
+                        )
                         continue
 
                 # LP-0MVODJ3P6000AIUM AC1: stamp the admission-time pricing
@@ -20260,6 +20456,7 @@ async def _proxy_with_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path,
                 session_id=_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             if stream_result is not None:
                 # LP-0MTXEBQ4E001BMI2: local success resets the deterministic
@@ -20492,7 +20689,9 @@ async def _proxy_with_fallback_cycle(
                         )
                         fallback_reason = "local_admission_guard"
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_lease_reason
+                        )
                         continue
                     elif _lease_action == "refused_local_only":
                         # AC4 (LP-0MVIKPCSG002B0NL) / LP-0MVSHXTLS000VMLE:
@@ -20961,6 +21160,7 @@ async def _proxy_with_fallback_cycle(
                         response, provider_name, provider_type, attempts,
                         prev_provider, fallback_reason, path, body_text,
                         session_id=_session_id, budget_evidence=_budget_evidence,
+                        request=request,
                     )
                     if promoted is not None:
                         # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
@@ -21002,6 +21202,7 @@ async def _proxy_with_fallback_cycle(
                                 response, provider_name, provider_type, attempts,
                                 prev_provider, fallback_reason, path, body_text,
                                 session_id=_session_id, budget_evidence=_budget_evidence,
+                                request=request,
                             )
                             if promoted2 is not None:
                                 # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model
@@ -21055,6 +21256,7 @@ async def _proxy_with_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path, body_text,
                 session_id=_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             # LP-0MTXEBQ4E001BMI2: local success resets the deterministic
             # local-400 streak (only unbroken same-session 400 runs escalate).
@@ -21131,6 +21333,7 @@ async def _proxy_with_fallback_cycle(
                                 status_override="success_after_http_exception_retry",
                                 session_id=_session_id,
                                 budget_evidence=_budget_evidence,
+                                request=request,
                             )
                             # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model
                             _add_resolved_model_header(result, provider_cfg)

@@ -4159,6 +4159,41 @@ queue-wait distribution and remote moves is produced by
 `scripts/local_preferred_rollout_report.py` — see
 [local-preferred rollout and bounded-deferral policy](../../docs/dev/local-preferred-rollout.md).
 
+#### Precise refusal attribution on the outcome and fallback lines
+
+The per-request `local_preference_resolved` line and each `Fallback triggered`
+line that follows a local refusal are self-contained: in addition to the
+existing coarse `reason=` token (which stays byte-compatible, e.g.
+`reason=local_admission_guard`), they carry the precise governing reason and
+the token counts the refusal compared:
+
+```text
+local_preference_resolved preference=local-preferred outcome=remote reason=local_admission_guard governing_reason=prefill_budget_exceeded estimated_tokens=34219 new_tokens=34215 budget_tokens=25000 session=… model=…
+Fallback triggered for model=…, from=local-qwen, to=remote-fallback, reason=local_admission_guard session=… attempt=1 governing_reason=prefill_budget_exceeded estimated_tokens=34219 new_tokens=34215 budget_tokens=25000 turn=…
+```
+
+The added fields are additive (existing consumers keep parsing `reason=`):
+
+- `governing_reason=` — the precise refusal token behind the coarse fallback
+  reason (`prefill_budget_exceeded`, `eta_exceeds_budget_direct`,
+  `prefill_eta_exceeds_deadline`, `resident_prefix_insufficient`,
+  `local_lease_active`, …). For a non-guard skip whose recorded reason is
+  already precise it repeats that token.
+- `estimated_tokens=` — the current context size (routing prompt estimate) the
+  decision compared.
+- `new_tokens=` — the estimated uncached tokens the guard priced (or the
+  routing probe's new-token count for a non-guard skip).
+- `budget_tokens=` — the token bound the refusal compared against
+  (`server.local_cold_prefill_budget_tokens`, or the raised free-pool deadline
+  price where applicable).
+
+The `local_admission_guard` rejection line itself now also carries
+`estimated_tokens=` beside `new_tokens=` and `budget_tokens=`, so every surface
+reports the same three numbers. A remote-to-remote fallback (for example
+`reason=HTTP 502` after local was already skipped) never inherits the local
+refusal fields; they are attached only when the fallback reason matches the
+recorded local-refusal reason.
+
 #### Client migration: what a client author must do
 
 **One change is required: replace `local-only` with `local-preferred`.** The
