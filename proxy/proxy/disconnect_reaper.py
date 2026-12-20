@@ -57,12 +57,50 @@ path reads the same flag synchronously
 """
 
 
+STREAM_INTERNAL_DISCARD_SCOPE_KEY = "llama_proxy.stream_internal_discard"
+"""ASGI scope key set when the proxy itself abandons a local stream.
+
+A ``StreamingResponse`` the proxy decides not to return (e.g. an unconsumed
+response dropped after a routing decision) is garbage-collected and its
+generator closed by the event loop. Without a verdict that close is
+indistinguishable from a downstream client disconnect, so the router logged
+a misleading ``Stream finished: reason=client_disconnect`` (and an
+``aborted_turn`` history-skip) for a proxy-internal event
+(LP-0MXWBZU5A009KYLD AC3). The proxy marks this flag *before* closing the
+body iterator so the router can attribute the close as ``internally_discarded``.
+"""
+
+
 def mark_client_disconnected(request: Any) -> None:
     """Record a confirmed client disconnect on the request's ASGI scope."""
     try:
         request.scope[CLIENT_DISCONNECTED_SCOPE_KEY] = True
     except Exception:
         pass
+
+
+def mark_stream_internally_discarded(request: Any) -> None:
+    """Record that the proxy abandoned a local stream without returning it."""
+    try:
+        request.scope[STREAM_INTERNAL_DISCARD_SCOPE_KEY] = True
+    except Exception:
+        pass
+
+
+def stream_internal_discard_observed(request: Any) -> bool:
+    """True only when *request*'s scope carries the internal-discard verdict.
+
+    Fail-closed like ``client_disconnect_observed``: anything other than an
+    explicit ``True`` (missing scope, mock request) reads as "not an internal
+    discard", so unmarked closes keep their existing ``client_disconnect``
+    attribution.
+    """
+    if request is None:
+        return False
+    try:
+        return request.scope.get(STREAM_INTERNAL_DISCARD_SCOPE_KEY) is True
+    except Exception:
+        return False
 
 
 def client_disconnect_observed(request: Any) -> bool:

@@ -129,6 +129,48 @@ def _log_local_stream_client_disconnect(srv, session_id, model_name):
         pass
 
 
+def _log_local_stream_internal_discard(srv, session_id, model_name):
+    """Log a terminal ``Stream finished: reason=internally_discarded`` line.
+
+    Emitted when a local stream generator is closed because the proxy itself
+    abandoned the response (an unconsumed ``StreamingResponse`` dropped after
+    a routing decision), never because a downstream client left
+    (LP-0MXWBZU5A009KYLD AC3). The line is parseable like the
+    ``client_disconnect`` variant but attributes the close to a proxy-internal
+    event, so usage analysis never reads an internal discard as a downstream
+    disconnect. Logging is best-effort and must never change stream
+    behaviour.
+    """
+    try:
+        srv.logger.info(
+            "Stream finished: reason=internally_discarded session=%s provider=local model=%s%s",
+            session_id or "unknown",
+            model_name,
+            turn_field(),
+        )
+    except Exception:
+        pass
+
+
+def _attribute_local_stream_close(srv, session_id, model_name, request) -> bool:
+    """Attribute a local stream generator close (``GeneratorExit``).
+
+    LP-0MXWBZU5A009KYLD AC3: a close whose request scope carries the
+    internal-discard verdict (set by the proxy before abandoning the stream)
+    is logged as ``internally_discarded``; every other close keeps the
+    ``client_disconnect`` attribution (in-loop disconnect detection, the
+    disconnect reaper's confirmed verdict, or an unconfirmed close).
+
+    Returns ``True`` when the close was attributed to a downstream disconnect,
+    ``False`` for a proxy-internal discard.
+    """
+    if stream_internal_discard_observed(request):
+        _log_local_stream_internal_discard(srv, session_id, model_name)
+        return False
+    _log_local_stream_client_disconnect(srv, session_id, model_name)
+    return True
+
+
 #: Connection-level failures raised while peeking the first chunk: the upstream
 #: socket died before any byte reached the client, so the request can safely be
 #: re-issued on another provider (LP-0MX5CN15F003KJUR AC2).
@@ -363,7 +405,10 @@ import proxy.metrics as metrics  # noqa: E402
 from proxy import cold_start  # noqa: E402
 from proxy import measured_prefill as _measured_prefill  # noqa: E402
 from proxy import slot_pin as _slot_pin  # noqa: E402
-from proxy.disconnect_reaper import client_disconnect_observed  # noqa: E402,F401
+from proxy.disconnect_reaper import (  # noqa: E402,F401
+    client_disconnect_observed,
+    stream_internal_discard_observed,
+)
 from proxy.lifecycle import (  # noqa: E402
     _compute_adaptive_timeout,
     _is_self_healing_active,
@@ -767,6 +812,7 @@ async def _update_session_and_slot(
     llama_log_offset: int = 0,
     endpoint: str | None = None,
     persist_history: bool = True,
+    history_skip_reason: str = "aborted_turn",
 ) -> None:
     """Update session history and save slot snapshot after a response.
 
@@ -818,9 +864,14 @@ async def _update_session_and_slot(
         try:
             from proxy.turn_id import turn_field
 
+            # LP-0MXWBZU5A009KYLD AC3: the skip reason names what aborted the
+            # turn — a downstream ``aborted_turn`` (default) or a proxy-internal
+            # ``internal_discard`` — so an internal discard is never logged as
+            # a downstream abort.
             srv.logger.info(
-                "session_history_skipped session=%s reason=aborted_turn%s",
+                "session_history_skipped session=%s reason=%s%s",
                 session_id,
+                history_skip_reason,
                 turn_field(),
             )
         except Exception:
@@ -3604,6 +3655,11 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         # (client disconnect / cancel / stream error), so its
                         # partial output must not become session history.
                         _stream_aborted = False
+                        # LP-0MXWBZU5A009KYLD AC3: the stream was closed by a
+                        # proxy-internal discard (not a downstream disconnect);
+                        # the history-skip line names that reason instead of
+                        # ``aborted_turn``.
+                        _internal_discard = False
 
                         async def _stamp_measured_prefill(_measured):
                             """Expose the measurement on the dispatch record (AC3)."""
@@ -4528,9 +4584,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # Log a terminal line so the aborted stream is
                             # attributable (LP-0MSVRRTAB0078TMK), then skip the
                             # final event yield and proceed directly to cleanup.
+                            # LP-0MXWBZU5A009KYLD AC3: a proxy-internal discard
+                            # (scope verdict) is attributed as
+                            # ``internally_discarded``, never as a downstream
+                            # ``client_disconnect``.
                             _stream_aborted = True
-                            _log_local_stream_client_disconnect(
-                                srv, session_id, model_name
+                            _internal_discard = not _attribute_local_stream_close(
+                                srv, session_id, model_name, request
                             )
                         except asyncio.CancelledError:
                             # The disconnect reaper (LP-0MQTHP828000JYM6) cancels
@@ -4748,6 +4808,11 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         llama_log_offset=llama_log_offset,
                                         endpoint=endpoint,
                                         persist_history=not _stream_aborted,
+                                        history_skip_reason=(
+                                            "internal_discard"
+                                            if _internal_discard
+                                            else "aborted_turn"
+                                        ),
                                     )
                                     try:
                                         from proxy.session import _record_hot_slot_owner
@@ -4774,6 +4839,11 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     llama_log_offset=llama_log_offset,
                                     endpoint=endpoint,
                                     persist_history=not _stream_aborted,
+                                    history_skip_reason=(
+                                        "internal_discard"
+                                        if _internal_discard
+                                        else "aborted_turn"
+                                    ),
                                 )
 
 

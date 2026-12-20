@@ -82,6 +82,7 @@ from proxy.admission_reserve import (
     parse_preference,
     retired_preference_body,
 )
+from proxy.disconnect_reaper import mark_stream_internally_discarded
 from proxy.local_route_starvation import (
     LOCAL_ROUTE_REASON_PROVIDER_COOLDOWN,
     record_local_route_arm,
@@ -15793,6 +15794,75 @@ def _handle_streaming_success(
     return None
 
 
+def _route_redispatched_streaming_success(
+    response: Response,
+    provider_name: str,
+    provider_type: str,
+    attempts: list[dict[str, Any]],
+    prev_provider: str | None,
+    fallback_reason: str | None,
+    path: str,
+    session_id: str | None = None,
+    budget_evidence: dict[str, Any] | None = None,
+    request=None,
+    provider_cfg: dict | None = None,
+    body_json: dict | None = None,
+) -> Response | None:
+    """LP-0MXWBZU5A009KYLD: shared streaming-success routing for a FRESH
+    response obtained *after* the loop's primary ``_handle_streaming_success``
+    call — the post-queue lease re-dispatch and the local empty-retry loop.
+
+    A ``StreamingResponse`` evaluated as non-streaming here would fall into
+    the empty-response check (its body text reads as ``""``), misclassifying
+    a successful local stream as ``empty_response``: local empty retries, a
+    false ``client_disconnect`` from the abandoned generator, a
+    local-provider cooldown and an avoidable remote fallback
+    (herdr-1797799452-310619, turn 42f61cda).
+
+    Mirrors the main loop's streaming-success handling: the local-400 streak
+    reset and the resolved-model header. Returns the augmented response, or
+    ``None`` when *response* is not a streaming success (the caller then
+    continues its normal processing).
+    """
+    result = _handle_streaming_success(
+        response, provider_name, provider_type, attempts,
+        prev_provider, fallback_reason, path,
+        session_id=session_id, budget_evidence=budget_evidence,
+        request=request,
+    )
+    if result is None:
+        return None
+    if provider_type == "local":
+        _reset_local_http_400_streak(session_id, provider_name, body_json)
+    _add_resolved_model_header(result, provider_cfg)
+    return result
+
+
+async def _abandon_local_stream_response(response: Response, request) -> None:
+    """LP-0MXWBZU5A009KYLD AC3: explicitly discard a local ``StreamingResponse``
+    the proxy will not return to the client.
+
+    Marks the request scope with the internal-discard verdict *before*
+    closing the body iterator, so the router's generator-close attribution
+    logs ``reason=internally_discarded`` instead of blaming a downstream
+    ``client_disconnect`` for a proxy-internal abandon (the
+    herdr-1797799452-310619 GC-close artefact). Closing also makes the
+    discard deterministic instead of waiting for garbage collection. The
+    close runs under a bounded wait so a wedged generator can never hang the
+    routing decision. Best-effort: never raises.
+    """
+    try:
+        mark_stream_internally_discarded(request)
+    except Exception:
+        pass
+    try:
+        iterator = getattr(response, "body_iterator", None)
+        if iterator is not None and hasattr(iterator, "aclose"):
+            await asyncio.wait_for(iterator.aclose(), timeout=5.0)
+    except Exception:
+        pass
+
+
 def _prepend_sse_comment(response: Response, comment: str) -> Response:
     """Return a StreamingResponse whose body emits *comment* (an SSE comment
     line, e.g. ``: re-route provider=a->b reason=stall_after_reasoning``)
@@ -20858,6 +20928,34 @@ async def _proxy_with_fallback_cycle(
                                 ),
                             )
                             continue
+                        # LP-0MXWBZU5A009KYLD AC1: the re-dispatched response
+                        # is a FRESH response the loop's earlier
+                        # ``_handle_streaming_success`` call never saw. A
+                        # successful local ``StreamingResponse`` must be routed
+                        # through the streaming-success primitive here —
+                        # falling through to the non-streaming empty-response
+                        # check classifies it as empty (its body text reads as
+                        # ""), triggering local empty retries, a false
+                        # ``client_disconnect`` from the abandoned generator,
+                        # a local-provider cooldown and an avoidable remote
+                        # fallback (herdr-1797799452-310619, turn 42f61cda).
+                        _stream_result = _route_redispatched_streaming_success(
+                            response, provider_name, provider_type, attempts,
+                            prev_provider, fallback_reason, path,
+                            session_id=_session_id,
+                            budget_evidence=_budget_evidence,
+                            request=request,
+                            provider_cfg=provider_cfg,
+                            body_json=body_json,
+                        )
+                        if _stream_result is not None:
+                            if _pending_reroute:
+                                _stream_result = _prepend_sse_comment(
+                                    _stream_result,
+                                    _pending_reroute.format(to=provider_name),
+                                )
+                                _pending_reroute = None
+                            return _stream_result
                         # Slot freed — evaluate the fresh response below.
                     elif _lease_action == "fallback":
                         _record_attempt(
@@ -21403,6 +21501,29 @@ async def _proxy_with_fallback_cycle(
                     )
                     continue
 
+            # LP-0MXWBZU5A009KYLD AC2: a ``StreamingResponse`` must never be
+            # classified as empty. A retry loop above can replace ``response``
+            # with a streaming success after the loop's primary
+            # ``_handle_streaming_success`` call; route it through that
+            # primitive here instead of the empty-response check below.
+            _stream_result = _route_redispatched_streaming_success(
+                response, provider_name, provider_type, attempts,
+                prev_provider, fallback_reason, path,
+                session_id=_session_id,
+                budget_evidence=_budget_evidence,
+                request=request,
+                provider_cfg=provider_cfg,
+                body_json=body_json,
+            )
+            if _stream_result is not None:
+                if _pending_reroute:
+                    _stream_result = _prepend_sse_comment(
+                        _stream_result,
+                        _pending_reroute.format(to=provider_name),
+                    )
+                    _pending_reroute = None
+                return _stream_result
+
             # Treat empty successful responses as failures to allow fallback
             try:
                 resp_json = None
@@ -21432,6 +21553,43 @@ async def _proxy_with_fallback_cycle(
                             if local_slot_retry_delay_seconds > 0:
                                 await asyncio.sleep(local_slot_retry_delay_seconds)
                             retry_response = await _dispatch_local(ptr_local, request, path, local_endpoint)
+                            # LP-0MXWBZU5A009KYLD AC2: a streaming retry
+                            # response must never be passed to
+                            # ``_is_empty_response`` — its empty body text is
+                            # the stream, not an empty completion. A 2xx
+                            # stream is a streaming success; a non-2xx stream
+                            # is explicitly abandoned (AC3) so the router
+                            # never attributes the internal discard to the
+                            # client.
+                            if _is_streaming_response(retry_response):
+                                _stream_result = _route_redispatched_streaming_success(
+                                    retry_response, provider_name,
+                                    provider_type, attempts, prev_provider,
+                                    fallback_reason, path,
+                                    session_id=_session_id,
+                                    budget_evidence=_budget_evidence,
+                                    request=request, provider_cfg=provider_cfg,
+                                    body_json=body_json,
+                                )
+                                if _stream_result is not None:
+                                    if _pending_reroute:
+                                        _stream_result = _prepend_sse_comment(
+                                            _stream_result,
+                                            _pending_reroute.format(to=provider_name),
+                                        )
+                                        _pending_reroute = None
+                                    return _stream_result
+                                _record_attempt(
+                                    attempts,
+                                    provider=provider_name,
+                                    type=provider_type,
+                                    status="local_empty_retry",
+                                    retry_attempt=retry_idx,
+                                    status_code=int(getattr(retry_response, "status_code", 0) or 0),
+                                    body_snippet=None,
+                                )
+                                await _abandon_local_stream_response(retry_response, request)
+                                continue
                             retry_body_text = _response_body_text(retry_response)
                             _record_attempt(
                                 attempts,

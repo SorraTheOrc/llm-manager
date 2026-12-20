@@ -1116,3 +1116,47 @@ Regression coverage: `proxy/tests/test_lease_truthfulness.py`
 admitted immediately afterwards, and a reaper cancellation releases the
 dispatch), `proxy/tests/test_disconnect_detection.py` (reaper verdict, poll
 during prefill, 499 with no spurious backend cooldown / 5xx metric).
+
+## Post-queue lease re-dispatch streaming success and internal-discard attribution (LP-0MXWBZU5A009KYLD)
+
+After a `local_lease_active` contention-queue wait resolves with
+`_lease_action == "dispatch"`, the re-dispatched response is a **fresh**
+response that the loop's primary `_handle_streaming_success` call never saw.
+It is now routed through the same streaming-success primitive
+(`_route_redispatched_streaming_success`): a successful local
+`StreamingResponse` is returned to the caller as a streaming success, and the
+local-400 streak reset and resolved-model header match the main path.
+
+Pre-fix that branch fell through to the non-streaming empty-response check,
+where `_response_body_text` reads a `StreamingResponse` as `""` and
+`_is_empty_response("", None)` returns `True`: the proxy retried local (three
+local streams for one client request), logged a false
+`Stream finished: reason=client_disconnect` when the abandoned generators
+were garbage-collected, applied a `local_provider_cooldown` and fell back
+remote for that request and the following turns (herdr-1797799452-310619,
+turn 42f61cda).
+
+The same "a `StreamingResponse` is never classified as empty" guard sits
+before the empty-response check (catching responses replaced by a retry loop)
+and inside the local empty-response retry loop; a genuinely empty
+non-streaming local response keeps the existing retry → cooldown → fallback
+behaviour unchanged.
+
+**Internal-discard verdict.** A local `StreamingResponse` the proxy itself
+abandons is marked on the request's ASGI scope
+(`llama_proxy.stream_internal_discard`) and its body iterator closed
+(`_abandon_local_stream_response`) before the close can happen by garbage
+collection. The router's `GeneratorExit` handler attributes a marked close as
+`Stream finished: reason=internally_discarded` and records the history skip as
+`session_history_skipped session=… reason=internal_discard` — never the
+misleading downstream `client_disconnect` / `aborted_turn` pair. Unmarked
+closes (in-loop `is_disconnected()` detection, the disconnect reaper's
+confirmed verdict, or an unconfirmed close) keep the existing
+`client_disconnect` attribution, and a real downstream disconnect is still
+never treated as a local backend fault.
+
+Regression coverage: `proxy/tests/test_lease_redispatch_streaming_success.py`
+(lease queue → re-dispatch → streaming success; empty-response retry loop
+with a streaming retry; internal-discard scope verdict),
+`proxy/tests/test_disconnect_detection.py` (internal-discard vs
+client_disconnect close attribution and the history-skip reason).

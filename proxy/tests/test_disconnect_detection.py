@@ -9,6 +9,7 @@ Verifies that:
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
@@ -542,6 +543,173 @@ async def test_router_stream_generator_exit_logs_terminal_finish(mock_server):
         assert "session=%s provider=local model=%s" in args[0]
         assert "test-session-123" in args
         assert "test-model" in args
+
+
+def _make_scope_mock_request(is_disconnected=False):
+    """Like ``_make_mock_request`` but carries a real ASGI scope dict, so the
+    disconnect-verdict flags can be read/written (LP-0MXWBZU5A009KYLD)."""
+    mock_req = MagicMock(
+        spec=["is_disconnected", "headers", "method", "url", "scope"]
+    )
+    mock_req.is_disconnected = AsyncMock(return_value=is_disconnected)
+    mock_req.method = "POST"
+    type(mock_req.url).path = PropertyMock(return_value="/v1/chat/completions")
+    mock_req.headers = {}
+    mock_req.scope = {}
+    return mock_req
+
+
+@pytest.mark.asyncio
+async def test_router_stream_internal_discard_close_logs_internally_discarded(
+    mock_server,
+):
+    """LP-0MXWBZU5A009KYLD AC3: a generator close whose request scope carries
+    the internal-discard verdict (the proxy abandoned the stream) is logged
+    as ``reason=internally_discarded`` — never as a downstream
+    ``client_disconnect`` — and the history-skip line names
+    ``internal_discard``, not ``aborted_turn``."""
+    from proxy.disconnect_reaper import mark_stream_internally_discarded
+    from proxy.router import proxy_to_local
+
+    mock_req = _make_scope_mock_request(is_disconnected=False)
+    chunks = [b'data: {"choices": [{"delta": {"content": "A"}, "index": 0}]}\n\n'] * 3
+
+    mock_resp = _make_mock_stream_response(chunks)
+
+    with (
+        patch("proxy.router._srv", return_value=mock_server),
+        patch("proxy.router._is_self_healing_active", return_value=False),
+        patch("proxy.router._check_slot_availability", return_value=None),
+        patch("proxy.router._increment_active_queries"),
+        patch("proxy.router._decrement_active_queries"),
+        patch("proxy.router._handle_session") as mock_session,
+        patch("proxy.router._build_slot_context", return_value=(None, None, 3.0)),
+        patch("proxy.router._call_with_backend_retries", new_callable=AsyncMock) as mock_retry,
+        patch("proxy.router.httpx.AsyncClient") as mock_client_cls,
+        patch("proxy.router._schedule_token_increment"),
+        patch("proxy.router._schedule_recv_token_increment"),
+        patch("proxy.router.count_text_tokens", return_value=5),
+        patch("proxy.router._extract_delta_text_from_sse_chunk", return_value=""),
+        patch("proxy.router.evaluate_stream_guardrail", return_value=None),
+        patch("proxy.router.log_request"),
+        patch("proxy.router.log_response_chunk"),
+    ):
+        mock_session.return_value = {
+            "session_id": "test-session-123",
+            "session_created": True,
+            "is_delta_request": False,
+            "session_fallback_reason": None,
+            "delta_messages": None,
+            "body_override": None,
+            "body_json": {"messages": [], "model": "test-model", "stream": True},
+            "original_message_count": 0,
+        }
+
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_resp
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_cm)
+        mock_client.aclose = AsyncMock()
+        mock_client_cls.return_value = mock_client
+        mock_retry.return_value = (mock_cm, mock_resp)
+
+        mock_req.body = AsyncMock(return_value=json.dumps(
+            {"messages": [], "model": "test-model", "stream": True}
+        ).encode())
+
+        result = await proxy_to_local(mock_req, "v1/chat/completions")
+        assert isinstance(result, StreamingResponse)
+
+        # Consume one chunk, then mark the internal-discard verdict (the
+        # proxy abandoned the stream) and close the generator.
+        gen = result.body_iterator.__aiter__()
+        chunk = await gen.__anext__()
+        assert chunk is not None
+        mark_stream_internally_discarded(mock_req)
+        await gen.aclose()
+
+        info_calls = [str(c) for c in mock_server.logger.info.call_args_list]
+        discard_calls = [
+            c for c in info_calls
+            if "Stream finished: reason=internally_discarded" in c
+        ]
+        assert discard_calls, (
+            "expected a terminal internally_discarded finish line on an "
+            "internally discarded generator close"
+        )
+        assert not [
+            c for c in info_calls
+            if "Stream finished: reason=client_disconnect" in c
+        ], "an internal discard must never be logged as client_disconnect"
+        skipped = [
+            c for c in mock_server.logger.info.call_args_list
+            if "session_history_skipped" in str(c)
+        ]
+        assert skipped, "the aborted stream still skips history persistence"
+        assert "internal_discard" in str(skipped[0]), (
+            f"the history-skip line must name internal_discard: {skipped[0]!r}"
+        )
+        assert "aborted_turn" not in str(skipped[0])
+
+
+def test_attribute_local_stream_close_internal_discard_verdict():
+    """LP-0MXWBZU5A009KYLD AC3: the close-attribution helper logs
+    ``internally_discarded`` (and reports not-a-disconnect) when the scope
+    carries the internal-discard verdict."""
+    from proxy.disconnect_reaper import mark_stream_internally_discarded
+    from proxy.router import _attribute_local_stream_close
+
+    srv = MagicMock()
+    request = SimpleNamespace(scope={})
+    mark_stream_internally_discarded(request)
+
+    was_disconnect = _attribute_local_stream_close(
+        srv, "sess-1", "test-model", request
+    )
+
+    assert was_disconnect is False
+    messages = [str(c) for c in srv.logger.info.call_args_list]
+    assert any("reason=internally_discarded" in m for m in messages)
+    assert not any("reason=client_disconnect" in m for m in messages)
+
+
+def test_attribute_local_stream_close_unmarked_keeps_client_disconnect():
+    """LP-0MXWBZU5A009KYLD AC3: an unmarked close (a real downstream
+    disconnect the in-loop poll and reaper did not confirm) keeps the
+    ``client_disconnect`` attribution."""
+    from proxy.router import _attribute_local_stream_close
+
+    srv = MagicMock()
+    request = SimpleNamespace(scope={})
+
+    was_disconnect = _attribute_local_stream_close(
+        srv, "sess-1", "test-model", request
+    )
+
+    assert was_disconnect is True
+    messages = [str(c) for c in srv.logger.info.call_args_list]
+    assert any("reason=client_disconnect" in m for m in messages)
+    assert not any("reason=internally_discarded" in m for m in messages)
+
+
+def test_attribute_local_stream_close_reaper_verdict_keeps_client_disconnect():
+    """LP-0MXWBZU5A009KYLD AC3: a reaper-confirmed disconnect keeps the
+    ``client_disconnect`` attribution even on a generator close."""
+    from proxy.disconnect_reaper import mark_client_disconnected
+    from proxy.router import _attribute_local_stream_close
+
+    srv = MagicMock()
+    request = SimpleNamespace(scope={})
+    mark_client_disconnected(request)
+
+    was_disconnect = _attribute_local_stream_close(
+        srv, "sess-1", "test-model", request
+    )
+
+    assert was_disconnect is True
+    messages = [str(c) for c in srv.logger.info.call_args_list]
+    assert any("reason=client_disconnect" in m for m in messages)
+    assert not any("reason=internally_discarded" in m for m in messages)
 
 
 @pytest.mark.asyncio
