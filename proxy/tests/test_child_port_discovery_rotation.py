@@ -22,6 +22,8 @@ These tests pin the rotation-proof behaviour:
 * model filtering (embed vs Qwen3) still applies to both sources.
 """
 
+import gzip
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,8 +45,18 @@ PRODUCTION_SHAPE = (
 
 
 @pytest.fixture(autouse=True)
-def _clear_child_port_caches():
-    """Reset the module-level discovery caches between tests."""
+def _clear_child_port_caches(monkeypatch):
+    """Reset the module-level discovery caches between tests.
+
+    Once the bounded child-port validation helper exists
+    (LP-0MXVV1NUF008AZY3), default it to accepting so no test in this module
+    opens a real socket for a synthetic rotated-log port. Tests that exercise
+    validation override this with their own recording/rejecting probe.
+    """
+    # Only stub when the helper exists, so red-first tests fail on their own
+    # assertions rather than at fixture setup before the helper lands.
+    if hasattr(rh, "_validate_child_port"):
+        monkeypatch.setattr(rh, "_validate_child_port", lambda *a, **k: True)
     rh._child_port_cache.clear()
     rh._child_port_cache_at.clear()
     rh._child_port_miss_cache.clear()
@@ -64,6 +76,19 @@ def _srv(log_dir, pid=41395, model="Qwen3"):
         config={"server": {"llama_server_port": 8080, "llama_router_mode": True}},
         logger=SimpleNamespace(warning=lambda *a, **k: None, debug=lambda *a, **k: None),
     )
+
+
+def _write_gz(path: Path, text: str) -> Path:
+    """Write a gzipped rotated llama-server log and return its path."""
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
+def _future_mtime(path: Path, offset: int = 0) -> None:
+    """Make a tmp rotated log newer than any live host log (mtime ordering)."""
+    stamp = 2_000_000_000 + offset
+    os.utime(path, (stamp, stamp))
 
 
 class TestRotationProofDiscovery:
@@ -250,3 +275,253 @@ class TestPositiveCacheAndReverification:
         monkeypatch.setenv("CHILD_PORT_CACHE_TTL", "0")
         assert rh._discover_local_child_port(srv) == 41395
         assert rh._child_port_cache_at[key] > first
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 logrotate rotation-window regressions (LP-0MXVV1M7S009J6R0)
+#
+# Red-first encoding: every test below marked ``xfail(strict=True)`` fails on
+# the current code and is turned green by the implementing child named in its
+# reason (LP-0MXVV1N0G0076VBL for gz-aware discovery / the copytruncate window,
+# LP-0MXVV1NUF008AZY3 for bounded port validation and cache invalidation).
+# ``strict`` means an unexpected pass fails the suite, so the marker cannot be
+# left behind once the fix lands.
+# ---------------------------------------------------------------------------
+
+_DEAD_ROTATED_SPAWN = (
+    "0.02.985.632 I srv load: spawning server instance with name=Qwen "
+    "on port 33825\n"
+)
+_LIVE_GZ_SPAWN = (
+    "0.02.985.632 I srv load: spawning server instance with name=Qwen "
+    "on port 50381\n"
+)
+
+
+class TestRotationWindowRegression:
+    """Parent AC4/AC5 — the 2026-12-20 logrotate child-port discovery shape."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "LP-0MXVV1N0G0076VBL (gz-aware discovery / empty-file window) and "
+            "LP-0MXVV1NUF008AZY3 (validated rotated-log ports) turn this green"
+        ),
+    )
+    def test_empty_current_log_rejects_dead_rotated_spawn_port(
+        self, tmp_path, monkeypatch
+    ):
+        """AC1: copytruncate leaves a 0-byte current log with dead old spawns."""
+        (tmp_path / "llama-server.log").write_bytes(b"")
+        dead = tmp_path / "llama-server.2.log"
+        dead.write_text(_DEAD_ROTATED_SPAWN, encoding="utf-8")
+        _future_mtime(dead)
+
+        calls = []
+
+        def _reject(*args, **kwargs):
+            calls.append((args, kwargs))
+            return False
+
+        monkeypatch.setattr(rh, "_validate_child_port", _reject, raising=False)
+        srv = _srv(tmp_path, pid=1287310, model="Qwen")
+
+        port = rh._discover_local_child_port(srv)
+        assert port is None, (
+            "an empty current log must not trust a dead rotated spawn line "
+            "(must return None for router fallback or a validated cached port)"
+        )
+        assert 33825 not in set(rh._child_port_cache.values())
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
+    )
+    def test_live_spawn_line_in_gzip_rotated_log_resolves_port(self, tmp_path):
+        """AC2: live spawn line survives only in the gzipped rotated log."""
+        (tmp_path / "llama-server.log").write_bytes(b"")
+        gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
+        _future_mtime(gz)
+
+        assert rh._discover_local_child_port(
+            _srv(tmp_path, pid=1287310, model="Qwen")
+        ) == 50381
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
+    )
+    def test_rotated_log_candidates_include_gzip_archives_newest_first(self, tmp_path):
+        """AC2: ``*.gz`` rotated candidates are listed newest-first, live excluded."""
+        live = tmp_path / "llama-server.log"
+        live.write_text("live\n", encoding="utf-8")
+        older = _write_gz(tmp_path / "llama-server.log-2026-12-18.gz", "old\n")
+        newer = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", "new\n")
+        _future_mtime(older, 0)
+        _future_mtime(newer, 100)
+
+        candidates = rh._rotated_log_candidates(live)
+        assert older in candidates
+        assert newer in candidates
+        assert live not in candidates
+        assert candidates.index(newer) < candidates.index(older)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
+    )
+    def test_scan_child_port_signals_reads_gzip_rotated_log(self, tmp_path):
+        """AC2: gz rotated logs are scanned through the gz-aware log reader."""
+        gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
+        assert rh._scan_child_port_signals(gz, "Qwen") == 50381
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1NUF008AZY3 (bounded child-port validation) turns this green",
+    )
+    def test_rotated_port_validated_before_cached_and_dead_port_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        """AC3: a rotated-log candidate with no listener is rejected, not cached."""
+        assert callable(getattr(rh, "_validate_child_port", None)), (
+            "LP-0MXVV1NUF008AZY3 must add the bounded _validate_child_port helper"
+        )
+        # NUL-padded sparse primary log kept scoped to this validation contract.
+        (tmp_path / "llama-server.log").write_bytes(b"\x00" * 4096)
+        rotated = tmp_path / "llama-server.1.log"
+        rotated.write_text(
+            "0.02.985.632 I srv load: spawning server instance with name=Qwen "
+            "on port 47779\n",
+            encoding="utf-8",
+        )
+        _future_mtime(rotated)
+
+        probes = []
+
+        def _reject(*args, **kwargs):
+            probes.append((args, kwargs))
+            assert 47779 not in set(rh._child_port_cache.values()), (
+                "validation must run before the positive cache is written"
+            )
+            return False
+
+        monkeypatch.setattr(rh, "_validate_child_port", _reject)
+        srv = _srv(tmp_path, pid=1287310, model="Qwen")
+
+        assert rh._discover_local_child_port(srv) is None
+        assert 47779 not in set(rh._child_port_cache.values())
+        assert probes, "a rotated-log candidate must be validated before caching"
+        probed_ports = []
+        for args, kwargs in probes:
+            probed_ports.extend(a for a in args if isinstance(a, int))
+            probed_ports.extend(v for v in kwargs.values() if isinstance(v, int))
+        assert 47779 in probed_ports
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1NUF008AZY3 (bounded child-port validation) turns this green",
+    )
+    def test_rotated_port_validated_before_positive_cache_write(
+        self, tmp_path, monkeypatch
+    ):
+        """AC3: an accepted rotated-log port is probed before it is cached."""
+        assert callable(getattr(rh, "_validate_child_port", None)), (
+            "LP-0MXVV1NUF008AZY3 must add the bounded _validate_child_port helper"
+        )
+        (tmp_path / "llama-server.log").write_bytes(b"\x00" * 4096)
+        rotated = tmp_path / "llama-server.1.log"
+        rotated.write_text(
+            "0.02.985.632 I srv load: spawning server instance with name=Qwen "
+            "on port 47779\n",
+            encoding="utf-8",
+        )
+        _future_mtime(rotated)
+
+        cache_snapshots_at_probe = []
+
+        def _accept(*args, **kwargs):
+            cache_snapshots_at_probe.append(set(rh._child_port_cache.values()))
+            return True
+
+        monkeypatch.setattr(rh, "_validate_child_port", _accept)
+        srv = _srv(tmp_path, pid=1287310, model="Qwen")
+
+        assert rh._discover_local_child_port(srv) == 47779
+        assert cache_snapshots_at_probe, "the rotated port must be probed"
+        assert all(47779 not in snapshot for snapshot in cache_snapshots_at_probe)
+        assert 47779 in set(rh._child_port_cache.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "LP-0MXVV1NUF008AZY3 (positive-cache invalidation on "
+            "connection_error) turns this green"
+        ),
+    )
+    async def test_connection_error_invalidates_cached_positive_child_port(
+        self, tmp_path, monkeypatch
+    ):
+        """AC4: a dead cached port is invalidated on connection_error, not pinned."""
+        from proxy import observability as obs
+
+        log = tmp_path / "llama-server.log"
+        log.write_text(
+            "srv  proxy_reques: proxying request to model Qwen on port 41395\n",
+            encoding="utf-8",
+        )
+        srv = _srv(tmp_path, pid=1287310, model="Qwen")
+        assert rh._discover_local_child_port(srv) == 41395
+        assert 41395 in set(rh._child_port_cache.values())
+
+        # The child moved while the positive cache was still within its TTL.
+        log.write_text(
+            "srv  proxy_reques: proxying request to model Qwen on port 46085\n",
+            encoding="utf-8",
+        )
+        obs.reset_slots_poll_cache()
+        obs.reset_slots_snapshot_state()
+        monkeypatch.setenv("SLOTS_POLL_TTL_SECONDS", "0")
+        monkeypatch.setenv("SLOTS_POLL_FAILURE_BACKOFF_SECONDS", "0")
+
+        class _ConnectionRefusedClient:
+            async def get(self, *args, **kwargs):
+                raise ConnectionError("connection refused")
+
+        available, total = await obs._query_slots(
+            _ConnectionRefusedClient(), 41395, timeout=0.5, model="Qwen"
+        )
+        assert (available, total) == (0, 0)
+
+        # Invalidation forces a full re-discovery instead of serving 41395
+        # until the 300 s positive-cache TTL expires.
+        assert rh._discover_local_child_port(srv) == 46085
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
+    )
+    def test_router_log_format_gap_resolves_live_spawn_line_from_gzip(
+        self, tmp_path
+    ):
+        """AC5: this router build emits no ``proxying request`` lines.
+
+        The production log shape is router lifecycle/progress lines only, with
+        the sole live child-port signal (the startup spawn line) surviving in
+        the gzipped rotated log. Discovery must resolve that gz spawn line
+        instead of silently falling back to the router port.
+        """
+        live = tmp_path / "llama-server.log"
+        live.write_text(
+            "1562.10.137.994 I srv update_slots: id 0 | task 1 | prompt done\n"
+            "1562.11.137.994 I srv launch: router idle, no proxied requests\n",
+            encoding="utf-8",
+        )
+        # Pin the gap: this build's log has no proxying-request lines.
+        assert rh._scan_proxy_request_ports(live, "Qwen") is None
+        gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
+        _future_mtime(gz)
+
+        assert rh._discover_local_child_port(
+            _srv(tmp_path, pid=1287310, model="Qwen")
+        ) == 50381
