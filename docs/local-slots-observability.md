@@ -190,7 +190,7 @@ stale ceiling. Follow `slots_stale_reason`:
 | `slots_stale_reason` | Meaning | Operator action |
 |---|---|---|
 | `router_model_missing` | the proxy could not resolve a model id to query (its resolution fell through to the last resort) | confirm the router reports a loaded model in `GET /models`; check `current_model` |
-| `child_port_undiscovered` | router mode, but no model child port could be discovered from `llama-server`'s log | check the log path is current and the log contains `proxying request to model … on port …` |
+| `child_port_undiscovered` | router mode, but no model child port could be discovered from `llama-server`'s log | check the log path is current and the log contains `proxying request to model … on port …` — or, on router builds that emit no `proxying request` lines (the current one; LP-0MXVV1PG80022HYO), the `spawning server instance with name=… on port …` line, live or in a rotated `.gz` archive |
 | `query_timeout` | the `/slots` fetch timed out | check llama-server load; the router serialises `/slots?model=…` behind a busy child |
 | `query_error` | any other fetch failure (non-200, connection error, malformed body) | inspect `llama-server`'s log for the `/slots` status code |
 | `snapshot_too_old` | the served snapshot exceeded `local_slots_max_snapshot_age_seconds` | fix the underlying fetch failure; no restart needed |
@@ -268,7 +268,13 @@ via `SLOTS_CONNECTION_ERROR_SUSTAINED_THRESHOLD` /
   escalation rather than it being metrics-only.
 
 A successful `/slots` read (or any non-`connection_error` failure) clears the
-streak. The age-derived `slots_stale` flag is also published as the
+streak. Together with the child-port invalidation hook this forms a
+**self-heal loop**: a `connection_error` streak invalidates the cached child
+port, the next poll re-runs gz-aware discovery (bounded validation before
+caching, empty-window `.gz`-only trust — see `proxy/README.md`,
+_Child-port discovery_), and the first successful poll clears the streak — no
+proxy restart. The alerts below only fire when that loop cannot recover.
+The age-derived `slots_stale` flag is also published as the
 `llama_slots_stale` gauge, and the repo Prometheus rules
 (`monitoring/slots_query_alerts.yaml` — not a separate host monitor) alert on a
 sustained low-rate `connection_error` (`> 0.05/s` over 5 minutes, which

@@ -2451,13 +2451,38 @@ Discovery sources, in order (rotation- and restart-proof,
 LP-0MVP7525P008RXMF):
 
 1. **Live signal (tail of `llama-server.log`)** — the router's per-request
-   line `proxying request to model <model> on port <port>` survives logrotate
-   (baseline: 38,761 lines and zero spawn lines in the 2026-10-26 log).
+   line `proxying request to model <model> on port <port>` (baseline: 38,761
+   lines and zero spawn lines in the 2026-10-26 log).
+   **Router log-format gap (LP-0MXVV1PG80022HYO):** the current llama.cpp
+   router build emits **no `proxying request` lines at all** (2026-12-20 live
+   log: zero such lines), so the startup spawn line below is the surviving
+   live signal — which is what makes the gz-aware rotated-log scan (source 3)
+   load-bearing rather than a nicety: once the spawn line rotates out of the
+   live log it is only reachable through the compressed archive.
 2. **Startup spawn line** — `spawning server instance with name=<model> on
    port <port>` (head of a fresh log; covers the very first polls after a
    restart before any request is proxied).
-3. **Rotated logs** — scanned newest-first when the current log is sparse
-   (NUL-padded after logrotate).
+3. **Rotated logs, gz-aware** — rotated candidates (`llama-server*.log*`)
+   are scanned newest-first when the current log is sparse (NUL-padded after
+   logrotate) or carries no matching signal, **including gzip-compressed
+   archives** (`llama-server.log-*.gz`), read through a bounded gzip-aware
+   head/tail window (`_read_gz_log_window()`: head reads stop at the window
+   size; tail reads keep a rolling buffer capped at 64 MiB of decompressed
+   bytes — never a full decompression on the status path;
+   LP-0MXVV1N0G0076VBL). Because `compress` in the logrotate drop-in gzips
+   rotated files, this is the path that keeps the spawn line discoverable
+   after rotation (see the `compress`/`delaycompress` + `copytruncate`
+   comments in `scripts/llama-proxy-logrotate`).
+
+**Copytruncate empty window (LP-0MXVV1N0G0076VBL).** `copytruncate` copies
+the log and then truncates it to 0 bytes, leaving a window in which the
+current log holds no signal. During that window (current log size 0) only
+finalised, immutable `.gz` archives from the log's own directory are trusted,
+newest first — uncompressed rotated files hold pre-truncation content whose
+spawn lines may belong to dead process generations and must never win
+unvalidated. When no validated signal is found in the window, discovery
+returns `None` and the caller falls back to the router port (the observable
+fallback below) rather than pinning a dead port.
 
 Caching: positives per `(pid, model)` re-verified every `CHILD_PORT_CACHE_TTL`
 (default 300 s); negatives TTL-bounded (`CHILD_PORT_MISS_TTL`, default 30 s)
@@ -2476,6 +2501,19 @@ entry (`_invalidate_child_port()`), forcing the next
 `_discover_local_child_port()` call to re-run full discovery and validate a
 fresh live/gzip signal; if none is live it returns `None` so callers fall back
 to the router port instead of pinning the dead port.
+
+**Escalation and self-heal (LP-0MXVV1OMS007LDKR).** A bounded tracker counts
+consecutive `/slots` `connection_error` failures over a rolling window
+(default threshold 3 within 60 s). Once sustained it re-invokes
+`_invalidate_child_port()` and logs a throttled `WARNING`
+(`slots_connection_error_sustained`, default once per 300 s) so the
+escalation reaches `proxy.log` instead of being metrics-only. A successful
+`/slots` read clears the streak, completing the self-heal loop:
+invalidate → re-run gz-aware discovery with validation → cache → next poll
+succeeds. The Prometheus rules `LlamaSlotsConnectionErrorSustained` and
+`LlamaSlotsStalePastCeiling` cover the sustained cases the loop cannot heal;
+thresholds and behaviour are documented in
+[docs/local-slots-observability.md](../docs/local-slots-observability.md).
 
 **Fallback (observable, AC3):** when no child port can be discovered the query
 falls back to the router port and the proxy logs (throttled to one per 300 s)
