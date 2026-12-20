@@ -301,13 +301,6 @@ _LIVE_GZ_SPAWN = (
 class TestRotationWindowRegression:
     """Parent AC4/AC5 — the 2026-12-20 logrotate child-port discovery shape."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "LP-0MXVV1N0G0076VBL (gz-aware discovery / empty-file window) and "
-            "LP-0MXVV1NUF008AZY3 (validated rotated-log ports) turn this green"
-        ),
-    )
     def test_empty_current_log_rejects_dead_rotated_spawn_port(
         self, tmp_path, monkeypatch
     ):
@@ -333,10 +326,6 @@ class TestRotationWindowRegression:
         )
         assert 33825 not in set(rh._child_port_cache.values())
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
-    )
     def test_live_spawn_line_in_gzip_rotated_log_resolves_port(self, tmp_path):
         """AC2: live spawn line survives only in the gzipped rotated log."""
         (tmp_path / "llama-server.log").write_bytes(b"")
@@ -347,10 +336,6 @@ class TestRotationWindowRegression:
             _srv(tmp_path, pid=1287310, model="Qwen")
         ) == 50381
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
-    )
     def test_rotated_log_candidates_include_gzip_archives_newest_first(self, tmp_path):
         """AC2: ``*.gz`` rotated candidates are listed newest-first, live excluded."""
         live = tmp_path / "llama-server.log"
@@ -366,10 +351,6 @@ class TestRotationWindowRegression:
         assert live not in candidates
         assert candidates.index(newer) < candidates.index(older)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
-    )
     def test_scan_child_port_signals_reads_gzip_rotated_log(self, tmp_path):
         """AC2: gz rotated logs are scanned through the gz-aware log reader."""
         gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
@@ -497,10 +478,6 @@ class TestRotationWindowRegression:
         # until the 300 s positive-cache TTL expires.
         assert rh._discover_local_child_port(srv) == 46085
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1N0G0076VBL (gz-aware rotated-log discovery) turns this green",
-    )
     def test_router_log_format_gap_resolves_live_spawn_line_from_gzip(
         self, tmp_path
     ):

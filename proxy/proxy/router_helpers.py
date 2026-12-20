@@ -26,6 +26,7 @@ Includes:
 """
 
 import asyncio
+import gzip
 import hashlib
 import itertools
 import json
@@ -11203,8 +11204,58 @@ def _llama_log_path(srv) -> Path:
     return Path(__file__).parent / "logs" / "llama-server.log"
 
 
+_GZ_TAIL_DECOMPRESS_CAP_BYTES = 64 * 1024 * 1024
+"""Cap on decompressed bytes streamed from a gzip archive for a tail window.
+
+Gzip streams carry no seekable index, so a tail window has to stream the
+compressed stream into a rolling buffer. The cap keeps the status path bounded
+(never full-decompressing a pathologically large archive) while staying exact
+for realistic rotated logs (<= 64 MiB decompressed).
+"""
+
+
+def _read_gz_log_window(log_path: Path, *, tail: bool, window: int) -> str:
+    """Read a bounded head/tail window from a gzip-compressed log archive.
+
+    Head reads stop after *window* decompressed bytes. Tail reads keep a
+    rolling *window*-byte buffer over the decompressed stream, capped at
+    :data:`_GZ_TAIL_DECOMPRESS_CAP_BYTES` total decompressed bytes
+    (LP-0MXVV1N0G0076VBL AC2).
+    """
+    if window <= 0:
+        return ""
+    buf = bytearray()
+    chunk_size = 64 * 1024
+    try:
+        with gzip.open(log_path, "rb") as fh:
+            if not tail:
+                while len(buf) < window:
+                    chunk = fh.read(min(chunk_size, window - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            else:
+                decompressed = 0
+                while decompressed < _GZ_TAIL_DECOMPRESS_CAP_BYTES:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    decompressed += len(chunk)
+                    buf.extend(chunk)
+                    if len(buf) > window:
+                        del buf[:-window]
+        return bytes(buf).decode("utf-8", errors="replace").replace("\x00", "")
+    except Exception:
+        return ""
+
+
 def _read_log_window(log_path: Path, *, tail: bool, window: int) -> str:
     """Read up to *window* bytes from the head or tail of *log_path*.
+
+    Gzip-compressed rotated archives (``*.gz``) are read through a bounded
+    gzip-aware head/tail window (LP-0MXVV1N0G0076VBL AC2) — the decompressed
+    window is bounded, never a full decompression of a large archive on the
+    status path.
 
     Returns the decoded text with NUL padding (sparse logrotate files) stripped,
     or an empty string when the file is missing/unreadable/empty. A tail read
@@ -11214,6 +11265,8 @@ def _read_log_window(log_path: Path, *, tail: bool, window: int) -> str:
     try:
         if not log_path.exists():
             return ""
+        if log_path.suffix == ".gz":
+            return _read_gz_log_window(log_path, tail=tail, window=window)
         size = log_path.stat().st_size
         if size == 0 or window <= 0:
             return ""
@@ -11356,23 +11409,31 @@ def _scan_child_port_signals(
     return signal[1] if signal is not None else None
 
 
-def _rotated_log_candidates(log_path: Path) -> list[Path]:
+def _rotated_log_candidates(
+    log_path: Path, *, include_canonical: bool = True
+) -> list[Path]:
     """Return rotated llama-server logs, newest first, excluding *log_path*.
 
-    Scans both the log's own directory and the canonical
-    ``/var/log/llama-proxy`` location (so a worktree/test log dir can still
-    find a real spawn line); compressed archives are skipped.
+    Includes gzip-compressed archives (``llama-server.log-*.gz``,
+    ``llama-server.N.log.gz``) alongside uncompressed rotated files
+    (LP-0MXVV1N0G0076VBL AC1).
+
+    Scans both the log's own directory and (unless *include_canonical* is
+    False) the canonical ``/var/log/llama-proxy`` location (so a worktree/test
+    log dir can still find a real spawn line). Callers that must stay
+    tmp_path-isolated pass ``include_canonical=False``.
     """
     candidates: list[Path] = []
     try:
         parent = log_path.parent
-        for base in {parent, Path("/var/log/llama-proxy")}:
+        bases = {parent}
+        if include_canonical:
+            bases.add(Path("/var/log/llama-proxy"))
+        for base in bases:
             try:
                 if not base.exists():
                     continue
                 for p in base.glob("llama-server*.log*"):
-                    if p.suffix == ".gz":
-                        continue
                     try:
                         if p.resolve() == log_path.resolve():
                             continue
@@ -11779,6 +11840,14 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             Passing the wrong model previously returned the embed child port
             (first spawn line ``mxbai-embed``) — LP-0MTP1FQXH004JYEF.
 
+    When the live log has no matching signal, rotated candidates in the log's
+    own directory (including gzip-compressed archives, read through a bounded
+    gzip-aware window) are scanned newest-first: on a non-sparse log the live
+    spawn line may have rotated into an archive; during the copytruncate
+    empty-file window (current log size 0) only finalised ``*.gz`` archives
+    are trusted, never unvalidated uncompressed rotated spawn lines
+    (LP-0MXVV1N0G0076VBL AC3/AC4).
+
     Returns the port for the target model, or ``None`` when the log is
     missing/unreadable or contains no matching child-port signal (caller
     should fall back to the router port). NUL padding from sparse logrotate
@@ -11858,19 +11927,56 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         port = _scan_child_port_with_alias(log_path, target)
         if port is not None:
             return _remember_child_port(cache_key, port, now)
+        try:
+            primary_size = log_path.stat().st_size
+        except Exception:
+            primary_size = -1
+        if primary_size == 0:
+            # Copytruncate empty-file window (LP-0MXVV1N0G0076VBL AC4): the
+            # current log was just truncated to 0 bytes. Uncompressed rotated
+            # files (llama-server.N.log) hold pre-truncation content whose
+            # spawn lines may belong to dead process generations, so they
+            # must never win unvalidated here. Only finalised, immutable .gz
+            # archives from the log's own directory are trusted, newest
+            # first (the live spawn line of the current generation, AC3).
+            # A missing file already returned above (tmp_path isolation).
+            try:
+                for cand in _rotated_log_candidates(
+                    log_path, include_canonical=False
+                )[:8]:
+                    if cand.suffix != ".gz":
+                        continue
+                    cand_port = _scan_child_port_with_alias(cand, target)
+                    if cand_port is not None:
+                        return _remember_child_port(cache_key, cand_port, now)
+            except Exception:
+                pass
+            _child_port_miss_cache[miss_key] = now
+            return None
         # Primary had real content but no matching child-port signal for this
-        # target (e.g. test file "[58113] main: model loaded" or a
-        # non-Qwen-only log) — do NOT fall back to global
-        # /var/log/llama-proxy rotated logs, otherwise tmp_path isolation
-        # leaks into tests. Only fall back when the primary is
-        # sparse/NUL-padded/empty (logrotate case) — LP-0MTP1FQXH004JYEF.
+        # target (e.g. test file "[58113] main: model loaded" or a router log
+        # with no proxying-request lines): newest rotated candidates from the
+        # log's own directory only may still hold the live spawn line
+        # (LP-0MXVV1N0G0076VBL AC3). Never the canonical /var/log/llama-proxy
+        # directory — otherwise tmp_path isolation leaks into tests
+        # (LP-0MTP1FQXH004JYEF).
         if not _is_sparse_log(log_path):
+            try:
+                for cand in _rotated_log_candidates(
+                    log_path, include_canonical=False
+                )[:8]:
+                    cand_port = _scan_child_port_with_alias(cand, target)
+                    if cand_port is not None:
+                        return _remember_child_port(cache_key, cand_port, now)
+            except Exception:
+                pass
             _child_port_miss_cache[miss_key] = now
             return None
         # Sparse current log (e.g. NUL-padded after logrotate) — scan
-        # rotated logs (llama-server*.log) by mtime descending for the most
-        # recent matching signal. Only when the primary file exists but had
-        # no matching signal; a missing file already returned above.
+        # rotated logs (llama-server*.log*, including .gz archives) by mtime
+        # descending for the most recent matching signal. Only when the
+        # primary file exists but had no matching signal; a missing file
+        # already returned above.
         try:
             for cand in _rotated_log_candidates(log_path)[:8]:
                 cand_port = _scan_child_port_with_alias(cand, target)
