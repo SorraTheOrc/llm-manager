@@ -2385,11 +2385,13 @@ server:
   # too_large requests keep today's immediate remote fall-through. This wait
   # also applies at ``high`` priority (work sessions log priority=high):
   # the high never-queue rule is superseded for this warm remote-ok case only.
-  # Non-zero bounds the wait (capped by contention_queue_max_wait_seconds);
-  # ``0`` disables the warm-queue behaviour and restores the immediate
-  # remote-ok fall-through. Server restart required to change.
+  # Non-zero bounds the wait; the warm remote-ok budget is independent of
+  # ``contention_queue_max_wait_seconds`` (which stays 30 s for other queue
+  # waiters). ``0`` disables the warm-queue behaviour and restores the
+  # immediate remote-ok fall-through. Raised 30 → 45 by operator request
+  # 2026-12-20. Server restart required to change.
   # Rollback: remote_ok_warm_queue_max_wait_seconds: 0
-  remote_ok_warm_queue_max_wait_seconds: 30
+  remote_ok_warm_queue_max_wait_seconds: 45
   # Bounded deferral for pin-local clients (LP-0MVUH9PL0005PW90). A
   # ``local-preferred`` request that keeps being told "retry later" used to be
   # told that for ever: refusals 1, 2 and 3 are unchanged (retryable 429 with

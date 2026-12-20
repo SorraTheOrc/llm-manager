@@ -12252,30 +12252,23 @@ def _remote_ok_warm_queue_budget_seconds(
 ) -> float:
     """Wait budget left for a warm-cache ``remote-ok`` request (AC4/AC1).
 
-    Resolves ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 30 s,
-    ``0`` disables) and caps it by the configured contention-queue wait cap, so
-    the new key can only bound the wait — never widen the queue's own budget.
-    The turn's already-spent queue wait is deducted so one turn still spends at
-    most one budget.
+    Resolves ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 45 s,
+    ``0`` disables). The warm remote-ok budget is independent of
+    ``contention_queue_max_wait_seconds`` so raising it for warm work sessions
+    does not widen every other queue waiter's wait. The turn's already-spent
+    queue wait is deducted so one turn still spends at most one budget.
     """
     try:
-        from proxy.router import (
-            _get_contention_queue_config,
-            _get_remote_ok_warm_queue_max_wait_seconds,
-        )
+        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
 
         server_cfg = (
             config.get("server", config) if isinstance(config, dict) else {}
         )
-        warm_window = float(
+        window = float(
             _get_remote_ok_warm_queue_max_wait_seconds(server_cfg)
         )
-        if warm_window <= 0:
+        if window <= 0:
             return 0.0
-        queue_window = float(
-            _get_contention_queue_config(server_cfg)["max_wait_seconds"]
-        )
-        window = min(warm_window, queue_window)
     except Exception:  # pragma: no cover - defensive
         return 0.0
     try:

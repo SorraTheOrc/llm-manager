@@ -2,7 +2,7 @@
 
 LP-0MXW0AKJB000VA4E. A ``remote-ok`` request whose session has measured warm
 local-cache evidence enters the contention queue and waits up to
-``remote_ok_warm_queue_max_wait_seconds`` (shipped default 30 s) before
+``remote_ok_warm_queue_max_wait_seconds`` (shipped default 45 s) before
 falling back remote. Cold, unmeasured, oversized and queue-depth-exempt rows
 keep their existing behaviour.
 """
@@ -374,20 +374,32 @@ async def test_zero_config_disables_warm_queue(caplog):
 
 
 def test_warm_queue_config_default_custom_zero_and_docs():
-    """AC4: default 30, custom bound, zero disable, documented + restart."""
+    """AC4: default 45, custom bound, zero disable, documented + restart."""
     assert (
-        router._get_remote_ok_warm_queue_max_wait_seconds({}) == 30.0
+        router._get_remote_ok_warm_queue_max_wait_seconds({}) == 45.0
     )
     assert router._get_remote_ok_warm_queue_max_wait_seconds({WARM_WAIT_KEY: 12.5}) == 12.5
     assert router._get_remote_ok_warm_queue_max_wait_seconds({WARM_WAIT_KEY: 0}) == 0.0
 
     root = Path(__file__).resolve().parents[2]
     shipped = yaml.safe_load((root / "proxy" / "config.yaml").read_text())
-    assert shipped["server"][WARM_WAIT_KEY] == 30
+    assert shipped["server"][WARM_WAIT_KEY] == 45
     docs = (root / "proxy" / "docs" / "routing.md").read_text()
     lowered = docs.lower()
-    for token in (WARM_WAIT_KEY, "30", "restart", "rollback", "high"):
+    for token in (WARM_WAIT_KEY, "45", "restart", "rollback", "high"):
         assert token in lowered
+
+
+def test_warm_budget_is_independent_of_global_queue_wait_cap():
+    """Warm remote-ok budget is not capped by the 30 s global queue cap."""
+    cfg = {
+        "server": {
+            "contention_queue_max_wait_seconds": 30,
+            WARM_WAIT_KEY: 45,
+        }
+    }
+    assert provider._remote_ok_warm_queue_budget_seconds(cfg, 0.0) == 45.0
+    assert provider._remote_ok_warm_queue_budget_seconds(cfg, 10.0) == 35.0
 
 
 @pytest.mark.asyncio

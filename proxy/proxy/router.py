@@ -5179,14 +5179,14 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
 #: Shipped default for the warm-cache ``remote-ok`` contention-queue wait
 #: budget (LP-0MXW0AKJB000VA4E). ``0`` disables the warm-queue path and
 #: restores the immediate remote fall-through.
-DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS = 30.0
+DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS = 45.0
 
 
 def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
     """Resolve ``remote_ok_warm_queue_max_wait_seconds`` (LP-0MXW0AKJB000VA4E).
 
     A warm-cache ``remote-ok`` request may wait up to this budget for a local
-    slot before falling through remote. The shipped default is 30 seconds; a
+    slot before falling through remote. The shipped default is 45 seconds; a
     non-zero value bounds the wait (clamped to the session guardrail ceiling)
     and ``0`` (or negative) disables the warm-queue behaviour (today's
     immediate remote fall-through). Unparseable values fail safe to the
@@ -5201,13 +5201,13 @@ def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
         value = float(raw) if raw is not None else DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
     except (TypeError, ValueError):
         logger.warning(
-            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 30",
+            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
             raw,
         )
         value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
     if value != value or value in (float("inf"), float("-inf")):  # NaN / inf
         logger.warning(
-            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 30",
+            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
             raw,
         )
         value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS

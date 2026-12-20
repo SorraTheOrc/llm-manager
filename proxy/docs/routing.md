@@ -2700,7 +2700,7 @@ configured policy. The caps bound the queue for every priority:
 | `contention_queue_policy` | ``queue`` or ``fallback`` (applies to ``medium``) | — |
 | `contention_queue_max_depth` | Max queued requests | `[1, 16]` |
 | `contention_queue_max_wait_seconds` | Max seconds to wait for a local slot | `[1, session_guardrail_max_runtime_seconds]` |
-| `remote_ok_warm_queue_max_wait_seconds` | Warm-cache `remote-ok` wait budget (default `30`; `0` disables; capped by `contention_queue_max_wait_seconds`) | `(0, session_guardrail_max_runtime_seconds]` |
+| `remote_ok_warm_queue_max_wait_seconds` | Warm-cache `remote-ok` wait budget (default `45`; `0` disables; independent of `contention_queue_max_wait_seconds`) | `(0, session_guardrail_max_runtime_seconds]` |
 
 **Shipped values (unified config, slot pool fixed at 2):**
 
@@ -2708,7 +2708,7 @@ configured policy. The caps bound the queue for every priority:
 |---|---|---|---|---|
 | **low** | ``queue`` (always) | `2` | `30s` | Straggler net — recover the seconds-scale gaps, never park a request |
 | **medium** | ``queue`` (config-driven) | `2` | `30s` | Shipped default; a wait is only worth taking when it can win inside 30 s |
-| **high** | never queues (except warm-cache `remote-ok`) | — | `30s` for warm `remote-ok` | Immediate remote fallback under local contention; a warm-cache `remote-ok` request waits up to `remote_ok_warm_queue_max_wait_seconds` (work sessions log `priority=high`) |
+| **high** | never queues (except warm-cache `remote-ok`) | — | `45s` for warm `remote-ok` | Immediate remote fallback under local contention; a warm-cache `remote-ok` request waits up to `remote_ok_warm_queue_max_wait_seconds` (work sessions log `priority=high`) |
 
 History: the per-mode overlays declared their own queue caps (a deeper depth
 and a longer wait, unified in LP-0MV881O5C007PSL4 and LP-0MVIQ0EXV00673HO);
@@ -2789,7 +2789,7 @@ server:
   contention_queue_policy: queue
   contention_queue_max_wait_seconds: 30    # clamped to [1, max_runtime_seconds]
   contention_queue_max_depth: 2            # clamped to [1, 16]
-  remote_ok_warm_queue_max_wait_seconds: 30 # warm-cache remote-ok wait; 0 disables
+  remote_ok_warm_queue_max_wait_seconds: 45 # warm-cache remote-ok wait; 0 disables
 ```
 
 The queue engages only when ``contention_queue_policy`` is ``queue``. Absent
@@ -2801,8 +2801,8 @@ request whose session has measured warm local-cache evidence (the existing
 reuse — never a predicted/restored ratio or an unmeasured prompt) queues for a
 local slot even when `contention_queue_policy`/priority would otherwise decline
 it. The wait is bounded by `remote_ok_warm_queue_max_wait_seconds` (shipped
-default `30`, capped by `contention_queue_max_wait_seconds`); `0` disables the
-behaviour and restores the immediate remote fall-through. It applies at every
+default `45`, independent of `contention_queue_max_wait_seconds`); `0` disables
+the behaviour and restores the immediate remote fall-through. It applies at every
 priority, including `high` (the high never-queue rule is superseded for this
 warm case only; non-warm `high` still goes remote immediately), and a full
 `contention_queue_max_depth` does not bounce it — the depth cap still applies
@@ -3815,7 +3815,7 @@ any routing (see the migration notes below).
 
 | Value | Behaviour |
 |-------|-----------|
-| `remote-ok` (default) | **Local allowed, remote acceptable.** The local route stays in the chain and is attempted; when local cannot serve **right now** a non-warm request steps straight to the next provider — no queue, no deferral, no local-capacity `429`. **Warm-cache exception:** with measured warm local-cache evidence it waits in the contention queue up to `remote_ok_warm_queue_max_wait_seconds` (default 30 s, `0` disables) before falling through remote — including at `high` priority (LP-0MXW0AKJB000VA4E). This is what an absent header (and any unknown value) resolves to |
+| `remote-ok` (default) | **Local allowed, remote acceptable.** The local route stays in the chain and is attempted; when local cannot serve **right now** a non-warm request steps straight to the next provider — no queue, no deferral, no local-capacity `429`. **Warm-cache exception:** with measured warm local-cache evidence it waits in the contention queue up to `remote_ok_warm_queue_max_wait_seconds` (default 45 s, `0` disables) before falling through remote — including at `high` priority (LP-0MXW0AKJB000VA4E). This is what an absent header (and any unknown value) resolves to |
 | `local-preferred` | **Local while the request fits local capacity, remote beyond it.** Pin local **while the request can still fit**. A *deferrable* request — the block is temporal, so waiting can help — waits for local capacity and, when the wait budget runs out, receives the retryable `429` deferral (`X-Local-Route: refused`, `X-Local-Fallback-Reason: <exit token>`, `Retry-After` / `retry_at`) instead of being moved to a paid provider. A *too-large* request — one that outgrows the local serving envelope, so waiting cannot help — is **never deferred and never refused for local capacity**: the local entry leaves the chain and a remote tier serves it (`200`, `X-Local-Route: remote`, no `Retry-After`). See [`local-preferred`: pinned while deferrable, promoted when too large](#local-preferred-pinned-while-deferrable-promoted-when-too-large) and the [per-reason retry contract](#per-reason-retry-contract-lp-0mvntt4x8009io2x) |
 The `remote-ok` row above is the *historic* name for "local allowed, remote
 acceptable": it once meant "remove the local route from the chain", which is the
@@ -3898,7 +3898,7 @@ is a local-serving defect** — they are the intended contract:
   headerless traffic, so the measured `queued_duration` median drops to ~0 and
   the remote share rises whenever the GPU is busy at request time. Warm-cache
   headerless requests are the exception: they wait up to
-  `remote_ok_warm_queue_max_wait_seconds` (default 30 s) and log
+  `remote_ok_warm_queue_max_wait_seconds` (default 45 s) and log
   `queued=true` / `queued_duration_s=` on `local_preference_resolved`. The
   deferral/retry surface remains `local-preferred`-only.
 - **Local serving is opportunistic.** A headerless request is served locally
