@@ -12,13 +12,12 @@ window-vs-baseline correlation with the residency hold.
 
 Red-first ordering
 ------------------
-Every behaviour test below carries ``xfail(strict=True)`` with a reason
-naming LP-0MXBETWJE003WR8U, so the suite stays green while the behaviour is
-absent and the tests flip to XPASS-failures the moment the implementation
-lands — at which point the marker is removed, never weakened. The two
-constant/vocabulary tests are green from day one: they pin the frozen
-baseline split and the existing population counter the decomposition must
-mirror.
+The behaviour tests below were authored red-first with ``xfail(strict=True)``
+naming LP-0MXBETWJE003WR8U while the behaviour was absent. The implementation
+slice landed and the markers were **removed, never weakened** (the documented
+red → green point); the two constant/vocabulary tests were green from day one:
+they pin the frozen baseline split and the existing population counter the
+decomposition mirrors.
 
 The pinned contract
 -------------------
@@ -86,17 +85,8 @@ import log_parser  # noqa: E402
 import reporting  # noqa: E402
 import residency_baseline  # noqa: E402
 
-#: The implementation child that makes the red-first assertions pass.
+#: The implementation child that made the red-first assertions pass.
 IMPLEMENTATION_CHILD = "LP-0MXBETWJE003WR8U"
-
-_RED_FIRST = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "decomposition/correlation behaviour lands in "
-        f"{IMPLEMENTATION_CHILD}; this is the red-first contract "
-        "(LP-0MXBETTNK0009ABQ)"
-    ),
-)
 
 # --- The frozen figures (parent LP-0MX5CN1ST00631Q7, archived raw window) ---
 
@@ -293,7 +283,6 @@ def test_within_budget_population_is_the_guard_reject_subset():
 # --- Red-first contract: the decomposition -----------------------------------
 
 
-@_RED_FIRST
 def test_decomposition_is_derived_from_local_admission_events():
     """Per-reason counts over the closed vocabulary, summing to the total.
 
@@ -332,7 +321,6 @@ def test_decomposition_is_derived_from_local_admission_events():
     ), "the decomposition must sum exactly to the published within-budget total"
 
 
-@_RED_FIRST
 def test_mutating_the_population_changes_the_decomposition():
     """The decomposition is derived, not hard-coded.
 
@@ -374,7 +362,6 @@ def test_mutating_the_population_changes_the_decomposition():
     )
 
 
-@_RED_FIRST
 def test_baseline_split_window_decomposes_exactly():
     """The sum invariant holds over the full frozen baseline population.
 
@@ -396,7 +383,6 @@ def test_baseline_split_window_decomposes_exactly():
     assert reporting._within_budget_eta_deadline_refusals(summary) == 429
 
 
-@_RED_FIRST
 def test_postdeploy_window_decomposition_sums_to_the_published_total():
     """The window side: the archived 766 refusal decomposition, derived.
 
@@ -422,10 +408,7 @@ def test_postdeploy_window_decomposition_sums_to_the_published_total():
 # --- Red-first contract: the JSON block ---------------------------------------
 
 
-@_RED_FIRST
-def test_json_block_carries_decomposition_beside_frozen_baseline_split(
-    tmp_path: Path,
-):
+def test_json_block_carries_decomposition_beside_frozen_baseline_split():
     """The ``residency_effectiveness`` block carries both windows' figures.
 
     The window-side ``within_budget_decomposition_by_reason`` matches the
@@ -516,10 +499,7 @@ def _correlation_fixture_lines() -> list[str]:
     return lines
 
 
-@_RED_FIRST
-def test_correlation_block_compares_fields_and_names_the_driving_term(
-    tmp_path: Path,
-):
+def test_correlation_block_compares_fields_and_names_the_driving_term():
     """Window-vs-baseline correlation on the four terms + the named driver.
 
     The ``within_budget_correlation`` block compares the decision path

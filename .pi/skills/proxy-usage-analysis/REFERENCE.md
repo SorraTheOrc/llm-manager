@@ -1386,6 +1386,52 @@ python3 .pi/skills/proxy-usage-analysis/scripts/attribute_residency_residuals.py
   `ttl_ceiling` is the deliberate 5 s residency ceiling; `first_turn_only` is
   expected first-turn traffic.
 
+**Within-budget ETA/deadline refusal decomposition and correlation
+(LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4).** The last
+block of the section decomposes the `within_budget_refusals` population by
+guard reason and correlates it with the residency hold:
+
+- **Decomposition table.** One row per member of
+  `WITHIN_BUDGET_ETA_DEADLINE_REASONS` (`eta_exceeds_budget`,
+  `prefill_eta_exceeds_deadline`, `eta_exceeds_budget_direct`,
+  `prefill_eta_exceeds_safety_budget`) giving the frozen baseline split
+  (142 / 139 / 106 / 42, summing to 429, from
+  `residency_baseline.WITHIN_BUDGET_REFUSALS_BY_REASON`) beside the window
+  count and Δ. The window side is derived from `local_admission_events` by
+  `_within_budget_eta_deadline_decomposition` — never hard-coded — and sums to
+  the published `within_budget_refusals` total in both windows.
+- **Correlation table.** Window vs frozen baseline on five dimensions:
+  the decision path (`free_slot`, as a free-slot / queued / unknown share),
+  the occupancy term (`eta_occupancy_s` / `occupant_hold_s` means, plus the
+  share where occupancy exceeds the prompt's own prefill ETA and the share
+  that is zero), the governing bound (`bound_s` vs `deadline_budget_s`, the
+  share where the queue bound governs, and the share with
+  `gate_occupancy == 0` — the uplift condition), the pricing basis
+  (`predicted` / `measured` / `unknown` shares of `eta_pricing_basis`) and the
+  pricing ratio (`eta_pricing_ratio` mean and the fully-cold predicted share).
+  The baseline window predates the occupancy, bound and pricing-ratio fields,
+  so those four baseline cells render `not recorded (pre-change guard lines)`
+  rather than a fabricated number; only the decision path is frozen (direct
+  free-slot 106 / queued 142 / deadline-reason 181, from the reason-family
+  split in the parent's evidence).
+- **Driving term and finding.** One line names the driving term from the
+  closed vocabulary `occupancy_hold` / `own_prefill_eta` /
+  `predicted_vs_measured_ratio`: the candidate with the largest share of
+  window refusals (ties broken occupancy → own prefill → pricing ratio), or
+  `none` when the window has no refusals or no occupancy/pricing evidence.
+  A finding sentence states which term drives the rise.
+- **Measured-basis limitation (AC4).** The block closes with an explicit
+  limitation quoting the window's measured-basis share of residency decisions
+  (all decisions and measurable-only) — on the 2026-11-30 → 12-01 post-deploy
+  window **1.84 % of all decisions / 8.58 % of measurable ones** (118 of
+  6,425 / 118 of 1,375). The pricing-basis comparison therefore rests
+  overwhelmingly on predicted pricing, and any conclusion about
+  predicted-vs-measured mispricing is bounded by that measurement coverage.
+
+The underlying guard-line fields `bound_s`, `deadline_budget_s`,
+`eta_pricing_ratio` and `gate_occupancy` are parsed additively by
+`log_parser` (staying `None` on pre-change lines, never a fabricated default).
+
 Interpretation: a higher measured-ratio share, more resident admits and fewer
 evicted denials, refusals and skips all read as retention improving; an
 increasing wasted-prefill or post-acceptance-eviction figure is a defect
@@ -1414,6 +1460,20 @@ One additive top-level key:
   "post_acceptance_evictions": 2,
   "post_acceptance_evictions_by_reason": {"prefill_deadline": 1, "lease_evicted": 1},
   "within_budget_refusals": 1,
+  "within_budget_decomposition_by_reason": {
+    "eta_exceeds_budget": 1, "prefill_eta_exceeds_deadline": 0,
+    "eta_exceeds_budget_direct": 0, "prefill_eta_exceeds_safety_budget": 0
+  },
+  "within_budget_correlation": {
+    "decision_path": {"window": {"free_slot_share": 1.0, "queued_share": 0.0, "unknown_share": 0.0}, "baseline": {"direct_free_slot_refusals": 106, "queued_path_refusals": 142, "deadline_reason_refusals": 181, "direct_free_slot_share": 0.247}},
+    "occupancy_term": {"window": {"eta_occupancy_s_mean": 0.0, "occupant_hold_s_mean": null, "occupancy_dominant_share": 0.0, "own_prefill_dominant_share": 0.0, "zero_occupancy_share": 1.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "governing_bound": {"window": {"queue_bound_governs_share": 1.0, "bound_s_mean": 30.0, "deadline_budget_s_mean": 171.0, "gate_occupancy_zero_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "pricing_basis": {"window": {"predicted_share": 1.0, "measured_share": 0.0, "unknown_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "pricing_ratio": {"window": {"eta_pricing_ratio_mean": null, "fully_cold_predicted_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "driving_term": null,
+    "finding": "No driving term could be attributed: ...",
+    "limitation": "Only 50.00 % of residency decisions in this window ..."
+  },
   "resident_prefix_insufficient_skips": 1,
   "wasted_prefill_tokens": 39500,
   "local_tokens_processed": 30200,
@@ -1431,6 +1491,9 @@ One additive top-level key:
       "prefill_deadline": 126, "measured_cache_deficit": 99,
       "no_progress_watchdog": 21, "idle_timeout": 6, "lease_evicted": 2},
     "within_budget_refusals": 429,
+    "within_budget_decomposition_by_reason": {
+      "eta_exceeds_budget": 142, "prefill_eta_exceeds_deadline": 139,
+      "eta_exceeds_budget_direct": 106, "prefill_eta_exceeds_safety_budget": 42},
     "resident_prefix_insufficient_skips": 7764,
     "wasted_prefill_tokens": 796993,
     "local_tokens_processed": 37954924,
@@ -1465,6 +1528,19 @@ Contract:
   window, otherwise names `residual`, `cause`, `decisions`, `share`,
   `disposition` (`fixed` / `accepted` / `linked`), `disposition_detail`,
   `linked_work_item` and the rendered `sentence`.
+- The within-budget decomposition and correlation keys
+  (`within_budget_decomposition_by_reason`, `within_budget_correlation`) are
+  additive. The decomposition keys every `WITHIN_BUDGET_ETA_DEADLINE_REASONS`
+  member (explicit `0` on a quiet window) and sums to
+  `within_budget_refusals`. `within_budget_correlation` carries the five
+  `{"window": ..., "baseline": ...}` dimensions (`decision_path`,
+  `occupancy_term`, `governing_bound`, `pricing_basis`, `pricing_ratio`), the
+  named `driving_term` (`occupancy_hold` / `own_prefill_eta` /
+  `predicted_vs_measured_ratio` or `null`), the `finding` sentence and the
+  measured-basis `limitation`. `baseline.within_budget_decomposition_by_reason`
+  is the frozen 429 split (142 / 139 / 106 / 42); the baseline's other
+  correlation dimensions are marked `recorded: false` because the baseline
+  guard lines predate those fields.
 - `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
   (`BASELINE_VALUES`), so the follow-up measurement item
   (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.

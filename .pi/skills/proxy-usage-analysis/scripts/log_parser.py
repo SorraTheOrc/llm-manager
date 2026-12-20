@@ -248,6 +248,18 @@ RE_GUARD_NEW_TOKENS = re.compile(r"\bnew_tokens=(\d+)")
 #: lines, where it stays ``None`` so the report can report them as ``unknown``
 #: rather than silently re-labelling them.
 RE_GUARD_ETA_PRICING_BASIS = re.compile(r"\beta_pricing_basis=([A-Za-z_]+)")
+#: Governing-bound and pricing-ratio fields on the guard record
+#: (LP-0MXBETWJE003WR8U): ``bound_s`` is the effective bound the projected
+#: wait was measured against (the queue budget, uplifted to
+#: ``deadline_budget_s`` only when ``gate_occupancy == 0``),
+#: ``eta_pricing_ratio`` the predicted-vs-measured cache ratio the ETA was
+#: priced from (``0.0`` = fully cold) and ``gate_occupancy`` the in-flight
+#: prefill occupancy of the gate at decision time. Additive — absent on
+#: pre-change lines, where they stay ``None`` (never a fabricated default).
+RE_GUARD_BOUND_S = re.compile(r"\bbound_s=([\d.]+)")
+RE_GUARD_DEADLINE_BUDGET_S = re.compile(r"\bdeadline_budget_s=([\d.]+)")
+RE_GUARD_ETA_PRICING_RATIO = re.compile(r"\beta_pricing_ratio=([\d.]+)")
+RE_GUARD_GATE_OCCUPANCY = re.compile(r"\bgate_occupancy=(\d+)")
 
 # Status-poll payload (LP-0MVGR2OXT0096OGK M3): ``status_request`` lines carry
 # the calibrated ``prefill_eta_seconds`` prediction and the truthful
@@ -853,6 +865,20 @@ class LogEvent:
     #: The measured occupant hold taken into the occupancy term
     #: (LP-0MVV29YDQ00437N6). ``None`` on lines that predate the field.
     occupant_hold_s: str | None = None
+    # Governing-bound fields on the guard record (LP-0MXBETWJE003WR8U):
+    # ``bound_s`` is the bound the projected wait was measured against and
+    # ``deadline_budget_s`` the deadline budget the free-slot uplift raises it
+    # to (only when ``gate_occupancy == 0``). ``None`` on lines that predate
+    # the fields.
+    bound_s: str | None = None
+    deadline_budget_s: str | None = None
+    #: The predicted-vs-measured cache ratio the ETA was priced from
+    #: (``0.0`` = fully cold; LP-0MXBETWJE003WR8U). ``None`` on lines that
+    #: predate the field.
+    eta_pricing_ratio: str | None = None
+    #: In-flight prefill occupancy of the gate at decision time
+    #: (LP-0MXBETWJE003WR8U). ``None`` on lines that predate the field.
+    gate_occupancy: int | None = None
     # Measured pool state on the ``local_admission_guard`` record
     # (LP-0MVGR2OXT0096OGK M1, ``local_admission_guard`` kind): the number of
     # slots decoding, the number of prefills in flight, and whether a slot was
@@ -1464,6 +1490,12 @@ def _parse_log_line(line: str) -> LogEvent | None:
             # measured occupant hold instead of inferred from the aggregate
             # ``eta_occupancy_s``.
             occupant_hold_s=_first(RE_GUARD_OCCUPANT_HOLD, msg),
+            # Governing-bound and pricing-ratio fields (LP-0MXBETWJE003WR8U):
+            # additive and absent on earlier lines, where they stay ``None``.
+            bound_s=_first(RE_GUARD_BOUND_S, msg),
+            deadline_budget_s=_first(RE_GUARD_DEADLINE_BUDGET_S, msg),
+            eta_pricing_ratio=_first(RE_GUARD_ETA_PRICING_RATIO, msg),
+            gate_occupancy=_int(RE_GUARD_GATE_OCCUPANCY, msg),
             new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
             estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
             budget_tokens=_int(RE_FALLBACK_BUDGET_TOKENS, msg),

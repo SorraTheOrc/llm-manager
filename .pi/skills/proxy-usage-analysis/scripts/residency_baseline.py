@@ -145,6 +145,59 @@ POST_ACCEPTANCE_EVICTIONS_BY_REASON: dict[str, int] = {
     "lease_evicted": 2,
 }
 
+#: Per-reason split of the frozen 429 within-budget ETA/deadline refusals
+#: (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1). Source: the archived
+#: reference report's "Guard reason split (attributed denials)" line
+#: (``REFERENCE_REPORT``) — eta_exceeds_budget 142, prefill_eta_exceeds_deadline
+#: 139, eta_exceeds_budget_direct 106, prefill_eta_exceeds_safety_budget 42 —
+#: summing to ``BASELINE_VALUES["within_budget_refusals"]`` (429) exactly, so
+#: the decomposition is always compared against the same population it totals
+#: against. The keys are exactly ``reporting.WITHIN_BUDGET_ETA_DEADLINE_REASONS``.
+WITHIN_BUDGET_REFUSALS_BY_REASON: dict[str, int] = {
+    "eta_exceeds_budget": 142,
+    "prefill_eta_exceeds_deadline": 139,
+    "eta_exceeds_budget_direct": 106,
+    "prefill_eta_exceeds_safety_budget": 42,
+}
+
+#: Frozen window-vs-baseline correlation fields for the within-budget refusal
+#: decomposition (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC2). The
+#: baseline window's guard lines predate the occupancy / bound / pricing-ratio
+#: fields, so only the decision path is recoverable from the archived report:
+#: the reason-family mapping (``eta_exceeds_budget_direct`` is emitted on the
+#: direct free-slot path, ``eta_exceeds_budget`` on the contention-queue path —
+#: the parent's intake evidence) gives the frozen path split; every other
+#: dimension is recorded as **not recorded** rather than fabricated, so the
+#: report can state that the correlation fields post-date the baseline window.
+WITHIN_BUDGET_CORRELATION_BASELINE: dict[str, dict] = {
+    "decision_path": {
+        "direct_free_slot_refusals": 106,
+        "queued_path_refusals": 142,
+        "deadline_reason_refusals": 181,
+        "direct_free_slot_share": 106 / 429,
+    },
+    "occupancy_term": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_occupancy_s / "
+        "occupant_hold_s; the window carries no occupancy evidence",
+    },
+    "governing_bound": {
+        "recorded": False,
+        "detail": "baseline guard lines predate bound_s / "
+        "deadline_budget_s; the window carries no bound evidence",
+    },
+    "pricing_basis": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_pricing_basis; the "
+        "window carries no pricing-basis evidence",
+    },
+    "pricing_ratio": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_pricing_ratio; the "
+        "window carries no pricing-ratio evidence",
+    },
+}
+
 #: Raw pre-change values for the machine-readable ``baseline`` block, keyed by
 #: the field keys above. Units match the window-side figures: ratios where the
 #: section renders a share (``measured_ratio_share``) and a percentage point
@@ -205,6 +258,7 @@ BASELINE_VALUES: dict[str, object] = {
     "post_acceptance_evictions": 254,
     "post_acceptance_evictions_by_reason": dict(POST_ACCEPTANCE_EVICTIONS_BY_REASON),
     "within_budget_refusals": 429,
+    "within_budget_decomposition_by_reason": dict(WITHIN_BUDGET_REFUSALS_BY_REASON),
     "resident_prefix_insufficient_skips": 7_764,
     "wasted_prefill_tokens": 796_993,
     "local_tokens_processed": 37_954_924,

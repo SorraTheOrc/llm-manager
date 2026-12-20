@@ -2798,24 +2798,311 @@ WITHIN_BUDGET_ETA_DEADLINE_REASONS = frozenset(
 )
 
 
-def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
-    """Within-budget ETA/deadline admission-guard refusals in the window.
+def _within_budget_refusal_events(summary: AnalysisResult) -> list:
+    """The within-budget ETA/deadline refusal population, as events.
 
-    Counts ``local_admission_guard decision=reject`` records whose reason is
-    one of :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval
-    ETA/deadline checks (``eta_exceeds_budget``,
-    ``prefill_eta_exceeds_deadline``, ``eta_exceeds_budget_direct``,
-    ``prefill_eta_exceeds_safety_budget``) — sourced from the existing guard
-    fields, never a re-derivation. Token-budget refusals
+    ``local_admission_guard decision=reject`` records whose reason is in
+    :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval ETA/deadline
+    checks (``eta_exceeds_budget``, ``prefill_eta_exceeds_deadline``,
+    ``eta_exceeds_budget_direct``, ``prefill_eta_exceeds_safety_budget``) —
+    sourced from the existing guard fields. Token-budget refusals
     (``prefill_budget_exceeded``) are excluded, and ``tenant_limit`` /
-    ``large_context_bypass`` are different counters entirely.
+    ``large_context_bypass`` are different counters entirely. The single
+    population every within-budget figure (total, decomposition, correlation)
+    reads, so none can drift from the published total.
     """
-    return sum(
-        1
+    return [
+        e
         for e in getattr(summary, "local_admission_events", []) or []
         if getattr(e, "decision", None) == "reject"
         and (getattr(e, "reason", None) or "") in WITHIN_BUDGET_ETA_DEADLINE_REASONS
-    )
+    ]
+
+
+def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
+    """Within-budget ETA/deadline admission-guard refusals in the window.
+
+    The population is :func:`_within_budget_refusal_events`; the decomposition
+    and correlation read the same events, never a re-derivation.
+    """
+    return len(_within_budget_refusal_events(summary))
+
+
+#: Closed vocabulary of driving terms the within-budget correlation finding
+#: must choose from (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC2): the
+#: rise is driven by either the prompt's own prefill ETA, the occupancy hold of
+#: an in-flight prefill, or the predicted-vs-measured pricing ratio. The order
+#: is also the tie-break priority — the occupancy hold first (the term the
+#: parent's evidence identifies as binding on the direct free-slot path), the
+#: own prefill ETA second (the other projection component), and the pricing
+#: ratio last (a pricing-basis property rather than a projection component).
+WITHIN_BUDGET_DRIVING_TERMS: tuple[str, ...] = (
+    "occupancy_hold",
+    "own_prefill_eta",
+    "predicted_vs_measured_ratio",
+)
+
+
+def _guard_field_float(event, field: str) -> float | None:
+    """A numeric guard field as ``float``, ``None`` when absent/unparseable.
+
+    The guard's numeric fields are stored as strings by the parser (they stay
+    ``None`` on pre-change lines); this is the single conversion point for the
+    decomposition/correlation, never a fabricated default.
+    """
+    raw = getattr(event, field, None)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _within_budget_eta_deadline_decomposition(
+    summary: AnalysisResult,
+) -> dict[str, int]:
+    """Per-reason counts of the within-budget ETA/deadline refusal population.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC1): every member of
+    :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` is keyed — an explicit ``0`` on
+    a quiet window, never a missing key — derived from
+    ``summary.local_admission_events``, never hard-coded, and
+    ``sum(decomposition.values())`` equals
+    :func:`_within_budget_eta_deadline_refusals` for every population.
+    """
+    counts = {reason: 0 for reason in sorted(WITHIN_BUDGET_ETA_DEADLINE_REASONS)}
+    for event in _within_budget_refusal_events(summary):
+        counts[getattr(event, "reason", None) or ""] += 1
+    return counts
+
+
+def _within_budget_correlation(
+    summary: AnalysisResult,
+    *,
+    measured_ratio_share: float | None,
+    measured_ratio_share_measurable: float | None,
+) -> dict:
+    """Window-vs-baseline correlation of the within-budget refusal rise.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC2): compares the window
+    with the frozen baseline on the decision path (``free_slot``), the
+    occupancy term (``eta_occupancy_s`` / ``occupant_hold_s``), the governing
+    bound (``bound_s`` vs ``deadline_budget_s``) and the pricing basis
+    (``predicted`` vs ``measured``, ``eta_pricing_ratio``), and names the
+    driving term — one of :data:`WITHIN_BUDGET_DRIVING_TERMS` — in a finding
+    sentence. The measured-basis shares are the explicit limitation of any
+    conclusion drawn from the pricing-basis dimension (parent AC4's 1.84 % /
+    8.58 % figures are the post-deploy window's values of these two shares).
+    The baseline side is the frozen
+    :data:`residency_baseline.WITHIN_BUDGET_CORRELATION_BASELINE`; dimensions
+    the baseline window never recorded stay ``recorded: False`` rather than
+    being fabricated into a comparison.
+    """
+    events = _within_budget_refusal_events(summary)
+    total = len(events)
+
+    def _share(predicate) -> float | None:
+        if not total:
+            return None
+        return sum(1 for e in events if predicate(e)) / total
+
+    def _mean(values: list) -> float | None:
+        present = [v for v in values if v is not None]
+        return (sum(present) / len(present)) if present else None
+
+    etas = [_guard_field_float(e, "eta_prefill_s") for e in events]
+    occupancies = [_guard_field_float(e, "eta_occupancy_s") for e in events]
+    holds = [_guard_field_float(e, "occupant_hold_s") for e in events]
+    bounds = [_guard_field_float(e, "bound_s") for e in events]
+    deadline_budgets = [
+        _guard_field_float(e, "deadline_budget_s") for e in events
+    ]
+    ratios = [_guard_field_float(e, "eta_pricing_ratio") for e in events]
+
+    def _occupancy_dominant(index: int) -> bool:
+        occ, eta = occupancies[index], etas[index]
+        return occ is not None and eta is not None and occ > eta
+
+    def _own_prefill_dominant(index: int) -> bool:
+        occ, eta = occupancies[index], etas[index]
+        return occ is not None and eta is not None and eta > occ and eta > 0.0
+
+    def _fully_cold_predicted(index: int) -> bool:
+        return (
+            getattr(events[index], "eta_pricing_basis", None) == "predicted"
+            and ratios[index] is not None
+            and ratios[index] == 0.0
+        )
+
+    def _count(predicate) -> int:
+        return sum(1 for i in range(total) if predicate(i))
+
+    decision_path = {
+        "free_slot_share": _share(
+            lambda e: getattr(e, "free_slot", None) == "true"
+        ),
+        "queued_share": _share(
+            lambda e: getattr(e, "free_slot", None) == "false"
+        ),
+        "unknown_share": _share(
+            lambda e: getattr(e, "free_slot", None) not in ("true", "false")
+        ),
+    }
+    occupancy_term = {
+        "eta_occupancy_s_mean": _mean(occupancies),
+        "occupant_hold_s_mean": _mean(holds),
+        "occupancy_dominant_share": (
+            (_count(_occupancy_dominant) / total) if total else None
+        ),
+        "own_prefill_dominant_share": (
+            (_count(_own_prefill_dominant) / total) if total else None
+        ),
+        "zero_occupancy_share": _share(
+            lambda e: _guard_field_float(e, "eta_occupancy_s") == 0.0
+        ),
+    }
+    governing_bound = {
+        "queue_bound_governs_share": (
+            (_count(lambda i: (
+                bounds[i] is not None
+                and deadline_budgets[i] is not None
+                and bounds[i] < deadline_budgets[i]
+            )) / total) if total else None
+        ),
+        "bound_s_mean": _mean(bounds),
+        "deadline_budget_s_mean": _mean(deadline_budgets),
+        "gate_occupancy_zero_share": _share(
+            lambda e: getattr(e, "gate_occupancy", None) == 0
+        ),
+    }
+    pricing_basis = {
+        "predicted_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None) == "predicted"
+        ),
+        "measured_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None) == "measured"
+        ),
+        "unknown_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None)
+            not in ("predicted", "measured")
+        ),
+    }
+    pricing_ratio = {
+        "eta_pricing_ratio_mean": _mean(ratios),
+        "fully_cold_predicted_share": (
+            (_count(_fully_cold_predicted) / total) if total else None
+        ),
+    }
+
+    window_side = {
+        "decision_path": decision_path,
+        "occupancy_term": occupancy_term,
+        "governing_bound": governing_bound,
+        "pricing_basis": pricing_basis,
+        "pricing_ratio": pricing_ratio,
+    }
+    baseline_side = residency_baseline.WITHIN_BUDGET_CORRELATION_BASELINE
+    correlation = {
+        dimension: {
+            "window": window_side[dimension],
+            "baseline": baseline_side[dimension],
+        }
+        for dimension in (
+            "decision_path",
+            "occupancy_term",
+            "governing_bound",
+            "pricing_basis",
+            "pricing_ratio",
+        )
+    }
+
+    # The driving term: the candidate term with the largest share of refusals,
+    # ties broken by :data:`WITHIN_BUDGET_DRIVING_TERMS` priority. A term with
+    # no measurable evidence (``None``) or no refusals at all never drives.
+    term_shares = {
+        "occupancy_hold": occupancy_term["occupancy_dominant_share"],
+        "own_prefill_eta": occupancy_term["own_prefill_dominant_share"],
+        "predicted_vs_measured_ratio": pricing_ratio[
+            "fully_cold_predicted_share"
+        ],
+    }
+    driving_term = None
+    if total:
+        ranked = sorted(
+            (
+                (term, term_shares[term])
+                for term in WITHIN_BUDGET_DRIVING_TERMS
+                if term_shares[term] is not None
+            ),
+            key=lambda item: (-item[1], WITHIN_BUDGET_DRIVING_TERMS.index(item[0])),
+        )
+        if ranked and ranked[0][1] > 0.0:
+            driving_term = ranked[0][0]
+
+    def _pct(share: float | None) -> str:
+        return "n/a" if share is None else f"{share * 100:.1f} %"
+
+    if driving_term == "occupancy_hold":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "occupancy hold: "
+            f"{_pct(occupancy_term['occupancy_dominant_share'])} of refusals "
+            "carry an occupancy term above the prompt's own prefill ETA "
+            f"(mean occupant hold "
+            f"{_wc_seconds(occupancy_term['occupant_hold_s_mean'])}), on a "
+            f"decision path that is "
+            f"{_pct(decision_path['free_slot_share'])} free-slot and "
+            f"{_pct(pricing_basis['predicted_share'])} predicted-priced."
+        )
+    elif driving_term == "own_prefill_eta":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "prompt's own prefill ETA: "
+            f"{_pct(occupancy_term['own_prefill_dominant_share'])} of refusals "
+            "carry an own-prefill ETA above the occupancy term (mean own "
+            f"prefill ETA "
+            f"{_wc_seconds(_mean(etas))})."
+        )
+    elif driving_term == "predicted_vs_measured_ratio":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "predicted-vs-measured pricing ratio: "
+            f"{_pct(pricing_ratio['fully_cold_predicted_share'])} of refusals "
+            "were priced from the predicted basis at a fully cold ratio "
+            "(0.0000), so the ETA overprices work a measured resident prefix "
+            "would have admitted."
+        )
+    else:
+        finding = (
+            "No driving term could be attributed: the window has no "
+            "within-budget ETA/deadline refusals, or no refusal carries the "
+            "occupancy / pricing evidence the correlation needs."
+        )
+    correlation["driving_term"] = driving_term
+    correlation["finding"] = finding
+
+    # Parent AC4's limitation: the pricing-basis comparison is only as good as
+    # the measured-basis share of residency decisions — reported as an explicit
+    # limitation of the conclusion, never folded silently into the finding.
+    if measured_ratio_share is None or measured_ratio_share_measurable is None:
+        limitation = (
+            "No residency decisions in this window carried a measurable reuse "
+            "ratio, so the pricing-basis dimension cannot be corroborated "
+            "against measured residency at all."
+        )
+    else:
+        limitation = (
+            f"Only {measured_ratio_share * 100:.2f}% of residency "
+            f"decisions in this window carried a measured reuse ratio "
+            f"({measured_ratio_share_measurable * 100:.2f}% of "
+            "measurable ones), so the pricing-basis comparison rests "
+            "overwhelmingly on predicted pricing — any conclusion about "
+            "predicted-vs-measured mispricing is bounded by this measurement "
+            "coverage."
+        )
+    correlation["limitation"] = limitation
+    return correlation
 
 
 def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
@@ -3121,6 +3408,20 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
             Counter(ev.reason or UNKNOWN_LABEL for ev in evictions)
         ),
         "within_budget_refusals": _within_budget_eta_deadline_refusals(summary),
+        # Per-reason decomposition and window-vs-baseline correlation
+        # (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4):
+        # additive keys, derived from the same refusal population as
+        # ``within_budget_refusals`` above; no existing key changes.
+        "within_budget_decomposition_by_reason": (
+            _within_budget_eta_deadline_decomposition(summary)
+        ),
+        "within_budget_correlation": _within_budget_correlation(
+            summary,
+            measured_ratio_share=(
+                (measured / total_decisions) if total_decisions else None
+            ),
+            measured_ratio_share_measurable=measured_share_measurable,
+        ),
         "resident_prefix_insufficient_skips": int(
             summary.routing_skip_reason_counts.get(
                 "resident_prefix_insufficient", 0
@@ -3390,6 +3691,148 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
             f"| {reason} | {window_causes.get(reason, 0) or 'none'} | "
             f"{baseline_count} |"
         )
+
+    _append_within_budget_decomposition_block(ap, metrics)
+
+
+def _append_within_budget_decomposition_block(ap, metrics: dict) -> None:
+    """Render the within-budget refusal decomposition and its correlation.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4): the per-reason
+    decomposition beside the frozen 429 baseline split (baseline vs window,
+    delta), the window-vs-baseline correlation on the decision path, occupancy
+    term, governing bound and pricing basis, the named driving term and the
+    measured-basis limitation. Reads the same metrics dict the JSON block
+    publishes, so the rendered section and the JSON can never disagree.
+    """
+    decomposition = metrics["within_budget_decomposition_by_reason"]
+    correlation = metrics["within_budget_correlation"]
+    total = metrics["within_budget_refusals"]
+    baseline_split = residency_baseline.WITHIN_BUDGET_REFUSALS_BY_REASON
+    baseline_total = residency_baseline.BASELINE_VALUES["within_budget_refusals"]
+
+    ap("")
+    ap(
+        "**Within-budget ETA/deadline refusals by guard reason** — the "
+        "window's refusals decomposed by guard reason beside the frozen "
+        f"{baseline_total} baseline split. The decomposition is derived from "
+        "`local_admission_events` (never hard-coded) and sums to the "
+        "published within-budget total in both windows."
+    )
+    ap("")
+    ap("| Guard reason | Baseline | This window | \u0394 |")
+    ap("|---|---:|---:|---:|")
+    for reason in sorted(baseline_split):
+        base = baseline_split[reason]
+        window = int(decomposition.get(reason, 0))
+        ap(f"| `{reason}` | {base} | {window} | {window - base:+,} |")
+    delta_total = total - baseline_total
+    pct = (
+        f" ({delta_total / baseline_total * 100:+.1f} %)"
+        if baseline_total
+        else ""
+    )
+    ap(
+        f"| **Within-budget total** | **{baseline_total}** | **{total}** | "
+        f"**{delta_total:+,}{pct}** |"
+    )
+
+    ap("")
+    ap(
+        "**Correlation with the residency hold** — the window compared with "
+        "the frozen baseline on the decision path (`free_slot`), the "
+        "occupancy term (`eta_occupancy_s` / `occupant_hold_s`), the "
+        "governing bound (`bound_s` vs `deadline_budget_s`) and the pricing "
+        "basis (`predicted` vs `measured`, `eta_pricing_ratio`)."
+    )
+    ap("")
+    ap("| Dimension | This window | Frozen baseline |")
+    ap("|---|---|---|")
+    dimension_labels = (
+        ("decision_path", "Decision path (`free_slot`)"),
+        ("occupancy_term", "Occupancy term (`eta_occupancy_s` / `occupant_hold_s`)"),
+        ("governing_bound", "Governing bound (`bound_s` vs `deadline_budget_s`)"),
+        ("pricing_basis", "Pricing basis (`predicted` vs `measured`)"),
+        ("pricing_ratio", "Pricing ratio (`eta_pricing_ratio`)"),
+    )
+    for key, label in dimension_labels:
+        entry = correlation[key]
+        ap(
+            f"| {label} | "
+            f"{_format_correlation_dimension(key, entry['window'])} | "
+            f"{_format_correlation_baseline(entry['baseline'])} |"
+        )
+
+    ap("")
+    driving_term = correlation["driving_term"]
+    if driving_term:
+        ap(f"**Driving term:** `{driving_term}`")
+    else:
+        ap(
+            "**Driving term:** none — no within-budget refusal carries the "
+            "occupancy or pricing evidence to attribute one."
+        )
+    ap("")
+    ap(correlation["finding"])
+    ap("")
+    ap(f"**Limitation.** {correlation['limitation']}")
+
+
+def _format_correlation_baseline(entry: dict) -> str:
+    """Render one dimension's frozen-baseline side (or 'not recorded')."""
+    if not entry.get("recorded", True):
+        return "not recorded (pre-change guard lines)"
+    if "direct_free_slot_refusals" in entry:
+        return (
+            f"direct free-slot {entry['direct_free_slot_refusals']:,} / "
+            f"queued {entry['queued_path_refusals']:,} / deadline-reason "
+            f"{entry['deadline_reason_refusals']:,} "
+            f"({entry['direct_free_slot_share'] * 100:.1f} % direct)"
+        )
+    return "see baseline block"
+
+
+def _format_correlation_dimension(key: str, window: dict) -> str:
+    """Render one dimension's window side from the metrics dict."""
+    def _pct(value: float | None) -> str:
+        return "n/a" if value is None else f"{value * 100:.1f} %"
+
+    if key == "decision_path":
+        return (
+            f"free-slot {_pct(window.get('free_slot_share'))} / queued "
+            f"{_pct(window.get('queued_share'))} / unknown "
+            f"{_pct(window.get('unknown_share'))}"
+        )
+    if key == "occupancy_term":
+        return (
+            f"mean occupancy {_wc_seconds(window.get('eta_occupancy_s_mean'))}, "
+            f"mean occupant hold {_wc_seconds(window.get('occupant_hold_s_mean'))}; "
+            f"occupancy above own prefill ETA on "
+            f"{_pct(window.get('occupancy_dominant_share'))} of refusals"
+        )
+    if key == "governing_bound":
+        return (
+            f"queue bound governs on "
+            f"{_pct(window.get('queue_bound_governs_share'))} (mean "
+            f"`bound_s` {_wc_seconds(window.get('bound_s_mean'))} vs "
+            f"`deadline_budget_s` "
+            f"{_wc_seconds(window.get('deadline_budget_s_mean'))})"
+        )
+    if key == "pricing_basis":
+        return (
+            f"predicted {_pct(window.get('predicted_share'))} / measured "
+            f"{_pct(window.get('measured_share'))} / unknown "
+            f"{_pct(window.get('unknown_share'))}"
+        )
+    if key == "pricing_ratio":
+        ratio = window.get("eta_pricing_ratio_mean")
+        return (
+            f"mean ratio "
+            f"{'n/a' if ratio is None else f'{ratio:.4f}'}; fully cold "
+            f"predicted on {_pct(window.get('fully_cold_predicted_share'))} "
+            "of refusals"
+        )
+    return "n/a"
 
 
 def _wc_verdict_label(value: str) -> str:
