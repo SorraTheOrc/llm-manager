@@ -158,14 +158,31 @@ def test_tree_walk_scores_a_backend_child_that_forked_before_the_write():
         _stop(proc)
 
 
-def test_a_child_forked_after_the_write_inherits_the_score():
-    """The wrapper's score is what a later-forked router child inherits."""
-    proc = _spawn('sleep 0.7; (exec -a llama-server sleep 60) & wait')
+def test_a_child_forked_after_the_write_inherits_the_score(tmp_path):
+    """The wrapper's score is what a later-forked router child inherits.
+
+    The backend fork is gated on a file the test creates only once the wrapper
+    has been scored, so the ordering "write, then fork" is enforced rather
+    than hoped for. A fixed ``sleep 0.7`` raced the ``/proc`` scan under
+    full-suite CPU load: the fork could land between the process-table snapshot
+    and the wrapper write, leaving the child at the unraised score
+    (LP-0MXW3T76O004GGF5).
+    """
+    gate = tmp_path / "fork-now"
+    proc = _spawn(
+        f'while [ ! -e "{gate}" ]; do sleep 0.05; done; '
+        "(exec -a llama-server sleep 60) & wait"
+    )
     try:
         # Score the wrapper before the backend forks (as the spawn hook does).
         assert hp.protect_backend_process(proc, {"server": {}}, None) == (
             hp.LLAMA_SERVER_OOM_SCORE_ADJ
         )
+        assert hp.read_oom_score_adj(proc.pid) == hp.LLAMA_SERVER_OOM_SCORE_ADJ
+        assert hp.backend_pids([proc.pid]) == [], "precondition: no backend yet"
+
+        gate.write_text("fork\n", encoding="utf-8")
+
         child = _wait_for(lambda: (hp.backend_pids([proc.pid]) or [None])[0])
         assert hp.read_oom_score_adj(child) == hp.LLAMA_SERVER_OOM_SCORE_ADJ
     finally:
