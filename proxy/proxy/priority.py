@@ -306,6 +306,13 @@ def priority_routing_profile(
         * ``low``: True (cheap-mode semantics — recover locally).
         * ``medium``: the merged base config flag
           (``local_large_context_economic_bypass_serves_local``).
+    - ``warm_remote_ok_queue`` (bool) — whether a ``remote-ok`` request with
+      measured warm local-cache evidence may wait in the contention queue for
+      a local slot. True at every priority: the warm-cache wait supersedes the
+      ``high`` never-queue rule for this case only (work sessions send
+      ``priority=high`` and no preference header, LP-0MXW0AKJB000VA4E). Its
+      budget is ``remote_ok_warm_queue_max_wait_seconds``; ``0`` disables the
+      exception.
 
     Paid-tier invariant for ``low`` (LP-0MVF17VP70053JXX, relaxed by
     LP-0MVY8REC80097HI0): ``low`` never *prefers* a paid remote tier — local
@@ -344,9 +351,17 @@ def priority_routing_profile(
     """
     priority = parse_priority(priority)
     if priority == PRIORITY_HIGH:
-        return {"queue": False, "economic_bypass_serves_local": False}
+        return {
+            "queue": False,
+            "economic_bypass_serves_local": False,
+            "warm_remote_ok_queue": True,
+        }
     if priority == PRIORITY_LOW:
-        return {"queue": True, "economic_bypass_serves_local": True}
+        return {
+            "queue": True,
+            "economic_bypass_serves_local": True,
+            "warm_remote_ok_queue": True,
+        }
     server_config = server_config or {}
     policy = str(
         server_config.get("contention_queue_policy", "fallback") or "fallback"
@@ -354,7 +369,11 @@ def priority_routing_profile(
     economic = bool(
         server_config.get("local_large_context_economic_bypass_serves_local", False)
     )
-    return {"queue": policy == "queue", "economic_bypass_serves_local": economic}
+    return {
+        "queue": policy == "queue",
+        "economic_bypass_serves_local": economic,
+        "warm_remote_ok_queue": True,
+    }
 
 
 # ---------------------------------------------------------------------------

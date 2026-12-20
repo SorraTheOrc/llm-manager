@@ -41,10 +41,11 @@ re-entry can never turn the promotion back into a refusal). Consequences:
   the time (below): a higher count would multiply wasted waits before the
   promoted answer. The documented rollback is `local_deferral_max_refusals: 0`
   (escalation off, unbounded deferral).
-- **`high` priority keeps its never-queue semantics.** No preference value —
-  `local-preferred` included — puts a high-priority request into the contention
-  queue (`priority_routing_profile` returns `queue: false` for `high`). Pinned
-  by `proxy/tests/test_local_deferral_escalation_policy.py`.
+- **`high` priority keeps its never-queue semantics** for `local-preferred` and
+  non-warm requests (`priority_routing_profile` returns `queue: false` for
+  `high`). The one exception is a warm-cache `remote-ok` request, which may
+  wait up to `remote_ok_warm_queue_max_wait_seconds` (LP-0MXW0AKJB000VA4E).
+  Pinned by `proxy/tests/test_local_deferral_escalation_policy.py`.
 
 ## Baseline measurement
 
@@ -140,6 +141,7 @@ scripts/local_preferred_rollout_report.py \
 | `server.contention_queue_policy` | `proxy/config.yaml` | `queue` | Medium-priority queue entry only; `fallback` restores immediate remote fall-through for medium. Server restart required. |
 | `server.contention_queue_max_wait_seconds` | `proxy/config.yaml` | `30` | Bounds the per-refusal wait; lower to cap latency, raise only with the dispatch rate measured. Server restart required. |
 | `server.contention_queue_max_depth` | `proxy/config.yaml` | `2` | Queue depth cap; `1` disables queueing behind one waiter. Server restart required. |
+| `server.remote_ok_warm_queue_max_wait_seconds` | `proxy/config.yaml` | `30` | Warm-cache `remote-ok` wait budget (applies at every priority, including `high`); `0` disables and restores immediate remote fall-through. Server restart required. |
 
 Observability for the rollout (all from `proxy.log`):
 `local_preference_resolved preference=… outcome=… reason=…` (one line per

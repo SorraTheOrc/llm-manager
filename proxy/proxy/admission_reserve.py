@@ -95,8 +95,10 @@ PENDING_REUSE_WINDOW_SECONDS = 600
 #: ``local-preferred`` is the **canonical pin-local value**: the client asks
 #: that its request never be moved to a remote provider while local can serve
 #: it (the deferral/timing semantics live outside this vocabulary module).
-#: ``remote-ok`` is the **default**: it keeps the local route and never waits
-#: for it, so it is reached by an absent header and by any unknown value.
+#: ``remote-ok`` is the **default**: it keeps the local route and normally does
+#: not wait for it (a warm-cache request may wait up to
+#: ``remote_ok_warm_queue_max_wait_seconds``, LP-0MXW0AKJB000VA4E), so it is
+#: reached by an absent header and by any unknown value.
 #: ``prefer-local`` is retired (a ``400`` before routing,
 #: LP-0MVUH9PUU005HVS4) and survives only as a
 #: :data:`RETIRED_PREFERENCES` entry.
@@ -105,7 +107,8 @@ PENDING_REUSE_WINDOW_SECONDS = 600
 #: *"local allowed, remote acceptable"* — the local entry stays in the chain
 #: and is attempted exactly as a headerless request attempts it, and a request
 #: that cannot be served locally *right now* steps straight to the next
-#: provider without queueing. It does **not** mean "remote only"; no
+#: provider without queueing (except a measured warm-cache request, which waits
+#: for bounded local capacity first). It does **not** mean "remote only"; no
 #: preference strips the local route from a chain any more (only a
 #: ``CAPACITY_TOO_LARGE`` verdict does).
 PREF_LOCAL_PREFERRED = "local-preferred"

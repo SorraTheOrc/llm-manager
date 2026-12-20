@@ -1051,6 +1051,50 @@ def _residency_is_measured(model_name: str | None, session_id: str | None) -> bo
         return False
 
 
+def _has_measured_warm_local_cache(
+    model_name: str | None, session_id: str | None
+) -> bool:
+    """Whether *session* has measured warm local-cache evidence (AC6).
+
+    Reuses the existing measured-residency evidence (``_residency_is_measured``
+    — a ``prompt_progress`` capture or a cached ratio recorded from a previous
+    local response's usage data) and requires a **positive** reusable prefix:
+    a measured cold zero (``cache=0`` / ratio ``0.0``) is not warm. Predicted
+    or restored/save ratios are excluded by ``_residency_is_measured`` itself;
+    no second estimator or re-pricing is introduced (LP-0MXW0AKJB000VA4E AC6).
+    """
+    if not model_name or not session_id:
+        return False
+    try:
+        if not _residency_is_measured(model_name, session_id):
+            return False
+    except Exception:
+        return False
+    try:
+        from proxy.measured_prefill import get_measured_prefill
+
+        measured = get_measured_prefill(model_name, session_id)
+        if measured is not None:
+            ratio = measured.measured_cached_ratio
+            if ratio is not None and float(ratio) > 0.0:
+                return True
+            # A measured record with cache>0 but unusable total is still
+            # positive reuse evidence.
+            if (
+                getattr(measured, "cache", None) is not None
+                and int(measured.cache) > 0
+            ):
+                return True
+    except Exception:
+        pass
+    try:
+        if _get_cached_ratio_source(model_name, session_id) == _CACHED_RATIO_SOURCE_USAGE:
+            return _get_cached_ratio(model_name, session_id) > 0.0
+    except Exception:
+        return False
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Expected-reuse credit from the previous prompt (LP-0MVI2XOTY008Q4UV)
 # ---------------------------------------------------------------------------
@@ -10131,7 +10175,12 @@ def _local_slot_free(
 # Bounded cross-session contention queue (LP-0MSORQVK50012Q4D)
 # ---------------------------------------------------------------------------
 
-def _contention_queue_enabled(config: dict, priority: str | None = None) -> bool:
+def _contention_queue_enabled(
+    config: dict,
+    priority: str | None = None,
+    *,
+    warm_remote_ok: bool = False,
+) -> bool:
     """True when the contention queue should engage for *priority* (AC3).
 
     The queue policy was a per-mode knob known to the active mode config
@@ -10149,7 +10198,15 @@ def _contention_queue_enabled(config: dict, priority: str | None = None) -> bool
 
     The configured depth/wait caps always bound the queue. Fail-open: any
     error → queue disabled (a broken policy never parks a request).
+
+    *warm_remote_ok* is the one documented exception to the ``high`` never-queue
+    rule (LP-0MXW0AKJB000VA4E AC7): a ``remote-ok`` request with measured warm
+    local-cache evidence may wait for a local slot at every priority, including
+    ``high``, bounded by ``remote_ok_warm_queue_max_wait_seconds`` (callers
+    only pass ``True`` when that budget is non-zero and the cache is warm).
     """
+    if warm_remote_ok:
+        return True
     try:
         from proxy.router import _get_contention_queue_config
 
@@ -11834,6 +11891,17 @@ def _log_local_preference_resolved(
                     for key in LOCAL_REFUSAL_LOG_FIELDS
                     if key in fields
                 )
+        try:
+            _queued_duration_s = getattr(
+                request, REMOTE_OK_QUEUED_DURATION_ATTR, None
+            )
+        except Exception:
+            _queued_duration_s = None
+        if _queued_duration_s is not None:
+            extra = (
+                f"{extra} queued=true "
+                f"queued_duration_s={float(_queued_duration_s):.2f}"
+            )
         session_id = "unknown"
         try:
             from proxy.session import _resolve_session_id_header
@@ -12157,6 +12225,57 @@ def _contention_queue_wait_budget_seconds(
             config.get("server", config) if isinstance(config, dict) else {}
         )
         window = float(_get_contention_queue_config(server_cfg)["max_wait_seconds"])
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+    try:
+        spent = max(0.0, float(already_waited_seconds or 0.0))
+    except (TypeError, ValueError):
+        spent = 0.0
+    return max(0.0, window - spent)
+
+
+def _remote_ok_warm_queue_max_wait_seconds(config: dict | None) -> float:
+    """Resolve the configured warm-cache ``remote-ok`` wait budget (AC4)."""
+    try:
+        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
+
+        server_cfg = (
+            config.get("server", config) if isinstance(config, dict) else {}
+        )
+        return float(_get_remote_ok_warm_queue_max_wait_seconds(server_cfg))
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
+def _remote_ok_warm_queue_budget_seconds(
+    config: dict | None, already_waited_seconds: float | None
+) -> float:
+    """Wait budget left for a warm-cache ``remote-ok`` request (AC4/AC1).
+
+    Resolves ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 30 s,
+    ``0`` disables) and caps it by the configured contention-queue wait cap, so
+    the new key can only bound the wait — never widen the queue's own budget.
+    The turn's already-spent queue wait is deducted so one turn still spends at
+    most one budget.
+    """
+    try:
+        from proxy.router import (
+            _get_contention_queue_config,
+            _get_remote_ok_warm_queue_max_wait_seconds,
+        )
+
+        server_cfg = (
+            config.get("server", config) if isinstance(config, dict) else {}
+        )
+        warm_window = float(
+            _get_remote_ok_warm_queue_max_wait_seconds(server_cfg)
+        )
+        if warm_window <= 0:
+            return 0.0
+        queue_window = float(
+            _get_contention_queue_config(server_cfg)["max_wait_seconds"]
+        )
+        window = min(warm_window, queue_window)
     except Exception:  # pragma: no cover - defensive
         return 0.0
     try:
@@ -12884,6 +13003,32 @@ def _queue_cause_from_request(request) -> str | None:
     return value if isinstance(value, str) else None
 
 
+#: Request attribute recording that a warm-cache ``remote-ok`` request queued
+#: and then fell through remote, with the measured wait seconds
+#: (LP-0MXW0AKJB000VA4E AC3). ``local_preference_resolved`` reads it back so the
+#: remote move logs ``queued=true queued_duration_s=<seconds>`` only when the
+#: request really queued.
+REMOTE_OK_QUEUED_DURATION_ATTR = "_remote_ok_queued_duration_s"
+
+
+def _stamp_remote_ok_queued(
+    request, elapsed_seconds: float | None, preference: str | None
+) -> None:
+    """Best-effort stamp of a remote-ok queue-then-remote move (AC3)."""
+    if preference != PREF_REMOTE_OK or elapsed_seconds is None:
+        return
+    if _queue_cause_from_request(request) == "queue_depth_exceeded":
+        return
+    try:
+        setattr(
+            request,
+            REMOTE_OK_QUEUED_DURATION_ATTR,
+            float(elapsed_seconds or 0.0),
+        )
+    except Exception:
+        pass
+
+
 def _stamp_queue_trigger(request, trigger: str | None) -> None:
     """Best-effort stamp of :data:`CONTENTION_QUEUE_TRIGGER_ATTR`."""
     if trigger is None:
@@ -13156,30 +13301,47 @@ async def _maybe_queue_for_local_slot(
     is cumulative for the turn so ``queued_duration=``/the adaptive-timeout
     budget see the whole wait.
 
-    ``remote-ok`` never waits (LP-0MVUH9OYZ007GMWF AC4 / parent AC20). The
-    value means *"local allowed, remote acceptable"* — its name is historic,
-    it used to *strip* the local route from the chain — so when the local slot
-    is saturated the request steps straight to the next provider instead of
-    queueing: this function declines before the reservation ticket is consumed
-    and before any queue state is written, so no ticket is spent and no
-    ``contention_queue_*`` wait (and no local-capacity ``429``) is produced for
-    a request that will not wait. ``high`` priority keeps its existing
-    never-queue semantics.
+    ``remote-ok`` normally steps straight to the next provider when local
+    capacity is unavailable (LP-0MVUH9OYZ007GMWF AC4 / parent AC20): the value
+    means *"local allowed, remote acceptable"*, and a non-warm request still
+    declines before the reservation ticket is consumed and before any queue
+    state is written, so no ticket is spent and no local-capacity ``429`` is
+    produced. **Warm-cache exception** (LP-0MXW0AKJB000VA4E): when the session
+    has measured warm local-cache evidence (``_has_measured_warm_local_cache``)
+    and ``remote_ok_warm_queue_max_wait_seconds`` is non-zero (shipped default
+    30 s), the request DOES enter the queue and waits up to that budget —
+    including at ``high`` priority (the never-queue rule is superseded for this
+    case only) and even when the configured queue depth is full. A wait that
+    expires falls through remote as usual (never a 429).
 
     A valid ``X-Local-Reservation`` ticket is consumed first: a reservation is
     a pre-granted admission, so the follow-up request dispatches without
     re-checking or queueing (LP-0MVIKPCSG002B0NL AC1).
     """
-    # ``remote-ok`` declines to queue *before* the reservation ticket is
-    # consumed and before any queue bookkeeping: the value promises an
-    # immediate step to the next provider, so spending a single-use ticket (or
-    # a queue slot) on a request that will not wait would waste a resource the
-    # next request needs (LP-0MVUH9OYZ007GMWF AC4). The returned action is the
-    # pre-existing ``fallback_policy`` outcome, so both dispatch cycles fall
-    # through exactly as they do for a never-queue policy — no new branch and
-    # no new reason token.
-    if _request_local_preference(request) == PREF_REMOTE_OK:
-        return ("fallback_policy", None, None)
+    # ``remote-ok`` declines to queue for non-warm requests *before* the
+    # reservation ticket is consumed and before any queue bookkeeping: the
+    # value promises an immediate step to the next provider, so spending a
+    # single-use ticket (or a queue slot) on a request that will not wait would
+    # waste a resource the next request needs (LP-0MVUH9OYZ007GMWF AC4). A
+    # WARM-cache ``remote-ok`` request is the documented exception
+    # (LP-0MXW0AKJB000VA4E): with measured warm evidence and a non-zero
+    # ``remote_ok_warm_queue_max_wait_seconds`` budget it continues into the
+    # queue, including at ``high`` priority.
+    _preference = _request_local_preference(request)
+    _warm_remote_ok = False
+    if _preference == PREF_REMOTE_OK:
+        _warm_model = (
+            provider_cfg.get("llama_model", "")
+            if isinstance(provider_cfg, dict)
+            else ""
+        )
+        _warm_budget_enabled = _remote_ok_warm_queue_max_wait_seconds(config) > 0.0
+        _warm_remote_ok = bool(
+            _warm_budget_enabled
+            and _has_measured_warm_local_cache(_warm_model, session_id)
+        )
+        if not _warm_remote_ok:
+            return ("fallback_policy", None, None)
 
     # Atomic local-admission reservation (LP-0MVIKPCSG002B0NL): a ticket
     # claimed via POST /llama/local/reserve is a pre-granted admission. It is
@@ -13235,7 +13397,9 @@ async def _maybe_queue_for_local_slot(
         )
         return ("dispatch", "reserved", 0.0)
 
-    if not _contention_queue_enabled(config, priority):
+    if not _contention_queue_enabled(
+        config, priority, warm_remote_ok=_warm_remote_ok
+    ):
         return ("fallback_policy", None, None)
     # One authoritative prompt estimate, shared by the context-bypass check,
     # the smart-routing mirror and the prefill-ETA guard below.
@@ -13338,9 +13502,14 @@ async def _maybe_queue_for_local_slot(
     # already spent at an earlier gate is deducted from the window, so the
     # cumulated wait of a turn can never exceed the configured cap.
     _spent_wait_seconds = max(0.0, float(already_waited_seconds or 0.0))
-    _max_wait_seconds = _contention_queue_wait_budget_seconds(
-        config, _spent_wait_seconds
-    )
+    if _warm_remote_ok:
+        _max_wait_seconds = _remote_ok_warm_queue_budget_seconds(
+            config, _spent_wait_seconds
+        )
+    else:
+        _max_wait_seconds = _contention_queue_wait_budget_seconds(
+            config, _spent_wait_seconds
+        )
     logger.info(
         "contention_queue_wait max_wait=%.1fs max_depth=%d saturation=%s "
         "session=%s new_tokens=%s rate_bucket=%s trigger=%s "
@@ -13404,6 +13573,9 @@ async def _maybe_queue_for_local_slot(
             # Cumulative bookkeeping (AC3): a second wait in the same turn reports
             # the whole turn's wait, not just this gate's slice.
             already_waited_seconds=_spent_wait_seconds,
+            # Warm-cache remote-ok waits even at a full queue depth (AC8); all
+            # other waiters keep the configured depth cap.
+            depth_cap_exempt=_warm_remote_ok,
         )
     except BaseException:
         # A wait that raises (client disconnect / cancellation) ends the
@@ -19217,6 +19389,7 @@ async def _proxy_with_fallback_cycle(
                             if _cq_new_tokens is not None
                             else "unknown",
                         )
+                        _stamp_remote_ok_queued(request, _cq_elapsed, _preference)
                         # Deferral (LP-0MVSM06BK008FZUE): a pin-local
                         # ``deferrable`` request must never be promoted — the
                         # spent queue wait ends in the retryable 429, built by
@@ -20716,6 +20889,7 @@ async def _proxy_with_fallback_cycle(
                             if _cq_new_tokens is not None
                             else "unknown",
                         )
+                        _stamp_remote_ok_queued(request, _lease_elapsed, _preference)
                         all_slot_exhaustion = False
                         # The token matches the log's reason= field verbatim.
                         # Real expiry (AC3): the lease remainder, measured once

@@ -2377,6 +2377,19 @@ server:
   contention_queue_policy: queue
   contention_queue_max_wait_seconds: 30   # swept 60 → 30 (LP-0MVT1146V007WXA4: 142 of 180 losses burned the full budget; 30 s retains ~34 % of wins, 57.9 % of baseline wins land at/below 30 s); Server restart required to change.
   contention_queue_max_depth: 2           # swept 8 → 2 (LP-0MVT1146V007WXA4: straggler net, not the observed 7-deep parking lot)
+  # Warm-cache remote-ok queue wait (LP-0MXW0AKJB000VA4E). A remote-ok
+  # request whose session has MEASURED warm local-cache evidence (a prompt_progress
+  # capture or a usage-sourced cached ratio with positive reuse) enters the
+  # contention queue and waits up to this many seconds for a local slot before
+  # falling through remote. Cold, unmeasured, restored/predicted-only and
+  # too_large requests keep today's immediate remote fall-through. This wait
+  # also applies at ``high`` priority (work sessions log priority=high):
+  # the high never-queue rule is superseded for this warm remote-ok case only.
+  # Non-zero bounds the wait (capped by contention_queue_max_wait_seconds);
+  # ``0`` disables the warm-queue behaviour and restores the immediate
+  # remote-ok fall-through. Server restart required to change.
+  # Rollback: remote_ok_warm_queue_max_wait_seconds: 0
+  remote_ok_warm_queue_max_wait_seconds: 30
   # Bounded deferral for pin-local clients (LP-0MVUH9PL0005PW90). A
   # ``local-preferred`` request that keeps being told "retry later" used to be
   # told that for ever: refusals 1, 2 and 3 are unchanged (retryable 429 with

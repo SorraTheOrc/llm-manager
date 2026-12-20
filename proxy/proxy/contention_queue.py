@@ -501,6 +501,7 @@ async def wait_for_local_slot(
     loss_reason: str = DEFAULT_LOSS_REASON,
     cause_out: list[str] | None = None,
     already_waited_seconds: float = 0.0,
+    depth_cap_exempt: bool = False,
 ) -> float | None:
     """Wait (bounded, cross-session) for a local slot to free.
 
@@ -544,6 +545,12 @@ async def wait_for_local_slot(
     ``proxy_contention_queue_loss_total`` when the caps drop the request
     (``fallback_after_queue`` by default; the lease-protected call site passes
     ``local_lease_active``). It never changes queue behaviour.
+
+    *depth_cap_exempt* lets a warm-cache ``remote-ok`` request wait even when
+    the queue is already at ``max_depth`` (LP-0MXW0AKJB000VA4E AC8): the cap
+    still refuses every ordinary waiter, but it must not turn the warm
+    request into an immediate remote move. Defaults to ``False`` so existing
+    callers keep the depth cap byte-for-byte.
     """
     cond = _get_condition()
     started = time.monotonic()
@@ -552,7 +559,7 @@ async def wait_for_local_slot(
     except (TypeError, ValueError):
         spent = 0.0
     async with cond:
-        if len(_waiters) >= max_depth:
+        if len(_waiters) >= max_depth and not depth_cap_exempt:
             # Depth cap exceeded — don't even enqueue; fall back immediately.
             _record_loss(loss_reason)
             if cause_out is not None:
