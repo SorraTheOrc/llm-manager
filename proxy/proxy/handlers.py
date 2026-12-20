@@ -1902,6 +1902,16 @@ async def get_llama_local_status(request: Request):
             # The resolver's own failure (child port undiscovered, model id
             # unusable) is more specific than a generic transport error.
             slots_stale_reason = slots_resolver_reason
+    # Publish the age-derived ``slots_stale`` flag as a gauge so an alert can
+    # fire when the surface stays stale past the freshness ceiling
+    # (LP-0MXVV1OMS007LDKR AC1). Best-effort: a metrics fault must not break
+    # the status endpoint.
+    try:
+        from proxy.metrics import record_slots_stale
+
+        record_slots_stale(bool(slots_stale))
+    except Exception:
+        pass
     # Publish the resolved reason into the shared recorder so ``/health``
     # reports exactly what this endpoint reports (LP-0MW1VVMI1005XU0J AC3:
     # one evaluation, one answer). A healthy poll clears it.
@@ -2771,6 +2781,13 @@ async def health_check():
             "snapshot_age_seconds": None,
             "max_snapshot_age_seconds": None,
         }
+
+    try:
+        from proxy.metrics import record_slots_stale
+
+        record_slots_stale(bool(slots_surface["slots_stale"]))
+    except Exception:
+        pass
 
     return {
         "status": "healthy" if ready else "degraded",

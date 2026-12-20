@@ -2120,6 +2120,7 @@ async def _query_slots(
             status_out=status_out,
         )
         if snapshot.ok:
+            _record_slots_query_success()
             if snapshot.total_slots > 0:
                 _record_last_slot_counts(
                     snapshot.available_slots, snapshot.total_slots
@@ -2232,6 +2233,131 @@ def _invalidate_child_port_on_connection_error(
         pass
 
 
+# ===================================================================
+# Sustained connection_error escalation (LP-0MXVV1OMS007LDKR)
+#
+# The 2026-12-20 blackout was a sustained ~0.3/s connection_error stream
+# against a dead discovered child port. The existing ``rate > 1`` alert never
+# fired, the per-failure cache invalidation was not enough to force a fresh
+# discovery window, and nothing reached proxy.log. Track consecutive
+# connection_error failures inside a rolling window; once the threshold is
+# reached, invalidate the child-port positive cache through the
+# LP-0MXVV1NUF008AZY3 hook (forcing re-discovery within the normal cadence) and
+# emit a throttled WARNING naming the sustained condition. A success or any
+# non-connection_error outcome resets the streak.
+# ===================================================================
+
+_SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT = 3
+_SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT = 60.0
+_SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT = 300.0
+
+_sustained_connection_error_lock = threading.Lock()
+_sustained_connection_error_events: list[float] = []
+_sustained_connection_error_last_warn_ts: float | None = None
+
+
+def _sustained_connection_error_threshold() -> int:
+    """Consecutive connection_error failures required to escalate."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_SUSTAINED_THRESHOLD",
+        str(_SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT),
+    )
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT
+
+
+def _sustained_connection_error_window_seconds() -> float:
+    """Rolling window (seconds) over which failures must stay consecutive."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_SUSTAINED_WINDOW_SECONDS",
+        str(_SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT),
+    )
+    try:
+        return max(0.001, float(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT
+
+
+def _sustained_connection_error_warn_interval_seconds() -> float:
+    """Minimum seconds between repeated sustained-condition warnings."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS",
+        str(_SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT),
+    )
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT
+
+
+def reset_sustained_connection_error_state() -> None:
+    """Clear the sustained connection_error tracker (test isolation)."""
+    global _sustained_connection_error_last_warn_ts
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events.clear()
+        _sustained_connection_error_last_warn_ts = None
+
+
+def _record_slots_query_success() -> None:
+    """Reset the consecutive connection_error streak after a good /slots read."""
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events.clear()
+
+
+def _track_sustained_connection_error(
+    reason: str | None, port: int | None
+) -> None:
+    """Track connection_error streaks and escalate once sustained.
+
+    Escalation is throttled: while the condition persists, re-invalidation and
+    the WARNING happen at most once per
+    :func:`_sustained_connection_error_warn_interval_seconds`.
+    """
+    global _sustained_connection_error_last_warn_ts
+    if reason != "connection_error":
+        _record_slots_query_success()
+        return
+    now = time.monotonic()
+    threshold = _sustained_connection_error_threshold()
+    window = _sustained_connection_error_window_seconds()
+    warn_interval = _sustained_connection_error_warn_interval_seconds()
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events[:] = [
+            ts
+            for ts in _sustained_connection_error_events
+            if now - ts <= window
+        ]
+        _sustained_connection_error_events.append(now)
+        count = len(_sustained_connection_error_events)
+        if count < threshold:
+            return
+        last_warn = _sustained_connection_error_last_warn_ts
+        if last_warn is not None and now - last_warn < warn_interval:
+            return
+        _sustained_connection_error_last_warn_ts = now
+        span = now - _sustained_connection_error_events[0]
+        escalation = (count, span)
+    try:
+        from proxy.router_helpers import _invalidate_child_port
+
+        _invalidate_child_port(port)
+    except Exception:
+        pass
+    try:
+        _srv().logger.warning(
+            "slots_connection_error_sustained: %d consecutive /slots "
+            "connection_error failures within %.1fs (port=%s); "
+            "invalidated cached child port and forcing re-discovery",
+            escalation[0],
+            escalation[1],
+            port,
+        )
+    except Exception:
+        pass
+
+
 def _record_slots_query_failure(reason: str, port: int | None = None) -> None:
     """Increment the /slots query failure metric and record the stale reason.
 
@@ -2254,6 +2380,7 @@ def _record_slots_query_failure(reason: str, port: int | None = None) -> None:
         pass
     record_slots_stale_reason(classify_slots_failure_reason(reason))
     _invalidate_child_port_on_connection_error(reason, port)
+    _track_sustained_connection_error(reason, port)
 
 
 def _slot_context_tokens(slot: dict) -> int | None:
@@ -2397,6 +2524,8 @@ async def _query_slots_detail(
                 provenance_out=provenance_out,
                 status_out=status_out,
             )
+        if not snapshot.reason and not snapshot.pending:
+            _record_slots_query_success()
         if snapshot.reason and not snapshot.pending:
             # LP-0MW3ED73W007JYGI: publish the phase outcome (opt-in via
             # ``status_out``) so the status handler can record the failure
@@ -2575,6 +2704,7 @@ async def _sample_slot_occupancy(srv) -> dict | None:
     if payload is None:
         _record_slots_query_failure(reason or "unknown", port=llama_port)
         return None
+    _record_slots_query_success()
     return summarise_slot_occupancy(payload, sampled_at=time.time())
 
 

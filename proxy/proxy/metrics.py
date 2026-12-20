@@ -60,6 +60,11 @@ slot thrash, E7 of ``docs/dev/single-slot-impact.md``):
   publish). ``reset_slot_occupancy_gauges()`` also clears their label tracking
   so the restart lifecycle is exercised by tests.
 
+Extended by LP-0MXVV1OMS007LDKR (sustained slice-staleness alerting):
+- llama_slots_stale (gauge, 1 = stale) — the age-derived ``slots_stale``
+  condition published on ``/llama/local/status`` and ``/health``, so a
+  sustained stale slot surface can be alerted on past the freshness ceiling.
+
 Extended by LP-0MVF7KQED005TG9Z (quota observability surface):
 - quota_rolling_percent{account,entry} (gauge)
 - quota_weekly_percent{account,entry} (gauge)
@@ -182,6 +187,10 @@ llama_slots_busy = None
 llama_slot_busy = None
 llama_slots_in_flight_tasks = None
 llama_slots_sample_timestamp_seconds = None
+# Sustained stale-slot-surface alerting (LP-0MXVV1OMS007LDKR): the age-derived
+# ``slots_stale`` flag from /llama/local/status and /health, published as a
+# gauge so an alert can fire when it stays true past the snapshot ceiling.
+llama_slots_stale = None
 # Prefix-cache reuse outcomes (LP-0MVWPK2VH008YWBD). One increment per served
 # local stream, so a single-slot regime (every session on slot 0) shows up as a
 # collapse in the ``reused`` share instead of being inferred from a rising
@@ -397,6 +406,11 @@ if _enabled:
             'Unix timestamp of the last *successful* /slots occupancy sample '
             '(its age makes a stalled sampler visible; a failed query does not '
             'advance it)',
+        )
+        llama_slots_stale = Gauge(
+            'llama_slots_stale',
+            '1 when the published slot surface is stale (undatable snapshot or '
+            'age past the freshness ceiling), 0 when fresh',
         )
         # Prefix-cache reuse and slot steals (LP-0MVWPK2VH008YWBD). Defined next
         # to the slot gauges on purpose: the same lifecycle owns them, and both
@@ -704,6 +718,20 @@ def record_slots_query_failure(reason: str):
         return
     try:
         llama_slots_query_failures_total.labels(reason=reason).inc()
+    except Exception:
+        pass
+
+
+def record_slots_stale(stale: bool) -> None:
+    """Publish the age-derived ``slots_stale`` flag as a gauge.
+
+    Best-effort no-op when prometheus_client is unavailable. A missing gauge
+    read must never break the status or health handler.
+    """
+    if not _enabled or llama_slots_stale is None:
+        return
+    try:
+        llama_slots_stale.set(1.0 if stale else 0.0)
     except Exception:
         pass
 
@@ -1148,6 +1176,7 @@ def reset_slot_occupancy_gauges() -> None:
         llama_slots_busy,
         llama_slots_in_flight_tasks,
         llama_slots_sample_timestamp_seconds,
+        llama_slots_stale,
     ):
         if gauge is None:
             continue

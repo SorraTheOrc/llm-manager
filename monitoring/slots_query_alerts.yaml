@@ -30,3 +30,29 @@ groups:
         annotations:
           summary: "llama-server /slots query failures sustained"
           description: "llama-server /slots has been failing at {{ $value }} failures/sec for 10 minutes on {{ $labels.instance }}. Sustained failure means the status endpoint can only serve last-known counts (bounded by SLOT_COUNTS_STALE_AFTER_SECONDS, after which it fail-closes to 0/0 and blocks herdr dispatch). Investigate immediately: check llama-server process, model load state, and /slots directly."
+
+      # LP-0MXVV1OMS007LDKR: the 2026-12-20 blackout was a sustained ~0.3/s
+      # connection_error stream (a dead discovered child port) — below the
+      # > 1/s rule above, which never fired. Catch a sustained low-rate
+      # connection_error specifically, so a dead child port surfaces while the
+      # proxy invalidates the cached port and forces re-discovery.
+      - alert: LlamaSlotsConnectionErrorSustained
+        expr: rate(llama_slots_query_failures_total{reason="connection_error"}[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "llama-server /slots connection_error sustained at low rate"
+          description: "The proxy has failed to connect to llama-server /slots at {{ $value }} connection errors/sec over 5 minutes on {{ $labels.instance }}. The 2026-12-20 blackout ran at ~0.3/s; this low-rate rule catches a sustained connection_error that the >1/s rule never fired on. The proxy invalidates the cached child port and forces re-discovery; if the alert persists, check the llama-server child port and log rotation state."
+
+      # LP-0MXVV1OMS007LDKR: the age-derived slots_stale flag published by
+      # /llama/local/status and /health; firing for 10m means it stayed stale
+      # beyond the default 300 s snapshot ceiling rather than a transient miss.
+      - alert: LlamaSlotsStalePastCeiling
+        expr: llama_slots_stale == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "llama-server slot snapshot stale past the freshness ceiling"
+          description: "The proxy has reported slots_stale=true on {{ $labels.instance }} for more than the 10 minute alert window (the default snapshot ceiling is 300 s). The status endpoint is serving a stale slot snapshot, so dispatchers fail closed on stale capacity. Check /llama/local/status for slots_stale_reason, proxy.log for slots_connection_error_sustained, and the child-port discovery state."

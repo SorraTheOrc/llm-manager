@@ -252,6 +252,29 @@ sampler):
 Before this mapping every httpx transport error landed in `unknown`, which is
 why the 93-minute outage could not be diagnosed from the metric.
 
+### Sustained `connection_error` escalation
+
+A bounded tracker in `observability` counts consecutive `connection_error`
+failures over a rolling window (default threshold 3 within 60 s, configurable
+via `SLOTS_CONNECTION_ERROR_SUSTAINED_THRESHOLD` /
+`SLOTS_CONNECTION_ERROR_SUSTAINED_WINDOW_SECONDS`). Once sustained, it:
+
+- calls the LP-0MXVV1NUF008AZY3 child-port invalidation hook
+  (`router_helpers._invalidate_child_port`) to drop the positive cache entry
+  and force re-discovery within the existing cache cadence — no proxy restart;
+- emits a throttled `WARNING` naming `slots_connection_error_sustained` (with
+  the failure count, window span and port; default throttle 300 s via
+  `SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS`) so `proxy.log` records the
+  escalation rather than it being metrics-only.
+
+A successful `/slots` read (or any non-`connection_error` failure) clears the
+streak. The age-derived `slots_stale` flag is also published as the
+`llama_slots_stale` gauge, and the repo Prometheus rules
+(`monitoring/slots_query_alerts.yaml` — not a separate host monitor) alert on a
+sustained low-rate `connection_error` (`> 0.05/s` over 5 minutes, which
+catches the observed ~0.3/s blackout that the legacy `> 1/s` rule missed) and
+on `llama_slots_stale == 1` for 10 minutes.
+
 ## Verification script
 
 `scripts/verify_slots_observability.py` produces the reproducible PASS/FAIL
