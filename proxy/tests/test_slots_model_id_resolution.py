@@ -101,8 +101,15 @@ def _srv(
 
 
 @pytest.fixture(autouse=True)
-def _clear_resolution_caches():
-    """Reset the module-level child-port / model-id caches between tests."""
+def _clear_resolution_caches(monkeypatch):
+    """Reset the module-level child-port / model-id caches between tests.
+
+    Default the bounded port-validation probe to accepting so synthetic log
+    ports in these resolution tests never open a real socket
+    (LP-0MXVV1NUF008AZY3).
+    """
+    if hasattr(rh, "_validate_child_port"):
+        monkeypatch.setattr(rh, "_validate_child_port", lambda *a, **k: True)
     rh._child_port_cache.clear()
     rh._child_port_cache_at.clear()
     rh._child_port_miss_cache.clear()

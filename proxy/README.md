@@ -2464,6 +2464,19 @@ Caching: positives per `(pid, model)` re-verified every `CHILD_PORT_CACHE_TTL`
 so a signal that appears later is picked up instead of being pinned to `None`
 for the life of the pid.
 
+**Validation and invalidation (LP-0MXVV1NUF008AZY3).** Before any candidate
+port (live or rotated/gzip log signal) is written to the positive cache it is
+passed through the bounded `_validate_child_port()` TCP probe (default 50 ms,
+`CHILD_PORT_VALIDATE_TIMEOUT`), so a dead rotated-log port is rejected and
+never cached while status polls cannot stall behind it. The accepted result is
+what the positive cache stores, so the hot `/slots` path pays no per-request
+probe. A `/slots` poll that fails with `connection_error` against the resolved
+child port clears the matching `_child_port_cache` / `_child_port_cache_at`
+entry (`_invalidate_child_port()`), forcing the next
+`_discover_local_child_port()` call to re-run full discovery and validate a
+fresh live/gzip signal; if none is live it returns `None` so callers fall back
+to the router port instead of pinning the dead port.
+
 **Fallback (observable, AC3):** when no child port can be discovered the query
 falls back to the router port and the proxy logs (throttled to one per 300 s)
 `slots_child_port_unavailable: no model child port discovered for model=<m>;

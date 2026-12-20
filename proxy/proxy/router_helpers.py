@@ -33,6 +33,7 @@ import json
 import math
 import os
 import re
+import socket
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11120,6 +11121,20 @@ def _child_port_miss_ttl() -> float:
         return 30.0
 
 
+def _child_port_validate_timeout() -> float:
+    """Seconds allowed for the bounded child-port validation probe.
+
+    Kept sub-second (default 50 ms) so a status poll can never stall behind a
+    dead child port (LP-0MXVV1NUF008AZY3 AC4).
+    """
+    try:
+        return max(
+            0.001, float(os.environ.get("CHILD_PORT_VALIDATE_TIMEOUT", "0.05"))
+        )
+    except (TypeError, ValueError):
+        return 0.05
+
+
 _CHILD_PORT_FALLBACK_WARN_INTERVAL = 300.0
 """Seconds between repeated 'no child port / falling back to router' warnings."""
 
@@ -11449,6 +11464,84 @@ def _rotated_log_candidates(
     except Exception:
         return []
     return candidates
+
+
+def _validate_child_port(
+    port: int, host: str = "127.0.0.1", timeout: float | None = None
+) -> bool:
+    """Bounded TCP-connect probe for a candidate child port.
+
+    Runs only on a discovery miss / re-verification (the accepted port is then
+    cached in :data:`_child_port_cache`), so the hot ``/slots`` path pays no
+    per-request probe. The timeout is sub-second (:func:`_child_port_validate_timeout`)
+    and injectable/monkeypatchable so tests never open a real socket
+    (LP-0MXVV1NUF008AZY3 AC1/AC3/AC4).
+    """
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return False
+    if port_num <= 0 or port_num > 65535:
+        return False
+    if timeout is None:
+        timeout = _child_port_validate_timeout()
+    try:
+        timeout = max(0.001, float(timeout))
+    except (TypeError, ValueError):
+        timeout = 0.05
+    sock = None
+    try:
+        sock = socket.create_connection((str(host), port_num), timeout=timeout)
+        return True
+    except (OSError, TimeoutError, ValueError, TypeError):
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _invalidate_child_port(
+    port: int | None = None, cache_key: Any = None
+) -> int:
+    """Drop cached positive child-port entries (and their timestamps).
+
+    Called when a ``/slots`` poll fails with ``connection_error`` against the
+    resolved child port (LP-0MXVV1NUF008AZY3 AC2/AC3): removing the positive
+    cache entry forces the next :func:`_discover_local_child_port` call to
+    re-run full discovery instead of serving a dead port for the rest of the
+    TTL. With neither *port* nor *cache_key* every positive entry is cleared.
+    Returns the number of positive entries removed.
+    """
+    removed = 0
+    try:
+        if cache_key is not None:
+            keys = [key for key in list(_child_port_cache) if key == cache_key]
+        elif port is not None:
+            want = int(port)
+            keys = [
+                key
+                for key, value in list(_child_port_cache.items())
+                if value == want
+            ]
+        else:
+            keys = list(_child_port_cache)
+    except Exception:
+        keys = []
+    for key in keys:
+        if key in _child_port_cache:
+            _child_port_cache.pop(key, None)
+            removed += 1
+        _child_port_cache_at.pop(key, None)
+    if removed or port is None or cache_key is None:
+        # Drop orphaned timestamps and any stale negative miss so the next
+        # discovery re-scans immediately.
+        for key in [k for k in list(_child_port_cache_at) if k not in _child_port_cache]:
+            _child_port_cache_at.pop(key, None)
+        _child_port_miss_cache.clear()
+    return removed
 
 
 def _remember_child_port(cache_key: Any, port: int, now: float) -> int:
@@ -11905,10 +11998,15 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             # we keep serving the last known-good port instead of regressing
             # to the router (LP-0MVP7525P008RXMF AC1 — sticky positive).
             fresh = _scan_child_port_with_alias(log_path, target)
-            if fresh is not None:
+            if fresh is not None and _validate_child_port(fresh):
                 return _remember_child_port(cache_key, fresh, now)
-            _child_port_cache_at[cache_key] = now
-            return cached
+            if fresh is None:
+                _child_port_cache_at[cache_key] = now
+                return cached
+            # A newer signal was found but failed validation: drop the stale
+            # positive entry and fall through to full discovery rather than
+            # pinning a dead port (LP-0MXVV1NUF008AZY3 AC3).
+            _invalidate_child_port(cached, cache_key=cache_key)
         # --- Negative cache (TTL-bounded so a late signal is picked up) ---
         miss_key = (int(pid), target.lower(), str(log_path))
         miss_at = _child_port_miss_cache.get(miss_key)
@@ -11925,7 +12023,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         #    lines — the exact shape that previously pinned None for the whole
         #    pid lifetime). LP-0MVP7525P008RXMF AC1.
         port = _scan_child_port_with_alias(log_path, target)
-        if port is not None:
+        if port is not None and _validate_child_port(port):
             return _remember_child_port(cache_key, port, now)
         try:
             primary_size = log_path.stat().st_size
@@ -11947,7 +12045,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
                     if cand.suffix != ".gz":
                         continue
                     cand_port = _scan_child_port_with_alias(cand, target)
-                    if cand_port is not None:
+                    if cand_port is not None and _validate_child_port(cand_port):
                         return _remember_child_port(cache_key, cand_port, now)
             except Exception:
                 pass
@@ -11966,7 +12064,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
                     log_path, include_canonical=False
                 )[:8]:
                     cand_port = _scan_child_port_with_alias(cand, target)
-                    if cand_port is not None:
+                    if cand_port is not None and _validate_child_port(cand_port):
                         return _remember_child_port(cache_key, cand_port, now)
             except Exception:
                 pass
@@ -11980,7 +12078,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         try:
             for cand in _rotated_log_candidates(log_path)[:8]:
                 cand_port = _scan_child_port_with_alias(cand, target)
-                if cand_port is not None:
+                if cand_port is not None and _validate_child_port(cand_port):
                     return _remember_child_port(cache_key, cand_port, now)
         except Exception:
             pass

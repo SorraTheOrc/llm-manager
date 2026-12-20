@@ -2135,14 +2135,14 @@ async def _query_slots(
             # flight. Nothing failed (yet), so no failure metric and no stale
             # reason are recorded: the caller's caches serve the poll.
             return 0, 0
-        _record_slots_query_failure(snapshot.reason or "unknown")
+        _record_slots_query_failure(snapshot.reason or "unknown", port=llama_port)
         return 0, 0
     except TimeoutError:
-        _record_slots_query_failure("timeout")
+        _record_slots_query_failure("timeout", port=llama_port)
         _set_slots_status_out(status_out, reason="timeout")
     except Exception as exc:
         reason = classify_slots_transport_failure(exc)
-        _record_slots_query_failure(reason)
+        _record_slots_query_failure(reason, port=llama_port)
         _set_slots_status_out(status_out, reason=reason)
     return 0, 0
 
@@ -2210,7 +2210,29 @@ def _record_last_slot_counts(available_slots: int, total_slots: int) -> None:
     _last_slot_counts_cache = (available_slots, total_slots, time.monotonic())
 
 
-def _record_slots_query_failure(reason: str) -> None:
+def _invalidate_child_port_on_connection_error(
+    reason: str | None, port: int | None
+) -> None:
+    """Drop a cached positive child-port entry after a connection failure.
+
+    A ``/slots`` poll failing with ``connection_error`` against a previously
+    discovered child port means the port is dead (the child moved/restarted).
+    Clearing the positive cache entry forces the next discovery to re-run and
+    validate a fresh signal instead of pinning the dead port until the 300 s
+    TTL expires (LP-0MXVV1NUF008AZY3 AC2/AC3). Best-effort: discovery must
+    never break failure recording.
+    """
+    if reason != "connection_error" or port is None:
+        return
+    try:
+        from proxy.router_helpers import _invalidate_child_port
+
+        _invalidate_child_port(port)
+    except Exception:
+        pass
+
+
+def _record_slots_query_failure(reason: str, port: int | None = None) -> None:
     """Increment the /slots query failure metric and record the stale reason.
 
     Best-effort on both counts (LP-0MW1VVIPG008896N): the metric increment is
@@ -2218,6 +2240,11 @@ def _record_slots_query_failure(reason: str) -> None:
     ``slots_stale_reason`` vocabulary and recorded for the status payload. The
     metric *label* is passed through unchanged, so
     ``monitoring/slots_query_alerts.yaml`` keeps matching.
+
+    *port* is the resolved target port (optional, keyword-compatible): on a
+    ``connection_error`` the matching positive child-port cache entry is
+    invalidated so the next discovery re-runs instead of serving a dead port
+    (LP-0MXVV1NUF008AZY3 AC2/AC3).
     """
     try:
         from proxy.metrics import record_slots_query_failure
@@ -2226,6 +2253,7 @@ def _record_slots_query_failure(reason: str) -> None:
     except Exception:
         pass
     record_slots_stale_reason(classify_slots_failure_reason(reason))
+    _invalidate_child_port_on_connection_error(reason, port)
 
 
 def _slot_context_tokens(slot: dict) -> int | None:
@@ -2375,6 +2403,9 @@ async def _query_slots_detail(
             # reason instead of the detail path swallowing it into a debug log
             # (the measured 36 % failure rate was invisible in the metrics
             # surface).
+            _invalidate_child_port_on_connection_error(
+                snapshot.reason, llama_port
+            )
             _srv().logger.debug(
                 "Slot detail query failed [%s] for %s", snapshot.reason, url
             )
@@ -2388,7 +2419,9 @@ async def _query_slots_detail(
         # LP-0MWCOMI160011F6C AC3: httpx transport errors are classified, not
         # collapsed into ``unknown`` (the shared mapping keeps the label
         # vocabulary identical to ``_query_slots``).
-        _set_slots_status_out(status_out, reason=classify_slots_transport_failure(exc))
+        reason = classify_slots_transport_failure(exc)
+        _invalidate_child_port_on_connection_error(reason, llama_port)
+        _set_slots_status_out(status_out, reason=reason)
         _srv().logger.debug(
             "Slot detail query failed [%s] for %s: %s",
             type(exc).__name__, url, exc,
@@ -2540,7 +2573,7 @@ async def _sample_slot_occupancy(srv) -> dict | None:
         url, _SLOT_METRICS_TIMEOUT_SECONDS
     )
     if payload is None:
-        _record_slots_query_failure(reason or "unknown")
+        _record_slots_query_failure(reason or "unknown", port=llama_port)
         return None
     return summarise_slot_occupancy(payload, sampled_at=time.time())
 

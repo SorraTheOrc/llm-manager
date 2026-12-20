@@ -30,10 +30,17 @@ from proxy.router_helpers import (
 
 
 @pytest.fixture(autouse=True)
-def _clear_child_port_cache():
-    """Clear the module-level child-port cache between tests."""
+def _clear_child_port_cache(monkeypatch):
+    """Clear the module-level child-port cache between tests.
+
+    Default the bounded port-validation probe to accepting so synthetic
+    rotated-log ports in these discovery tests never open a real socket
+    (LP-0MXVV1NUF008AZY3).
+    """
     from proxy import router_helpers as rh
 
+    if hasattr(rh, "_validate_child_port"):
+        monkeypatch.setattr(rh, "_validate_child_port", lambda *a, **k: True)
     rh._child_port_cache.clear()
     yield
     rh._child_port_cache.clear()

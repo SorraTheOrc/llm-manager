@@ -24,6 +24,7 @@ These tests pin the rotation-proof behaviour:
 
 import gzip
 import os
+import socket
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,10 @@ from types import SimpleNamespace
 import pytest
 
 from proxy import router_helpers as rh
+
+# Captured before the autouse fixture stubs the probe accepting for synthetic
+# ports; the real-probe tests below call this directly.
+_REAL_VALIDATE_CHILD_PORT = rh._validate_child_port
 
 PRODUCTION_SHAPE = (
     # No spawn line anywhere in this file (rotated away) — exactly the shape
@@ -280,12 +285,10 @@ class TestPositiveCacheAndReverification:
 # ---------------------------------------------------------------------------
 # 2026-12-20 logrotate rotation-window regressions (LP-0MXVV1M7S009J6R0)
 #
-# Red-first encoding: every test below marked ``xfail(strict=True)`` fails on
-# the current code and is turned green by the implementing child named in its
-# reason (LP-0MXVV1N0G0076VBL for gz-aware discovery / the copytruncate window,
-# LP-0MXVV1NUF008AZY3 for bounded port validation and cache invalidation).
-# ``strict`` means an unexpected pass fails the suite, so the marker cannot be
-# left behind once the fix lands.
+# Red-first encoding: these tests originally failed on the code predating the
+# fixes (LP-0MXVV1N0G0076VBL for gz-aware discovery / the copytruncate window,
+# LP-0MXVV1NUF008AZY3 for bounded port validation and cache invalidation) and
+# now pin the landed behaviour.
 # ---------------------------------------------------------------------------
 
 _DEAD_ROTATED_SPAWN = (
@@ -356,10 +359,6 @@ class TestRotationWindowRegression:
         gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
         assert rh._scan_child_port_signals(gz, "Qwen") == 50381
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1NUF008AZY3 (bounded child-port validation) turns this green",
-    )
     def test_rotated_port_validated_before_cached_and_dead_port_rejected(
         self, tmp_path, monkeypatch
     ):
@@ -398,10 +397,6 @@ class TestRotationWindowRegression:
             probed_ports.extend(v for v in kwargs.values() if isinstance(v, int))
         assert 47779 in probed_ports
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="LP-0MXVV1NUF008AZY3 (bounded child-port validation) turns this green",
-    )
     def test_rotated_port_validated_before_positive_cache_write(
         self, tmp_path, monkeypatch
     ):
@@ -433,13 +428,6 @@ class TestRotationWindowRegression:
         assert 47779 in set(rh._child_port_cache.values())
 
     @pytest.mark.asyncio
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "LP-0MXVV1NUF008AZY3 (positive-cache invalidation on "
-            "connection_error) turns this green"
-        ),
-    )
     async def test_connection_error_invalidates_cached_positive_child_port(
         self, tmp_path, monkeypatch
     ):
@@ -502,3 +490,73 @@ class TestRotationWindowRegression:
         assert rh._discover_local_child_port(
             _srv(tmp_path, pid=1287310, model="Qwen")
         ) == 50381
+
+
+class TestBoundedPortValidationAndCaching:
+    """LP-0MXVV1NUF008AZY3 AC1/AC4 — bounded validation and cached results."""
+
+    def test_validate_child_port_rejects_closed_port(self):
+        """A port with no listener fails validation (default real probe)."""
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        assert _REAL_VALIDATE_CHILD_PORT(closed_port) is False
+
+    def test_validate_child_port_accepts_listening_port(self):
+        """A listening local port passes validation."""
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        try:
+            port = srv_sock.getsockname()[1]
+            assert _REAL_VALIDATE_CHILD_PORT(port) is True
+        finally:
+            srv_sock.close()
+
+    def test_validate_child_port_timeout_is_bounded(self, monkeypatch):
+        """The probe uses a sub-second timeout so polls cannot stall."""
+        seen = {}
+        real_create = socket.create_connection
+
+        def _capture(address, timeout=None, *args, **kwargs):
+            seen["timeout"] = timeout
+            return real_create(address, timeout=timeout, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", _capture)
+        _REAL_VALIDATE_CHILD_PORT(1)
+        assert seen["timeout"] is not None
+        assert 0 < float(seen["timeout"]) < 1.0
+
+    def test_validation_result_is_cached_no_per_request_probe(self, tmp_path, monkeypatch):
+        """Once accepted and cached, the hot path does not re-probe."""
+        (tmp_path / "llama-server.log").write_text(
+            "srv  proxy_reques: proxying request to model Qwen3 on port 41395\n"
+        )
+        probes = []
+
+        def _accept(port, *args, **kwargs):
+            probes.append(port)
+            return True
+
+        monkeypatch.setattr(rh, "_validate_child_port", _accept)
+        srv = _srv(tmp_path)
+        assert rh._discover_local_child_port(srv) == 41395
+        for _ in range(5):
+            assert rh._discover_local_child_port(srv) == 41395
+        assert probes == [41395], "only the discovery miss/reverify may probe"
+
+    def test_invalidation_then_no_live_port_returns_none(self, tmp_path, monkeypatch):
+        """After invalidation, a dead-only log yields None (router fallback)."""
+        log = tmp_path / "llama-server.log"
+        log.write_text(
+            "srv  proxy_reques: proxying request to model Qwen3 on port 41395\n"
+        )
+        srv = _srv(tmp_path)
+        assert rh._discover_local_child_port(srv) == 41395
+
+        rh._invalidate_child_port(41395)
+        assert 41395 not in set(rh._child_port_cache.values())
+        monkeypatch.setattr(rh, "_validate_child_port", lambda *a, **k: False)
+        assert rh._discover_local_child_port(srv) is None
+        assert rh._child_port_cache == {}
