@@ -12788,6 +12788,10 @@ async def _prefill_admission_guard(
             # Gate warmth evidence for reconciliation (LP-0MXUAJRHO005ROMN).
             gate_cached_ratio=ratio,
             gate_new_tokens=gate_new_tokens,
+            # Direct (free-slot) dispatch path marker (LP-0MXBETZGJ004QT8G):
+            # lets the free-gate bound rung apply when one in-flight prefill
+            # occupies the gate on this path; queue-entry keeps the queue bound.
+            free_slot=free_slot,
         )
         if not decision.active:
             # An inert decision admits without adjudicating (an uncalibrated

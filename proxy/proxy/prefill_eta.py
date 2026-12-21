@@ -2560,6 +2560,7 @@ def evaluate_admission(
     measured_n_past: int | None = None,
     gate_cached_ratio: float | None = None,
     gate_new_tokens: int | None = None,
+    free_slot: bool = False,
 ) -> AdmissionDecision:
     """Decide whether a local dispatch can finish inside the wait budget.
 
@@ -2670,6 +2671,16 @@ def evaluate_admission(
     cold pricing (LP-0MWM0CT2J006H0RX), and the ``predicted`` rollback
     disables it byte-for-byte. The decision reports both estimators'
     ``new_tokens`` and which source governed.
+
+    *free_slot* (LP-0MXBETZGJ004QT8G) marks the direct (free-slot) dispatch
+    path: the caller found a free local slot and will dispatch immediately
+    rather than queue for a slot. With the free-gate deadline-bound rung on
+    (``local_admission_guard_free_gate_deadline_budget``), that path is bounded
+    by the deadline-relative safety budget even when one in-flight prefill
+    occupies the serialised prefill gate (``gate_occupancy == 1``) — the
+    request waits only behind that occupant, not in the queue. The queue-entry
+    path (``free_slot=False``) and a legacy caller that did not observe the
+    gate keep the queue-wait bound unchanged.
     """
     guard_cfg = resolve_config(config)
     # Deadline token capacity (LP-0MW957RB3000ER79). Initialised inert and
@@ -3164,9 +3175,26 @@ def evaluate_admission(
     # cancels (see ``docs/routing.md`` for the 20-admitted / 6-doomed replay
     # evidence).
     bound = budget
+    # Free-gate deadline-bound rung (LP-0MVXWQQ20002HAX4): a request that never
+    # queues is bounded by its own prefill against the deadline-relative
+    # safety budget instead of the queue-wait budget. LP-0MXBETZGJ004QT8G: the
+    # direct (free-slot) dispatch path also ``never queues`` for a slot when
+    # one in-flight prefill occupies the serialised prefill gate
+    # (``gate_occupancy == 1``) — the 429 -> 766 rise's refusals all carried
+    # that shape and were refused by the queue bound with the safety budget
+    # unused. The explicit direct-path marker and an observed gate
+    # (``in_flight_prefills is not None``) scope the widening; the queue-entry
+    # path and legacy callers keep the queue bound.
     if (
         guard_cfg.free_gate_deadline_budget
-        and gate_occupancy == 0
+        and (
+            gate_occupancy == 0
+            or (
+                free_slot
+                and in_flight_prefills is not None
+                and gate_occupancy == 1
+            )
+        )
         and deadline_budget > 0.0
     ):
         bound = max(bound, deadline_budget)

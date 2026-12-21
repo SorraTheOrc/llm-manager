@@ -2914,8 +2914,10 @@ projected_wait = own_prefill_seconds + occupied_seconds
   gate_occupancy   = min(busy_slots, prefills_in_flight)   # in-flight PREFILLS only
 
 bound  = wait_budget                                  # 0 when the caller never queues
-       if free_gate_deadline_budget and gate_occupancy == 0 and safety_budget > 0:
-           max(wait_budget, safety_budget)   # free gate ⇒ no queue, bound = deadline
+       if free_gate_deadline_budget and safety_budget > 0
+          and (gate_occupancy == 0
+               or (free_slot and gate_occupancy == 1 and prefill_gate_observed)):
+           max(wait_budget, safety_budget)   # no queue wait ⇒ bound = deadline
 within = True if wait_budget == 0 else projected_wait <= bound   # no queue ⇒ no queue comparison
 admit  if within
        and projected_wait <  local_prefill_deadline_seconds
@@ -2954,10 +2956,14 @@ recorded in a comment on that item). **Status 2026-11-02 (kept enabled, see
 "Measured attribution" below):** after the re-measurement the operator
 decided to keep the rung enabled; the measured attribution of its first 24 h
 window is LP-0MVZ5WV6W008UO5F.  Flip the config value back to `false` to
-restore the queue-bound behaviour. Contended admissions keep the queue bound in
-either case, and the deadline + safety bounds still refuse anything that could
-not finish. The log line carries `budget_s` (the resolved queue budget) and
-`bound_s` (the bound actually enforced), so the two can never be confused.
+restore the queue-bound behaviour. The queue-entry path (no free slot) keeps
+the queue bound either way; on the direct (free-slot) dispatch path the rung
+also applies when one in-flight prefill occupies the serialised prefill gate
+(`gate_occupancy == 1`, the 429 → 766 correlation's dominant shape,
+LP-0MXBETZGJ004QT8G), while the deadline + safety bounds still refuse anything
+that could not finish. The log line carries `budget_s` (the resolved queue
+budget) and `bound_s` (the bound actually enforced), so the two can never be
+confused.
 
 ### Recorded warm-prompt regression and the warm→remote metric (LP-0MXUB6XBL009R0HK)
 

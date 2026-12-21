@@ -2563,6 +2563,14 @@ server:
   # was priced over the deadline and admitted by a path that never enforced the
   # bound.
   # The rung's accepted rate is therefore 26 / 24 h, not 126 / 24 h.
+  #
+  # DISPOSITION LP-0MXBETZGJ004QT8G (parent LP-0MX5CN1ST00631Q7 AC3): the
+  # 429 -> 766 within-budget rise correlated with the occupancy hold on the
+  # direct (free-slot) path, where gate_occupancy was 1 on 97.3 % of refusals
+  # and this rung never fired. The rung now also bounds the direct free-slot
+  # path when one in-flight prefill occupies the gate (the caller has a free
+  # slot and waits only behind that occupant); the queue-entry path still keeps
+  # the queue bound, and the deadline + safety bounds still refuse.
   local_admission_guard_free_gate_deadline_budget: true
   #
   # The comparison is OCCUPANCY-AWARE (LP-0MVICD2YW004DJPV): the quantity
