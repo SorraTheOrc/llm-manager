@@ -102,6 +102,24 @@ def _lease_active_response() -> Response:
     )
 
 
+
+def _slot_exhaustion_response() -> Response:
+    """A non-lease slot-exhaustion 503 (the slot-retry loop is entered)."""
+    return Response(
+        content=json.dumps({
+            "error": {
+                "code": "no_slots_available",
+                "type": "server_busy",
+                "message": "No local slots available",
+            },
+            "total_slots": 1,
+            "available_slots": 0,
+        }).encode("utf-8"),
+        status_code=503,
+        media_type="application/json",
+    )
+
+
 def _local_stream_response(text: str = "Hello from local", status_code: int = 200):
     """A successful local SSE stream (the shape ``_dispatch_local`` returns
     for a streaming chat completion)."""
@@ -552,3 +570,124 @@ async def test_mark_stream_internally_discarded_helper_sets_scope_key():
     assert stream_internal_discard_observed(request) is False
     mark_stream_internally_discarded(request)
     assert stream_internal_discard_observed(request) is True
+
+
+@pytest.mark.asyncio
+async def test_slot_retry_streaming_response_is_streaming_success():
+    """AC2: the slot-retry loop's streaming response is routed to the
+    streaming-success path — never passed to ``_is_empty_response`` and never
+    discarded."""
+    calls = []
+    real = provider._is_empty_response
+
+    def _spy(text, resp_json=None):
+        calls.append(text)
+        return real(text, resp_json)
+
+    local_calls = []
+
+    async def _mock_proxy_to_local(_req, _path):
+        local_calls.append(1)
+        if len(local_calls) == 1:
+            return _slot_exhaustion_response()
+        return _local_stream_response("slot retry stream")
+
+    with (
+        patch("proxy.router.proxy_to_local", _mock_proxy_to_local),
+        patch("proxy.provider._is_empty_response", _spy),
+        patch("proxy.provider._get_local_concurrency_info", _free_concurrency()),
+        patch("proxy.provider.request_priority", return_value="low"),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(),
+            "v1/chat/completions",
+            _hybrid_config(),
+            _queue_cfg(local_slot_exhaustion_retry_attempts=1),
+        )
+
+    assert isinstance(result, StreamingResponse)
+    body = await _collect(result)
+    assert b"slot retry stream" in body
+    assert len(local_calls) == 2, "initial slot-exhaustion dispatch + one retry"
+    assert calls == [], (
+        f"the streaming retry must never reach _is_empty_response ({calls!r})"
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_5xx_retry_streaming_response_is_streaming_success():
+    """AC2: a 5xx local response retried into a streaming success is routed to
+    the streaming-success path — never passed to ``_is_empty_response``."""
+    calls = []
+    real = provider._is_empty_response
+
+    def _spy(text, resp_json=None):
+        calls.append(text)
+        return real(text, resp_json)
+
+    local_calls = []
+
+    async def _mock_proxy_to_local(_req, _path):
+        local_calls.append(1)
+        if len(local_calls) == 1:
+            return Response(
+                content=json.dumps({"error": {"message": "boom"}}),
+                status_code=500,
+                media_type="application/json",
+            )
+        return _local_stream_response("5xx retry stream")
+
+    with (
+        patch("proxy.router.proxy_to_local", _mock_proxy_to_local),
+        patch("proxy.provider._is_empty_response", _spy),
+        patch("proxy.provider._get_local_concurrency_info", _free_concurrency()),
+        patch("proxy.provider.request_priority", return_value="low"),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(),
+            "v1/chat/completions",
+            _hybrid_config(),
+            _queue_cfg(local_slot_exhaustion_retry_attempts=1),
+        )
+
+    assert isinstance(result, StreamingResponse)
+    body = await _collect(result)
+    assert b"5xx retry stream" in body
+    assert len(local_calls) == 2, "initial 5xx dispatch + one retry"
+    assert calls == [], (
+        f"the streaming retry must never reach _is_empty_response ({calls!r})"
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_exception_retry_streaming_response_is_streaming_success():
+    """AC1/AC2: an HTTPException-5xx retry that returns a streaming success
+    takes the streaming-success path (resolved-model header, ``streaming_success``
+    attempt) — never the non-streaming success wrapper."""
+    from fastapi import HTTPException
+
+    local_calls = []
+
+    async def _mock_proxy_to_local(_req, _path):
+        local_calls.append(1)
+        if len(local_calls) == 1:
+            raise HTTPException(status_code=500, detail="backend busy")
+        return _local_stream_response("exception retry stream")
+
+    with (
+        patch("proxy.router.proxy_to_local", _mock_proxy_to_local),
+        patch("proxy.provider._get_local_concurrency_info", _free_concurrency()),
+        patch("proxy.provider.request_priority", return_value="low"),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(),
+            "v1/chat/completions",
+            _hybrid_config(),
+            _queue_cfg(local_slot_exhaustion_retry_attempts=1),
+        )
+
+    assert isinstance(result, StreamingResponse)
+    body = await _collect(result)
+    assert b"exception retry stream" in body
+    assert len(local_calls) == 2, "initial HTTPException dispatch + one retry"
+    assert result.headers.get("X-Provider") == "local-llama"

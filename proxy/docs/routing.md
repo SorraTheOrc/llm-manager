@@ -159,6 +159,15 @@ which logs `session_history_skipped session=… reason=aborted_turn` and leaves
 the stored history at the last *completed* turn. Completed turns (and the
 buffered path) keep the default `persist_history=True`.
 
+A **proxy-internal discard** of a local `StreamingResponse` (the proxy
+abandoned a stream it will not return — `llama_proxy.stream_internal_discard`
+on the request scope) is not a downstream abort (LP-0MXWBZU5A009KYLD): the
+generator close logs `Stream finished: reason=internally_discarded` and the
+history skip records `session_history_skipped session=… reason=internal_discard`,
+never `client_disconnect` / `aborted_turn`. Unmarked closes (in-loop
+`is_disconnected()` detection, the disconnect reaper's confirmed verdict, or an
+unconfirmed close) keep the `client_disconnect` attribution.
+
 Why: the aborted stream's partial assistant message used to be merged into the
 stored history, so the client's identical retry arrived with a message list
 *shorter* than the stored history. `compute_delta` then failed
@@ -2771,6 +2780,24 @@ Key semantics (see `proxy/proxy/provider.py` `_maybe_queue_for_local_slot` and
   `queued_duration` on the lease path reports the whole turn's wait. The
   enqueue line carries `spent_wait=` and `budget=` alongside the configured
   `max_wait=`.
+- **Post-queue re-dispatch is a fresh response** (LP-0MXWBZU5A009KYLD):
+  after a `local_lease_active` wait resolves with `_lease_action == "dispatch"`,
+  the re-dispatched response is routed through the same streaming-success
+  primitive as the loop's primary response. A 2xx local `StreamingResponse` is
+  returned to the caller as a streaming success (resolved-model header, local
+  400-streak reset, `streaming_success` attempt) — it is never classified as
+  empty (its body text reads as `""`), so it triggers no local empty retry, no
+  `local_provider_cooldown`, no false `client_disconnect` and no remote
+  fallback. The same guard covers responses replaced by a retry loop (slot
+  retry, 5xx retry, HTTPException retry, empty retry); a genuinely empty
+  non-streaming local 200 keeps the existing retry/cooldown/fallback behaviour.
+  A local `StreamingResponse` the proxy itself abandons is marked on the
+  request's ASGI scope (`llama_proxy.stream_internal_discard`) and its iterator
+  closed, so the generator-close attribution logs
+  `Stream finished: reason=internally_discarded` and
+  `session_history_skipped … reason=internal_discard` — never the misleading
+  downstream `client_disconnect` / `aborted_turn` pair. Real downstream
+  disconnects keep the `client_disconnect` attribution.
 - **Metrics**: contention-queue observability lives in the per-request log
   lines only — there are no cumulative counters and no dedicated Prometheus
   counters (LP-0MU4NACW9001WKBP: the cumulative queued-count / queued-duration

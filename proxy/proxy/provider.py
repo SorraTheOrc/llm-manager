@@ -21737,6 +21737,29 @@ async def _proxy_with_fallback_cycle(
                         # Local retry succeeded; re-enter success-path checks by
                         # re-processing the resolved response.
                         response = resolved_response
+                        # LP-0MXWBZU5A009KYLD: a 2xx ``StreamingResponse``
+                        # returned by the HTTP-exception retry is a streaming
+                        # success — route it through the shared
+                        # streaming-success primitive (the same path as the
+                        # lease re-dispatch) instead of the non-streaming
+                        # success/empty handling below.
+                        _stream_result = _route_redispatched_streaming_success(
+                            response, provider_name, provider_type, attempts,
+                            prev_provider, fallback_reason, path,
+                            session_id=_session_id,
+                            budget_evidence=_budget_evidence,
+                            request=request,
+                            provider_cfg=provider_cfg,
+                            body_json=body_json,
+                        )
+                        if _stream_result is not None:
+                            if _pending_reroute:
+                                _stream_result = _prepend_sse_comment(
+                                    _stream_result,
+                                    _pending_reroute.format(to=provider_name),
+                                )
+                                _pending_reroute = None
+                            return _stream_result
                         body_text = _response_body_text(response)
                         slot_info = _parse_slot_exhaustion(response)
                         if slot_info is None and not _is_http_error_status(response.status_code):
