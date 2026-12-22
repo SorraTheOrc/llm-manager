@@ -560,3 +560,109 @@ class TestBoundedPortValidationAndCaching:
         monkeypatch.setattr(rh, "_validate_child_port", lambda *a, **k: False)
         assert rh._discover_local_child_port(srv) is None
         assert rh._child_port_cache == {}
+
+
+@pytest.mark.asyncio
+async def test_status_with_live_idle_child_never_reports_stale_or_zero_slots(
+    tmp_path, monkeypatch
+):
+    """Parent AC4: after logrotate the status surface stays fresh and non-zero.
+
+    The 2026-12-20 shape: the current log is emptied by copytruncate while an
+    old rotated ``llama-server.N.log`` still carries a *dead* spawn line, and
+    the live child (idle) has its spawn line in the gzipped rotation. The
+    status endpoint must resolve the live child (never the dead port), so its
+    ``/slots`` read is live and it never reports ``slots_stale`` /
+    ``snapshot_too_old`` or ``available_slots=0``.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    import httpx
+    import proxy.server as server
+    from proxy.server import app
+
+    (tmp_path / "llama-server.log").write_bytes(b"")
+    dead = tmp_path / "llama-server.2.log"
+    dead.write_text(_DEAD_ROTATED_SPAWN, encoding="utf-8")
+    _future_mtime(dead)
+    gz = _write_gz(tmp_path / "llama-server.log-2026-12-19.gz", _LIVE_GZ_SPAWN)
+    _future_mtime(gz, 1)
+
+    monkeypatch.setattr(
+        rh, "_validate_child_port", lambda port, *a, **k: int(port) == 50381
+    )
+
+    import time
+
+    fake_slots = [{"slot_id": 0, "is_processing": False, "n_decoded": None}]
+    fetched_at = time.time()
+
+    async def _fake_counts(client, llama_port, **kwargs):
+        prov = kwargs.get("provenance_out")
+        if isinstance(prov, dict):
+            prov.update(
+                {"source": "upstream", "fetched_at": fetched_at, "upstream_calls": 1}
+            )
+        outcome = kwargs.get("status_out")
+        if isinstance(outcome, dict):
+            outcome.update({"status": 200, "reason": None})
+        return (1, 1)
+
+    async def _fake_detail(llama_port, **kwargs):
+        prov = kwargs.get("provenance_out")
+        if isinstance(prov, dict):
+            prov.update(
+                {"source": "upstream", "fetched_at": fetched_at, "upstream_calls": 0}
+            )
+        outcome = kwargs.get("status_out")
+        if isinstance(outcome, dict):
+            outcome.update({"status": 200, "reason": None})
+        return fake_slots
+
+    slots_detail_mock = AsyncMock(side_effect=_fake_detail)
+    slots_counts_mock = AsyncMock(side_effect=_fake_counts)
+
+    class _FakeLock:
+        def locked(self):
+            return False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    async def fake_query():
+        return {"llama_server_running": True}
+
+    transport = httpx.ASGITransport(app=app)
+    with patch("proxy.server.query_llama_status", side_effect=fake_query), \
+            patch.object(server, "current_model", "Qwen"), \
+            patch.object(server, "model_switch_refcount", 0), \
+            patch.object(server, "model_switch_lock", _FakeLock()), \
+            patch.object(server, "background_loads", {}), \
+            patch.object(server, "local_dispatch_records", {}), \
+            patch.object(server, "local_dispatch_records_lock", _FakeLock()), \
+            patch.object(server, "log_dir", tmp_path), \
+            patch.object(server, "llama_process", SimpleNamespace(pid=1287310)), \
+            patch.object(
+                server,
+                "config",
+                {"server": {"llama_server_port": 8080, "llama_router_mode": True}},
+            ), \
+            patch("proxy.observability._query_slots_detail", slots_detail_mock), \
+            patch("proxy.observability._query_slots", slots_counts_mock):
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as ac:
+            resp = await ac.get("/llama/local/status")
+
+    assert resp.status_code == 200
+    j = resp.json()
+    # The live child was resolved (never the dead rotated port).
+    assert slots_counts_mock.await_args is not None
+    assert slots_counts_mock.await_args.args[1] == 50381
+    assert j["slots_stale"] is False
+    assert j["slots_stale_reason"] != "snapshot_too_old"
+    assert j["available_slots"] > 0
