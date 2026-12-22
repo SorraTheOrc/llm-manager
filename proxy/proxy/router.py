@@ -1195,7 +1195,7 @@ async def _update_session_and_slot(
                             server_config=_sidecar_server_cfg,
                         )
                         if _sidecar_tokens > 0:
-                            write_slot_ratio_sidecar(
+                            _sidecar_written = write_slot_ratio_sidecar(
                                 slot_filename,
                                 session_id=session_id,
                                 model=srv.current_model,
@@ -1203,6 +1203,28 @@ async def _update_session_and_slot(
                                 prompt_tokens=_sidecar_tokens,
                                 messages=_sidecar_messages,
                             )
+                            if _sidecar_written:
+                                # Per-save pairing outcome (LP-0MXKS3P0G005MDYM
+                                # AC2): every `slot_save success` maps 1:1 to a
+                                # sidecar write, a skip or a failure line, so
+                                # the reconciliation can join saves to sidecar
+                                # outcomes per save with a zero remainder
+                                # instead of comparing separate totals.
+                                srv.logger.info(
+                                    "slot_sidecar_written source=router "
+                                    "session=%s slot=%s cached_tokens=%s",
+                                    session_id[:8] if session_id else "unknown",
+                                    slot_id,
+                                    _sidecar_tokens,
+                                )
+                            else:
+                                srv.logger.info(
+                                    "slot_sidecar_write_failed "
+                                    "reason=write_returned_false source=router "
+                                    "pairing=no_sidecar session=%s slot=%s",
+                                    session_id[:8] if session_id else "unknown",
+                                    slot_id,
+                                )
                         else:
                             # LP-0MVVX6RAR002QAUT AC2: a 0-token fallback
                             # used to leave an unseedable snapshot with no log

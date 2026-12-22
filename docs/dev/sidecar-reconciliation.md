@@ -44,3 +44,26 @@ logged nothing — neither a sidecar nor a skip. That branch is now logged as
 It stored *bin* names in a set and tested `name + ".ratio.json" in set`, so
 nothing ever matched and every snapshot read as unpaired. Pinned by
 `test_a_paired_snapshot_is_counted_as_paired`.
+
+## Per-save outcomes and the session unit (completion of LP-0MXKS3P0G005MDYM)
+
+The router logs an explicit outcome for every `slot_save success` it writes a
+snapshot for:
+
+| log line | meaning |
+|---|---|
+| `slot_sidecar_written source=router session=… slot=… cached_tokens=…` | the sidecar was paired for this save |
+| `slot_sidecar_write_skipped reason=no_session_id\|no_current_model source=router` | block-level skip (the save lacks the identity it needs) |
+| `slot_sidecar_write_skipped reason=no_trustworthy_count source=router` | no trustworthy token count; no sidecar invented |
+| `slot_sidecar_write_failed reason=… source=router\|dispatch` | a paired write failed |
+
+`scripts/reconcile_slot_sidecars.py` counts those outcomes beside the logged
+saves and reports `saves_unreconciled` — saves with no named outcome. The
+remainder is zero once every save maps to one of the rows above (the
+`slot_sidecar_written` line is emitted by the router after this change
+deploys).
+
+The same report states the unpaired share in **both units**: event-denominated
+(unpaired snapshots / snapshots in the window) and session-denominated
+(sessions with an unpaired snapshot / sessions with a snapshot in the window),
+so a single busy session cannot carry the number.

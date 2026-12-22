@@ -131,3 +131,185 @@ def test_router_logs_the_block_level_skip_reason():
 
     assert "no_session_id" in source
     assert "no_current_model" in source
+
+
+def _written(minute: int) -> str:
+    return (
+        f"2026-12-12 18:{minute:02d}:01,000 - INFO - slot_sidecar_written "
+        f"source=router session=herdr-1 slot=0 cached_tokens=900\n"
+    )
+
+
+def test_a_written_sidecar_reconciles_the_logged_save(tmp_path):
+    """AC2: a save with a sidecar write outcome is accounted, remainder zero."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _touch(cache / "slot_herdr-1.bin", dt.datetime(2026, 12, 12, 18, 30))
+    _touch(cache / "slot_herdr-1.bin.ratio.json", dt.datetime(2026, 12, 12, 18, 30))
+    log = _log(tmp_path, [_save(30), _written(30)])
+
+    result = _module().collect(log.parent, cache, SINCE, UNTIL)
+
+    assert result["sidecar_writes_logged"] == 1
+    assert result["saves_accounted"] == 1
+    assert result["saves_unreconciled"] == 0
+
+
+def test_a_save_with_no_outcome_is_unreconciled(tmp_path):
+    """AC2: a successful save with neither write nor skip/failure is a gap."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _touch(cache / "slot_herdr-1.bin", dt.datetime(2026, 12, 12, 18, 30))
+    log = _log(tmp_path, [_save(30)])
+
+    result = _module().collect(log.parent, cache, SINCE, UNTIL)
+
+    assert result["saves_accounted"] == 0
+    assert result["saves_unreconciled"] == 1
+    assert "unreconciled" in _module().verdict(result)
+
+
+def test_a_router_skip_accounts_for_the_save(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _touch(cache / "slot_herdr-1.bin", dt.datetime(2026, 12, 12, 18, 30))
+    log = _log(tmp_path, [
+        _save(30),
+        "2026-12-12 18:30:01,000 - INFO - slot_sidecar_write_skipped "
+        "reason=no_current_model source=router session=herdr-1 slot=0\n",
+    ])
+
+    result = _module().collect(log.parent, cache, SINCE, UNTIL)
+
+    assert result["router_skips_logged"] == 1
+    assert result["saves_accounted"] == 1
+    assert result["saves_unreconciled"] == 0
+
+
+def test_unpaired_share_is_reported_by_session_as_well_as_event(tmp_path):
+    """AC4: the same share in event and session units."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _touch(cache / "slot_session-a.bin", dt.datetime(2026, 12, 12, 18, 10))
+    _touch(cache / "slot_session-a.bin.ratio.json", dt.datetime(2026, 12, 12, 18, 10))
+    _touch(cache / "slot_session-a.bin", dt.datetime(2026, 12, 12, 18, 20))
+    _touch(cache / "slot_session-a.bin.ratio.json", dt.datetime(2026, 12, 12, 18, 20))
+    _touch(cache / "slot_session-b.bin", dt.datetime(2026, 12, 12, 18, 30))
+    log = _log(tmp_path, [_save(30)])
+
+    result = _module().collect(log.parent, cache, SINCE, UNTIL)
+
+    assert result["snapshots_in_window"] == 2
+    assert result["unpaired_in_window"] == 1
+    assert result["sessions_in_window"] == 2
+    assert result["unpaired_sessions_in_window"] == 1
+    assert result["unpaired_event_share"] == 0.5
+    assert result["unpaired_session_share"] == 0.5
+
+
+def _router_srv(model="Qwen3", logger=None):
+    import logging
+    from unittest.mock import AsyncMock, MagicMock
+
+    srv = MagicMock()
+    srv.current_model = model
+    srv.logger = logger or logging.getLogger("llama-proxy.router-test")
+    sm = MagicMock()
+    sm.set_restore_confirmed = AsyncMock()
+    sm.update_messages = AsyncMock()
+    sm.get = AsyncMock(return_value=None)
+    srv.session_manager = sm
+    return srv
+
+
+def _run_router_save(tmp_path, monkeypatch, *, session_id, model):
+    import asyncio
+    import json
+    import logging
+    from unittest.mock import MagicMock
+
+    import proxy.router as router
+
+    messages = [
+        {"role": "system", "content": "You are a helpful agent."},
+        {"role": "user", "content": "hi"},
+    ]
+    cache = tmp_path / "slot-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    filename = cache / f"slot_{session_id}.bin"
+    filename.write_bytes(b"KV")
+
+    async def _fake_save(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(router, "_save_slot_snapshot", _fake_save, raising=False)
+    monkeypatch.setattr(
+        router, "_detect_restore_signal_from_llama_log", lambda *a, **k: False
+    )
+    body = {
+        "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+        "usage": {
+            "prompt_tokens": 90_000,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": 30_000},
+        },
+    }
+    response = MagicMock()
+    response.content = json.dumps(body).encode("utf-8")
+    response.headers = {}
+    srv = _router_srv(
+        model=model, logger=logging.getLogger("llama-proxy.router-test")
+    )
+    asyncio.run(
+        router._update_session_and_slot(
+            srv,
+            session_id,
+            {"messages": messages},
+            False,
+            [],
+            len(messages),
+            response,
+            llama_port=8080,
+            slot_id=0,
+            slot_filename=str(filename),
+            slot_timeout=3.0,
+            slot_model_payload="Qwen3",
+            slot_enabled=True,
+            upstream_status=200,
+        )
+    )
+    return filename
+
+
+def test_router_save_with_session_and_model_writes_sidecar(tmp_path, monkeypatch, caplog):
+    """AC5: a slot save with a session and a model pairs its sidecar."""
+    import logging
+
+    from proxy.slot_cache_ratio import read_slot_ratio_sidecar, sidecar_path
+
+    caplog.set_level(logging.INFO, logger="llama-proxy.router-test")
+    filename = _run_router_save(
+        tmp_path, monkeypatch, session_id="router-save-session", model="Qwen3"
+    )
+
+    assert sidecar_path(filename).exists()
+    assert read_slot_ratio_sidecar(filename) is not None
+    assert "slot_sidecar_written source=router" in caplog.text
+
+
+def test_router_save_without_current_model_logs_reason_and_no_sidecar(
+    tmp_path, monkeypatch, caplog
+):
+    """AC5: a save with no current model logs the skip reason, not silence."""
+    import logging
+
+    from proxy.slot_cache_ratio import sidecar_path
+
+    caplog.set_level(logging.INFO, logger="llama-proxy.router-test")
+    filename = _run_router_save(
+        tmp_path, monkeypatch, session_id="router-save-session", model=None
+    )
+
+    assert not sidecar_path(filename).exists()
+    assert "slot_sidecar_write_skipped reason=no_current_model" in caplog.text
+    assert "source=router" in caplog.text
