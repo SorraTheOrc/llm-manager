@@ -1,9 +1,4 @@
 
-# <!-- REFACTOR-LP-0MXL1NLK7007X0OA
-# smell: unused_import
-# severity: critical
-# description: Local variable `slot` is assigned to but never used
-# -->
 """Adopting engine-written snapshots at seed time (LP-0MXKZGJVS00182TC).
 
 llama-server writes `slot_<session>.bin` itself (`--slot-save-path`), so those
@@ -64,10 +59,13 @@ def test_a_matching_record_pairs_the_snapshot(tmp_path, monkeypatch):
     assert slot_cache_ratio.sidecar_path(slot).exists()
 
 
-def test_no_record_means_no_sidecar(tmp_path, monkeypatch):
-    """Never invent a token count."""
+def test_no_record_means_no_sidecar(tmp_path, monkeypatch, caplog):
+    """Never invent a token count — and record the skip reason."""
+    import logging
+
     from proxy import provider
 
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
     monkeypatch.setattr(provider, "get_recorded_prompt_prefix", lambda *_a, **_k: None, raising=False)
     slot = _engine_snapshot(tmp_path)
 
@@ -79,10 +77,15 @@ def test_no_record_means_no_sidecar(tmp_path, monkeypatch):
         is None
     )
     assert not slot_cache_ratio.sidecar_path(slot).exists()
+    assert "slot_sidecar_adopt_skipped" in caplog.text
+    assert "reason=no_trustworthy_count" in caplog.text
 
 
-def test_a_prefix_mismatch_is_refused(tmp_path, monkeypatch):
+def test_a_prefix_mismatch_is_refused(tmp_path, monkeypatch, caplog):
     """The recorded prefix must still cover the incoming conversation."""
+    import logging
+
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
     changed = [dict(CONVERSATION[0], content="A completely different system prompt.")]
     changed += CONVERSATION[1:]
     _record_prefix(monkeypatch, 1234, CONVERSATION)
@@ -96,6 +99,8 @@ def test_a_prefix_mismatch_is_refused(tmp_path, monkeypatch):
         is None
     )
     assert not slot_cache_ratio.sidecar_path(slot).exists()
+    assert "slot_sidecar_adopt_skipped" in caplog.text
+    assert "reason=prefix_mismatch" in caplog.text
 
 
 def test_adoption_is_idempotent(tmp_path, monkeypatch):
@@ -114,23 +119,34 @@ def test_adoption_is_idempotent(tmp_path, monkeypatch):
     assert first["cached_tokens"] == second["cached_tokens"]
 
 
-def test_a_raising_writer_fails_open(tmp_path, monkeypatch):
-    """The seed path must never raise, whatever the writer does."""
+def test_a_raising_writer_fails_open(tmp_path, monkeypatch, caplog):
+    """The seed path must never raise, whatever the writer does.
+
+    Exercises ``seed_cached_ratio`` itself (the routing-path entry point): a
+    raising writer leaves the pre-change outcome — ``None``, the snapshot is
+    reported ``missing_sidecar`` and the seed does not raise.
+    """
+    import logging
+
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
     _record_prefix(monkeypatch, 1234, CONVERSATION)
-    slot = _engine_snapshot(tmp_path)
+    _engine_snapshot(tmp_path, f"slot_{SESSION}.bin")
 
     def _boom(*_a, **_k):
         raise RuntimeError("writer exploded")
 
     monkeypatch.setattr(slot_cache_ratio, "write_slot_ratio_sidecar", _boom)
 
-    assert (
-        slot_cache_ratio._adopt_engine_snapshot(
-            slot, model_name=MODEL, session_id=SESSION, messages=CONVERSATION,
-            server_config={},
-        )
-        is None
+    result = slot_cache_ratio.seed_cached_ratio(
+        {"session_slot_save_path": str(tmp_path)},
+        {"messages": CONVERSATION},
+        MODEL,
+        SESSION,
+        10_000,
     )
+
+    assert result is None
+    assert "outcome=missing_sidecar" in caplog.text
 
 
 def test_missing_identity_is_refused_and_logged(tmp_path, caplog):
