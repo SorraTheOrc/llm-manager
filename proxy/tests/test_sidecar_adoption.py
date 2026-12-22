@@ -160,7 +160,8 @@ def test_seed_path_adopts_before_reporting_missing_sidecar(tmp_path, monkeypatch
         return real(*a, **k)
 
     monkeypatch.setattr(slot_cache_ratio, "_adopt_engine_snapshot", _counted)
-    slot = _engine_snapshot(tmp_path, f"slot_{SESSION}.bin")
+    # The snapshot file's existence is the setup; its path is never inspected.
+    _engine_snapshot(tmp_path, f"slot_{SESSION}.bin")
     _record_prefix(monkeypatch, 500, CONVERSATION)
 
     slot_cache_ratio.seed_cached_ratio(
