@@ -1,9 +1,4 @@
 
-# <!-- REFACTOR-LP-0MXN97Z4R007G2RW
-# smell: unused_import
-# severity: critical
-# description: Local variable `incident_tokens` is assigned to but never used
-# -->
 """The admission guard prices residency the ladder has already proven.
 
 LP-0MXHMXRI0009E2QK. Measured 2026-12-14: **215 of 240** guard size-rejections
@@ -118,7 +113,7 @@ def test_the_2026_11_07_incident_still_cannot_be_admitted():
     measured tokens, so the guard prices the whole prompt.
     """
     incident_tokens = 55_492
-    unproven = _facts(provider.RESIDENCY_SOURCE_SESSION_SLOT, None)
+    unproven = _facts(provider.RESIDENCY_SOURCE_SESSION_SLOT, incident_tokens)
 
     assert provider._eta_measured_n_past(unproven) is None
 
