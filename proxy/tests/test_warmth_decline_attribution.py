@@ -139,12 +139,6 @@ def test_each_decline_reason_comes_from_its_own_scenario(
     decision, own, credit, min_ratio, expected
 ):
     """The reason is derived, not guessed: one scenario per vocabulary value."""
-    facts = provider.ResidentPrefixFacts(
-        n_past_actual=int(own * 1000),
-        reuse_ratio=own,
-        slot_owner_session=SESSION,
-        source=provider.RESIDENCY_SOURCE_MEASURED,
-    )
     # Mirror the derivation the verdict performs.
     if credit is None:
         reason = None
