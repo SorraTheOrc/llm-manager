@@ -10238,3 +10238,67 @@ class TestPromptCacheProvenance:
         assert reporting.summary_to_json(summary)["prompt_cache"][
             "unmeasured_samples"
         ] == 1
+
+
+# ---------------------------------------------------------------------------
+# The run-failure exception (LP-0MXALN4B0008DD17)
+# ---------------------------------------------------------------------------
+
+
+class TestAnalysisError:
+    """``AnalysisError`` is the CLI's failure contract, so pin its shape.
+
+    LP-0MXALN4B0008DD17 renamed ``AnalysisFailure`` to an Error-suffixed name
+    (ruff N818). ``main()`` catches exactly this class, so the name and the
+    ``detail``/``code`` pair it carries — the operator-facing text plus the
+    exit code the run returns — are both part of the contract.
+    """
+
+    def test_exception_class_is_error_suffixed(self):
+        """A non-Error-suffixed name regresses the ruff N818 finding."""
+        import analyze_proxy_usage as cli
+
+        assert cli.AnalysisError.__name__.endswith("Error")
+
+    def test_carries_operator_detail_and_exit_code(self):
+        import analyze_proxy_usage as cli
+
+        exc = cli.AnalysisError("window start must be before window end", 2)
+
+        assert exc.detail == "window start must be before window end"
+        assert exc.code == 2
+        assert str(exc) == "window start must be before window end"
+
+    def test_exit_code_defaults_to_one(self):
+        """The soft-error default is the plain failure exit code."""
+        import analyze_proxy_usage as cli
+
+        assert cli.AnalysisError("nope").code == 1
+
+    def test_main_maps_the_exception_to_its_exit_code_and_stderr(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """A soft error becomes ``error: <detail>`` on stderr plus its code."""
+        import analyze_proxy_usage as cli
+
+        def _boom(**_kwargs):
+            raise OSError("log dir vanished")
+
+        monkeypatch.setattr(cli.reporting, "run_analysis", _boom)
+
+        code = cli.main(
+            [
+                "--log-dir",
+                str(tmp_path),
+                "--start",
+                "2026-11-03 15:00:00",
+                "--end",
+                "2026-11-04 15:00:00",
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--no-discord",
+            ]
+        )
+
+        assert code == 1
+        assert "error: log dir vanished" in capsys.readouterr().err
