@@ -1,10 +1,3 @@
-
-# <!-- REFACTOR-LP-0MXS0MXM0005VJF7
-# smell: unused_import
-# severity: critical
-# description: Local variable `no_slot_total` is assigned to but never used
-# -->
-
 """CSV and Markdown report generation, plus the end-to-end analysis runner.
 
 Outputs (per acceptance criteria):
@@ -3259,7 +3252,6 @@ def _residency_attribution_metrics(summary: AnalysisResult) -> dict:
     no_prior_total = int(
         unmeasured_reasons.get("unavailable:no_prior_measurement", 0)
     )
-    no_slot_total = int(unmeasured_reasons.get("unavailable:no_slot", 0))
 
     stale_by_class = {
         cls: {
