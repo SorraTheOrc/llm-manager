@@ -79,7 +79,7 @@ is the definition of the 4.9/h baseline.
 | `LP-0MXMI4S79001IMJP` | large-append cap | **validated** | `routing_large_append_capped=1331` (`full_prefill=75`) |
 | `LP-0MXN6C33G006WO59` | seed coverage bound | **validated** | corrected seeds n=374, coverage p50 **0.587** (baseline 0.335) |
 | `LP-0MXHMXRI0009E2QK` | guard prices proven residency | **validated** (mechanism exercised) | size rejects with credit **30 of 538 (6 %)**; ≥128k zero-credit **101 of 102** |
-| `LP-0MXNCZJF3004O8VE` | recorded_prefix bound | **refuted** | bound refuted before revert — **12 of 42 aborts** followed `recorded_prefix`; reverted by `LP-0MXNT9QQE009RLFE`; in this window 1 of 4 real aborts follows a `recorded_prefix` ladder decision (guard `priced_basis=measured`) |
+| `LP-0MXNCZJF3004O8VE` | recorded_prefix bound | **refuted** | bound refuted before revert — **12 of 42 aborts** followed `recorded_prefix`; reverted by `LP-0MXNT9QQE009RLFE`; in this window **0 of 4** real aborts are attributed to `recorded_prefix` after the revert gate (`LP-0MXNT9QQE009RLFE`) |
 | `LP-0MXMI4T8N006NR8B` | deferred snapshot save | **validated** | `deferred_recorded=2937`, `completed=53`, `abandoned=248` |
 | `LP-0MXNI4MCY000Q1NL` | snapshot on turn completion | **validated** | `slot_save source=completion=54` |
 | `LP-0MXMHWQ77004W6LY` | promotion names its reason | **validated** | promoted rows: `too_large=257`, `none=0` |

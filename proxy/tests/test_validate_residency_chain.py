@@ -268,12 +268,13 @@ def test_only_a_real_abort_is_joined_to_a_rung(tmp_path):
     (tmp_path / "proxy.log").write_text(
         "\n".join(
             [
-                "2026-12-22 10:00:00,000 - INFO - routing_resident_prefix "
+                # Date it before the revert: the guard could still price the rung.
+                "2026-12-14 22:30:00,000 - INFO - routing_resident_prefix "
                 "decision=admit estimated_tokens=40000 residency_source=recorded_prefix session=s1",
-                "2026-12-22 10:01:00,000 - WARNING - measured_cache_abort session=s1 "
+                "2026-12-14 22:31:00,000 - WARNING - measured_cache_abort session=s1 "
                 "detail=within_eta_budget → measured deficit fits the prefill budget, "
                 "continuing local dispatch",
-                "2026-12-22 10:02:00,000 - WARNING - measured_cache_abort session=s1 "
+                "2026-12-14 22:32:00,000 - WARNING - measured_cache_abort session=s1 "
                 "detail=deficit_over_bound priced_basis=measured → cancelling local dispatch early",
             ]
         )
@@ -281,7 +282,7 @@ def test_only_a_real_abort_is_joined_to_a_rung(tmp_path):
         encoding="utf-8",
     )
 
-    data = mod.collect(tmp_path, "2026-12-22 10:00:00", "2026-12-22 12:00:00")
+    data = mod.collect(tmp_path, "2026-12-14 00:00:00", "2026-12-15 00:00:00")
 
     assert data["measured_cache_abort_diagnostics"] == 1
     assert data["measured_cache_abort"] == 1
