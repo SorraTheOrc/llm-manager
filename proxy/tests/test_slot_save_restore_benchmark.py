@@ -496,6 +496,78 @@ def test_completion_falls_back_to_the_fixture_token_count():
 
 
 # ---------------------------------------------------------------------------
+# Memory mode: /proc/meminfo snapshot and snapshot read-back bandwidth
+# ---------------------------------------------------------------------------
+
+
+def test_meminfo_parses_proc_meminfo_and_is_empty_when_unreadable(monkeypatch):
+    monkeypatch.setattr(
+        m.Path,
+        "read_text",
+        lambda self, *a, **k: "MemTotal: 1000 kB\nMemAvailable: 500 kB\n",
+    )
+
+    assert m._meminfo() == {"MemTotal": 1000, "MemAvailable": 500}
+
+    def unreadable(self, *a, **k):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(m.Path, "read_text", unreadable)
+
+    assert m._meminfo() == {}
+
+
+def test_read_bandwidth_measures_snapshot_and_handles_missing(tmp_path):
+    path = tmp_path / "snap.bin"
+    path.write_bytes(b"x" * 4096)
+
+    read_bytes, elapsed = m._read_bandwidth(path)
+
+    assert read_bytes == 4096
+    assert elapsed is not None and elapsed >= 0
+    assert m._read_bandwidth(None) == (None, None)
+    assert m._read_bandwidth(tmp_path / "missing.bin") == (None, None)
+
+
+def test_run_memory_mode_reads_meminfo_and_snapshot_bandwidth(tmp_path, monkeypatch):
+    recorder = _Recorder(_slot_handler(tmp_path))
+    meminfos = iter(
+        [
+            {"MemAvailable": 8_192, "Cached": 100},
+            {"MemAvailable": 8_192, "Cached": 200},
+        ]
+    )
+    calls = []
+
+    def fake_meminfo():
+        calls.append("meminfo")
+        return next(meminfos)
+
+    monkeypatch.setattr(m, "_meminfo", fake_meminfo)
+    bandwidth_paths = []
+
+    def fake_bandwidth(path):
+        bandwidth_paths.append(path)
+        return len("snapshot"), 0.002
+
+    monkeypatch.setattr(m, "_read_bandwidth", fake_bandwidth)
+
+    result = m.run_memory_mode(
+        fixtures=[_fixture()],
+        client=_client(recorder),
+        snapshot_dir=tmp_path,
+        run_label="memtest",
+    )
+
+    assert calls == ["meminfo", "meminfo"]
+    assert bandwidth_paths == [tmp_path / m.snapshot_filename(_fixture(), 0, "memtest")]
+    assert result["snapshots"] == 1
+    assert result["budget"]["bytes"] == int(8_192 * 1024 * 0.25)
+    assert result["on_disk"]["total_bytes"] == len("snapshot")
+    assert result["read_back"]["samples"] == 1
+
+
+# ---------------------------------------------------------------------------
 # Results artifacts: results/<run-label>/raw.json + markdown
 # ---------------------------------------------------------------------------
 

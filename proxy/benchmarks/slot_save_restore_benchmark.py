@@ -1248,6 +1248,42 @@ def _erase_slot(
     return row
 
 
+def _meminfo() -> dict[str, int]:
+    """Current ``/proc/meminfo`` as KiB integers (empty when unreadable)."""
+    try:  # run as `python3 -m benchmarks.…` from proxy/
+        from benchmarks import memory_pressure
+    except ImportError:  # repo root on sys.path
+        from proxy.benchmarks import memory_pressure
+
+    try:
+        return memory_pressure.parse_meminfo(Path("/proc/meminfo").read_text())
+    except OSError:
+        return {}
+
+
+def _read_bandwidth(path: Path | None) -> tuple[int | None, float | None]:
+    """Sequential read of *path* to /dev/null, as the restore path would read it.
+
+    Returns ``(bytes, elapsed_s)``. Reading the file is the measurement: the
+    proxy's restore reads the whole snapshot, so the page-cache residency of the
+    file is exactly what makes that read cheap or expensive.
+    """
+    if path is None:
+        return None, None
+    started = time.monotonic()
+    total = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+    except OSError:
+        return None, None
+    return total, round(time.monotonic() - started, 4)
+
+
 def run_memory_mode(
     *,
     fixtures: Sequence[Fixture],
