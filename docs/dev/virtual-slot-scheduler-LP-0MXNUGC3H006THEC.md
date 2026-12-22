@@ -5,8 +5,11 @@ local*). Module: `proxy/proxy/virtual_slot_scheduler.py`.
 
 ## Why
 
-`session_slot_pool_size: 2` is the **physical** GPU slot geometry (2 x 327,680 =
-655,360 tokens total) and this change does not touch it. Two sessions can hold a
+At the time of this record `session_slot_pool_size: 2` was the **physical** GPU
+slot geometry (2 x 327,680 = 655,360 tokens total) and this change does not
+touch it. Since LP-0MXXWGOKK004NA6U the shipped geometry is 4 x 163,840 =
+655,360 tokens total (clamp 159,744); the scheduler preserves whatever
+geometry is configured. With two slots, two sessions could hold a
 physical slot at once and every other session falls back remote
 (`local_concurrency_limit` 649 times in the 2026-12-14 3 h window). The problem
 is not the geometry but the lease lifetime: a finished turn keeps its inactive
@@ -102,9 +105,11 @@ All keys live in the `server` block of `proxy/config.yaml` (documented there):
 | `session_snapshot_restore_cooldown_seconds` | `300` | No-thrash cooldown after a failure/invalidation |
 | `session_snapshot_retention_priority_seconds` | `900` | Window in which a returning session's snapshot keeps eviction priority |
 
-Geometry is never written by this module: `session_slot_pool_size` stays `2` and
-`local_model_ctx_size` stays `655360`, i.e. 327,680 per slot
-(`virtual_slot_scheduler.geometry_summary` reports it, tests assert it).
+Geometry is never written by this module: at the time of this record
+`session_slot_pool_size` stayed `2` (now 4 since LP-0MXXWGOKK004NA6U) and
+`local_model_ctx_size` stays `655360`, i.e. 327,680 per slot then and 163,840
+per slot at the shipped 4 slots (`virtual_slot_scheduler.geometry_summary`
+reports it, tests assert it).
 
 ## Bake-off re-run with the busy gate fixed — verdict **GO**
 

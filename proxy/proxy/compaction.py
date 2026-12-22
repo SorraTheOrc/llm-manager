@@ -249,8 +249,10 @@ def compaction_trigger_tokens(mode: str, config: dict) -> int:
     where the per-slot threshold uses the same clamp as the routing
     machinery (``ctx_size // slots - 4096`` headroom, LP-0MSAZXXDY005AWA1).
     The product is rounded half-up so the operator-approved constants
-    resolve exactly. With the mode axis removed the slot pool is fixed at 2
-    (LP-0MVDT94F0003VHUA); the *mode* argument is accepted for backward
+    resolve exactly. With the mode axis removed the slot pool follows the
+    configured ``session_slot_pool_size`` (currently 4,
+    LP-0MXXWGOKK004NA6U; LP-0MVDT94F0003VHUA removed the mode overrides);
+    the *mode* argument is accepted for backward
     compatibility (compaction is disabled in the shipped config,
     ``compaction_trigger_ratio: 0``).
 

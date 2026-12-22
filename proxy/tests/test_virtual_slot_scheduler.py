@@ -199,7 +199,7 @@ class TestConfiguration:
             "session_snapshot_retention_priority_seconds: 900",
         ):
             assert key in text
-        assert "session_slot_pool_size: 2" in text
+        assert "session_slot_pool_size: 4" in text
         assert "local_model_ctx_size: 655360" in text
 
 

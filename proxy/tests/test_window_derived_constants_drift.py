@@ -62,8 +62,9 @@ THRESHOLDS_JSON = REPO_ROOT / "docs" / "dev" / "context-budget.thresholds.json"
 LLAMA_ALERTS = REPO_ROOT / "monitoring" / "llama_memory_alerts.yaml"
 HOST_ALERTS = REPO_ROOT / "monitoring" / "host_memory_alerts.yaml"
 
-#: The geometry is fixed by decision for this ladder (2 slots, q8_0 K/V).
-EXPECTED_SLOTS = 2
+#: The live geometry is the 4-slot pool at the adopted 655,360 window
+#: (LP-0MXXWGOKK004NA6U; it was 2 at the window raise, q8_0 K/V).
+EXPECTED_SLOTS = 4
 #: Rounding tolerance for the economic ceiling: the configured absolute is the
 #: ratio's product rounded down to a clean thousand.
 CEILING_ROUNDING_TOKENS = 1000
@@ -130,8 +131,8 @@ def test_proxy_window_matches_the_preset() -> None:
     )
 
 
-def test_slot_geometry_is_the_fixed_two_slot_pool() -> None:
-    """The derived constants below assume the 2-slot pool the item fixed."""
+def test_slot_geometry_is_the_fixed_four_slot_pool() -> None:
+    """The derived constants below assume the 4-slot pool."""
     assert server_cfg()["session_slot_pool_size"] == EXPECTED_SLOTS
 
 
@@ -142,11 +143,11 @@ def test_routing_clamp_follows_the_window() -> None:
     expected = ctx // slots - _LOCAL_ROUTING_OUTPUT_HEADROOM
 
     assert effective_per_slot_threshold(ctx, slots) == expected
-    assert expected == 323_584, "documented clamp at the adopted window"
+    assert expected == 159_744, "documented clamp at the adopted window, 4 slots"
 
 
-def test_warm_threshold_is_the_economic_ceiling_of_the_window() -> None:
-    """The warm cap is ratio x window, capped by the physical clamp."""
+def test_warm_threshold_is_capped_by_the_physical_clamp_at_four_slots() -> None:
+    """The configured warm absolute stays the ceiling; the clamp binds at 4 slots."""
     cfg = proxy_config()
     srv = cfg["server"]
     ctx = preset_ctx_size()
@@ -154,6 +155,7 @@ def test_warm_threshold_is_the_economic_ceiling_of_the_window() -> None:
     clamp = effective_per_slot_threshold(ctx, slots)
     product = srv["local_large_context_economic_ceiling_ratio"] * ctx
     warm = srv["local_large_context_warm_cache_threshold"]
+    _, effective_warm = _effective_large_context_thresholds(cfg)
 
     assert warm <= product + CEILING_ROUNDING_TOKENS, (
         "the configured warm cap exceeds the economic ceiling the ratio "
@@ -164,7 +166,8 @@ def test_warm_threshold_is_the_economic_ceiling_of_the_window() -> None:
         "the warm cap is below the ceiling the ratio produces, so the window "
         "raise did not reach the routing threshold"
     )
-    assert warm < clamp, "the warm cap must stay inside the physical clamp"
+    assert clamp < warm, "the physical clamp binds at the 4-slot geometry"
+    assert effective_warm == clamp
 
 
 def test_routing_band_resolves_to_the_derived_values() -> None:
@@ -177,7 +180,9 @@ def test_routing_band_resolves_to_the_derived_values() -> None:
     )
 
     assert cold == srv["local_large_context_cold_cache_threshold"]
-    assert warm == srv["local_large_context_warm_cache_threshold"]
+    # At 4 slots the physical clamp is the binding term; the configured
+    # warm absolute (300,000) stays an upper bound.
+    assert warm == clamp
     assert 0 < cold < warm <= clamp, (
         "the (cold, warm] band must stay non-empty below the physical clamp"
     )
@@ -203,7 +208,7 @@ def test_compaction_trigger_is_derived_from_the_new_clamp() -> None:
     trigger = compaction_trigger_tokens("fast", enabled)
 
     assert trigger == round(0.7 * clamp)
-    assert trigger == 226_509, "documented trigger at the adopted window"
+    assert trigger == 111_821, "documented trigger at the adopted 4-slot geometry"
     # Shipped config disables compaction; that must not hide the derivation.
     assert compaction_trigger_tokens("fast", cfg) == 0
 
@@ -318,9 +323,10 @@ def test_preset_matches_the_measurement_record() -> None:
 
     assert int(qwen["ctx-size"]) == record["adoption"]["ctx_size"]
     assert int(qwen["cache-ram"]) == record["host_geometry"]["cache_ram_mib"]
-    assert record["adoption"]["per_slot_ctx"] == (
-        int(qwen["ctx-size"]) // EXPECTED_SLOTS
-    )
+    # The ladder record was measured at the 2-slot geometry; pin it to the
+    # geometry it recorded, not the live slot count that moved later.
+    record_slots = record["host_geometry"]["slots"]
+    assert record["adoption"]["per_slot_ctx"] == int(qwen["ctx-size"]) // record_slots
 
 
 def test_agent_context_budget_is_not_a_window_constant() -> None:

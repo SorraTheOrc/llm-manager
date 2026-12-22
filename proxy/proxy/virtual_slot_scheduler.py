@@ -5,7 +5,7 @@ LP-0MXNUGC3H006THEC (epic LP-0MXNUFNZM003YTA9, step 4).
 Why
 ---
 
-``session_slot_pool_size: 2`` is the physical GPU slot geometry (2 x 327,680 =
+``session_slot_pool_size`` (shipped 4 since LP-0MXXWGOKK004NA6U; 2 x 327,680 when the scheduler landed) defines the physical GPU slot geometry (4 x 163,840 =
 655,360 tokens total, unchanged by this module). Two sessions can hold a
 physical slot at once; every other session falls back remote
 (``local_concurrency_limit`` 649 times in the 2026-12-14 3 h window), and a
@@ -1361,7 +1361,7 @@ def note_turn_start(
 
 
 def geometry_summary(server_config: Any = None) -> dict:
-    """Report the geometry the scheduler preserves (2 slots x 327,680)."""
+    """Report the configured physical geometry the scheduler preserves."""
     cfg = _server_slice(server_config)
     physical = max(1, _as_int(cfg.get("session_slot_pool_size"), 2))
     total = _as_int(cfg.get("local_model_ctx_size"), 0)

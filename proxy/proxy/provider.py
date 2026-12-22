@@ -2298,7 +2298,7 @@ def _get_active_local_slots(config: dict) -> int:
     """Return the number of currently active local slots.
 
     The slot count is a single definition: the ``server`` block's
-    ``session_slot_pool_size`` (shipped value 2). The per-mode profiles are
+    ``session_slot_pool_size`` (shipped value 4 since LP-0MXXWGOKK004NA6U). The per-mode profiles are
     retired (LP-0MVDT94F0003VHUA), so there is no fast/cheap distinction left;
     the historical "default/fast: 3, cheap: 2" pairs described profiles that no
     longer exist. The time-based slot scheduler was removed (operator-directed
@@ -3010,7 +3010,7 @@ def _effective_large_context_thresholds(config: dict) -> tuple[int, int]:
         # The per-mode ratios are retired (0 → disabled) and the mode axis is
         # gone (LP-0MVDT94F0003VHUA), so one unified ratio profile applies at
         # ANY slot count — the pool size (``session_slot_pool_size``, currently
-        # 2) does not select a ratio set.
+        # 4) does not select a ratio set.
         try:
             _hard_cap = compute_hard_routing_cap("fast", config)
         except Exception:

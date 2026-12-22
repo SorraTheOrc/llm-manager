@@ -1704,41 +1704,44 @@ blocks startup and mixed setups (some keys from the environment, some from
 
 ### Slot configuration
 
-Each operating-mode profile defines its local llama-server slot count
-**once** via `session_slot_pool_size` (the pool size / `--parallel N`), as
-resolved after the base + overlay merge:
+The live profile defines its local llama-server slot count **once** via
+`session_slot_pool_size` (the pool size / `--parallel N`) in
+`proxy/config.yaml`:
 
 | Profile | Slots | Notes |
 |---------|-------|-------|
-| `config.yaml` (default/fallback) | 2 | authoritative base (LP-0MVCBMERY004SHCK) |
-| `config-fast.yaml` | 2 | inherits the base value |
-| `config-cheap.yaml` | 3 | overlay override — convergence to 2 tracked by LP-0MVCGYAI80084PCZ |
+| `config.yaml` (default/fallback) | 4 | authoritative base — raised from 2 by LP-0MXXWGOKK004NA6U at the 655,360-token window |
+| `config-fast.yaml` / `config-cheap.yaml` | — | retired overlays (LP-0MVDT94F0003VHUA); the base value applies |
 
-> **Slot-count equalisation verdict (LP-0MV9UNGEB009XUZ5): N=2 for both modes.**
-> A single slot count of 2 is viable: it keeps the same effective
-> local-eligible WARM context ceiling as the previous 1-slot fast profile
-> (100,000, the economic ceiling) while halving the queue-timeout contention
-> rate versus 1 slot, and avoids the 3-slot physical clamp (83,285). The
-> mode profiles are being converged to 2 (LP-0MVCGYAI80084PCZ) so a fast/cheap
-> switch becomes a proxy-only restart that adopts the running llama-server.
+> **Slot-count change (LP-0MXXWGOKK004NA6U): 2 -> 4 at the 655,360-token
+> window.** The earlier N=2 verdict (LP-0MV9UNGEB009XUZ5 /
+> LP-0MVCGYAI80084PCZ) is superseded: at `session_slot_pool_size: 2`,
+> `local_concurrency_limit` accounted for 61.9 % of fallbacks while demand
+> exceeded 2 concurrent sessions in 11.3 % of minutes (and 4 in only 0.38 %),
+> so four slots leave the total window unchanged (`4 x 163,840 = 655,360`)
+> and keep most concurrency overflow local. The retain/rollback verdict and
+> rollback command (`session_slot_pool_size: 2` plus an attributed restart)
+> are recorded on LP-0MXXWGOKK004NA6U.
 
 There is **no time-based slot schedule** (the previous `slot_schedule`
 mechanism was removed, LP-0MTZRM5HV0007S0V): the slot count changes only
 when the operating mode changes, because a mode switch restarts the proxy
-with the new profile. Each profile also pins its total context
+with the new profile. The profile also pins its total context
 (`local_model_ctx_size`, **655,360** since LP-0MXGHV5TT0045D1W — the adopted
 context-ladder window), so the per-slot context is always
-`local_model_ctx_size // session_slot_pool_size` (327,680 at the shipped 2
-slots).
+`local_model_ctx_size // session_slot_pool_size` (163,840 at the shipped 4
+slots; routing clamp 159,744).
 
 #### Changing the slot count
 
-Edit the profile's `session_slot_pool_size` and restart the proxy (no hot
-reload). Fast/default and cheap both run 2 slots after the convergence
-(LP-0MVCGYAI80084PCZ). The slot count feeds llama-server's `--parallel`
+Edit `session_slot_pool_size` and restart the proxy (no hot reload). The
+shipped profile runs 4 slots (LP-0MXXWGOKK004NA6U). The slot count feeds
+llama-server's `--parallel`
 (via `LLAMA_PARALLEL`, set by the lifecycle) and the local dispatch lease
 pool — keep `session_slot_pool_size` aligned with what llama-server
-actually runs.### Upstream Timeout Configuration
+actually runs.
+
+### Upstream Timeout Configuration
 
 The proxy uses two separate timeout values for upstream remote connections:
 
@@ -3092,7 +3095,7 @@ Delta routing is only gated on explicit backend restore evidence when `server.se
   [Large-Context Routing](#large-context-routing-cache-aware-bypass)); sessions with
   confirmed cache persistence are **warm** (bypass threshold: 100K tokens). See
   [Large-Context Routing](#large-context-routing-cache-aware-bypass) for details.
-- **Context window limits**: llama-server's KV cache has finite capacity. The local chat preset is configured with a **655,360-token context window split across 2 slots** — 327,680 tokens per slot (raised from 262,144 by LP-0MXGHV50F002J7BU on the measured ladder in [`docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](../docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md)). Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
+- **Context window limits**: llama-server's KV cache has finite capacity. The local chat preset is configured with a **655,360-token context window split across 4 slots** — 163,840 tokens per slot, routing clamp 159,744 (the window was raised from 262,144 by LP-0MXGHV50F002J7BU on the measured ladder in [`docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](../docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md) and split across 4 slots by LP-0MXXWGOKK004NA6U). Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
 
   > **Resource note**: the live preset serves `Qwen4-35B-A3B` at `UD-Q8_K_XL` (58.0 GiB of weights across two files, the second being the Engram/n-gram table). It requires mmap rather than `--no-mmap` — `load-mode = mmap`, `lazy-mode = on` and `override-tensor = per_layer_token_embd=CPU` keep the ~20.7 GiB Engram table out of VRAM and off the resident set, which is what lets the weights, the 40 GiB prompt cache and the other host tenants coexist on a 124 GB unified-memory host. Do not switch this preset to `--load-mode none`: it would make ~78 GiB resident. Measured load shape, prompt-cache re-derivation (checkpoint size 63.094 MiB, ~1.87 GiB per full-context prompt) and the tokeniser parity corpus are recorded in [`docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md`](../docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md). The canonical size can be adjusted by changing `ctx-size` in `models.ini` and `CONTEXT` in `start-llama.sh`.
 - **Ephemeral sessions**: Sessions are held in memory and are lost when the proxy restarts. Cross-restart persistence is not supported in this version.
@@ -3312,10 +3315,10 @@ which does not override it) uses `38000`; `config-cheap.yaml` overrides it to
 `42000` (LP-0MT50SMU1005ZAD6 / LP-0MT50WCCP000DU00, after the initial 60000
 raise breached the cheap queue guardrails and was reverted —
 LP-0MSRM54YO007YG0K AC7).
-Each value stays below its mode's effective warm threshold (fast resolves to
-`min(651264, min(round(0.4578 x 655360), 300000)) = 300000` at the
-655,360-token window (121,000-scale numbers were the 262,144 window); a 3-slot
-geometry resolves to `min(214357, 300000) = 214357`) so the (cold, warm] band never collapses
+Each value stays below the effective warm threshold (at the shipped 4-slot
+geometry the physical clamp resolves to `159,744`, so the effective warm
+threshold is `min(159744, min(round(0.4578 x 655360), 300000)) = 159744`;
+1-2 slots resolve to `300000` and 3 slots to `214357`) so the (cold, warm] band never collapses
 (LP-0MSI2M5BT004BCDP). Prompts above the effective warm threshold are never
 routed local (`context_too_large` — physical capacity).
 

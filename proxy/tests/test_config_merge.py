@@ -128,7 +128,7 @@ class TestLoadConfig:
 
         cfg = load_config()
         assert cfg == _base_config()
-        assert cfg["server"]["session_slot_pool_size"] == 2
+        assert cfg["server"]["session_slot_pool_size"] == 4
 
     def test_explicit_path_loads_that_file_raw(self, monkeypatch, tmp_path):
         from proxy.utils import load_config

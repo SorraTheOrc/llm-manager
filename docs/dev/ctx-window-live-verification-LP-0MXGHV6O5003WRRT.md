@@ -1,5 +1,11 @@
 # Live verification: the 655,360-token window is real (LP-0MXGHV6O5003WRRT)
 
+> **Historical record — superseded geometry.** This record verified the
+> 655,360-token window at the then-shipped 2-slot geometry (327,680 per slot,
+> clamp 323,584) on 2026-12-10. Since **LP-0MXXWGOKK004NA6U** (2026-12-22) the
+> shipped geometry at the same 655,360-token window is **4 slots x 163,840**
+> (clamp 159,744); the window itself is unchanged.
+
 Closing verification for **LP-0MXFC2R2Q001QFV1** (raise the Qwen4 context
 window). The window was adopted by measurement (child 3,
 [`ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](ctx-ladder-measurement-LP-0MXGHV4620098YTL.md)),
@@ -90,8 +96,9 @@ No regression was observed in either reading: `cached_ratio` is unchanged at
 
 ## Documentation close-out
 
-Every surface that states the *current* window now states 655,360 (327,680 per
-slot):
+Every surface that stated the *current* window at the time stated 655,360
+(327,680 per slot; the per-slot figure is 163,840 at the 4-slot geometry since
+LP-0MXXWGOKK004NA6U):
 
 | Surface | Change |
 |---|---|

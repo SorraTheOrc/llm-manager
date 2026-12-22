@@ -70,7 +70,8 @@ def test_record_numbers_match_the_artefact():
 def test_record_states_the_unchanged_geometry_and_the_bounded_pool():
     text = _doc()
     assert "2 x 327,680" in text
-    assert "session_slot_pool_size` stays `2`" in text
+    assert "session_slot_pool_size` stayed `2`" in text
+    assert "LP-0MXXWGOKK004NA6U" in text
     assert "local_model_ctx_size` stays `655360`" in text
     assert "20 GiB" in text
     assert "no orphan sidecar" in text

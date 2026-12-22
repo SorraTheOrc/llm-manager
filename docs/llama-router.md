@@ -479,8 +479,9 @@ context-size check before committing to local, in
    LP-0MVHSET0A008VU95, unchanged by the window raise), which now resolves to
    1 slot = 300000 and 2 slots = 300000 at the 655,360-token window
    (`round(0.4578 x 655360) = 300024`, bounded down by the absolute cap), and
-   to 214357 at 3 slots (the physical clamp binds there). It resolved to
-   120000 at the previous 262,144 window.
+   to 214357 at 3 slots and 159744 at 4 slots (the physical clamp binds at
+   >= 3 slots; 4 slots is the shipped geometry since LP-0MXXWGOKK004NA6U). It
+   resolved to 120000 at the previous 262,144 window.
 
    > **The absolute value and the ratio are a co-change.** Because the
    > absolute warm value only caps the economic ceiling, setting it *above*
@@ -656,12 +657,12 @@ asserts an unchanged conversation serialises to an identical head — is
 
 ## Per-mode slot counts (operator-directed simplification LP-0MTZRM5HV0007S0V)
 
-Each resolved mode profile defines its slot count **once** via
-``session_slot_pool_size`` (default base and fast: 1 — fast inherits it —
-cheap: 3, an overlay override; counts set by LP-0MU03AL730000B5W, structure
-from LP-0MTZRM5HV0007S0V). There is no ``slot_schedule``; the time-based slot
-scheduler was removed. The slot count changes only when the operating mode
-changes (a mode switch restarts the proxy with the new profile).
+The single live profile defines its slot count **once** via
+``session_slot_pool_size`` in ``proxy/config.yaml`` — **4 slots since
+LP-0MXXWGOKK004NA6U** (was 2; the mode overlays are retired,
+LP-0MVDT94F0003VHUA, and the time-based slot scheduler was removed,
+LP-0MTZRM5HV0007S0V). There is no ``slot_schedule``; a slot-count change is
+a config edit plus an attributed restart.
 
 The co-located llama-server is preserved across a `start-proxy.sh --restart`
 when the **merged** config signature (base `config.yaml` + the active mode
@@ -677,11 +678,11 @@ self-heal path cannot silently adopt a stale-config server
 (LP-0MUPIIDPW009RMLB).
 
 Per-slot context is derived from the profile's static pair:
-``local_model_ctx_size // session_slot_pool_size`` (262144 across all
-profiles since the operator supersede LP-0MSY0SDAS0031Y7F), so the routing
-clamp (``_effective_large_context_thresholds``) resolves to
-`262144 // 1 - 4096 = 258048` per-slot in fast/default (clamped to `100000`
-by the warm config cap) and `262144 // 3 - 4096 = 83285` in cheap.
+``local_model_ctx_size // session_slot_pool_size`` (655360 total since
+LP-0MXGHV5TT0045D1W, split 4 ways since LP-0MXXWGOKK004NA6U => **163,840
+per slot**), so the routing clamp (``_effective_large_context_thresholds``)
+resolves to `655360 // 4 - 4096 = 159744` per-slot and caps the effective
+warm threshold at 159744.
 
 **Router-mode mechanism:** a global `--ctx-size` on the router command line
 would override per-model INI `ctx-size` for EVERY model (CLI args take highest

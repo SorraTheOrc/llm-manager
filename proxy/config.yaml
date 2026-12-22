@@ -1498,9 +1498,11 @@ server:
   #   round(0.4578 x 655360) = 300,024 -> 300,000 (rounded down to a clean
   #   thousand so the cap stays below the physical clamp)
   # so the share of the window that may route local is unchanged while the
-  # absolute the operator actually experiences grows with the window. The
-  # physical clamp is now 655360 // 2 - 4096 = 323,584, so this economic cap
-  # is the binding one at two slots (unchanged precedence).
+  # absolute the operator actually experiences grows with the window. At the
+  # shipped 4-slot geometry (LP-0MXXWGOKK004NA6U) the physical clamp is
+  # 655360 // 4 - 4096 = 159,744 and it caps the effective warm threshold
+  # (min(159744, 300000) = 159744); the configured 300,000 absolute remains
+  # an upper bound, and the economic cap binds only at <= 2 slots.
   #
   # LATENCY CONSEQUENCE (measured, child 3 of LP-0MXFC2R2Q001QFV1): prompt
   # processing at the new window runs 301.6 t/s versus 562.4 t/s at 262144, so
@@ -1666,9 +1668,9 @@ server:
   # beyond the bound a new session's prompt follows the normal fallback chain
   # (skip reason `tenant_limit`) instead of evicting a resident.
   #
-  # - Default: the resolved slot count (`session_slot_pool_size`, i.e. 2), so
+  # - Default: the resolved slot count (`session_slot_pool_size`, i.e. 4), so
   #   "N tenants, N slots". The key ships **absent** rather than as a literal
-  #   `2`, so the bound tracks the pool instead of drifting from it after a
+  #   `4`, so the bound tracks the pool instead of drifting from it after a
   #   slot-count change (LP-0MW3GKX7F006VSJ0); an explicit value still
   #   overrides the derivation. Uncomment the last line to pin a bound.
   # - `0` disables the bound (unlimited tenants).
@@ -1677,7 +1679,7 @@ server:
   # - Occupancy is read from the existing dispatch records plus the residency
   #   view (a session whose slot is `is_processing` is holding its prefix).
   #   No new lifecycle machinery, no `/slots` call.
-  # local_session_tenants: 2
+  # local_session_tenants: 4
 
   # Idle-lapse for a session tenancy (seconds, LP-0MVN1IQTF0037WTG AC2/AC6).
   # A tenancy is a lease, not a lock: once a resident session has shown no
@@ -2104,16 +2106,16 @@ server:
   #
   # Server restart required to change this value (no hot reload).
   # This value IS the slot geometry — it is the only place the pool size is
-  # set, and it is not structurally pinned to 2. It currently reads 2 on the
-  # strength of the N=2 verdict (LP-0MV9UNGEB009XUZ5 / LP-0MVCGYAI80084PCZ);
-  # bursts are absorbed by the bounded contention queue below. A switch to a
-  # single slot is a config change analysed in
+  # set, and it is not structurally pinned to 2. It reads 4 since
+  # LP-0MXXWGOKK004NA6U (655,360 total => 163,840 per slot; routing clamp
+  # 655360 // 4 - 4096 = 159,744), superseding the earlier N=2 verdict
+  # (LP-0MV9UNGEB009XUZ5 / LP-0MVCGYAI80084PCZ) now that the window is
+  # 655,360; bursts are absorbed by the bounded contention queue below. A
+  # switch to a single slot is a config change analysed in
   # docs/dev/single-slot-impact.md (LP-0MVTF26NP003KXKJ), which lists the
-  # keys a *coherent* switch must change together — this one alone leaves the
-  # effective warm ceiling at 120000, so the doubled per-slot context routes
-  # nothing extra. No routing policy change ever restarts the proxy or
-  # llama-server again (LP-0MVDT94F0003VHUA AC4).
-  session_slot_pool_size: 2
+  # keys a *coherent* switch must change together. No routing policy change
+  # ever restarts the proxy or llama-server again (LP-0MVDT94F0003VHUA AC4).
+  session_slot_pool_size: 4
 
   # Idle-holder TTL for the slot-ownership registry (LP-0MXHNBSR0001E88G).
   #
@@ -3715,9 +3717,10 @@ server:
   # Per-turn virtual-slot scheduler with a bounded LRU snapshot pool
   # (LP-0MXNUGC3H006THEC, epic LP-0MXNUFNZM003YTA9 step 4).
   #
-  # The physical geometry is unchanged: session_slot_pool_size stays 2 and
-  # local_model_ctx_size stays 655,360 (327,680 per slot). The scheduler instead
-  # multiplexes N *virtual* session slots over those 2 physical slots at
+  # The physical geometry is preserved: session_slot_pool_size is 4
+  # (LP-0MXXWGOKK004NA6U; it was 2 when this scheduler landed) and
+  # local_model_ctx_size stays 655,360 (163,840 per slot, clamp 159,744). The
+  # scheduler instead multiplexes N *virtual* session slots over those physical slots at
   # per-turn granularity: a session's physical slot lease is released at turn
   # end (not held for the post-stream cooldown) while its warm snapshot stays in
   # a bounded LRU pool; the next turn (of any session) restores its snapshot

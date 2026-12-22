@@ -102,7 +102,7 @@ slot-invariant (§3, `not-applicable`).
 ### 1.3 The exact `key: old -> new` list for a coherent single-slot switch
 
 ```text
-session_slot_pool_size:                      2      -> 1
+session_slot_pool_size:                      4      -> 1
 local_large_context_economic_ceiling_ratio:  0.4578 -> 0.9938
 local_large_context_warm_cache_threshold:    300000 -> 651264
 ```
@@ -744,7 +744,7 @@ Code and config (`proxy/` relative to the repository root):
 | `proxy/config.yaml:1261`-`1262` | slot-exhaustion retries 2 / 0.1 s |
 | `proxy/config.yaml:1770` | `local_model_ctx_size: 655360` |
 | `proxy/config.yaml:1445` | `compaction_trigger_ratio: 0` (advisory threshold disabled) |
-| `proxy/config.yaml:1704` | `session_slot_pool_size: 2` |
+| `proxy/config.yaml` | `session_slot_pool_size: 4` (the inventory table below was written at the 2-slot geometry; the shipped pool is 4 since LP-0MXXWGOKK004NA6U) |
 | `proxy/config.yaml:1725` | `local_max_concurrent_prefills: 1` |
 | `proxy/config.yaml:1776`, `:1777`, `:1807` | queue wait 60 s, depth 8, lease grace 300 s |
 | `proxy/config.yaml:1786`, `:1790` | ETA ordering on, 30 s promotion |

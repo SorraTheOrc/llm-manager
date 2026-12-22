@@ -36,9 +36,14 @@ LIVE_RECORD = (
 )
 LIVE_RECORD_MD = LIVE_RECORD.with_suffix(".md")
 
-#: The adopted window and its per-slot figure.
+#: The adopted window and its current per-slot figure (4 slots since
+#: LP-0MXXWGOKK004NA6U; the ladder/verification records below were measured at
+#: the then-shipped 2 slots and are pinned to their own geometry).
 ADOPTED_CTX = 655_360
-ADOPTED_PER_SLOT = 327_680
+ADOPTED_SLOTS = 4
+ADOPTED_PER_SLOT = 163_840
+ROUTING_CLAMP = 159_744
+HISTORICAL_RECORD_SLOTS = 2
 RETIRED_CTX = 262_144
 RETIRED_PER_SLOT = 131_072
 ROUTING_HEADROOM = 4096
@@ -116,7 +121,8 @@ def states_the_retired_window_as_current(path: Path) -> bool:
 def test_preset_serves_the_adopted_window() -> None:
     """The source of truth is the adopted 655,360-token window."""
     assert read_preset_ctx() == ADOPTED_CTX
-    assert ADOPTED_CTX // 2 == ADOPTED_PER_SLOT
+    assert ADOPTED_CTX // ADOPTED_SLOTS == ADOPTED_PER_SLOT
+    assert ADOPTED_PER_SLOT - ROUTING_HEADROOM == ROUTING_CLAMP
 
 
 def test_proxy_config_agrees_with_the_preset() -> None:
@@ -125,6 +131,7 @@ def test_proxy_config_agrees_with_the_preset() -> None:
 
     server = yaml.safe_load(PROXY_CONFIG.read_text(encoding="utf-8"))["server"]
     assert int(server["local_model_ctx_size"]) == read_preset_ctx()
+    assert int(server["session_slot_pool_size"]) == ADOPTED_SLOTS
 
 
 @pytest.mark.parametrize("rel_path", CURRENT_WINDOW_SURFACES)
@@ -166,27 +173,29 @@ def test_live_verification_record_is_committed() -> None:
     assert LIVE_RECORD_MD.is_file(), "the live-verification Markdown must be committed"
 
 
-def test_live_record_describes_the_committed_preset() -> None:
-    """The record must verify the preset that ships, without an override."""
+def test_live_record_describes_the_geometry_it_verified() -> None:
+    """The record is self-consistent with the window it verified."""
     record = json.loads(LIVE_RECORD.read_text(encoding="utf-8"))
     preset = record["preset"]
 
     assert record["kind"] == "live-verification"
     assert preset["ctx_size"] == read_preset_ctx()
-    assert preset["slots"] == 2
-    assert preset["per_slot_ctx"] == read_preset_ctx() // 2
+    # The record documents the 2026-12-10 verification at the then-shipped
+    # 2-slot geometry; the live geometry moved to 4 slots in LP-0MXXWGOKK004NA6U.
+    assert preset["slots"] == HISTORICAL_RECORD_SLOTS
+    assert preset["per_slot_ctx"] == read_preset_ctx() // HISTORICAL_RECORD_SLOTS
     assert preset["prompt_tokens"] == preset["per_slot_ctx"] - ROUTING_HEADROOM
     assert "no override" in record["command_line"]
 
 
 def test_live_record_proves_the_running_geometry() -> None:
-    """The live ``n_ctx`` must be the adopted per-slot window, verified."""
+    """The live ``n_ctx`` must be the per-slot window the record verified."""
     record = json.loads(LIVE_RECORD.read_text(encoding="utf-8"))
     geometry = record["geometry"]
 
     assert geometry["verified"] is True
-    assert geometry["per_slot_ctx"] == ADOPTED_PER_SLOT
-    assert geometry["slots"] == 2
+    assert geometry["per_slot_ctx"] == read_preset_ctx() // HISTORICAL_RECORD_SLOTS
+    assert geometry["slots"] == HISTORICAL_RECORD_SLOTS
     assert geometry["per_slot_ctx"] * geometry["slots"] == ADOPTED_CTX
 
 
