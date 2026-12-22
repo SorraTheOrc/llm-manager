@@ -375,6 +375,43 @@ def _unmeasured_residency_events(summary: AnalysisResult):
             yield ev, ev.measurement or UNRECORDED_MEASUREMENT_LABEL
 
 
+def _slot_pin_breakdown(
+    summary: AnalysisResult,
+) -> tuple[int | None, int | None, int | None]:
+    """Return ``(pinned, unpinned, unrecorded)`` over **measured** decisions.
+
+    The single source of truth behind both the rendered pinned/unpinned split
+    and the machine-readable ``slot_pinned_measured_decisions`` /
+    ``slot_unpinned_measured_decisions`` /
+    ``slot_pin_unrecorded_measured_decisions`` keys
+    (LP-0MXHNC12Y0028IQ7). The population is the measured-reuse decisions — a
+    decision with no numeric prefix has no reuse evidence to attribute a pin
+    to, so counting it here would dilute the share the re-measurement reads.
+
+    ``id_slot_pinned=`` is tri-state (LP-0MXHNBJYD008YTRO AC4): ``True`` when
+    the dispatch addressed the session's owned candidate slot, ``False`` when
+    it fell back to the unpinned dispatch. A line predating the field is
+    *unrecorded*, never folded into ``unpinned`` — a pre-deploy window must not
+    be described as "every measurement read an unowned slot".
+
+    All three values are ``None`` when the window has no measured decision at
+    all: a window with nothing to measure is not a zero verdict.
+    """
+    measured = [
+        ev
+        for ev in (getattr(summary, "residency_events", []) or [])
+        if getattr(ev, "reuse_ratio", None) is not None
+    ]
+    if not measured:
+        return None, None, None
+    pinned = sum(1 for ev in measured if getattr(ev, "id_slot_pinned", None) is True)
+    unpinned = sum(
+        1 for ev in measured if getattr(ev, "id_slot_pinned", None) is False
+    )
+    unrecorded = len(measured) - pinned - unpinned
+    return pinned, unpinned, unrecorded
+
+
 def _residency_measurement_breakdown(
     summary: AnalysisResult,
 ) -> tuple[int, Counter]:
@@ -2721,6 +2758,29 @@ def _append_residency_section(ap, summary: AnalysisResult) -> None:
                f"{int(_percentile(estimates, 50)) if estimates else '-'} | "
                f"{int(_percentile(new_tokens, 50)) if new_tokens else '-'} |")
 
+    # Slot-pin provenance (LP-0MXHNC12Y0028IQ7): the field LP-0MXHNBJYD008YTRO
+    # added so a window can say whether the measurement read a slot the request
+    # actually owns. Reported over the measured population, and stated as
+    # *absent* — not as zero — when the window came from a process predating
+    # the field.
+    if measured:
+        pinned, unpinned, unrecorded = _slot_pin_breakdown(summary)
+        ap("")
+        if pinned or unpinned:
+            suffix = "" if not unrecorded else f" / {unrecorded} unrecorded"
+            ap(f"- Slot pin (`id_slot_pinned=`) on measured decisions: "
+               f"**{pinned}** pinned / **{unpinned}** unpinned{suffix}")
+            ap("  A pinned decision addressed the session's owned candidate "
+               "slot; an unpinned one fell back to the unpinned dispatch, so "
+               "its `n_past_actual` describes a slot the request did not own.")
+        else:
+            ap("- Slot pin (`id_slot_pinned=`) not recorded on any measured "
+               f"decision in this window ({len(measured)} measured). The "
+               "field is emitted by the pinning fix (LP-0MXHNBJYD008YTRO); a "
+               "window from a process started before that deploy cannot "
+               "separate pinned from unpinned reuse, so it is unrecorded "
+               "here rather than reported as zero pinned.")
+
     # Slot-owner churn per session: distinct owners seen across decisions.
     owners_by_session: dict[str, set] = {}
     decisions_by_session: Counter = Counter()
@@ -3378,6 +3438,20 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     evictions = list(
         getattr(summary, "eviction_after_acceptance_events", []) or []
     )
+    # Slot-pin split of the measured population (LP-0MXHNC12Y0028IQ7).
+    slot_pin = _slot_pin_breakdown(summary)
+    slot_pinned_admits = sum(
+        1
+        for e in residency_events
+        if getattr(e, "decision", None) == "admit"
+        and getattr(e, "id_slot_pinned", None) is True
+    )
+    slot_unpinned_admits = sum(
+        1
+        for e in residency_events
+        if getattr(e, "decision", None) == "admit"
+        and getattr(e, "id_slot_pinned", None) is False
+    )
     local_in, local_out = _local_tokens_processed(summary)
     return {
         "measured_ratio_share": (
@@ -3442,6 +3516,19 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
         # the classifier's per-class breakdowns and the dominant-cause
         # disposition; the renderer reads the same dict.
         **_residency_attribution_metrics(summary),
+        # Slot-pin provenance (LP-0MXHNC12Y0028IQ7, field emitted by
+        # LP-0MXHNBJYD008YTRO AC4): additive keys splitting the *measured*
+        # reuse population by whether the dispatch addressed the session's
+        # owned slot. ``None`` when the window has no measured decision; a
+        # pre-deploy window therefore reads ``None`` (unrecorded) rather than
+        # a fabricated ``0 pinned``. Admits are split too because the
+        # re-measurement turns on whether admitted reuse came from a pinned
+        # measurement. No existing key changes.
+        "slot_pinned_measured_decisions": slot_pin[0],
+        "slot_unpinned_measured_decisions": slot_pin[1],
+        "slot_pin_unrecorded_measured_decisions": slot_pin[2],
+        "slot_pinned_admits": slot_pinned_admits,
+        "slot_unpinned_admits": slot_unpinned_admits,
     }
 
 

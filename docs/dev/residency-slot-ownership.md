@@ -529,15 +529,47 @@ Prerequisites: the fix under test is merged and the proxy has been restarted
 
 4. **Compare the frozen keys, not prose**: `residency_decisions`,
    `residency_resident_admits`, `residency_measured_decisions`,
-   `residency_evicted_denials`, `residency_unmeasured_reasons`. Record the
-   numbers next to the frozen baseline table above and in the report item
-   LP-0MXHNC12Y0028IQ7.
+   `residency_evicted_denials`, `residency_unmeasured_reasons` — plus, once the
+   window is served by a process from LP-0MXHNBJYD008YTRO onwards, the
+   slot-pin split of the measured population
+   (`slot_pinned_measured_decisions` / `slot_unpinned_measured_decisions` /
+   `slot_pin_unrecorded_measured_decisions`, and `slot_pinned_admits` /
+   `slot_unpinned_admits`). Record the numbers next to the frozen baseline
+   table above and in the report item LP-0MXHNC12Y0028IQ7. The split is what
+   distinguishes "measured reuse is still low" from "the measurement read a
+   slot the request never owned": `slot_unpinned_measured_decisions` ≈ 0 with
+   admits still 0 is an H3-class result, not an H2/H4 one.
 5. **Success is a move in `residency_resident_admits` share, or a recorded
    cause.** Measurement returning (high `residency_measured_decisions`) with
    `residency_resident_admits` still 0 means H3's fix did not take and the
    served slot is still not the owned slot; a non-improvement with
    `unavailable:no_slot` dominant means the binding hold was not addressed.
    Either outcome is a recorded verdict, never a silent pass.
+
+### Re-measurement status: no post-fix window exists yet (2026-12-10 20:50 UTC)
+
+Recorded here so the next reader does not mistake a pre-fix window for a
+post-fix one — the same class of error as reading the 14:08 log rotation as a
+restart.
+
+- The three fixes reached `dev` today: LP-0MXHNBSR0001E88G `7e4a863de`
+  (18:42), LP-0MXHNB0N2002WBOT `209360296` (19:38), LP-0MXHNBJYD008YTRO
+  `25d036ccb` (20:30).
+- The serving process is **older than all three**:
+  `python3 -m uvicorn proxy.server:app --host 0.0.0.0 --port 8000` started
+  **2026-12-10 08:08:47** (`ps -eo pid,lstart,cmd`), `n_ctx_slot = 327680`.
+  uvicorn runs without `--reload`, so the in-memory `proxy/provider.py` is the
+  pre-fix code.
+- The field the split depends on is therefore **never emitted**:
+  `grep -l 'id_slot_pinned' /var/log/llama-proxy/proxy.log*` matches nothing
+  across the whole 2026-12-10 corpus.
+- Consequence: the 12.5 h since 08:08 is restart-free but **pre-fix**, and
+  every window in the frozen table above is pre-fix too. The re-measurement
+  needs one deliberate restart onto `dev` (which starts the clock at its
+  `Proxy restart attribution` line) and then ≥ 86 400 s without another one.
+  Until then the report says *unrecorded* for the pin split rather than
+  printing a misleading `0 pinned`, and no verdict on AC1/AC4 of
+  LP-0MXHNC12Y0028IQ7 is asserted from pre-fix data.
 
 ## Impact
 
