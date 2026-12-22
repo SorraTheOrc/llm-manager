@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-# <!-- REFACTOR-LP-0MXKPBQSV000VFX9
-# smell: unused_import
-# severity: critical
-# description: Local variable `writer_gap` is assigned to but never used
-# -->
 """Explain a change in snapshot-seed quality: writer, prefix, or arithmetic?
 
 LP-0MXKOYZ6R0064VVF. After the 2026-12-12 restart the seed-found rate fell
@@ -166,10 +161,6 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
 def diagnose(result: dict, prior: dict | None = None) -> dict:
     """Name the dominant cause of a seed-quality change, with the numbers."""
     w = result.get("writer") or {}
-    writer_gap = w.get("save_ok", 0) - (
-        w.get("skip:no_trustworthy_count", 0) + w.get("fail:exception", 0)
-        + w.get("fail:write_returned_false", 0)
-    )
     outcomes = result.get("outcomes") or {}
     missing_sidecar = outcomes.get("missing_sidecar", 0)
     other_miss = sum(
