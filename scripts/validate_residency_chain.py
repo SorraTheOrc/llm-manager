@@ -15,6 +15,8 @@ every baseline is quoted beside it.
 Usage:
   ./scripts/validate_residency_chain.py
   ./scripts/validate_residency_chain.py --since "2026-12-14 21:15:43"
+  ./scripts/validate_residency_chain.py --since "2026-12-22 10:00:00" \
+      --until "2026-12-22 22:00:00"
   ./scripts/validate_residency_chain.py --json
 """
 
@@ -32,6 +34,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+from explain_virtual_slot_restores import BANDS, BASELINE_LOCAL_SHARE  # noqa: E402
 from lib.proxy_logs import discover_proxy_log_files, open_proxy_log_text  # noqa: E402
 
 #: The deploy restart time of each change, oldest first. Each entry names the
@@ -60,6 +63,71 @@ def _p50(values: list[float]) -> float | None:
     return statistics.median(values) if values else None
 
 
+def _band(tokens: int) -> str:
+    for name, low, high in BANDS:
+        if low <= tokens < high:
+            return name
+    return BANDS[-1][0]
+
+
+def _free_pool_proof_line(kv: dict[str, str], stamp: str) -> dict | None:
+    """Return the AC1 proof record if *kv* is a guard line that exercises it.
+
+    AC1 is deliberately narrower than `free_pool`: the gate must be free
+    (`busy_slots=0`, `in_flight_prefills=0`), the priority non-interactive, the
+    `deadline_capacity_tokens` calibrated and above the flat 25 000 cap, the
+    prompt's `new_tokens` above that cap, and `budget_tokens` above it. Any
+    guard decision (admit or reject) counts.
+    """
+    if kv.get("busy_slots") != "0" or kv.get("in_flight_prefills") != "0":
+        return None
+    cap = kv.get("deadline_capacity_tokens")
+    budget = kv.get("budget_tokens")
+    try:
+        nt = int(kv.get("new_tokens", "0"))
+        cap_value = int(cap) if cap is not None else 0
+        budget_value = int(budget) if budget is not None else 0
+    except ValueError:
+        return None
+    if kv.get("priority") == "high":
+        return None
+    if kv.get("deadline_capacity_calibrated") not in (None, "true"):
+        return None
+    if cap_value <= 25_000 or nt <= 25_000 or budget_value <= 25_000:
+        return None
+    return {
+        "ts": stamp,
+        "decision": kv.get("decision"),
+        "reason": kv.get("reason"),
+        "priority": kv.get("priority"),
+        "new_tokens": nt,
+        "budget_tokens": budget_value,
+        "deadline_capacity_tokens": cap_value,
+        "session": kv.get("session"),
+    }
+
+
+#: Baselines quoted beside the AC3 metrics. The seed coverage and abort-rate
+#: baselines are the ones named by LP-0MXNT19CK007KHUV; the band baselines are
+#: the 2026-12-15 routing bands the tool compares against.
+BASELINES = {
+    "seed_coverage_p50": 0.335,
+    "achieved_reuse_p50": None,
+    "measured_cache_abort_per_hour": 4.9,
+    "local_share": dict(BASELINE_LOCAL_SHARE),
+}
+
+#: Items whose verdict is already settled by a later revert. Their deployed
+#: signal is no longer present in a current window, so re-deriving the verdict
+#: from the window alone would turn a refutation into a false validation.
+REVERTED_ITEMS = {
+    "LP-0MXNCZJF3004O8VE": (
+        "bound refuted before revert (12 of 42 aborts followed recorded_prefix); "
+        "reverted by LP-0MXNT9QQE009RLFE"
+    ),
+}
+
+
 #: The moment each signal is valid from: a change can only be judged after it was
 #: deployed, so every counter below is gated by its own restart time.
 _SIG_SINCE = {item: ts for ts, item, _ in DEPLOYS}
@@ -76,7 +144,7 @@ def _after(stamp: str, item: str) -> bool:
     return stamp >= _SIG_SINCE.get(item, "")
 
 
-def collect(log_dir: Path, since: str) -> dict:
+def collect(log_dir: Path, since: str, until: str | None = None) -> dict:
     """Scan every log line at or after *since* once, collecting the signals.
 
     Each signal is counted only from its **own** deploy time. Judging a change on
@@ -94,6 +162,15 @@ def collect(log_dir: Path, since: str) -> dict:
     abort_since_bound = 0
     promoted_reasons: collections.Counter[str] = collections.Counter()
     aborts = 0
+    abort_within_eta_budget = 0
+    prefill_budget_exceeded = 0
+    measured_dispatch_reuse: list[float] = []
+    band_total: collections.Counter[str] = collections.Counter()
+    band_local: collections.Counter[str] = collections.Counter()
+    proof_count = 0
+    proof_budget_max = 0
+    proof_first: dict | None = None
+    latest_stamp: str | None = None
     # Abort-to-rung join (LP-0MXNCZJF3004O8VE): was the abort's session credited
     # a `recorded_prefix` residency shortly before it fired?
     sources: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
@@ -108,6 +185,10 @@ def collect(log_dir: Path, since: str) -> dict:
                 stamp = _ts(line)
                 if stamp is None or stamp < since:
                     continue
+                if until is not None and stamp > until:
+                    continue
+                if latest_stamp is None or stamp > latest_stamp:
+                    latest_stamp = stamp
                 if "routing_large_append_capped" in line:
                     if _after(stamp, "LP-0MXMI4S79001IMJP"):
                         f["large_append_capped"] += 1
@@ -127,6 +208,7 @@ def collect(log_dir: Path, since: str) -> dict:
                         continue
                     kv = dict(_KV.findall(line))
                     if kv.get("reason") == "prefill_budget_exceeded":
+                        prefill_budget_exceeded += 1
                         ratio = kv.get("eta_pricing_ratio")
                         if ratio is not None:
                             if float(ratio) == 0.0:
@@ -160,6 +242,27 @@ def collect(log_dir: Path, since: str) -> dict:
                             free_calibrated += 1
                             if nt > 25_000:
                                 free_calibrated_above_cap += 1
+                        proof = _free_pool_proof_line(kv, stamp)
+                        if proof is not None:
+                            proof_count += 1
+                            proof_budget_max = max(proof_budget_max, proof["budget_tokens"])
+                            if proof_first is None or stamp < proof_first["ts"]:
+                                proof_first = proof
+                elif "local_admission_guard" in line:
+                    kv = dict(_KV.findall(line))
+                    proof = _free_pool_proof_line(kv, stamp)
+                    if proof is not None:
+                        proof_count += 1
+                        proof_budget_max = max(proof_budget_max, proof["budget_tokens"])
+                        if proof_first is None or stamp < proof_first["ts"]:
+                            proof_first = proof
+                elif "dispatch_first_byte_ms" in line:
+                    kv = dict(_KV.findall(line))
+                    if kv.get("cache_ratio_basis") == "measured":
+                        try:
+                            measured_dispatch_reuse.append(float(kv.get("cached_ratio", "")))
+                        except ValueError:
+                            pass
                 elif "slot_persistence_deferred" in line:
                     if not _after(stamp, "LP-0MXMI4T8N006NR8B"):
                         continue
@@ -183,11 +286,28 @@ def collect(log_dir: Path, since: str) -> dict:
                     src = kv.get("residency_source") or kv.get("source")
                     if sess and src:
                         sources[sess].append((stamp, src))
+                    try:
+                        band = _band(int(kv.get("estimated_tokens", 0)))
+                    except ValueError:
+                        band = _band(0)
+                    band_total[band] += 1
+                    if kv.get("decision") == "admit":
+                        band_local[band] += 1
                 elif "measured_cache_abort" in line:
+                    kv = dict(_KV.findall(line))
+                    # The benefit gate logs the same event key when it lets the
+                    # dispatch continue (`detail=within_eta_budget`); that is a
+                    # diagnostic, not an abort. Only a real abort is counted in
+                    # the rate and subjected to the rung join.
+                    if (
+                        kv.get("detail") == "within_eta_budget"
+                        or "continuing local dispatch" in line
+                    ):
+                        abort_within_eta_budget += 1
+                        continue
                     aborts += 1
                     if _after(stamp, "LP-0MXNCZJF3004O8VE"):
                         abort_since_bound += 1
-                        kv = dict(_KV.findall(line))
                         sess = kv.get("session")
                         # The PRICED basis wins when the line carries it
                         # (LP-0MXNW7LT6006YC2Q): a `priced_basis=cold` abort had
@@ -210,8 +330,22 @@ def collect(log_dir: Path, since: str) -> dict:
                                     abort_on_recorded += 1
                                 break
 
+    until_effective = until or latest_stamp
+    window_hours: float | None = None
+    if until_effective:
+        try:
+            delta = dt.datetime.strptime(until_effective, "%Y-%m-%d %H:%M:%S")
+            start = dt.datetime.strptime(since, "%Y-%m-%d %H:%M:%S")
+            hours = (delta - start).total_seconds() / 3600.0
+            if hours > 0:
+                window_hours = round(hours, 4)
+        except ValueError:
+            window_hours = None
+
     return {
         "since": since,
+        "until": until_effective,
+        "window_hours": window_hours,
         "counters": dict(f),
         "seed_coverage_p50": _p50(coverage),
         "seed_coverage_n": len(coverage),
@@ -222,11 +356,33 @@ def collect(log_dir: Path, since: str) -> dict:
             "calibrated": free_calibrated,
             "calibrated_above_cap": free_calibrated_above_cap,
             "budget_max": free_budget_max,
+            "proof": {
+                "count": proof_count,
+                "budget_max": proof_budget_max,
+                "first": proof_first,
+            },
         },
         "promoted_reasons": dict(promoted_reasons),
+        "prefill_budget_exceeded": prefill_budget_exceeded,
+        "achieved_reuse_p50": _p50(measured_dispatch_reuse),
+        "achieved_reuse_n": len(measured_dispatch_reuse),
+        "local_share": {
+            name: {
+                "total": band_total[name],
+                "local": band_local[name],
+                "share": (band_local[name] / band_total[name]) if band_total[name] else None,
+                "baseline": BASELINE_LOCAL_SHARE.get(name),
+            }
+            for name, _, _ in BANDS
+        },
         "measured_cache_abort": aborts,
+        "measured_cache_abort_diagnostics": abort_within_eta_budget,
+        "measured_cache_abort_per_hour": (
+            round(aborts / window_hours, 2) if window_hours else None
+        ),
         "aborts_attributed_to_recorded_prefix": abort_on_recorded,
         "measured_cache_abort_since_deploy": abort_since_bound,
+        "baselines": BASELINES,
     }
 
 
@@ -280,14 +436,25 @@ def verdicts(data: dict) -> list[dict]:
 
     attributed = data["aborts_attributed_to_recorded_prefix"]
     since_aborts = data.get("measured_cache_abort_since_deploy", 0)
-    add(
-        "LP-0MXNCZJF3004O8VE",
-        "recorded_prefix bound",
-        "refuted" if attributed else ("validated" if since_aborts else "unexercised"),
-        f"aborts attributed to recorded_prefix={attributed} "
-        f"(measured_cache_abort in window={since_aborts})",
-        "an abort whose session was credited recorded_prefix within 10 min",
-    )
+    reverted = REVERTED_ITEMS.get("LP-0MXNCZJF3004O8VE")
+    if reverted and since_aborts:
+        add(
+            "LP-0MXNCZJF3004O8VE",
+            "recorded_prefix bound",
+            "refuted",
+            f"{reverted}; in window attributed={attributed} of "
+            f"measured_cache_abort events={since_aborts}",
+            "an abort whose session was credited recorded_prefix within 10 min",
+        )
+    else:
+        add(
+            "LP-0MXNCZJF3004O8VE",
+            "recorded_prefix bound",
+            "refuted" if attributed else ("validated" if since_aborts else "unexercised"),
+            f"aborts attributed to recorded_prefix={attributed} "
+            f"(measured_cache_abort in window={since_aborts})",
+            "an abort whose session was credited recorded_prefix within 10 min",
+        )
 
     rec = c.get("deferred_recorded", 0)
     done = c.get("deferred_completed", 0)
@@ -318,17 +485,28 @@ def verdicts(data: dict) -> list[dict]:
 
     fp = data["free_pool"]
     # LP-0MXON3884004OD66: the verdict keys on `budget_tokens > 25000` — the
-    # field the free-pool price actually sets. It used to require a *calibrated*
-    # deadline_capacity_tokens, so a rule that had fired 15 times still read
-    # `unexercised`; the capacity is now reported beside the verdict instead.
-    fired = fp["budget_max"] > 25_000
+    # field the free-pool price actually sets. When the collector supplies the
+    # AC1 proof block, require a line that meets **every** condition (free
+    # gate, non-interactive priority, calibrated capacity above the flat cap,
+    # new_tokens above it and budget above it); legacy synthetic data without
+    # a `proof` block keeps the budget-only rule.
+    if "proof" in fp:
+        proof = fp["proof"]
+        fired = proof["count"] > 0
+        proof_deciding = (
+            f" proof lines={proof['count']} proof_budget_max={proof['budget_max']}"
+        )
+    else:
+        fired = fp["budget_max"] > 25_000
+        proof_deciding = ""
     add(
         "LP-0MXMI4WQ7006KYS4",
         "free-pool deadline price",
         "validated" if fired else "unexercised",
-        f"free-pool guard lines={fp['lines']} budget_max={fp['budget_max']} "
+        f"free-pool guard lines={fp['lines']} budget_max={fp['budget_max']}"
+        f"{proof_deciding} "
         f"(calibrated={fp['calibrated']} above-cap={fp['calibrated_above_cap']})",
-        "a budget_tokens above 25 000 is the proof it fired",
+        "a guard line with budget_tokens > 25000 under the AC1 conditions is the proof it fired",
     )
     return out
 
@@ -355,6 +533,48 @@ def render_markdown(data: dict, rows: list[dict]) -> str:
         "`unexercised` (the inputs never aligned) or `refuted` (the signal says it "
         "is not working)."
     )
+    proof = data.get("free_pool", {}).get("proof", {})
+    first = proof.get("first") if proof else None
+    if first:
+        lines += [
+            "",
+            "## AC1 proof line",
+            "",
+            f"`{first['ts']}` session `{first['session']}`: decision={first['decision']} "
+            f"reason={first['reason']} priority={first['priority']} "
+            f"new_tokens={first['new_tokens']} "
+            f"deadline_capacity_tokens={first['deadline_capacity_tokens']} "
+            f"**budget_tokens={first['budget_tokens']}**",
+        ]
+    lines += [
+        "",
+        "## Chain metrics (AC3)",
+        "",
+        "| metric | value | baseline |",
+        "|---|---|---|",
+        f"| seed coverage p50 (n={data.get('seed_coverage_n', 0)}) | "
+        f"{data.get('seed_coverage_p50')} | 0.335 |",
+        f"| achieved reuse p50 (n={data.get('achieved_reuse_n', 0)}) | "
+        f"{data.get('achieved_reuse_p50')} | not recorded |",
+        f"| prefill_budget_exceeded | {data.get('prefill_budget_exceeded', 0)} | not recorded |",
+        f"| measured_cache_abort / h "
+        f"(events={data.get('measured_cache_abort', 0)}, "
+        f"diagnostics={data.get('measured_cache_abort_diagnostics', 0)}) | "
+        f"{data.get('measured_cache_abort_per_hour')} | 4.9 |",
+        f"| too_large promotions | {data.get('promoted_reasons', {}).get('too_large', 0)} "
+        f"| not recorded |",
+    ]
+    for name, row in (data.get("local_share") or {}).items():
+        if not row.get("total"):
+            continue
+        share = row.get("share")
+        base = row.get("baseline")
+        lines.append(
+            f"| local share {name} | {row['local']}/{row['total']} "
+            f"({share:.0%}) | {'n/a' if base is None else f'{base:.0%}'} |"
+            if share is not None
+            else f"| local share {name} | 0/{row['total']} | n/a |"
+        )
     return "\n".join(lines)
 
 
@@ -362,10 +582,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--log-dir", type=Path, default=Path("/var/log/llama-proxy"))
     ap.add_argument("--since", default=DEPLOYS[0][0])
+    ap.add_argument("--until", default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    data = collect(args.log_dir, args.since)
+    data = collect(args.log_dir, args.since, args.until)
     rows = verdicts(data)
     data["verdicts"] = rows
     if args.json:
