@@ -1,0 +1,215 @@
+{
+  "work_item": "LP-0MXXWGOKK004NA6U",
+  "kind": "pre-change-baseline",
+  "generated_at": "2026-12-22T00:56:00Z",
+  "window_start": "2026-12-21 00:52:00",
+  "window_end": "2026-12-22 00:52:00",
+  "window_hours": 24.0,
+  "regime": {
+    "session_slot_pool_size": 2,
+    "local_model_ctx_size": 655360,
+    "per_slot_ctx": 327680,
+    "routing_clamp": 323584,
+    "loaded_build": "004defa43",
+    "note": "2-slot regime; window contains the 2026-12-21T04:49:00.823Z attributed free-slot-bound deploy restart (pid 2481995) and the analyzer reports 2 proxy restarts in the window, so it is the immediate pre-change comparison baseline with that confounder declared, not a fully restart-free window"
+  },
+  "totals": {
+    "total_requests": 6327,
+    "local_requests": 2463,
+    "remote_requests": 3864,
+    "local_share": 0.3893,
+    "fallback_rate": 0.5247,
+    "fallback_events": 3320,
+    "local_only_sessions": 70,
+    "remote_only_sessions": 71,
+    "dispatch_denied": 101
+  },
+  "fallback_reasons": {
+    "local_concurrency_limit": {
+      "total": 1863,
+      "pct_of_fallbacks": "56.1%"
+    },
+    "resident_prefix_insufficient": {
+      "total": 893,
+      "pct_of_fallbacks": "26.9%"
+    },
+    "local_admission_guard": {
+      "total": 205,
+      "pct_of_fallbacks": "6.2%"
+    },
+    "context_too_large": {
+      "total": 147,
+      "pct_of_fallbacks": "4.4%"
+    },
+    "large_context_bypass": {
+      "total": 75,
+      "pct_of_fallbacks": "2.3%"
+    },
+    "local_lease_active": {
+      "total": 71,
+      "pct_of_fallbacks": "2.1%"
+    },
+    "tenant_limit": {
+      "total": 33,
+      "pct_of_fallbacks": "1.0%"
+    },
+    "post_deadline_terminal": {
+      "total": 13,
+      "pct_of_fallbacks": "0.4%"
+    },
+    "provider_budget_exhausted": {
+      "total": 7,
+      "pct_of_fallbacks": "0.2%"
+    },
+    "HTTP 503": {
+      "total": 5,
+      "pct_of_fallbacks": "0.2%"
+    },
+    "provider_context_exceeded": {
+      "total": 5,
+      "pct_of_fallbacks": "0.2%"
+    },
+    "ReadTimeout": {
+      "total": 1,
+      "pct_of_fallbacks": "0.0%"
+    },
+    "fallback_after_queue": {
+      "total": 1,
+      "pct_of_fallbacks": "0.0%"
+    },
+    "usage_limit_reset": {
+      "total": 1,
+      "pct_of_fallbacks": "0.0%"
+    }
+  },
+  "performance_metrics_actual": {
+    "fallback_rate": 52.5,
+    "context_pressure": 11.1,
+    "contention_denials_per_hour": 4.21,
+    "decode_speed": 17.5,
+    "prompt_eval_speed": 408.7,
+    "time_to_first_token": 6416.2,
+    "gpu_busy": 73.1,
+    "prompt_cache_hit_ratio": 0.989,
+    "stream_error_rate": 0.0,
+    "prefill_eta_accuracy": 330.5
+  },
+  "local_busy": {
+    "definition": "dispatch_to_finish",
+    "busy_pct": 75.6,
+    "busy_seconds": 65286.4,
+    "avg_concurrency": 1.45,
+    "peak_concurrency": 2,
+    "avg_stream_duration_seconds": 38.9
+  },
+  "gpu_busy": {
+    "busy_pct": 73.1,
+    "busy_seconds": 63169.0,
+    "computing_fraction": 0.7311,
+    "coverage": {
+      "computing_samples": 4212,
+      "expected_samples": 5761,
+      "idle_samples": 1547,
+      "observed_samples": 5759,
+      "unknown_samples": 2
+    }
+  },
+  "ttft": {
+    "median": 37.0,
+    "p10": 1.0,
+    "p90": 3030.4,
+    "samples": 6302
+  },
+  "residency": {
+    "residency_decisions": 2971,
+    "residency_measured_decisions": 2617,
+    "residency_resident_admits": 1747,
+    "residency_tenant_limit_denials": 80,
+    "residency_evicted_denials": 1069,
+    "residency_unmeasured_reasons": {
+      "unavailable:no_slot": 354
+    },
+    "local_evictions": 30,
+    "local_evictions_after_acceptance": 30,
+    "prompt_cache": {
+      "measured_samples": 2439,
+      "median_cached_ratio": 0.989,
+      "median_na_reason": null,
+      "unmeasured_reasons": {},
+      "unmeasured_samples": 0
+    },
+    "local_only_sessions": 70,
+    "remote_only_sessions": 71
+  },
+  "residency_effectiveness": {
+    "measured_ratio_share": 0.8808481992595086,
+    "measured_ratio_share_measurable": 1.0,
+    "measured_decisions": 2617,
+    "measurable_decisions": 2617,
+    "resident_admits": 1747,
+    "evicted_denials": 1069,
+    "wasted_prefill_tokens": 0,
+    "local_tokens_processed": 135860994,
+    "gpu_busy_share": 73.1
+  },
+  "capacity_signals": {
+    "all_targets_met": true,
+    "capacity_hint": {
+      "counts": {
+        "abandoned_busy": 68,
+        "idle": 12518,
+        "prefill_bound": 1804,
+        "saturated": 13278,
+        "unknown": 14
+      },
+      "shares": {
+        "abandoned_busy": 0.0025,
+        "idle": 0.4522,
+        "prefill_bound": 0.0652,
+        "saturated": 0.4797,
+        "unknown": 0.0005
+      },
+      "status_polls": 27682
+    },
+    "coverage": {
+      "covered": true,
+      "max_gap_seconds": 3600.0,
+      "window_end_gap_seconds": 0.931,
+      "window_start_gap_seconds": 4.477
+    },
+    "saturated_without_live_work": {
+      "count": 0,
+      "rate_of_polls": 0.0,
+      "rate_of_saturated": 0.0,
+      "saturated": 13278
+    },
+    "slots_stale": {
+      "count": 1,
+      "denominator": 27682,
+      "passed": true,
+      "rate": 0.0,
+      "status_polls": 27682,
+      "target": 0.05
+    },
+    "targets": [
+      {
+        "name": "slots_stale rate",
+        "observed": 0.0,
+        "passed": true,
+        "target": 0.05
+      },
+      {
+        "name": "saturated only with live local work",
+        "observed": 0,
+        "passed": true,
+        "target": 0
+      }
+    ]
+  },
+  "analyzer_caveats": [
+    "llama-server log coverage is 'mismatch' (10848 backend segments joined against 30 releases): the per-release and backend figures are indicative, not exact",
+    "window contains 2 proxy restart(s): a restart re-prices capacity and discards prefills, so the window cannot certify anything",
+    "restart-free window required for a certifiable rate; use a window that starts after the last proxy/backend restart"
+  ],
+  "source_report": "/tmp/lp-0mxxwgokk004na6u-baseline/report.md (baseline run; archived alongside this record)"
+}
