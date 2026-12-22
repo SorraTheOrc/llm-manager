@@ -71,7 +71,14 @@ Success is logged as `slot_sidecar_adopted session=… cached_tokens=<n> slot=<b
 
 ## What this item delivers
 
-The measurement and the decision record, not the adoption itself: the numbers
-above are what justify changing a routing-path behaviour, and they were not
-available before. The adoption is filed as its own follow-up so it can be
-measured before and after like every other change here.
+The measurement and the decision record: the numbers above justified changing a
+routing-path behaviour. The chosen direction is implemented and active — the
+seed-time adoption shipped as its own follow-up (LP-0MXKZGJVS00182TC, commit
+c5d7de587) so it could be measured before and after like every other change
+here.
+
+The never-invent-a-token rule is enforced in that adoption: a sidecar is
+written only from a trustworthy count (prefix-matched against the incoming
+conversation), otherwise no sidecar is written and the reason is recorded
+(`slot_sidecar_adopt_skipped reason=no_trustworthy_count|prefix_mismatch`).
+The before/after measurement is recorded on this item.
