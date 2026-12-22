@@ -18,7 +18,7 @@ and overriding only that one key:
   ``slot_sidecar_write_skipped reason=no_trustworthy_count``.
 - ``local_idle_lease_reuse_enabled`` (mechanism 2, verified-idle foreign-lease
   reuse): two foreign idle leases at the routing concurrency gate. ``true`` (the
-  ETA guard having admitted) recounts the pool as 2 free slots; ``false`` makes
+  ETA guard having admitted) recounts the whole pool as free slots; ``false`` makes
   the idle leases occupancy again — 0 free, i.e. the pre-change
   ``local_concurrency_limit`` fall-through.
 
@@ -175,7 +175,11 @@ def _exercise_idle_lease_reuse(enabled: bool) -> dict:
 
     now = time.monotonic()
     records = {}
-    for other in ("session-foreign-1", "session-foreign-2"):
+    # Saturate the shipped pool so the exercise measures the boundary at the
+    # real pool size (4 slots since LP-0MXXWGOKK004NA6U) rather than a hardcoded 2.
+    pool = int(server_config.get("session_slot_pool_size", 1) or 1)
+    for index in range(pool):
+        other = f"session-foreign-{index + 1}"
         token = 7_101 + len(records)
         records[(ENDPOINT, other)] = {
             "backend": "local",

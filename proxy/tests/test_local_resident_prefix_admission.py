@@ -1567,14 +1567,15 @@ def test_bound_is_saturated_exactly_at_the_pool_size():
 
     now = 1000.0
     srv = _SrvStub()
-    for name in ("sess-a", "sess-b"):
+    residents = [f"sess-{i}" for i in range(bound)]
+    for name in residents:
         srv.record(name, now=now)
 
     newcomer = router_helpers.evaluate_session_tenancy(
-        srv, "sess-c", tenants=bound, idle_seconds=180.0, now=now
+        srv, "sess-newcomer", tenants=bound, idle_seconds=180.0, now=now
     )
     reentry = router_helpers.evaluate_session_tenancy(
-        srv, "sess-a", tenants=bound, idle_seconds=180.0, now=now
+        srv, residents[0], tenants=bound, idle_seconds=180.0, now=now
     )
 
     assert newcomer.admitted is False

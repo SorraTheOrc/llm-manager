@@ -180,4 +180,5 @@ def test_deactivation_exercise_reproduces_both_rollbacks():
     assert idle_off["free_slots_when_reuse_admitted"] == 0
     # ... and restoring ``true`` reuses them once the ETA guard admits.
     assert idle_on["reader_enabled"] is True
-    assert idle_on["free_slots_when_reuse_admitted"] == idle_on["pool"] == 2
+    assert idle_on["free_slots_when_reuse_admitted"] == idle_on["pool"]
+    assert idle_on["pool"] == int(_server_config()["session_slot_pool_size"])

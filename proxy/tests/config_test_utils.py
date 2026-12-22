@@ -31,17 +31,18 @@ def get_merged_config(mode: str) -> dict:
 #: ``test_ctx_slot_validation.TestShippedGeometryMatchesPinnedFixture`` fails
 #: loudly (naming the key and both values) when the shipped block drifts.
 #:
-#: Re-derived with the 655,360-token window (LP-0MXGHV5TT0045D1W): the window
-#: doubled 2.5x, so the physical clamp is 655360 // 2 - 4096 = 323,584 and the
-#: economic ceiling is round(0.4578 x 655360) = 300,024, bounded down by the
-#: configured absolute 300,000. The cold threshold and the ratio are unchanged
-#: (they are an economic new-token band and a window *share* respectively).
+#: Re-derived with the 655,360-token window (LP-0MXGHV5TT0045D1W) and the
+#: 4-slot pool (LP-0MXXWGOKK004NA6U): the physical clamp is
+#: 655360 // 4 - 4096 = 159,744 and the economic ceiling is
+#: round(0.4578 x 655360) = 300,024, bounded down by the configured absolute
+#: 300,000. The cold threshold and the ratio are unchanged (they are an
+#: economic new-token band and a window *share* respectively).
 SHIPPED_ROUTING_GEOMETRY: dict[str, object] = {
     "local_large_context_cold_cache_threshold": 38000,
     "local_large_context_warm_cache_threshold": 300000,
     "local_large_context_economic_ceiling_ratio": 0.4578,
     "local_model_ctx_size": 655360,
-    "session_slot_pool_size": 2,
+    "session_slot_pool_size": 4,
 }
 
 

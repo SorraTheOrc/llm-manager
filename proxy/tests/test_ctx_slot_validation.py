@@ -295,17 +295,17 @@ class TestLiveConfigsValidate:
         assert problems == [], f"{config_file}: {problems}"
 
     def test_unified_profile_cold_below_warm(self):
-        """Unified profile (config.yaml, 2 slots): cold 38000 < effective
-        warm min(300000 economic, per-slot clamp 655360//2 - 4096 = 323584)
-        = 300000 at the 655,360 window (LP-0MXGHV5TT0045D1W; the cap was
-        120000 at the previous 262,144 window, LP-0MVHSET0A008VU95 raised it
-        from 100000). The fast/cheap mode profiles no longer exist
-        (LP-0MVDT94F0003VHUA AC4)."""
+        """Unified profile (config.yaml, 4 slots): cold 38000 < effective
+        warm min(300000 economic, per-slot clamp 655360//4 - 4096 = 159744)
+        = 159744 at the 655,360 window (LP-0MXXWGOKK004NA6U; the cap was
+        300000 at 2 slots, 120000 at the previous 262,144 window;
+        LP-0MVHSET0A008VU95 raised it from 100000). The fast/cheap mode
+        profiles no longer exist (LP-0MVDT94F0003VHUA AC4)."""
         from proxy.provider import _effective_large_context_thresholds
 
         cold, warm = _effective_large_context_thresholds(self._load("config.yaml"))
         assert cold == 38000
-        assert warm == 300000
+        assert warm == 159744
         assert cold < warm
 
 
@@ -446,9 +446,10 @@ class TestShippedGeometryMatchesPinnedFixture:
         assert shipped == expected, (
             f"server.{key} drifted: proxy/config.yaml has {shipped!r}, the "
             f"pinned routing-geometry fixture has {expected!r}. The single-slot "
-            "threshold derivations (physical clamp 258048/126976, effective "
-            "warm 120000, cold 38000) and docs/dev/single-slot-impact.md must "
-            "be re-derived together (LP-0MVTV6F65005HKQZ)."
+            "threshold derivations (physical clamp 655360//slots - 4096, "
+            "effective warm min(clamp, 300000), cold 38000) and "
+            "docs/dev/single-slot-impact.md must be re-derived together "
+            "(LP-0MVTV6F65005HKQZ)."
         )
 
     @pytest.mark.parametrize("mode", ["fast", "cheap"])

@@ -182,8 +182,10 @@ class TestShippedConfigDerivesExpectedValues:
             self._load("config.yaml")
         )
         assert cold == 38000
-        # 655,360 window: min(economic 300,024, absolute 300,000) = 300,000.
-        assert warm == 300000
+        # 655,360 window, 4 slots (LP-0MXXWGOKK004NA6U): the physical clamp
+        # 655360//4 - 4096 = 159,744 binds below min(economic 300,024,
+        # absolute 300,000).
+        assert warm == 159744
 
     def test_shipped_ratio_does_not_shadow_the_absolute_cap(self):
         """LP-0MVHSET0A008VU95 AC1/AC3: the shipped ratio must be large enough
@@ -202,7 +204,7 @@ class TestShippedConfigDerivesExpectedValues:
         # The unified profile resolves through the base alone.
         cold, warm = _effective_large_context_thresholds(self._load("config.yaml"))
         assert cold == 38000
-        assert warm == 300000
+        assert warm == 159744
 
 
 class TestWarmCapCeilingShadowing:
