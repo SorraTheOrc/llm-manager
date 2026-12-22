@@ -1,9 +1,3 @@
-
-# <!-- REFACTOR-LP-0MXQ8DX3K001PNHX
-# smell: formatting
-# severity: high
-# description: Ambiguous variable name: `l`
-# -->
 """An aborted local turn must not poison the session history for its retry.
 
 LP-0MXKM6FHG003LJK1. Measured 2026-12-12 (10:36 → 16:06, 6.5 h): 37 of 55
@@ -393,7 +387,7 @@ async def test_invalidation_release_line_names_turn_and_class(monkeypatch, caplo
         await session_mod._invalidate_session_and_slot(SESSION, "history_mismatch", None)
 
     lines = [r.getMessage() for r in caplog.records]
-    released = [l for l in lines if "lease_released" in l]
+    released = [line for line in lines if "lease_released" in line]
     assert released, lines
     assert (
         f"lease_released session={SESSION} reason=history_mismatch turn={turn}"
