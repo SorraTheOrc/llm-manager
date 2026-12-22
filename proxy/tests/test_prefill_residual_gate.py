@@ -589,7 +589,7 @@ def test_gate_on_the_committed_v1_dataset_publishes_its_own_figures_beside_basel
     # Legacy dataset comparability caveats are stated, not hidden.
     assert report["occupancy_basis"]["basis"] == gate.OCCUPANCY_BASIS_IN_FLIGHT_COUNT
     assert report["occupancy_basis"]["published"] is False
-    reason_lines = {(l["reason"], l["phase"]): l for l in report["reason_lines"]}
+    reason_lines = {(line["reason"], line["phase"]): line for line in report["reason_lines"]}
     assert reason_lines[("prefill_eta_exceeded", "before_start")]["verdict"] == "unavailable"
     unknown = reason_lines[("prefill_eta_exceeded", "unknown")]
     assert unknown["n"] == 41
