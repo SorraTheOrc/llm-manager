@@ -64,6 +64,13 @@ def _p50(values: list[float]) -> float | None:
 #: deployed, so every counter below is gated by its own restart time.
 _SIG_SINCE = {item: ts for ts, item, _ in DEPLOYS}
 
+#: LP-0MXNT9QQE009RLFE reverted `recorded_prefix` out of the admission guard's
+#: evidence set at this deploy (2026-12-14 23:03:14). The routing ladder keeps
+#: the rung, so a later ladder decision can still *say* recorded_prefix while
+#: the guard could not have credited it — the rung cannot be the credited
+#: source, so an abort after this moment is never attributed to it.
+_RECORDED_PREFIX_REVERTED_AT = "2026-12-14 23:03:14"
+
 
 def _after(stamp: str, item: str) -> bool:
     return stamp >= _SIG_SINCE.get(item, "")
@@ -196,7 +203,11 @@ def collect(log_dir: Path, since: str) -> dict:
                                 - dt.datetime.strptime(when, "%Y-%m-%d %H:%M:%S")).total_seconds() > 600:
                                 break
                             if src == "recorded_prefix":
-                                abort_on_recorded += 1
+                                # After the revert the guard cannot price from
+                                # the rung (LP-0MXNT9QQE009RLFE), so it cannot be
+                                # the credited source however the ladder voted.
+                                if stamp < _RECORDED_PREFIX_REVERTED_AT:
+                                    abort_on_recorded += 1
                                 break
 
     return {

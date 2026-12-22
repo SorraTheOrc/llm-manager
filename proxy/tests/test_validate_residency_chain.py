@@ -71,6 +71,44 @@ def test_a_named_promotion_is_validated(tmp_path):
     assert _verdict(rows, "LP-0MXMHWQ77004W6LY")["verdict"] == "validated"
 
 
+def _recorded_prefix_abort_log(tmp_path, prefix_stamp, abort_stamp):
+    (tmp_path / "proxy.log").write_text(
+        f"{prefix_stamp},000 - INFO - routing_resident_prefix provider=local "
+        "model=Qwen decision=admit residency_source=recorded_prefix session=s1\n"
+        f"{abort_stamp},000 - WARNING - measured_cache_abort session=s1 "
+        "model=Qwen priced_basis=measured\n",
+        encoding="utf-8",
+    )
+
+
+def test_recorded_prefix_attribution_is_preserved_before_the_revert(tmp_path):
+    """Before LP-0MXNT9QQE009RLFE the guard did price from the rung."""
+    mod = _module()
+    _recorded_prefix_abort_log(
+        tmp_path, "2026-12-14 22:30:00", "2026-12-14 22:31:00"
+    )
+    data = mod.collect(tmp_path, "2026-12-14 00:00:00")
+
+    assert data["aborts_attributed_to_recorded_prefix"] == 1
+
+
+def test_an_abort_after_the_revert_is_never_attributed_to_recorded_prefix(tmp_path):
+    """LP-0MXNT9QQE009RLFE AC3: the rung can no longer be the credited source.
+
+    The ladder still logs `residency_source=recorded_prefix` after the revert,
+    but the admission guard no longer prices from it. Counting that ladder
+    label would report a credited rung the guard never used.
+    """
+    mod = _module()
+    _recorded_prefix_abort_log(
+        tmp_path, "2026-12-14 23:09:00", "2026-12-14 23:10:00"
+    )
+    data = mod.collect(tmp_path, "2026-12-14 00:00:00")
+
+    assert data["aborts_attributed_to_recorded_prefix"] == 0
+    assert data["measured_cache_abort_since_deploy"] == 1
+
+
 def test_a_signal_before_its_own_deploy_is_not_counted(tmp_path):
     """The gating that stops a pre-deploy population reading as a refutation."""
     mod = _module()

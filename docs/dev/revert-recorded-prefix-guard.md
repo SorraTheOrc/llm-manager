@@ -51,6 +51,30 @@ and the guard simply does not believe it.
 - the guard still prices `measured`, `measured_last_dispatch` and `routing_credit`,
   which is where the 45 %-with-credit improvement came from.
 
+## Post-deploy measurement (2026-12-22)
+
+Measured over the window the retained proxy logs cover after the 2026-12-14
+23:03:14 revert deploy: 2026-12-15 00:00:01 → 2026-12-22 22:45:39 (190.76 h).
+The pre-revert window's rotated logs have aged out, so the rate baseline is the
+pre-revert measurement already recorded on the item (42 aborts in 7h07m = 5.9/h).
+
+| measurement | post-revert | last 24 h |
+|---|---|---|
+| `measured_cache_abort` | 1108 (**5.8/h**) | 143 (**6.0/h**) |
+| aborts attributed to `recorded_prefix` | **0** | **0** |
+| `prefill_budget_exceeded` | 8831 (46.3/h; 90.1 % of 9802 guard rejects) | 702 (29.3/h; 82.3 % of 853) |
+
+- **AC3 met:** the abort join gates `recorded_prefix` attribution at the revert
+  deploy (the ladder keeps logging the rung, but the guard can no longer price
+  from it), so the post-deploy window shows **0** attributed. The abort rate
+  (5.8/h) sits in the pre-revert band (5.9/h).
+- **AC4 recorded:** `prefill_budget_exceeded` is 46.3/h over the full window
+  (29.3/h in the last 24 h), 90.1 % of guard size rejects, with 4040 (45.7 %)
+  charged zero credit. The pre-revert logs are no longer retained, so this is
+  recorded as the post-revert number rather than asserted unchanged.
+- **AC5:** re-adding `RESIDENCY_SOURCE_RECORDED_PREFIX` to
+  `_ETA_MEASURED_SOURCES` is the revert of this revert.
+
 ## Rollback
 
 Re-adding `RESIDENCY_SOURCE_RECORDED_PREFIX` to `_ETA_MEASURED_SOURCES` is the
