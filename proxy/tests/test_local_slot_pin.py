@@ -8,7 +8,7 @@ What these tests pin
 * **AC1 — pin only with ownership.** A main local dispatch whose admission
   holds a slot candidate forwards ``id_slot=<candidate>`` upstream; a dispatch
   with no candidate forwards the client body **byte-for-byte unchanged**.
-* **AC2 — owning slot N measures slot N.** A session whose registry binding is
+* **AC2 — owning slot N measures slot N (also parent LP-0MXHML0OJ0045WL6 AC2).** A session whose registry binding is
   slot N is measured against slot N and is admitted on a *measured* ratio
   (``measurement=measured``), never ``unavailable:no_slot``.
 * **AC3 — no ownership is still attributed.** A session with no binding keeps

@@ -331,6 +331,9 @@ def _no_slot_cause_breakdown(
     """Return ``(no_slot_total, cause_counts, unrecorded)`` for residency.
 
     The single source of truth behind both the rendered by-cause table and the
+    LP-0MXHML0OJ0045WL6 AC1 evidence: the additive keys below are the
+    usage-report surface for the per-cause classification (same names as
+    ``scripts/residency_effectiveness_verdict.py``).
     machine-readable ``no_slot_causes`` / ``no_slot_cause_shares`` /
     ``slot_pool_exhaustion_share`` keys (LP-0MXHNB0N2002WBOT AC1/AC3). Every
     decision carrying ``measurement=unavailable:no_slot`` is counted; the

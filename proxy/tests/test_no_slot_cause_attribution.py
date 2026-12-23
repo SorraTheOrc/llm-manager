@@ -1,4 +1,6 @@
-"""``no_slot_cause=`` attribution for no-slot residency decisions.
+"""LP-0MXHML0OJ0045WL6 AC1/AC2: proxy-side ``no_slot_cause=`` attribution lines.
+
+``no_slot_cause=`` attribution for no-slot residency decisions.
 
 Work item **LP-0MXHNB0N2002WBOT** (parent **LP-0MXHML0OJ0045WL6** AC1). The
 parent defect: 99.1 % of unmeasured residency decisions are
