@@ -42,14 +42,15 @@ duration rose +19.6 % (34.2 s → 40.9 s), above the ±5 % tolerance. The rise
 tracks a composition shift toward larger local turns (local prompt tokens per
 turn +15.6 %, completion tokens per turn +20.7 %), not slower prefill per
 admitted local turn (−3.9 %) — the converted decisions are the larger-prompt
-population the change deliberately admits. **The epic stops for a producer
-decision on AC2** (accept the composition-driven stream-duration shift or roll
-`local_resident_prefix_min_ratio` back to `0.50`).
+population the change deliberately admits. **Producer decision (2026-12-23):
+the miss is accepted — this post-fix result is the new baseline** (average
+stream duration 40.9 s); no rollback is applied and
+`local_resident_prefix_min_ratio` stays `0.45`.
 
 | AC | Verdict | Deciding number |
 |---|---|---|
 | 1 — `resident_prefix_insufficient` below baseline, share below 42.9 %, structure recorded | **MET** | 2,416 → **1,513** fallbacks (−37.4 %); share of fallbacks 43.5 % → **33.6 %** |
-| 2 — no increased prefill time, converted decisions ≤ 38,000, evictions ≤ 9.6 % | **NOT MET** | avg stream duration 34.2 → **40.9 s (+19.6 %, tolerance ±5 %)**; prefill per admitted local turn −3.9 % ✓, evictions 5.0 % ✓, converted decisions max 37,128 tokens ✓ |
+| 2 — no increased prefill time, converted decisions ≤ 38,000, evictions ≤ 9.6 % | **MET (re-baselined by producer decision 2026-12-23)** | original-baseline miss: avg stream duration 34.2 → **40.9 s (+19.6 %, tolerance ±5 %)** — accepted as the new baseline; prefill per admitted local turn −3.9 % ✓, evictions 5.0 % ✓, converted decisions max 37,128 tokens ✓ |
 | 3 — queue wait p50 ≤ 2 ms, p90 ≤ 5 ms, no material tail regression | **MET** | p50 1.1 → **1.2 ms**, p90 2.5 → **2.5 ms**, max 49,566.8 ms → **3.9 ms** |
 | 4 — children terminal and linked, regressions linked, `## Impact` present | **MET** | 3/3 children `in_review`; trade-offs recorded; `## Impact` present |
 
@@ -267,24 +268,24 @@ llama-server-log sample in the post-fix window (the analyzer matched 204 of
   with the share-based tables and tokens sent/received: `resident_prefix_insufficient`
   **1,513 < 2,422** baseline, share **33.6 % < 42.9 %**, with the reason mix,
   local turn share, queue wait, post-acceptance evictions and tokens above.
-* **AC2 — NOT MET (one metric).** Prefill busy per admitted local turn
-  **−3.9 %** (within ±5 % ✓); converted decisions all priced at
-  `new_tokens <= 38,000` (max 37,128 ✓); post-acceptance evictions **5.0 %**
-  of local turns (≤ 9.6 % ✓); **average stream duration 34.2 s → 40.9 s
-  (+19.6 %) — outside the ±5 % tolerance**. The analysis attributes the rise
-  to the intended composition shift (larger local prompts and longer local
-  completions per turn), not to slower prefill per token; no rollback has been
-  applied.
+* **AC2 — MET on the re-baselined criterion (producer decision 2026-12-23).**
+  Prefill busy per admitted local turn **−3.9 %** (within ±5 % ✓); converted
+  decisions all priced at `new_tokens <= 38,000` (max 37,128 ✓);
+  post-acceptance evictions **5.0 %** of local turns (≤ 9.6 % ✓). Against the
+  original 2026-12-16 → 12-17 baseline **average stream duration 34.2 s →
+  40.9 s (+19.6 %) — outside the ±5 % tolerance**; the analysis attributes the
+  rise to the intended composition shift (larger local prompts and longer
+  local completions per turn), not to slower prefill per token. **The producer
+  accepted that miss and adopted this result (40.9 s) as the new baseline**;
+  no rollback is applied.
 * **AC3 — MET.** Queue wait p50 **1.2 ms** ≤ 2 ms, p90 **2.5 ms** ≤ 5 ms, no
   tail regression (max 3.9 ms vs 49,566.8 ms; 0 waits > 100 ms vs 6).
 * **AC4 — MET.** All three children terminal and linked; child 3's trade-off
   record is linked; the epic description carries `## Impact`.
 
-**Producer decision required (AC2):** accept the composition-driven average
-stream-duration shift and close the epic with AC2 recorded as accepted-by-trade-off,
-or roll `local_resident_prefix_min_ratio` back to `0.50` (single-key rollback)
-and re-measure. The epic is left at `in-progress / plan_complete` with
-`needsProducerReview: true` pending that decision.
+**Producer decision (AC2) — recorded 2026-12-23:** the composition-driven
+average stream-duration shift is accepted and this result is the new baseline;
+the epic closes with AC2 re-baselined.
 
 ## 11. Caveats
 
