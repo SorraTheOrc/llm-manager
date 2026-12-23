@@ -151,6 +151,19 @@ def test_lookup_fail_open_on_provider_error(monkeypatch):
 MODEL = "Qwen3"
 
 
+def test_seeded_predicted_zero_is_unknown_never_cold():
+    """Parent AC1: a seeded predicted 0.0 is not evidence of a cold cache."""
+    provider.set_cached_ratio(MODEL, "sess-predicted-zero", 0.0, source="save")
+    state, ratio = _lookup_dispatch_cache_state(MODEL, "sess-predicted-zero")
+    assert state == "unknown"
+    assert ratio == 0.0
+    assert helpers._dispatch_cache_ratio_basis(state, "predicted") == "unavailable"
+    # A genuinely measured 0.0 stays cold evidence.
+    provider.set_cached_ratio(MODEL, "sess-measured-zero", 0.0, source="usage")
+    measured_state, _ = _lookup_dispatch_cache_state(MODEL, "sess-measured-zero")
+    assert measured_state == "cold"
+
+
 @pytest.mark.parametrize(
     "seeded,expected",
     [

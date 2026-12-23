@@ -3206,6 +3206,13 @@ def _lookup_dispatch_cache_state(model_name: str, session_id: str | None):
         return "unknown", 0.0
     if not recorded:
         return "unknown", ratio
+    # A recorded placeholder 0.0 is a prediction, not a measurement: a seeded
+    # predicted cold value must never be stamped ``cold`` (LP-0MXHMKB22000800T
+    # AC1). A measured 0.0 (source ``usage``) is evidence and still classifies
+    # ``cold``; any recorded positive ratio keeps today's warm/restored/cold
+    # classification (labelled ``cache_ratio_basis=predicted``).
+    if ratio == 0.0 and source != "usage":
+        return "unknown", ratio
     return _classify_cache_state(ratio, source), ratio
 
 
