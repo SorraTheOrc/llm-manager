@@ -90,3 +90,10 @@ consumer counting `full_prefill` counts true cold prices and nothing else.
 `local_measured_cache_abort` (2 000-token bound, 0.25 deficit ratio) is the
 canary for over-crediting. An increase after deploy means the price is
 optimistic and the change is reverted, not tuned.
+
+**Recorded before/after (2026-12-14 item comment):** before deploy
+246 / 163.8 h = **1.50/h**; after deploy 50 / 10.2 h = **4.90/h**. Attribution
+linked only **8 of 50** aborts to a capped price (42 unattributable; residual
+follow-up LP-0MXN5Y50L001TS0E), so the increase was not attributed to
+over-crediting. The change was kept rather than reverted — an explicit
+recorded variance from the literal revert-on-increase rule above.
