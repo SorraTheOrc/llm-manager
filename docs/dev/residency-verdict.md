@@ -84,3 +84,24 @@ The baseline's `measured`/`no_slot` split (133/551) differs from the item's
 original raw-line scan (239/659): the item counted raw log lines across a
 segment boundary, this tool counts decisions inside the window. The two
 headline figures — 689 decisions, 0 admits — agree exactly.
+
+## Restart-free >= 24 h re-measurement (2026-12-22 00:53 -> 2026-12-23 00:53 UTC)
+
+Measured with `analyze_proxy_usage.py --start '2026-12-22 00:53:00' --end '2026-12-23 00:53:00' --no-discord --no-metrics-update --json`
+(proxy pid 2702940 started 2026-12-22 00:52:49, build `0e09f2e57`; no restart in-window):
+
+| quantity | frozen baseline | this window |
+|---|---|---|
+| residency decisions | 1,596 | 3,138 |
+| resident admits | 217 (13.6 %) | 1,499 (47.8 % of all; 64.7 % of measured 2,317) |
+| `resident_prefix_insufficient` fallbacks | 9.8 % pre-change / 66.2 % incident | 1,150 of 5,649 fallbacks = 20.4 % (skips: 1,125 / 43.8 %) |
+| no_slot causes | - | `pool_exhausted` 806 (98.2 % of unmeasured 821); `first_dispatch` 0; `reassigned_in_turn` 0 |
+| measured-reuse ratio (n = 2,317) | - | p50 85.5 %, p90 100 % |
+| slot-pin split (measured) | - | pinned 1,961 (1,342 admits), unpinned 356 (157 admits), unrecorded 0 |
+
+**Reading.** The metric moved: resident admission is no longer structurally
+impossible (13.6 % -> 47.8 % of all decisions). The residual
+`resident_prefix_insufficient` share (20.4 % of fallbacks vs 9.8 % pre-change) is
+attributed to pool contention — 806 of 821 unmeasured decisions are
+`unavailable:no_slot` / `pool_exhausted` (every slot registered as held by
+another session) — tracked on the slot-ownership epic `LP-0MXHML0OJ0045WL6`.
