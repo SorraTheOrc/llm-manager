@@ -1788,7 +1788,8 @@ def build_report(
     ap(f"- Sessions in window: **{len(sessions)}** | Requests: **{total}** "
        f"(local {summary.local_requests} / remote {summary.remote_requests})")
     ap(f"- Fallback events: **{len(summary.fallback_events)}** "
-       f"({fallback_rate * 100:.1f}% of requests) | dispatch denied: {summary.dispatch_denied_count}")
+       f"({fallback_rate * 100:.1f}% of requests) | dispatch denied: {summary.dispatch_denied_count}"
+       f" | reserve refusals: {len(getattr(summary, 'local_admission_reserve_refusals', []) or [])}")
     ap(f"- Local-skip events: **{len(summary.routing_skip_events)}** | "
        f"hold-cycle re-emissions (excluded from demand): **{summary.hold_cycle_reemission_count}**")
     ap(f"- Provider context-ceiling skips: **{len(summary.provider_context_skip_events)}** "
@@ -1998,6 +1999,7 @@ def build_report(
     _append_prefill_vs_decode_section(ap, summary)
     _append_engine_cross_check_section(ap, summary, config)
     _append_contention_prediction_section(ap, summary, speed)
+    _append_reserve_refusal_section(ap, summary)
     # Local capacity signals (LP-0MVU8O4EL005IYP9 AC1.4): the stale-poll rate
     # against its configurable target, immediately after the contention
     # prediction it explains. Omitted when the window has no status polls.
@@ -5328,6 +5330,53 @@ def _append_engine_cross_check_section(
             + f" — above the {check['threshold_pct']:.1f}% threshold."
             " See the recommendation in `## Recommendations`._"
         )
+
+
+def _append_reserve_refusal_section(ap, summary: AnalysisResult) -> None:
+    """Append the ``## Reserve-endpoint refusals`` section (LP-0MXHMXRI0009E2QK AC4).
+
+    ``local_admission_reserve admit=false`` lines are the pre-dispatch reserve
+    endpoint's refusals — separate from the guard's ``local_dispatch_denied``
+    stream, so a window of reserve refusals could otherwise read as a small
+    denial count. Renders each refusal's reason, count, per-hour rate and
+    pricing basis. Omitted entirely when there are no reserve refusals.
+    """
+    events = getattr(summary, "local_admission_reserve_refusals", []) or []
+    if not events:
+        return
+    hours = max(
+        (summary.window_end - summary.window_start).total_seconds() / 3600.0, 1e-9
+    )
+    total = len(events)
+    by_reason = Counter(getattr(e, "reason", None) or "unknown" for e in events)
+    by_basis = Counter(
+        getattr(e, "pricing_basis", None) or "unspecified" for e in events
+    )
+    ap("")
+    ap("## Reserve-endpoint refusals (`local_admission_reserve admit=false`)")
+    ap("")
+    ap(
+        f"Reserve refusals in window: **{total}** ({total / hours:.2f}/h); "
+        f"dispatch denials: **{summary.dispatch_denied_count}**."
+    )
+    ap("")
+    ap("| Reason | Count | Per hour | Pricing basis |")
+    ap("|---|---:|---:|---|")
+    for reason in sorted(by_reason, key=lambda k: (-by_reason[k], k)):
+        bases = Counter(
+            getattr(e, "pricing_basis", None) or "unspecified"
+            for e in events
+            if (getattr(e, "reason", None) or "unknown") == reason
+        )
+        basis_txt = ", ".join(f"{b} {n}" for b, n in sorted(bases.items()))
+        n = by_reason[reason]
+        ap(f"| {reason} | {n} | {n / hours:.2f} | {basis_txt} |")
+    ap("")
+    ap(
+        "**Pricing basis split:** "
+        + ", ".join(f"{b} {n}" for b, n in sorted(by_basis.items()))
+        + "."
+    )
 
 
 def _append_contention_prediction_section(

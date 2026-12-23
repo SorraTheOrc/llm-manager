@@ -766,6 +766,11 @@ class AnalysisResult:
     # applied (``false`` in ``observe`` mode), and the projected prefill ETA /
     # wait budget in seconds.
     local_admission_events: list[LogEvent] = field(default_factory=list)
+    # Pre-dispatch reserve-endpoint refusals (LP-0MXHMXRI0009E2QK AC4): one
+    # event per ``local_admission_reserve admit=false`` line, carrying the
+    # refusal ``reason`` and ``pricing_basis`` so the report's refusal figures
+    # attribute reserve refusals instead of only the guard's denials.
+    local_admission_reserve_refusals: list[LogEvent] = field(default_factory=list)
     # Local routing-gate decisions (LP-0MXUB6XBL009R0HK): one event per
     # ``routing_check`` line in window, carrying the gate's warm evidence
     # (``cache_state`` / ``new_tokens``) for the warm→remote fallback metric.
@@ -2461,6 +2466,7 @@ def aggregate(
     contention_dispatch_events: list[LogEvent] = []
     contention_fallback_events: list[LogEvent] = []
     local_admission_events: list[LogEvent] = []
+    local_admission_reserve_refusals: list[LogEvent] = []
     routing_check_events: list[LogEvent] = []
     status_request_events: list[LogEvent] = []
     idle_admit_events: list[LogEvent] = []
@@ -2682,6 +2688,9 @@ def aggregate(
         if ev.kind == "contention_fallback_after_queue":
             contention_fallback_events.append(ev)
             continue
+        if ev.kind == "local_admission_reserve_refusal":
+            local_admission_reserve_refusals.append(ev)
+            continue
         if ev.kind == "local_admission_guard":
             local_admission_events.append(ev)
             if ev.session and ev.new_tokens is not None:
@@ -2843,6 +2852,7 @@ def aggregate(
         contention_dispatch_events=contention_dispatch_events,
         contention_fallback_events=contention_fallback_events,
         local_admission_events=local_admission_events,
+        local_admission_reserve_refusals=local_admission_reserve_refusals,
         routing_check_events=routing_check_events,
         status_request_events=status_request_events,
         capacity_signals=capacity_signal_aggregate,

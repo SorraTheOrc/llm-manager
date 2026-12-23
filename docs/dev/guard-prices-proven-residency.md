@@ -91,3 +91,29 @@ On a restart-free window after deploy:
 
 If (3) does not happen, the mechanism is recorded as refuted rather than left
 deployed.
+
+### Restart-free 24 h re-measurement (2026-12-22 23:30 → 2026-12-23 23:30 UTC)
+
+Proxy process up since 2026-12-22 00:52:49 (no restart in window);
+`analyze_proxy_usage.py` JSON at `/tmp/mxri-window/out.json`.
+
+| measurement | baseline (1,472/3 h, 2026-12-10) | 24 h window |
+|---|---:|---:|
+| guard `prefill_budget_exceeded` denials | 1,472 / 3 h | 242 / 24 h |
+| reserve `prefill_budget_exceeded` refusals | ~2,193 / 9 h (2026-12-14) | 1,097 / 24 h (`cold_assumed` 1,090, `measured` 7) |
+| reserve refusals, all reasons | - | 1,895 (1,792 `cold_assumed`, 103 `measured`) |
+| sessions with max context > 25,000 tokens | - | 234 of 445; **2,096 / 2,186 answered turns local = 95.9 %**; 190 of 234 sessions had ≥1 local turn |
+| reserve `too_large` (`prefill_budget_exceeded`) refusals with `projected_wait_s=0.0` | all read 0.0 (the defect) | **1,097 still read `projected_wait_s=0.0`** |
+
+The token-cap refusal (`prefill_budget_exceeded`) carries no ETA by design —
+`prefill_eta.py` deliberately falls back to `projected_wait_s=0.0` and states
+the token evidence carries the decision (LP-0MVN4LBZ500281Z7 AC7). The AC3
+clause "no refusals with projected_wait_s=0.0 on a too_large verdict" therefore
+conflicts with that recorded design; the measured residency share of the
+24 h window (95.9 % of answered turns for >25k sessions) is the substantive
+signal, and genuinely cold oversized prompts (1,090 `cold_assumed`) still
+legitimately refuse.
+
+The usage report now attributes reserve refusals directly
+(`local_admission_reserve admit=false` → reason, count, per-hour and pricing
+basis; `## Reserve-endpoint refusals` section, LP-0MXHMXRI0009E2QK AC4).

@@ -207,6 +207,11 @@ RE_LOCAL_ADMISSION_ENFORCED = re.compile(r"\benforced=(true|false)\b")
 RE_LOCAL_ADMISSION_ETA = re.compile(r"\beta_prefill_s=([\d.]+)")
 RE_LOCAL_ADMISSION_BUDGET = re.compile(r"\bbudget_s=([\d.]+)")
 RE_LOCAL_ADMISSION_REASON = re.compile(r"\breason=([A-Za-z_]+)")
+#: Pre-dispatch reserve-endpoint refusals (LP-0MXHMXRI0009E2QK AC4): the
+#: ``pricing_basis=`` token and ``projected_wait_s=`` field on
+#: ``local_admission_reserve admit=false`` lines.
+RE_RESERVE_PRICING_BASIS = re.compile(r"\bpricing_basis=([A-Za-z_]+)")
+RE_RESERVE_PROJECTED_WAIT = re.compile(r"\bprojected_wait_s=([\d.]+)")
 #: The underlying inert reason on an inert admit (LP-0MVZF4SU10032OZH): the
 #: line is ``decision=admit reason=inert_admit reason_inert=<reason>``, so the
 #: report can tell a priced admit from an inert (non-adjudicating) one instead
@@ -414,6 +419,7 @@ LOCAL_POST = "[local] POST"
 CONTENTION_DISPATCH = "contention_queue_dispatch"
 CONTENTION_FALLBACK_AFTER_QUEUE = "contention_queue_fallback_after_queue"
 LOCAL_ADMISSION_GUARD = "local_admission_guard"
+LOCAL_ADMISSION_RESERVE = "local_admission_reserve"
 ROUTING_IDLE_ADMIT = "routing_idle_admit"
 # Residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5): the proxy emits
 # ``routing_resident_prefix provider=local model=... decision=<verdict>
@@ -855,6 +861,11 @@ class LogEvent:
     enforced: str | None = None
     eta_prefill_s: str | None = None
     budget_s: str | None = None
+    #: Pre-dispatch reserve-endpoint refusal fields (LP-0MXHMXRI0009E2QK AC4,
+    #: ``local_admission_reserve_refusal`` kind): the pricing-basis token and
+    #: the projected wait. ``None`` on lines that predate the fields.
+    pricing_basis: str | None = None
+    projected_wait_s: str | None = None
     #: The underlying inert reason on an inert admit (LP-0MVZF4SU10032OZH):
     #: ``no_budget`` / ``insufficient_samples`` / ``policy_off``. ``None`` on
     #: a priced decision and on lines that predate the field.
@@ -1463,6 +1474,26 @@ def _parse_log_line(line: str) -> LogEvent | None:
             reason=_normalize_reason(_first(RE_LOCAL_ADMISSION_REASON, msg)),
             idle_seconds=_first(RE_ROUTING_IDLE_SECONDS, msg),
             threshold_seconds=_first(RE_IDLE_ADMIT_THRESHOLD, msg),
+        )
+    if msg.startswith(LOCAL_ADMISSION_RESERVE):
+        # "local_admission_reserve admit=false reason=<token> projected_wait_s=<f>
+        #  budget_s=<f> retry_after_s=<n> busy_slots=<n> session=<id>
+        #  pricing_basis=<token> ..." — or the pool-floor variant with
+        #  ``kind=`` in place of ``projected_wait_s=`` (LP-0MXHMXRI0009E2QK
+        #  AC4). Only refusals (``admit=false``) are collected; admits,
+        #  reuses and cancellations stay out of the refusal figures.
+        if "admit=false" not in msg:
+            return None
+        return LogEvent(
+            "local_admission_reserve_refusal",
+            ts,
+            provider=_first(RE_PROVIDER, msg),
+            model=_first(RE_MODEL, msg),
+            session=_session_from(msg),
+            reason=_normalize_reason(_first(RE_LOCAL_ADMISSION_REASON, msg)),
+            budget_s=_first(RE_LOCAL_ADMISSION_BUDGET, msg),
+            pricing_basis=_first(RE_RESERVE_PRICING_BASIS, msg),
+            projected_wait_s=_first(RE_RESERVE_PROJECTED_WAIT, msg),
         )
     if msg.startswith(LOCAL_ADMISSION_GUARD):
         # "local_admission_guard decision=reject reason=eta_exceeds_budget
