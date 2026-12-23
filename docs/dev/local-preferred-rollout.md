@@ -4,8 +4,11 @@ Server-side review of the `local-preferred` deferral policy for work sessions
 (pi and herdr/opencode workers), with the baseline measurement, the policy
 decision, the before/after comparison and the rollout/rollback knobs. The
 client-side half (sending `X-Local-Preference: local-preferred` and honouring
-the retryable `429`/`Retry-After`/`retry_at`) is tracked separately; this
-record covers what the proxy does once the header arrives.
+the retryable `429`/`Retry-After`/`retry_at`) is delivered by the tracked
+canonical fragment `config/pi-agent/local-preferred-client.json` and
+`scripts/apply_local_preferred_client_config.py` (see
+[Client-side rollout](#client-side-rollout)); this record covers what the proxy
+does once the header arrives.
 
 ## The policy decision
 
@@ -132,11 +135,60 @@ scripts/local_preferred_rollout_report.py \
   --after-since "<after-window start>" --after-until "<after-window end>"
 ```
 
+## Client-side rollout
+
+The canonical work-client fragment is
+`config/pi-agent/local-preferred-client.json` (same tracked-overrides pattern as
+`config/pi-agent/qwen-thinking-overrides.json`):
+
+| Client | Live file | Keys written |
+|---|---|---|
+| pi / herdr work sessions | `~/.pi/agent/models.json` | `providers["Local Proxy"].headers["X-Local-Preference"] = "local-preferred"` |
+| pi / herdr work sessions | `~/.pi/agent/settings.json` | `retry.provider.maxRetries = 3`, `retry.provider.maxRetryDelayMs = 3600000` |
+| opencode work sessions | `~/.config/opencode/opencode.json` | `provider["llama-local"].options.headers["X-Local-Preference"] = "local-preferred"` |
+
+Apply, check or preview it with the idempotent merge helper (additive, preserves
+every other key, writes a timestamped `.bak.<ts>` beside a changed file):
+
+```bash
+scripts/apply_local_preferred_client_config.py           # apply to the live configs
+scripts/apply_local_preferred_client_config.py --check   # exit 1 on drift, no writes
+scripts/apply_local_preferred_client_config.py --dry-run # preview only
+```
+
+**Why the retry settings.** pi's provider-level retry (`retry.provider.*`)
+honours the proxy's `Retry-After` header (which carries the same instant as the
+body's `retry_at`); the default `maxRetries: 0` never retries a deferral. The
+shipped `maxRetries: 3` matches the server's `local_deferral_max_refusals: 3`,
+so the provider retries the three retryable refusals and the fourth request is
+the server's bounded-escalation request — the turn completes without surfacing
+a failure to the user. `maxRetryDelayMs: 3600000` accepts every `Retry-After`
+the proxy can advertise (`server.max_retry_after_seconds: 3600`); without it
+pi's 60 s default would reject a longer deferral timer as an error.
+
+**Verification.** `tests/test_local_preferred_client_config.py` pins the
+canonical fragment against the server knobs and the merge helper;
+`proxy/tests/test_local_preferred_client_header.py` drives the fragment's header
+value through the proxy fixture and asserts the single
+`local_preference_resolved preference=local-preferred` log line; and after
+applying, a pi work session's requests are attributable in `proxy.log` by that
+line.
+
+Live verification (2026-12-23, after applying the fragment to the host configs):
+a pi subprocess work session logged `priority_routing …
+preference=local-preferred`, three retryable refusals with
+`local_only_refused … preference=local-preferred verdict=deferrable`, then
+`local_deferral_escalated refusals=3 threshold=3` and
+`local_preference_resolved preference=local-preferred outcome=promoted
+reason=deferral_refusals_exhausted` on the fourth request, and the turn
+completed normally (no failure surfaced).
+
 ## Rollout and rollback knobs
 
 | Knob | Where | Shipped | Rollout / rollback |
 |---|---|---|---|
-| `X-Local-Preference` request header | client config | absent ⇒ `remote-ok` | **Rollout:** opt one client class in at a time (`local-preferred`); watch `local_preference_resolved preference=local-preferred`. **Rollback:** send `remote-ok` or drop the header — immediate, no proxy restart. |
+| `X-Local-Preference` request header | `config/pi-agent/local-preferred-client.json` → live client config | absent ⇒ `remote-ok` | **Rollout:** apply `scripts/apply_local_preferred_client_config.py`; watch `local_preference_resolved preference=local-preferred`. **Rollback:** remove the header via a client config edit (or send `remote-ok`) — immediate, no proxy restart. |
+| `retry.provider.maxRetries` / `retry.provider.maxRetryDelayMs` | pi `~/.pi/agent/settings.json` | `3` / `3600000` | **Rollout:** apply with the helper. **Rollback:** set `maxRetries: 0` (restores no provider retry) — next pi session. |
 | `server.local_deferral_max_refusals` | `proxy/config.yaml` | `3` | **Rollout:** keep `3` (see the policy decision). **Rollback:** `0` disables the escalation (unbounded deferral). Server restart required. |
 | `server.contention_queue_policy` | `proxy/config.yaml` | `queue` | Medium-priority queue entry only; `fallback` restores immediate remote fall-through for medium. Server restart required. |
 | `server.contention_queue_max_wait_seconds` | `proxy/config.yaml` | `30` | Bounds the per-refusal wait; lower to cap latency, raise only with the dispatch rate measured. Server restart required. |
