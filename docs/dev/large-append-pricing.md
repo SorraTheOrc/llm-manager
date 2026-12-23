@@ -55,6 +55,16 @@ tokens against **13 002 actually prefilled** (0.1 % error). The price is now the
 work, so the existing ETA/deadline machinery — not a guess about the append — is
 what decides admission.
 
+### Latency bound
+
+An admitted prefill is bounded by the append size: the appended work has to
+happen regardless of the route, so no user waits longer than today for the same
+turn. Pricing the append at the work it is (rather than at a large-append
+force-cold 0.0) changes admission only for prompts whose append fits the
+existing ETA/deadline machinery; the append itself remains the latency lower
+bound, and a prompt whose appended work would exceed the budget is still
+refused on the existing ETA/deadline grounds.
+
 `local_large_append_bytes_per_token` defaults to 4, the ratio the 32 KiB
 threshold already implied (~8 k tokens); non-positive or malformed values fall
 back to 4, so a bad knob can only make the price more conservative.
