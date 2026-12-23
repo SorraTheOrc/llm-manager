@@ -120,6 +120,22 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
     no_slot_total = sum(
         v for k, v in measurement.items() if k.startswith("unavailable")
     )
+    _causes = {
+        "first_dispatch": no_slot_cause.get("first_dispatch", 0),
+        "pool_exhausted": no_slot_cause.get("pool_exhausted", 0),
+        "reassigned_in_turn": no_slot_cause.get("reassigned_in_turn", 0),
+    }
+    _other = sum(
+        v for k, v in no_slot_cause.items() if k not in _causes
+    )
+    _causes["first_dispatch"] += _other
+    _attributed = sum(_causes.values())
+    no_slot_causes = _causes
+    no_slot_cause_shares = (
+        {k: (v / _attributed) for k, v in _causes.items()}
+        if _attributed
+        else {}
+    )
     return {
         "window_start": since.strftime("%Y-%m-%d %H:%M:%S"),
         "window_end": until.strftime("%Y-%m-%d %H:%M:%S"),
@@ -132,6 +148,15 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         "no_slot_total": no_slot_total,
         "no_slot_cause": dict(no_slot_cause),
         "no_slot_share": (no_slot_total / decisions) if decisions else None,
+        # Per-cause counts and shares (LP-0MXHML0OJ0045WL6 AC1), the same
+        # additive vocabulary the usage report exposes under
+        # ``residency_effectiveness`` (`no_slot_causes`, `no_slot_cause_shares`,
+        # `slot_pool_exhaustion_share` — reporting.py). Out-of-vocabulary
+        # values normalise to `first_dispatch` so the vocabulary cannot widen
+        # silently.
+        "no_slot_causes": no_slot_causes,
+        "no_slot_cause_shares": no_slot_cause_shares,
+        "slot_pool_exhaustion_share": no_slot_cause_shares.get("pool_exhausted"),
         "measured_n_past": {
             "n": len(n_past),
             "zero": sum(1 for v in n_past if v == 0),
