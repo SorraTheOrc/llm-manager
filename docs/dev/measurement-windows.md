@@ -969,3 +969,10 @@ cache is deliberate; restart only via `/skill:start-proxy`.
   tip.
 - When a window closes, record the verdict on the owning item and remove it from
   §3 (or move it to §3.3).
+
+
+## Window result — LP-0MXBEU254002A78F / LP-0MX5CN1ST00631Q7 (2026-12-22 23:30 → 2026-12-23 23:30 UTC)
+
+Measured on a fresh restart-free 24 h window: within-budget ETA/deadline refusals
+**766 → 121** (below the 429 frozen baseline). Full record:
+`docs/dev/within-budget-refusals-window-2026-12-22-to-23.md`.
