@@ -76,7 +76,17 @@ RETIRED_CONFIG_PATTERN = re.compile(
 )
 
 #: Directories that hold records, caches or vendored content, not live docs.
-EXCLUDED_DIRS = (".worklog", ".git", "node_modules", "benchmark-results", "dist")
+#: ``slot-cache`` is the running proxy's live snapshot/ratio cache — it is
+#: rewritten continuously (LP-0MY11ZAUG007Q11A), so a file seen at collection
+#: can vanish before it is read.
+EXCLUDED_DIRS = (
+    ".worklog",
+    ".git",
+    "node_modules",
+    "benchmark-results",
+    "dist",
+    "slot-cache",
+)
 
 
 def read_preset_ctx() -> int:
