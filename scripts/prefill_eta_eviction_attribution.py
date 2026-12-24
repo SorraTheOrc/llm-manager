@@ -69,6 +69,9 @@ _ADMISSION_RULES = (
     ("routing_force_local", None, "forced_local"),
     ("local_admission_guard", None, "admission_guard"),
     ("routing_skip_local", None, "router_skip"),
+    # The ordinary predicted-ratio admission path: a local dispatch priced from
+    # the routing prediction with no residency-ladder or guard line of its own.
+    ("routing_check", None, "predicted_ratio"),
 )
 
 #: How far back to look for the admitting decision of a session. A dispatch
@@ -186,7 +189,17 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
             for stamp, rule, kv in decisions.get(ev["session"], [])
             if 0 <= (ev["ts"] - stamp).total_seconds() <= LOOKBACK_S
         ]
-        best = max(candidates, key=lambda c: c[0]) if candidates else None
+        best = (
+            max(
+                candidates,
+                # Lines are timestamped to the second: within the same second a
+                # specific admission rule (guard/residency) beats the generic
+                # predicted-ratio routing_check emitted 1 ms earlier.
+                key=lambda c: (c[0], 0 if c[1] == "predicted_ratio" else 1),
+            )
+            if candidates
+            else None
+        )
         ev["admission_rule"] = best[1] if best else None
         ev["admission_kv"] = best[2] if best else {}
         ev["classification"] = classify(ev, best[2] if best else None)
@@ -215,6 +228,47 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         }
 
     hours = max((until - since).total_seconds() / 3600.0, 1e-9)
+
+    def _num(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _band(tokens: float | None) -> str:
+        if tokens is None:
+            return "unknown"
+        if tokens < 10_000:
+            return "lt_10k"
+        if tokens < 30_000:
+            return "10k_30k"
+        if tokens < 60_000:
+            return "30k_60k"
+        return "ge_60k"
+
+    def _err_stats(pairs: list[tuple[float, float]]) -> dict | None:
+        if not pairs:
+            return None
+        errs = sorted(obs - eta for eta, obs in pairs)
+        idx = min(len(errs) - 1, int(round(0.9 * (len(errs) - 1))))
+        return {
+            "samples": len(pairs),
+            "median_predicted_s": round(statistics.median([p[0] for p in pairs]), 1),
+            "median_observed_s": round(statistics.median([p[1] for p in pairs]), 1),
+            "median_error_s": round(statistics.median(errs), 1),
+            "p90_error_s": round(errs[idx], 1),
+        }
+
+    error_pairs: list[tuple[float, float]] = []
+    error_by_band: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for e in evictions:
+        eta = _num(e["admission_kv"].get("eta_prefill_s"))
+        obs = _num(e.get("elapsed_s"))
+        if eta is None or obs is None:
+            continue
+        error_pairs.append((eta, obs))
+        error_by_band[_band(_num(e["admission_kv"].get("new_tokens")))].append((eta, obs))
+
     return {
         "window_start": since.strftime("%Y-%m-%d %H:%M:%S"),
         "window_end": until.strftime("%Y-%m-%d %H:%M:%S"),
@@ -224,6 +278,12 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         "by_admission_rule": dict(by_rule.most_common()),
         "by_classification": dict(by_class.most_common()),
         "per_rule": per_rule,
+        "eta_error_stats": _err_stats(error_pairs),
+        "eta_error_by_prompt_shape": {
+            band: stats
+            for band, rows in sorted(error_by_band.items())
+            if (stats := _err_stats(rows)) is not None
+        },
         "elapsed_median_s": (
             round(statistics.median(elapsed(evictions)), 1)
             if elapsed(evictions)
@@ -265,6 +325,24 @@ def markdown(result: dict) -> str:
             f"{cls.get('eta_error', 0)} | {cls.get('no_prediction', 0)} |"
         )
     lines.append("")
+    if result.get("eta_error_stats"):
+        s = result["eta_error_stats"]
+        lines += [
+            "## Predicted-vs-observed prefill error (evicted population)",
+            "",
+            f"{s['samples']} evictions carry both a predicted `eta_prefill_s` and an "
+            f"observed `elapsed_s`: median predicted {s['median_predicted_s']} s, "
+            f"median observed {s['median_observed_s']} s, median error "
+            f"(observed - predicted) {s['median_error_s']} s, p90 error {s['p90_error_s']} s.",
+            "",
+            "| prompt shape (new_tokens) | evictions | median error s | p90 error s |",
+            "|---|---:|---:|---:|",
+        ]
+        for band, b in result.get("eta_error_by_prompt_shape", {}).items():
+            lines.append(
+                f"| {band} | {b['samples']} | {b['median_error_s']} | {b['p90_error_s']} |"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 

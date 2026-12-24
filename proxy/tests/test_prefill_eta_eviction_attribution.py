@@ -276,3 +276,60 @@ def test_a_stale_admit_beyond_the_lookback_does_not_claim_the_eviction(module, t
     )
 
     assert result["detail"][0]["admission_rule"] is None
+
+
+def _routing_check(minute: int, second: int, session: str) -> str:
+    return _line(
+        minute,
+        second,
+        f"routing_check provider=local model=Qwen estimated_tokens=5000 "
+        f"new_tokens=5000 cached_ratio=0.00 cache_state=cold session={session}",
+    )
+
+
+def test_the_predicted_ratio_rung_is_named_for_a_plain_routing_check(module, tmp_path):
+    """AC1: the ordinary predicted-ratio admission rung is attributable."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _routing_check(5, 0, "s1"),
+            _eviction(6, 0, "s1", 30.0),
+        ],
+    )
+
+    assert result["detail"][0]["admission_rule"] == "predicted_ratio"
+
+
+def test_a_same_second_specific_rule_beats_routing_check(module, tmp_path):
+    """The routing_check is emitted 1 ms before the guard line, same second."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _routing_check(5, 10, "s1"),
+            _guard_admit(5, 10, "s1", eta=6.0, deadline=120.0),
+            _eviction(6, 0, "s1", 30.0),
+        ],
+    )
+
+    assert result["detail"][0]["admission_rule"].startswith("admission_guard:")
+
+
+def test_eta_error_stats_are_reported_for_the_evicted_population(module, tmp_path):
+    """AC3: predicted-vs-observed prefill error for the evicted population."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(5, 0, "s1", eta=2.0, deadline=120.0),
+            _eviction(6, 0, "s1", 10.0),
+            _guard_admit(7, 0, "s2", eta=4.0, deadline=120.0),
+            _eviction(8, 0, "s2", 20.0),
+        ],
+    )
+
+    stats = result["eta_error_stats"]
+    assert stats["samples"] == 2
+    assert stats["median_error_s"] == 12.0
+    assert set(result["eta_error_by_prompt_shape"]) == {"lt_10k"}

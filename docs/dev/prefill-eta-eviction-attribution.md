@@ -81,3 +81,47 @@ admit (recorded on LP-0MXI6I52V0027124).
 ```
 
 Read-only against `/var/log/llama-proxy/`; it never writes a log.
+
+## Baseline and fresh 24 h re-measurement
+
+**Baseline (2026-12-11, 3 h window):** 79 evictions = **26.3 evictions/h**
+(the table above).
+
+**Fresh 24 h window (2026-12-22 23:30 → 2026-12-23 23:30 UTC, restart-free):**
+241 evictions = **10.0 evictions/h** across 132 sessions, median lease 9.9 s of
+discarded work — **0.38× the documented baseline**. Reproduce with:
+
+```bash
+python3 scripts/prefill_eta_eviction_attribution.py --log-dir /var/log/llama-proxy \
+    --since "2026-12-22 23:30:00" --until "2026-12-23 23:30:00" --markdown
+```
+
+| admitting rule | count | median s | max s | oversized | eta_error | no prediction |
+|---|---:|---:|---:|---:|---:|---:|
+| refused:post_deadline_terminal | 125 | 10.4 | 75.5 | 0 | 0 | 125 |
+| admission_guard:eta_exceeds_budget_direct | 85 | 9.3 | 94.0 | 0 | 85 | 0 |
+| residency_admit:measured | 13 | 9.9 | 59.8 | 0 | 0 | 13 |
+| residency_admit:measured_last_dispatch | 12 | 12.4 | 30.4 | 0 | 0 | 12 |
+| residency_admit:recorded_prefix | 2 | 20.2 | 30.6 | 0 | 0 | 2 |
+| unattributed | 2 | 8.9 | 12.1 | 0 | 0 | 0 |
+| refused:guard_local_admission_guard | 1 | 6.8 | 6.8 | 0 | 0 | 1 |
+| refused:abandoned_slot_drain | 1 | 23.3 | 23.3 | 0 | 0 | 1 |
+
+### Predicted-vs-observed error (evicted population, AC3)
+
+85 evictions carry both a predicted `eta_prefill_s` and an observed `elapsed_s`:
+median predicted **2.0 s**, median observed **9.3 s**, median error
+(observed − predicted) **7.5 s**, p90 error **15.7 s**.
+
+| prompt shape (new_tokens) | evictions | median error s | p90 error s |
+|---|---:|---:|---:|
+| 10k_30k | 3 | 31.0 | 50.2 |
+| lt_10k | 82 | 7.4 | 12.0 |
+
+### The `predicted_ratio` rung and the same-second tie-break
+
+The ordinary predicted-ratio admission path (a `routing_check` line with no
+guard/residency line) is now its own named rung, `predicted_ratio`, rather than
+falling through to `unattributed`. Because `routing_check` is emitted 1 ms
+before the guard decision and timestamps are second-granular, a specific rule
+(guard or residency) wins the same-second tie.
