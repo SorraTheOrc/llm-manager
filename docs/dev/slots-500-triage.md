@@ -888,3 +888,13 @@ for `available_slots` / `slots[]`.
 The full contract — authoritative path per payload field, the three freshness
 fields and the degradation behaviour — is in
 [`proxy/docs/routing.md` → Occupancy read policy under a busy engine](../../proxy/docs/routing.md#occupancy-read-policy-under-a-busy-engine-lp-0mw3ed6k5000rt5r).
+
+## Live-corpus regression test and log rotation (`LP-0MY0U330U006QM3N`)
+
+`proxy/tests/test_slots_500_triage.py::TestIncidentReproduction::test_full_corpus_analysis_completes`
+runs the triage CLI over `/var/log/llama-proxy`. Once every `llama-server` log
+carrying `/slots` lines has rotated out, the corpus legitimately yields
+`stats.slots_total == 0` and an empty `responder_status` split. The test now
+skips in that case ("llama-server corpus no longer carries /slots records")
+instead of failing the full-suite gate on missing history; with the incident
+lines present it still asserts a non-empty, positive split.
