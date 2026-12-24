@@ -47,3 +47,24 @@ then identified by name rather than inferred.
 - an exception logs at INFO with `reason=exception error=<Type>`;
 - a successful write logs nothing (negative control);
 - the pre-existing no-count skip keeps its own line and does not double-log.
+
+## Post-instrumentation measurement (AC3) — 24 h window 2026-12-22 23:30 → 2026-12-23 23:30 UTC
+
+Measured with the committed tools on a fresh restart-free 24 h window:
+
+```bash
+python3 scripts/explain_seed_quality.py --log-dir /var/log/llama-proxy \
+    --start "2026-12-22 23:30:00" --end "2026-12-23 23:30:00" --json
+python3 scripts/attribute_missing_sidecar.py --log-dir /var/log/llama-proxy \
+    --window "2026-12-22T23:30:00Z,2026-12-23T23:30:00Z" --json
+```
+
+- Seeds: **2,642**; found **1,590** = **60.2 %** (baseline 65 %); outcomes:
+  `unknown` 1,049, `missing_sidecar` **2**, `prefix_mismatch` 1.
+- Diagnosis: dominant cause is **prefix** (1,050 seed failures on prefix
+  grounds: 1,049 `unknown` + 1 `prefix_mismatch`), not the writer.
+- `missing_sidecar` by writer path (AC3): **2, both `no-save-in-window`**
+  (structurally unconvertible — no save happened in the window for those
+  sessions).
+- Writer outcomes in the window: `save_ok` 160, `save_failed` 17,
+  `skip:no_trustworthy_count` 5.

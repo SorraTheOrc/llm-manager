@@ -945,6 +945,24 @@ async def _call_slot_endpoint(
         )
         _set_last_slot_call_failure(action, slot_id, None)
         return True
+    except asyncio.CancelledError:
+        # A cancelled handler (client disconnect) while the slot-save HTTP call
+        # is in flight: llama-server may still run the deferred SLOT_SAVE and
+        # leave a .bin with no sidecar. Before LP-0MXIXXGIU001MEBY this left no
+        # log line at all (CancelledError is a BaseException, not Exception).
+        elapsed = time.monotonic() - start
+        srv.logger.info(
+            "slot_%s cancelled slot=%s elapsed=%.1fs timeout=%.1fs source=%s "
+            "session=%s pairing=no_sidecar",
+            action,
+            slot_id,
+            elapsed,
+            timeout,
+            source,
+            session_id or "unknown",
+        )
+        _set_last_slot_call_failure(action, slot_id, "CancelledError")
+        raise
     except Exception as exc:
         elapsed = time.monotonic() - start
         # Log exception type name in the warning so empty __str__ values
@@ -1797,6 +1815,17 @@ def _write_eviction_sidecar(
                 session_id[:8],
                 slot_id,
                 model,
+            )
+        else:
+            # Per-save pairing outcome on the eviction path too
+            # (LP-0MXIXXGIU001MEBY AC1): the equation saves = skips + writes
+            # needs the eviction success line beside the router one.
+            logger.info(
+                "slot_sidecar_written source=%s session=%s slot=%s cached_tokens=%s",
+                source,
+                session_id[:8] if session_id else "unknown",
+                slot_id,
+                cached_tokens,
             )
     except Exception as exc:
         # INFO, not DEBUG: a swallowed pairing failure is indistinguishable

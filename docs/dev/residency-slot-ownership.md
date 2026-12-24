@@ -577,3 +577,14 @@ An operator can now tell, from committed evidence rather than inference, which
 of the four mechanisms actually took resident admission to zero — and which
 children must be fixed — instead of re-deriving it from logs and mistaking a
 log rotation for a restart.
+
+## Sidecar pairing — which paths pair and which deliberately do not (`LP-0MXIXXGIU001MEBY` AC5)
+
+| path | pairs a ratio sidecar? | log line |
+|---|---|---|
+| router `slot_save` (`proxy/proxy/router.py`, `_save_slot`) | yes, when the snapshot call reports a trustworthy token count | `slot_sidecar_written source=router …`; otherwise `slot_sidecar_write_skipped reason=no_trustworthy_count source=router` or `slot_sidecar_write_failed reason=write_returned_false\|exception source=router` |
+| eviction path (`proxy/proxy/session.py::_write_eviction_sidecar`) | yes, when a trustworthy count exists | `slot_sidecar_written source=eviction …`; failures as above with `source=eviction` |
+| llama-server's own deferred `SLOT_SAVE` after the proxy client is cancelled (`proxy/proxy/session.py::_call_slot_endpoint` `CancelledError`) | **no** — the proxy never sees the 200; the snapshot can still be written by llama-server | `slot_save cancelled slot=<n> source=<router\|eviction> pairing=no_sidecar` (added so the cancelled path is no longer silent); residual unpaired snapshots are attributable by elimination and reported by `scripts/attribute_missing_sidecar.py` |
+
+The full attribution record and the measured window are in
+`docs/dev/sidecar-pairing-attribution.md`.
