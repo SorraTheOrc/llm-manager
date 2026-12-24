@@ -125,3 +125,13 @@ guard/residency line) is now its own named rung, `predicted_ratio`, rather than
 falling through to `unattributed`. Because `routing_check` is emitted 1 ms
 before the guard decision and timestamps are second-granular, a specific rule
 (guard or residency) wins the same-second tie.
+
+### AC5 finding (posted on LP-0MXI6I52V0027124)
+
+Posted 2026-12-24 (comment `LP-C0MY1R13VC009K857`): "did the residency
+admits cause the evictions? **No** for the 2026-12-11 window (0 of 79 from a
+residency admit). In the fresh 24 h window (2026-12-22 23:30 → 2026-12-23
+23:30 UTC) 241 evictions: **27 (11.2 %)** followed a residency admit
+(`residency_admit:measured` 13, `measured_last_dispatch` 12,
+`recorded_prefix` 2); 125 followed `refused:post_deadline_terminal`; 85
+`admission_guard:eta_exceeds_budget_direct`."
