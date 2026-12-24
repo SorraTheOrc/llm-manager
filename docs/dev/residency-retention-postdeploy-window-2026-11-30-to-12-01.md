@@ -270,7 +270,15 @@ turns that die deliver no tokens).
 
 1. **LP-0MX5CN1ST00631Q7** — within-budget ETA/deadline refusals rose
    **429 → 766** on this window (+78.6 %); call out as a regression and
-   diagnose.
+   diagnose. **Disposition (2026-12-24): FIX** — the rise was driven by the
+   occupancy hold on the free-slot path; the free-slot bound widening
+   (`004defa43`, LP-0MXWSBUEK005W533) was verified on a fresh restart-free
+   24 h window (2026-12-23 00:53 → 2026-12-24 00:53 UTC): refusals
+   **766 → 136** (−82.2 %, below the 429 baseline — bar **MET**).
+   Decomposition: `eta_exceeds_budget` 104, `eta_exceeds_budget_direct` 13,
+   `prefill_eta_exceeds_deadline` 19, `prefill_eta_exceeds_safety_budget` 0.
+   Full record:
+   [`within-budget-refusals-window-2026-12-23-to-24.md`](within-budget-refusals-window-2026-12-23-to-24.md).
 2. **LP-0MX5CN15F003KJUR** — local `ReadError` rate ~10 % of local turns
    (330 of 3,051; 329 unanswered local turns vs 3 at baseline); standing
    local-stream stability regression. **Follow-up outcome (2026-12-16):** the
@@ -279,7 +287,11 @@ turns that die deliver no tokens).
    detour, post-content error naming and same-turn retry-cascade fixes landed on
    `dev`. Re-measurement record:
    [`local-stream-readerror-measurement-2026-12-16.md`](local-stream-readerror-measurement-2026-12-16.md);
-   the post-detour 24 h window is tracked by LP-0MXQ9M4PH008PANP.
+   **Follow-up outcome (2026-12-24):** the post-detour restart-free 24 h
+   window (2026-12-23 05:00 → 2026-12-24 05:00 UTC) records unanswered
+   **0.2 %** (7 of 3,784) beside the 0.17 % baseline and the 10.8 % regression,
+   client-visible unanswered **1.6 %** (63) — see
+   `local-stream-readerror-measurement-2026-12-16.md` §3.
 3. **LP-0MX5CMQY1005FDLM** — measurement **availability** (not a re-run): the
    gate now passes at 8.58 % on measurable decisions, but 1,257 `stale_view`
    decisions (19.6 %) and the `no_prior_measurement` rise (2.8 % → 24.1 %) are
