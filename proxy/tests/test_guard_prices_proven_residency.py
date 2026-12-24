@@ -184,3 +184,36 @@ def test_a_recorded_prefix_admits_a_prompt_the_cold_price_refuses():
     assert cold.admit is False, "the cold price must still refuse the whole prompt"
     assert warm.admit is True, "a proven 28k prefix leaves 2k to prefill"
     assert warm.new_tokens is not None and warm.new_tokens <= 25_000
+
+
+def test_a_124k_prompt_at_99_9_percent_measured_reuse_is_admitted():
+    """AC2: 124 000 tokens at 99.9 % measured reuse is admitted on that alone.
+
+    No live slot ownership is required: the measured reusable prefix
+    (123 876 of 124 000 tokens) prices the new tokens at 124, far below the
+    25 000 cold cap, and the refusal path is never reached.
+    """
+    from proxy import prefill_eta
+
+    config = {
+        "server": {
+            "local_cold_prefill_budget_tokens": 25_000,
+            "local_prefill_deadline_seconds": 180,
+        }
+    }
+    estimate = 124_000
+    measured_n_past = 123_876  # 99.9 % of the prompt is measured reusable prefix
+
+    cold = prefill_eta.evaluate_admission(
+        config, MODEL, estimate, 0.0, "medium",
+        residency_measured=False, measured_n_past=None,
+    )
+    warm = prefill_eta.evaluate_admission(
+        config, MODEL, estimate, 0.0, "medium",
+        residency_measured=True, measured_n_past=measured_n_past,
+    )
+
+    assert cold.admit is False, "the cold price refuses the whole 124k prompt"
+    assert warm.admit is True, "99.9 % measured reuse admits a 124k prompt"
+    assert warm.new_tokens is not None and warm.new_tokens <= 25_000
+    assert warm.reason != "prefill_budget_exceeded"
