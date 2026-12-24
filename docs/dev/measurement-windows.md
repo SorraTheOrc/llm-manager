@@ -971,8 +971,8 @@ cache is deliberate; restart only via `/skill:start-proxy`.
   §3 (or move it to §3.3).
 
 
-## Window result — LP-0MXBEU254002A78F / LP-0MX5CN1ST00631Q7 (2026-12-22 23:30 → 2026-12-23 23:30 UTC)
+## Window result — LP-0MXBEU254002A78F / LP-0MX5CN1ST00631Q7 (2026-12-23 00:53 → 2026-12-24 00:53 UTC)
 
-Measured on a fresh restart-free 24 h window: within-budget ETA/deadline refusals
-**766 → 121** (below the 429 frozen baseline). Full record:
-`docs/dev/within-budget-refusals-window-2026-12-22-to-23.md`.
+Measured on a fresh restart-free 24 h window (starting ≥ 24 h after the 2→4 slot change): within-budget ETA/deadline refusals
+**766 → 136** (bar: ≤ 429 baseline — **MET**, −82.2 %). Full record:
+`docs/dev/within-budget-refusals-window-2026-12-23-to-24.md`.
