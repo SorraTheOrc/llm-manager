@@ -5635,8 +5635,11 @@ line is the downstream ledger consequence of the prefill release, not a
 competing cause. The measurement record is
 [local-stream-readerror-measurement-2026-12-16.md](../../docs/dev/local-stream-readerror-measurement-2026-12-16.md)
 (baseline 0.17 %, 3 of 1,811; regression 10.8 %, 329 of 3,051). The post-detour
-24 h re-measurement awaits a proxy restart onto the detour commits and is tracked
-by LP-0MXQ9M4PH008PANP.
+24 h re-measurement is recorded (2026-12-23 05:00 → 2026-12-24 05:00 UTC,
+restart-free, post-detour): unanswered **0.2 %** (7 of 3,784 local
+`Stream finished` turns) beside the 0.17 % baseline and the 10.8 % regression,
+with client-visible unanswered reported separately at **1.6 %** (63) — see
+`docs/dev/local-stream-readerror-measurement-2026-12-16.md` §3.
 
 ## Local cold-start immunity (LP-0MV9UNIOZ009RIAN)
 
