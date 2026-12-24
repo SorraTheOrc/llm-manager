@@ -117,6 +117,7 @@ def test_the_existing_field_order_is_unchanged(caplog):
     "outcome_name",
     [  # the CONSTANT NAMES, because the AST carries names, not values
         "OUTCOME_MISSING_SIDECAR",
+        "OUTCOME_MISSING_SNAPSHOT",
         "OUTCOME_EXPIRED",
         "OUTCOME_MODEL_MISMATCH",
         "OUTCOME_PREFIX_MISMATCH",
