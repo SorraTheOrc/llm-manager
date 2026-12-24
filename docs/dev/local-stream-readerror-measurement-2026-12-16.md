@@ -12,9 +12,10 @@
 - LP-0MXKM6FHG003LJK1 — same-turn retry-cascade eviction fix (`5cbff5048`).
 - LP-0MXBBYCR8005SCNH — per-turn outcome harness (`091927598`).
 
-**Status:** attribution (AC1) and the pre-detour fresh window are recorded below. The
-**post-detour 24 h window (AC3) is still pending** because no proxy restart has yet loaded
-the detour commits; it is tracked by **LP-0MXQ9M4PH008PANP** (blocked by the restart).
+**Status:** attribution (AC1), the pre-detour fresh window and the post-detour
+restart-free 24 h window (§3, 2026-12-23 05:00 → 2026-12-24 05:00: unanswered
+**0.2 %** = 7 of 3,784, client-visible **1.6 %** = 63) are recorded below.
+**LP-0MXQ9M4PH008PANP** is the measurement follow-up.
 
 ## 1. Baseline, regression, and the fresh window so far
 
@@ -134,3 +135,40 @@ attribution classes with counts.
   "the parent AC4 denominator".
 - `tenancy_lease_expired` remains its own class for the case where no prefill-family
   lease release is present in the 3 s join window.
+
+## 3. Post-detour restart-free 24 h window (AC3/AC4) — 2026-12-23 05:00 → 2026-12-24 05:00
+
+The proxy process has been up since 2026-12-22 00:52:49 UTC (build 0e09f2e57; no
+restart in the window), so the detour commits (`aacf6b4c5`, `75e6cfe06`,
+`5cbff5048`) are loaded and this is a post-deploy window.
+
+Command:
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py --log-dir /var/log/llama-proxy \
+    --start "2026-12-23 05:00:00" --end "2026-12-24 05:00:00" --markdown
+```
+
+- Local turns: **3,959** (164.96/h)
+- Local `Stream finished` turns (AC4 denominator): **3,784**
+- Answered: **3,777 (99.8 %)** — unanswered **7 (0.2 %)**
+- Answered elsewhere (remote terminal for the same turn): **119**
+- **Client-visible unanswered (reported separately): 63 (1.6 % of all local turns)** —
+  error terminal 7, no terminal 56
+- Turns that saw a `lease_released`: 3,203 (answered 3,148 = local 3,029 + elsewhere 119,
+  unanswered 55)
+
+| release reason | turns | answered | local answer | elsewhere | unanswered |
+|---|---:|---:|---:|---:|---:|
+| decode_stalled | 86 | 81 | 81 | 0 | 5 |
+| fairness_yield | 1 | 1 | 1 | 0 | 0 |
+| measured_cache_deficit | 8 | 4 | 0 | 4 | 4 |
+| non_explicit | 3 | 3 | 3 | 0 | 0 |
+| prefill_eta_exceeded | 209 | 165 | 51 | 114 | 44 |
+| prefill_queue_wait_exceeded | 1 | 1 | 0 | 1 | 0 |
+| session_evicted | 385 | 373 | 324 | 49 | 12 |
+| virtual_slot_turn_end | 2,895 | 2,893 | 2,893 | 0 | 2 |
+
+Unanswered local turns: **0.2 %** beside the 0.17 % baseline (3 of 1,811) and the
+10.8 % regression (329 of 3,051); client-visible unanswered reported separately at
+**1.6 %** (63 of 3,959).
