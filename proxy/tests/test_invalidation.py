@@ -287,3 +287,51 @@ def test_controls_only_yields_no_delta_rather_than_a_number():
     sentence = invalidation.slot_relation_verdict(invalidation.summarise(attempts))
 
     assert "Cannot state" in sentence
+
+
+def test_the_driver_builds_the_cold_control_from_an_unused_salt(monkeypatch):
+    """AC4/AC2: the driver's cold-control prompt uses a salt no other shape used.
+
+    Drives `run_invalidation` with the I/O helpers stubbed so the real shape
+    construction runs: the cold_control replay prompt must carry the fresh
+    `-cold-unseen` salt, and it must differ from every prompt sent earlier in
+    the run.
+    """
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from benchmarks import slot_save_restore_benchmark as sb
+
+    prompts: list[str] = []
+
+    def fake_completion(client, **kw):
+        prompts.append(kw["prompt"])
+        return {"outcome": "ok"}
+
+    def fake_slot_action(client, **kw):
+        return {"outcome": "ok"}
+
+    def fake_erase(client, **kw):
+        return None
+
+    monkeypatch.setattr(sb, "completion_row", fake_completion)
+    monkeypatch.setattr(sb, "slot_action_row", fake_slot_action)
+    monkeypatch.setattr(sb, "_erase_slot", fake_erase)
+    monkeypatch.setattr(sb, "_log_size", lambda path: 0)
+
+    band = SimpleNamespace(name="38k", target_tokens=38000)
+    fixture = sb.Fixture(band=band, salt="s1", text="body", native_tokens=38000)
+    result = sb.run_invalidation(
+        fixtures=[fixture], client=None, slot_id=0, second_slot_id=None,
+        llama_log=None,
+    )
+
+    cells = result["cells"]
+    assert "cold_control|38000|same_slot" in cells
+    # cold_control sends one prompt (no save_first): its replay prompt.
+    cold_prompts = [p for p in prompts if "-cold-unseen" in p]
+    assert len(cold_prompts) == 1
+    base_prompts = [p for p in prompts if "-cold-unseen" not in p]
+    assert all(cold_prompts[0] != p for p in base_prompts)
+    assert cold_prompts[0] not in base_prompts
