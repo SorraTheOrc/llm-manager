@@ -333,3 +333,66 @@ def test_eta_error_stats_are_reported_for_the_evicted_population(module, tmp_pat
     assert stats["samples"] == 2
     assert stats["median_error_s"] == 12.0
     assert set(result["eta_error_by_prompt_shape"]) == {"lt_10k"}
+
+
+def test_eviction_rate_per_admitted_session_by_rule(module, tmp_path):
+    """AC2: rate per admitted session split by admit source."""
+    result = _run(
+        module,
+        tmp_path,
+        [
+            _guard_admit(1, 0, "s1", eta=6.0, deadline=120.0),
+            _guard_admit(2, 0, "s2", eta=6.0, deadline=120.0),
+            _eviction(6, 0, "s1", 30.0),
+        ],
+    )
+    assert result["admitted_sessions_by_rule"]["admission_guard:inert_admit"] == 2
+    assert result["evicted_sessions_by_rule"]["admission_guard:inert_admit"] == 1
+    rate = result["eviction_rate_by_rule"]["admission_guard:inert_admit"]
+    assert rate == 0.5
+
+
+def test_restore_outcome_is_reported_for_an_eviction(module, tmp_path):
+    """AC1: the restore outcome of the evicted dispatch is reported."""
+    log = tmp_path / "proxy.log"
+    log.write_text(
+        "".join(
+            [
+                _guard_admit(5, 0, "s1", eta=6.0, deadline=120.0),
+                _line(
+                    5,
+                    1,
+                    "slot_ratio_seed outcome=found session=s1 model=Qwen "
+                    "stored_messages=3 incoming_messages=5 cached_ratio=0.5 slot=a.bin",
+                ),
+                _eviction(6, 0, "s1", 30.0),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = module.analyse(tmp_path, SINCE, UNTIL)
+    assert result["detail"][0]["restore_outcome"] == "found"
+
+
+def test_recorded_prefix_eviction_reports_missing_restore(module, tmp_path):
+    """AC1: a credited recorded_prefix admit evicted without a restore shows none."""
+    log = tmp_path / "proxy.log"
+    log.write_text(
+        "".join(
+            [
+                _line(
+                    5,
+                    0,
+                    "routing_resident_prefix provider=local model=Qwen "
+                    "decision=admit residency_source=recorded_prefix session=s1",
+                ),
+                _eviction(6, 0, "s1", 30.0),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = module.analyse(tmp_path, SINCE, UNTIL)
+    d = result["detail"][0]
+    assert d["admission_rule"] == "residency_admit:recorded_prefix"
+    assert d["restore_outcome"] is None
+    assert result["recorded_prefix_restore_outcomes"] == {"none": 1}

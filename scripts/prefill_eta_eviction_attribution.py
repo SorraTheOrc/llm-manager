@@ -163,6 +163,8 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
     evictions: list[dict] = []
     # session -> [(ts, rule, kv)] admission decisions seen so far
     decisions: dict[str, list[tuple[dt.datetime, str, dict]]] = defaultdict(list)
+    # session -> [(ts, outcome)] slot_ratio_seed restore outcomes (AC1)
+    seed_outcomes: dict[str, list[tuple[dt.datetime, str]]] = defaultdict(list)
 
     for path in discover_proxy_log_files(log_dir):
         try:
@@ -178,6 +180,11 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                 session = kv.get("session")
                 if "lease_released" in line and kv.get("reason") == EVICTION:
                     evictions.append({"ts": stamp, "session": session, **kv})
+                    continue
+                if "slot_ratio_seed outcome=" in line and session:
+                    seed_outcomes[session].append(
+                        (stamp, kv.get("outcome", "unknown"))
+                    )
                     continue
                 rule = _rule_of(line)
                 if rule and session:
@@ -203,6 +210,15 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         ev["admission_rule"] = best[1] if best else None
         ev["admission_kv"] = best[2] if best else {}
         ev["classification"] = classify(ev, best[2] if best else None)
+        # AC1: restore outcome for a residency admit (was a slot_ratio_seed
+        # restore attempted for this session before the eviction, and found?).
+        seed_cand = [
+            (stamp, outcome)
+            for stamp, outcome in seed_outcomes.get(ev["session"], [])
+            if 0 <= (ev["ts"] - stamp).total_seconds() <= LOOKBACK_S
+        ]
+        best_seed = max(seed_cand, key=lambda c: c[0]) if seed_cand else None
+        ev["restore_outcome"] = best_seed[1] if best_seed else None
 
     def elapsed(rows):
         vals = []
@@ -226,6 +242,35 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
             "elapsed_max_s": round(max(vals), 1) if vals else None,
             "classes": dict(Counter(e["classification"] for e in rows)),
         }
+
+    # AC2: eviction rate per admitted session, split by admit source.
+    admitted_sessions: dict[str, set[str]] = defaultdict(set)
+    for sess, rows in decisions.items():
+        for _stamp, rule, _adm_kv in rows:
+            if not rule.startswith("refused:"):
+                admitted_sessions[rule].add(sess)
+    evicted_sessions: dict[str, set[str]] = defaultdict(set)
+    for e in evictions:
+        if e["admission_rule"]:
+            evicted_sessions[e["admission_rule"]].add(e["session"] or "")
+    eviction_rate = {
+        rule: round(
+            len(evicted_sessions.get(rule, set())) / len(sessions_set), 4
+        )
+        for rule, sessions_set in sorted(admitted_sessions.items())
+        if sessions_set
+    }
+    admitted_sessions_by_rule = {
+        rule: len(sessions_set) for rule, sessions_set in sorted(admitted_sessions.items())
+    }
+    evicted_sessions_by_rule = {
+        rule: len(s) for rule, s in sorted(evicted_sessions.items())
+    }
+    recorded_prefix_restore = Counter(
+        e["restore_outcome"] or "none"
+        for e in evictions
+        if e["admission_rule"] == "residency_admit:recorded_prefix"
+    )
 
     hours = max((until - since).total_seconds() / 3600.0, 1e-9)
 
@@ -278,6 +323,10 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         "by_admission_rule": dict(by_rule.most_common()),
         "by_classification": dict(by_class.most_common()),
         "per_rule": per_rule,
+        "admitted_sessions_by_rule": admitted_sessions_by_rule,
+        "evicted_sessions_by_rule": evicted_sessions_by_rule,
+        "eviction_rate_by_rule": eviction_rate,
+        "recorded_prefix_restore_outcomes": dict(recorded_prefix_restore),
         "eta_error_stats": _err_stats(error_pairs),
         "eta_error_by_prompt_shape": {
             band: stats
@@ -300,6 +349,7 @@ def analyse(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                 "new_tokens": e["admission_kv"].get("new_tokens"),
                 "eta_prefill_s": e["admission_kv"].get("eta_prefill_s"),
                 "deadline_s": e["admission_kv"].get("deadline_s"),
+                "restore_outcome": e.get("restore_outcome"),
             }
             for e in evictions
         ],
@@ -325,6 +375,25 @@ def markdown(result: dict) -> str:
             f"{cls.get('eta_error', 0)} | {cls.get('no_prediction', 0)} |"
         )
     lines.append("")
+    if result.get("eviction_rate_by_rule"):
+        lines += [
+            "## Eviction rate per admitted session, by admit source (AC2)",
+            "",
+            "| admit source | admitted sessions | evicted sessions | eviction rate |",
+            "|---|---:|---:|---:|",
+        ]
+        ev = result.get("evicted_sessions_by_rule", {})
+        for rule, admitted in result["eviction_rate_by_rule"].items():
+            n_ev = ev.get(rule, 0)
+            lines.append(f"| {rule} | {result['admitted_sessions_by_rule'].get(rule, 0)} | {n_ev} | {admitted * 100:.1f} % |")
+        lines.append("")
+        if result.get("recorded_prefix_restore_outcomes"):
+            lines.append(
+                "restore outcomes for evicted recorded_prefix admits: "
+                + ", ".join(f"{k} {v}" for k, v in result["recorded_prefix_restore_outcomes"].items())
+                + "."
+            )
+            lines.append("")
     if result.get("eta_error_stats"):
         s = result["eta_error_stats"]
         lines += [
