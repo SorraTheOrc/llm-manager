@@ -45,3 +45,20 @@ The tool's first version searched for an event literally named `prompt_progress`
 found zero, and reported "llama-server emits no progress" — while 29 captures sat
 in the same log under `prefill_progress_measured`. The vocabulary is now pinned by
 tests, because blaming the wrong link is worse than reporting no cause.
+
+## Resolution path and follow-ups (LP-0MXKFVX4G007H15F AC1/AC3/AC4, recorded 2026-12-24)
+
+- The `cache_ratio_basis=unavailable` population resolves through
+  `router_helpers._dispatch_cache_ratio_basis` from the per-session store
+  (`get_measured_prefill` / `set_measured_prefill` at line time), so a
+  later-than-first dispatch is `measured` only when that session's previous
+  dispatch captured a measurement. Link 5 — the per-session store empty at line
+  time — is the dominant cause (58 of 84 later dispatches).
+- **Disposition (AC3/AC4):** no fix landed in this analysis-only item. The fix
+  was re-filed as **LP-0MXKHXPQZ001846M**, which was **refuted before
+  implementation** (the capture is 1:1 with the line, 1 ms before it — no
+  read-order staleness). The real emission gap is tracked by
+  **LP-0MXKIYBXN005VV1B**.
+- Effect on the per-rung reuse comparison's sample size: the fresh 24 h window
+  (2026-12-23 05:00 → 2026-12-24 05:00 UTC) shows **3,775 of 3,775 dispatches
+  with `cache_ratio_basis=measured` (100 %)**, far above the 30-sample floor.
