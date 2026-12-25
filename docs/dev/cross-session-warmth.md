@@ -156,3 +156,21 @@ visible per dispatch. Rollback: `server.local_cross_session_warmth_enabled: 0`.
 - The measured-cache-abort backstop is armed in the shipped config
   (`local_measured_cache_abort_enabled: true`) and asserted by
   `test_cross_session_admission.py::test_the_measured_cache_abort_backstop_stays_armed`.
+
+## Before/after window — LP-0MXM1R2C70041LXK AC6 (2026-12-23 05:00 → 2026-12-24 05:00 UTC)
+
+**Before (2026-12-13, 3.2 h):** 453 credits computed, only 2 decisions reached rung 2d;
+~1,200 requests resolved remote with `resident_prefix_insufficient` dominant.
+
+**After (fresh restart-free 24 h window):**
+
+- `residency_source` mix (admits): measured 684, measured_last_dispatch 442,
+  recorded_prefix 231, **cross_session 81** (14 sessions), routing_credit 2,
+  session_slot 1 — 1,441 admits.
+- asserted realised reuse (`cache_ratio_basis=measured` only): cross_session
+  measured dispatches 10, reuse p50 0.928 (share > 0.5: 0.70).
+- evictions attributable to `cross_session`: **0**.
+- remote-resolved count: 6,507 of 10,679 requests (60.9 %); resident_prefix_insufficient 1,174.
+
+Done-when: admits rise (cross_session 81/24 h on the widened rung) while realised
+reuse holds (0.928) and nothing attributable is evicted (0) — **met**.
