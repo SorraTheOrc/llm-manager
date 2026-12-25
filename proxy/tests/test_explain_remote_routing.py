@@ -104,3 +104,12 @@ def test_json_carries_prior_window(tmp_path):
     result = _run(tmp_path, [_line(1, "remote-ok", "remote", "resident_prefix_insufficient")])
     assert result["resolutions"] == 1
     assert _module().verdict(result)
+
+
+def test_a_promoted_resolution_that_ended_remote_is_lost_local():
+    """AC2: any `promoted` resolution that ended remote belongs to lost-local."""
+    mod = _module()
+    assert mod.classify("promoted", "remote", "resident_prefix_insufficient") == mod.LOST_LOCAL
+    assert mod.classify("promoted", "remote", "unknown") == mod.LOST_LOCAL
+    # Served locally still wins: not a remote resolution at all.
+    assert mod.classify("promoted", "local", "resident_prefix_insufficient") == mod.SERVED

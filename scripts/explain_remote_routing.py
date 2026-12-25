@@ -89,6 +89,10 @@ def classify(preference: str, outcome: str, reason: str) -> str:
         return DELIBERATE
     if preference == "local-preferred":
         return LOST_LOCAL
+    if preference == "promoted":
+        # Any promoted resolution that ended remote is a lost local serve
+        # (AC2): the request was pushed off local and never came back.
+        return LOST_LOCAL
     if preference == "remote-ok":
         return DELIBERATE
     return OTHER
