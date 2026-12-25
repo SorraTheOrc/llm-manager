@@ -49,3 +49,34 @@ now serves 45 % locally" needs the conversion rate quoted beside it.
 Current state: **undecidable**. Only 29 measured dispatches in 6 h, and none of
 them attributable to a `session_slot` admit, so whether ownership-only admission
 is sound is not yet measured. The conversion figure is the reliable output.
+
+## Fresh 24 h window measurement (2026-12-23 05:00 → 2026-12-24 05:00 UTC)
+
+`python3 scripts/attribute_admits_by_source.py --log-dir /var/log/llama-proxy
+--since "2026-12-23 05:00:00" --until "2026-12-24 05:00:00"`
+
+1,441 admits, 3,775 measured dispatches, 209 prefill-ETA evictions.
+
+| rung | admits (events) | admit sessions | measured dispatches | reuse p50 | share > 0.5 | evictions | eviction rate/session | prefill cost s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| measured | 684 | 106 | 653 | 0.843 | 0.640 | 9 | 0.066 | 158.0 |
+| measured_last_dispatch | 442 | 84 | 325 | 0.880 | 0.655 | 43 | 0.298 | 893.4 |
+| recorded_prefix | 231 | 40 | 48 | 0.900 | 0.958 | 2 | 0.050 | 106.1 |
+| cross_session | 81 | 14 | 10 | 0.928 | 0.700 | 0 | 0.000 | 0.0 |
+| routing_credit | 2 | 2 | 1 | 0.675 | 1.000 | 1 | 0.500 | 6.0 |
+| session_slot | 1 | 1 | 0 | — | — | 0 | 0.000 | 0.0 |
+| no_admit | 0 | 0 | 2,738 | 0.688 | 0.605 | 154 | — | 0.0 |
+
+- **AC1 (`session_slot` realised reuse):** 1 session_slot admit in the window,
+  **0 measured-basis dispatches** attributable → the comparison is undecidable
+  (same verdict as the earlier 6 h run); `session_slot` is 1 of 1,441 admits.
+- **AC2 (per-rung eviction rate and prefill cost):** reported beside each rung
+  — eviction rate per admitted session and discarded prefill cost (summed
+  lease `elapsed_s` of the `prefill_eta_exceeded` evictions attributed to it).
+  `measured_last_dispatch` has the highest eviction rate (0.298) and prefill
+  cost (893.4 s); `session_slot` 0.0; `recorded_prefix` 0.050.
+- **AC4 (conditional proposal):** Reading 2 did not hold (ownership-only admits
+  do not dominate admissions; the rung is not the cause of the 93 % figure — the
+  842 measured-last-dispatch + measured admits dominate), so the conditional
+  proposal is not triggered; the recorded note stands that raising the
+  measured-basis dispatch share (3 %) is the lever.

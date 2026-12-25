@@ -94,7 +94,7 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
     admits: dict[str, list[tuple[dt.datetime, str]]] = defaultdict(list)
     measured_dispatches: list[tuple[dt.datetime, str, float]] = []
     dispatched_any: list[str] = []
-    evictions: list[tuple[dt.datetime, str]] = []
+    evictions: list[tuple[dt.datetime, str, float]] = []
     admit_rows: Counter[str] = Counter()
 
     for path in discover_proxy_log_files(log_dir):
@@ -129,7 +129,11 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                         measured_dispatches.append((stamp, session, ratio))
                     continue
                 if "lease_released" in line and kv.get("reason") == "prefill_eta_exceeded":
-                    evictions.append((stamp, session))
+                    try:
+                        elapsed = float(kv.get("elapsed_s", "0") or 0.0)
+                    except ValueError:
+                        elapsed = 0.0
+                    evictions.append((stamp, session, elapsed))
 
     def admitting_source(stamp: dt.datetime, session: str) -> str:
         prior = [
@@ -144,12 +148,21 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         reuse[admitting_source(stamp, session)].append(ratio)
 
     evicted: Counter[str] = Counter()
-    for stamp, session in evictions:
-        evicted[admitting_source(stamp, session)] += 1
+    evicted_sessions: dict[str, set[str]] = defaultdict(set)
+    evicted_cost: dict[str, float] = defaultdict(float)
+    for stamp, session, elapsed in evictions:
+        src = admitting_source(stamp, session)
+        evicted[src] += 1
+        evicted_sessions[src].add(session)
+        evicted_cost[src] += elapsed
 
     per_source: dict[str, dict] = {}
     for source, count in admit_rows.most_common():
         ratios = reuse.get(source, [])
+        n_admit_sessions = len(
+            {sess for sess, rows in admits.items()
+             if any(src == source for _, src in rows)}
+        )
         per_source[source] = {
             "admits": count,
             # Event-weighted count and the sessions behind it: one long session
@@ -165,6 +178,14 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                 sum(1 for r in ratios if r > 0.5) / len(ratios) if ratios else None
             ),
             "evictions": evicted.get(source, 0),
+            # AC2: eviction rate per admitted session and the discarded prefill
+            # cost (summed lease elapsed_s) for this admit source.
+            "eviction_rate_per_admit_session": (
+                _pct(len(evicted_sessions.get(source, set())) / n_admit_sessions)
+                if n_admit_sessions
+                else None
+            ),
+            "prefill_cost_s": round(evicted_cost.get(source, 0.0), 1),
         }
     for source in (NO_ADMIT,):
         if source in reuse or source in evicted:
@@ -285,7 +306,7 @@ def render_markdown(result: dict) -> str:
         "Rates below are **event-weighted**; the session column beside each is the "
         "honest denominator (LP-0MXKQ4L3K008FM9I).",
         "",
-        "| rung | admits (events) | admit sessions | measured dispatches | reuse p50 | share > 0.5 | evictions |",
+        "| rung | admits (events) | admit sessions | measured dispatches | reuse p50 | share > 0.5 | evictions | eviction rate/session | prefill cost s |",
         "|---|---|---|---|---|---|---|",
     ]
     for source, row in (result.get("per_source") or {}).items():
@@ -293,7 +314,8 @@ def render_markdown(result: dict) -> str:
             f"| {source} | {row['admits']} | {row.get('admit_sessions', 0)} | "
             f"{row['measured_dispatches']} | "
             f"{_fmt(row['reuse_p50'])} | {_fmt(row['reuse_share_gt_0_5'])} | "
-            f"{row['evictions']} |"
+            f"{row['evictions']} | {_fmt(row.get('eviction_rate_per_admit_session'))} | "
+            f"{row.get('prefill_cost_s', 0.0)} |"
         )
     conv = result.get("conversion") or {}
     if conv:
