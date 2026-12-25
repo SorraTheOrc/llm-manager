@@ -206,10 +206,12 @@ def test_the_measured_cache_abort_backstop_stays_armed():
     settings = measured_cache_abort.AbortSettings.from_config(cfg, model=MODEL)
     assert settings.enabled is True
 
-    # Fake-warm credit: priced a small new-token count, measured cold.
+    # Fake-warm credit: priced a small new-token count, measured cold. With the
+    # benefit gate unconfigured (no deadline budget keys) the deficit bound alone
+    # decides and releases the dispatch early.
     progress = {"total": 20000, "cache": 0, "processed": 20000}
-    decision = measured_cache_abort.decide_measured_cache_abort(
-        progress, 1000, settings
-    )
+    bare = measured_cache_abort.AbortSettings.from_config({"server": {}}, model=MODEL)
+    assert bare.enabled is True
+    decision = measured_cache_abort.decide_measured_cache_abort(progress, 1000, bare)
     assert decision.abort is True
     assert decision.reason == measured_cache_abort.MEASURED_CACHE_DEFICIT_REASON
