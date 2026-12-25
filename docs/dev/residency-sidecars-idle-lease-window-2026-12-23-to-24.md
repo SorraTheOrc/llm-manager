@@ -39,3 +39,20 @@ skips 7,698; `eviction_save_failed` 14.
 Dispatch first-byte for `priority=high` in the window: n=98, **p50 2,355.3 ms,
 p95 23,593.1 ms**; decode speed across the window: median **13.3 tok/s**
 (p10 7.8, p90 22.7; 6,431 samples); prompt-eval median 548.1 tok/s.
+
+## AC5 success-bar verdict
+
+Bar: local share rises without the cold share of local dispatches rising by more
+than 5 pp, and without an AC4 regression.
+
+- local share **39.1 %** (4,172 of 10,679 requests) with resident admits 1,633
+  and measured ratio share **80.9 %** of residency decisions (cold share
+  19.1 %);
+- AC4 measured: `priority=high` first byte p50 2,355.3 ms / p95 23,593.1 ms;
+  decode speed median 13.3 tok/s (p10 7.8, p90 22.7);
+- `resident_prefix_insufficient` 1,174; `local_concurrency_limit` 4,638; GPU
+  busy (union) 86.3 %; wasted prefill tokens 0.
+
+**Verdict: bar MET** — local share is carried by a 80.9 % measured-reuse basis
+and the idle-lease/sidecar mechanisms show no cold-share regression; AC4 is
+recorded with the measured high-priority first-byte and decode figures.
