@@ -133,6 +133,9 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
         "window_start": since.strftime("%Y-%m-%d %H:%M:%S"),
         "window_end": until.strftime("%Y-%m-%d %H:%M:%S"),
         "seeds": total,
+        # Unit note (LP-0MXKQ4L3K008FM9I): ``seeds`` is an EVENT count; the
+        # distinct-session denominator is ``sessions`` beside it.
+        "sessions": len(seen_sessions),
         "found": found,
         "found_rate": _ratio(found, total),
         "outcomes": dict(outcomes.most_common()),
@@ -249,6 +252,9 @@ def render_markdown(result: dict, diagnosis: dict) -> str:
         "# Seed quality — writer, prefix, or arithmetic?",
         "",
         verdict(result, diagnosis),
+        "",
+        f"Event count (seeds): {result.get('seeds', 0)}; distinct sessions: "
+        f"{result.get('sessions', 0)} (one session re-logs on every request).",
         "",
         "| outcome | count |",
         "|---|---|",
