@@ -6643,7 +6643,7 @@ def summary_to_json(
     )
     _warmth_declines = Counter(
         getattr(e, "warmth_decline", None)
-        for e in residency_events
+        for e in (getattr(summary, "residency_events", []) or [])
         if getattr(e, "warmth_decline", None)
     )
     # Performance scorecard (LP-0MW1BUAQD001WL8X AC3): the per-metric
