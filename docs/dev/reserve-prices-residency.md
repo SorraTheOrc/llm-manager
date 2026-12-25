@@ -101,3 +101,24 @@ dominated by `cold_assumed` while genuinely cold prompts remain refused.
   refusal fields on line and payload, and the handler resolving the same facts
   as the guard (messages + routing ratio).
 - Full suite green through the test skill before the push to `dev`.
+
+## Post-deploy restart-free 24 h window (2026-12-23 05:00 → 2026-12-24 05:00 UTC) — AC5
+
+Proxy process up since 2026-12-22 00:52:49 UTC (build `0e09f2e57`, includes the
+reserve pricing-basis fields); no restart inside the window.
+
+The committed reserve-refusal reader (`local_admission_reserve admit=false`
+lines over the window):
+
+| metric | this window |
+|---|---:|
+| reserve refusals (all reasons) | 1,895 |
+| `prefill_budget_exceeded` reserve refusals | **1,097** (1,090 `cold_assumed`, 7 `measured`) |
+| `eta_exceeds_budget` | 610 |
+| `prefill_eta_exceeds_deadline` | 5 |
+| reserve `prefill_budget_exceeded` per hour | **45.7/h** |
+
+Against the documented baseline 2,193 over 02:00–11:10 (~239/h) and the
+2026-12-15 equal window 681 (~74/h): the reserve refusal rate fell further to
+**45.7/h** (0.19× baseline). Pricing basis is reported on every refusal
+(`cold_assumed` vs `measured`).
