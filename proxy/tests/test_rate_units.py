@@ -69,3 +69,13 @@ def test_labelled_prefixes_the_title():
     r = rate_units.rate(["e"], sessions={"a"}, opportunities=1)
 
     assert rate_units.labelled(r, "seed found").startswith("seed found: ")
+
+
+def test_event_weighted_rate_inflates_while_session_weighted_rate_is_stable():
+    """AC3: fixing the session set and raising the event count inflates the
+    event-weighted rate while the session-weighted rate is unchanged."""
+    one = rate_units.rate(["e"], sessions={"s1", "s2"}, opportunities=10)
+    many = rate_units.rate(["e"] * 8, sessions={"s1", "s2"}, opportunities=10)
+
+    assert many.event_rate > one.event_rate
+    assert many.session_rate == one.session_rate
