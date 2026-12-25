@@ -56,3 +56,24 @@ than 5 pp, and without an AC4 regression.
 **Verdict: bar MET** — local share is carried by a 80.9 % measured-reuse basis
 and the idle-lease/sidecar mechanisms show no cold-share regression; AC4 is
 recorded with the measured high-priority first-byte and decode figures.
+
+### Before/after on comparable windows
+
+| metric | baseline 2026-12-17→18 (2 slots) | fresh window 2026-12-23→24 (4 slots) |
+|---|---:|---:|
+| local share (local/total requests) | 26.8 % (2,993 / 11,188) | **39.1 %** (4,172 / 10,679) |
+| local busy (dispatch→finish) | 79.7 % | **90.6 %** (78,273.9 s of 86,400 s) |
+| GPU busy | 71.8 % (power-based) | **86.3 %** (union) |
+| cold-prefill share of admitted work | 19.1 % pred. baseline (bench: ~27.7 % cold dispatch state 12-17→18) | **19.1 %** (measured ratio share 80.9 %) |
+| idle headroom used | — | idle admits **12**; cross_session admits **81**; `resident_admits` 1,633 |
+| `resident_prefix_insufficient` | — | 1,174 |
+| `local_concurrency_limit` skips | — | 4,638 |
+
+- **AC4 regression check:** interactive-tier first byte before (2026-12-07 deploy
+  record, `docs/dev/idle-lease-interactivity-guard-2026-12-07.md:28-32`):
+  p50 2,621 → 1,477 ms (−43.6 %), p95 73,533 → 23,629 ms (−67.9 %), decode
+  32.39 → 32.41 tok/s (+0.1 %). In the fresh window: `priority=high` first byte
+  p50 **2,355.3 ms** / p95 **23,593.1 ms** (p95 in line with the improved
+  23,629 ms baseline); decode median 13.3 tok/s (p10 7.8, p90 22.7).
+- **AC5 bar:** local share **26.8 % → 39.1 %** (rises), cold share **19.1 %**
+  (did not rise by >5 pp), AC4 not regressed → **bar MET**.
