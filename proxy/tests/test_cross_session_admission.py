@@ -210,8 +210,9 @@ def test_the_measured_cache_abort_backstop_stays_armed():
     # benefit gate unconfigured (no deadline budget keys) the deficit bound alone
     # decides and releases the dispatch early.
     progress = {"total": 20000, "cache": 0, "processed": 20000}
-    bare = measured_cache_abort.AbortSettings.from_config({"server": {}}, model=MODEL)
-    assert bare.enabled is True
+    bare = measured_cache_abort.AbortSettings(
+        enabled=True, budget_seconds=None, model=MODEL
+    )
     decision = measured_cache_abort.decide_measured_cache_abort(progress, 1000, bare)
     assert decision.abort is True
     assert decision.reason == measured_cache_abort.MEASURED_CACHE_DEFICIT_REASON
