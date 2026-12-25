@@ -4787,6 +4787,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             flush_pending_stream_finish(
                                 session_id, provider="local", model=model_name
                             )
+                            # AC1 (LP-0MXL3FSED004775W): a dispatch that saw zero
+                            # progress frames leaves an attributable line at
+                            # stream end instead of being known only by absence.
+                            _pp_probe = locals().get("_prompt_progress")
+                            if _pp_probe is not None and _pp_probe.events_seen == 0:
+                                logger.info(
+                                    "prompt_progress_capture_absent session=%s "
+                                    "model=%s events_seen=0 reason=no_progress_frames",
+                                    session_id or "unknown",
+                                    model_name or "unknown",
+                                )
 
                             # Record assembled streaming response (fire-and-forget)
                             if session_id and collected_content:
