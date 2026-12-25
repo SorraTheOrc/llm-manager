@@ -90,7 +90,11 @@ _DISPATCH_RE = re.compile(
     r"session=(?P<session>\S+) "
     r"model=(?P<model>\S+) "
     r"priority=(?P<prio>\S+) "
-    r"estimated_tokens=(?P<est>\d+) "
+    r"estimated_tokens=(?P<est>\d+)"
+    # Additive fields (window_cached_ratio / window_ratio_basis /
+    # cache_ratio_basis) were added between estimated_tokens and turn; accept
+    # any number of extra key=value tokens so the parser is additive-safe.
+    r"(?: \S+=\S+)* "
     r"turn=(?P<turn>\w+)"
 )
 

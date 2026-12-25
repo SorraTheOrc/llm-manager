@@ -181,10 +181,13 @@ always scored from the best prior guess.
 This blind spot is a named limitation, distinct from
 LP-0MWRQ6LSV009DVP4 — a **measured** resident prefix (``n_past_actual``) that is
 available in the admission path but not yet wired into the ETA. That one is a
-defect and is fixable; cross-session warmth is not observable at admission at
-all, so part of any ETA over-prediction is unobservable prompt-cache warmth
-rather than calibration error. Retuning the calibration cannot recover it — do
-not try.
+defect and is fixable. Cross-session prompt-cache warmth is now observable at
+admission through the bounded warm-prefix index (``proxy/warm_prefix.py``,
+LP-0MWRWBPFV00339XP): a measured reuse from another session raises the ratio
+and the guard line names ``cache_ratio_source=measured_prefix``. The warmth is
+priced when ``local_cross_session_warmth_enabled`` is enabled (default; ``0``
+restores the old predicted-ratio pricing); the measured-cache-abort early
+release stays armed as the over-credit backstop.
 """
 
 from __future__ import annotations
@@ -3651,6 +3654,7 @@ def record_guard_decision(
     free_slot: bool = False,
     occupant_service_seconds: float | None = None,
     occupant_lease_seconds: float | None = None,
+    ratio_source: str | None = None,
 ) -> None:
     """Emit the ``local_admission_guard`` log line for *decision*.
 
@@ -3766,7 +3770,7 @@ def record_guard_decision(
         "free_pool_deadline_price=%s budget_cap_reason=%s "
         "deadline_capacity_calibrated=%s "
         "gate_cached_ratio=%s gate_new_tokens=%s guard_new_tokens=%d "
-        "new_tokens_source=%s",
+        "new_tokens_source=%s cache_ratio_source=%s",
         verdict,
         reason_logged,
         reason_suffix,
@@ -3858,4 +3862,5 @@ def record_guard_decision(
         ),
         int(decision.guard_new_tokens or 0),
         decision.new_tokens_source or NEW_TOKENS_SOURCE_GUARD,
+        ratio_source or "unspecified",
     )

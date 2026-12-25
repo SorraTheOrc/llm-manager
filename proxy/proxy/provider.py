@@ -12815,6 +12815,12 @@ async def _prefill_admission_guard(
                 free_slot=free_slot,
                 occupant_service_seconds=occupant_service_seconds,
                 occupant_lease_seconds=occupant_lease_seconds,
+                ratio_source=(
+                    "measured_prefix"
+                    if cross_session_ratio is not None
+                    and float(cross_session_ratio or 0.0) > 0.0
+                    else None
+                ),
             )
             return None
         # For the deadline refusal keep the decision's own reason so the
@@ -12843,6 +12849,12 @@ async def _prefill_admission_guard(
             free_slot=free_slot,
             occupant_service_seconds=occupant_service_seconds,
             occupant_lease_seconds=occupant_lease_seconds,
+            ratio_source=(
+                "measured_prefix"
+                if cross_session_ratio is not None
+                and float(cross_session_ratio or 0.0) > 0.0
+                else None
+            ),
         )
         return decision
     except Exception:
@@ -19712,12 +19724,27 @@ async def _proxy_with_fallback_cycle(
                 _routing_new_tokens = int(
                     _estimated_tokens * (1 - _routing_cached_ratio)
                 )
+                # Ratio source (LP-0MWRWBPFV00339XP AC1): names the rung the
+                # ratio came from so a warm admit is provable from the guard
+                # log line itself.
+                try:
+                    if "_warm" in dir() and _warm is not None:
+                        _routing_ratio_source = "measured_prefix"
+                    elif float(_routing_cached_ratio or 0.0) > 0.0:
+                        _routing_ratio_source = (
+                            _get_cached_ratio_source(_llama_model, _session_id)
+                            or "predicted"
+                        )
+                    else:
+                        _routing_ratio_source = "cold"
+                except Exception:
+                    _routing_ratio_source = "unknown"
                 logger.info(
                     "routing_check provider=%s model=%s "
                     "estimated_tokens=%d cold_threshold=%d warm_threshold=%d "
                     "new_tokens=%d cached_ratio=%.2f cache_state=%s "
                     "messages=%d session=%s "
-                    "chain_hold_cycle=%d preference=%s",
+                    "chain_hold_cycle=%d preference=%s cache_ratio_source=%s",
                     provider_name,
                     _llama_model or "unknown",
                     _estimated_tokens,
@@ -19730,6 +19757,7 @@ async def _proxy_with_fallback_cycle(
                     _session_id or "unknown",
                     _get_chain_hold_cycle(request),
                     _preference,
+                    _routing_ratio_source,
                 )
                 # Context-pressure compaction signal (LP-0MSDCLQ2W001LGWC):
                 # KV reads scale linearly with context (20 KB/token at f16),

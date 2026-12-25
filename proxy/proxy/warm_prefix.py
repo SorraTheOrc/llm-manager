@@ -152,9 +152,13 @@ def lookup(
             continue
         if stamp - observed > MAX_AGE_S:
             continue
-        if not prefix_matches(list(stored), incoming):
-            continue
         if total <= 0:
+            continue
+        # An entry LARGER than the incoming prompt is not a prefix credit for
+        # it: the stored measurement describes a longer prompt (AC2).
+        if total > estimate or len(stored) > len(incoming):
+            continue
+        if not prefix_matches(list(stored), incoming):
             continue
         covered = min(len(stored), len(incoming))
         # Only the covered share of the incoming prompt can be warm.

@@ -271,13 +271,18 @@ Outputs written to:
       (LP-0MWRQ6LSV009DVP4 AC3): the measured-vs-predicted split of
       ETA-priced admissions, sourced from each `local_admission_guard` line's
       additive `eta_pricing_basis=` field. Entries: `measured`, `predicted`,
+      `credited` (admitted guard records whose ratio came from a cross-session
+      warm-prefix measurement: `cache_ratio_source=measured_prefix`, a bucket
+      distinct from `measured` per-session residency and from `predicted`; a
+      line without the additive field never lands here),
       `unknown` (lines that predate the field — never relabelled `predicted`),
-      `total`, and `measured_share_pct` = `measured / (measured + predicted)`
+      `total`, `measured_share_pct` = `measured / (measured + predicted)`
       (`null` when neither basis was observed, so an empty window renders
-      `n/a`, not `0`). Only **admitted** guard records with a positive
-      `eta_prefill_s` are counted (enforced refusals never dispatched). The
-      pre-change 2026-11-21 baseline was `2.3 %` measured (103 of 4 457
-      residency decisions, ladder-gated).
+      `n/a`, not `0`) and `credited_share_pct` = `credited /
+      (measured + predicted + credited)` (`null` when none classified). Only
+      **admitted** guard records with a positive `eta_prefill_s` are counted
+      (enforced refusals never dispatched). The pre-change 2026-11-21 baseline
+      was `2.3 %` measured (103 of 4 457 residency decisions, ladder-gated).
     - **absolute error p50/p90** — `accuracy`: `samples` (matched pairs),
       `p50_pct` (the same figure as `prefill_eta_accuracy`) and `p90_pct`
       (LP-0MWRQ6LSV009DVP4 AC4), both the **absolute** relative error

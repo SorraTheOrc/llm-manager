@@ -3088,14 +3088,20 @@ shared *across* sessions. A dispatch logged with `cached_ratio=0.0` can
 therefore still be **warm** and fast to first byte: the cache is unpriced
 input, so the `coded_tokens` term under-counts what it actually saved.
 
-It has to be unpriced, because the warmth is unobservable at admission. There
-is no synchronous `/slots` probe on the admission hot path — `/slots` was
-measured held for more than 15 s during a prompt batch
-(LP-0MUXTW4MD003TVIC) — so `proxy/proxy/residency.py` serves a *cached*
-snapshot instead and the guard prices a prediction
-(`expected_cached_ratio`). Warmth becomes knowable only post hoc:
-`update_cached_ratio` writes turn N's usage from its own response and
-`record_measured_divergence` corrects turn N+1.
+**Update (LP-0MWRWBPFV00339XP):** cross-session warmth IS now observable at
+admission through the bounded in-process warm-prefix index
+(`proxy/proxy/warm_prefix.py`): each local dispatch's measured reuse is
+recorded at first byte and a fresh session whose prefix matches gets the
+measured reuse as `measured_warmth` / `cache_ratio_source=measured_prefix`,
+which raises the routing ratio and hence the guard's `eta_prefill_s`. Rollback:
+`server.local_cross_session_warmth_enabled: 0` restores the predicted-ratio
+pricing exactly; the measured-cache-abort early release stays armed as the
+over-credit backstop. There is still no synchronous `/slots` probe on the
+admission hot path (`/slots` was measured held for more than 15 s during a
+prompt batch, LP-0MUXTW4MD003TVIC) — the index is in-memory, no HTTP — and
+`proxy/proxy/residency.py` keeps serving a cached snapshot for per-session
+prediction (`expected_cached_ratio`). Per-session warmth is also supplemented
+post hoc by `update_cached_ratio` / `record_measured_divergence`.
 
 Two consequences for anyone reading an ETA verdict or the report's
 `prefill_eta_accuracy`:

@@ -253,6 +253,10 @@ RE_GUARD_NEW_TOKENS = re.compile(r"\bnew_tokens=(\d+)")
 #: lines, where it stays ``None`` so the report can report them as ``unknown``
 #: rather than silently re-labelling them.
 RE_GUARD_ETA_PRICING_BASIS = re.compile(r"\beta_pricing_basis=([A-Za-z_]+)")
+#: Ratio source on the guard record (LP-0MWRWBPFV00339XP AC1): ``measured_prefix``
+#: when cross-session warmth credit set the ratio. Additive, ``None`` on
+#: pre-change lines.
+RE_GUARD_CACHE_RATIO_SOURCE = re.compile(r"\bcache_ratio_source=([A-Za-z_0-9]+)")
 #: Governing-bound and pricing-ratio fields on the guard record
 #: (LP-0MXBETWJE003WR8U): ``bound_s`` is the effective bound the projected
 #: wait was measured against (the queue budget, uplifted to
@@ -882,6 +886,8 @@ class LogEvent:
     #: ``measured`` when a measured resident prefix priced ``new_tokens``,
     #: ``predicted`` otherwise. ``None`` on pre-change lines.
     eta_pricing_basis: str | None = None
+    #: Ratio source on the guard record (LP-0MWRWBPFV00339XP AC1). Additive.
+    cache_ratio_source: str | None = None
     #: The measured occupant hold taken into the occupancy term
     #: (LP-0MVV29YDQ00437N6). ``None`` on lines that predate the field.
     occupant_hold_s: str | None = None
@@ -1529,6 +1535,7 @@ def _parse_log_line(line: str) -> LogEvent | None:
             # ETA pricing basis (LP-0MWRQ6LSV009DVP4 AC1/AC3): additive and
             # absent on pre-change lines, where it stays ``None``.
             eta_pricing_basis=_first(RE_GUARD_ETA_PRICING_BASIS, msg),
+            cache_ratio_source=_first(RE_GUARD_CACHE_RATIO_SOURCE, msg),
             # Measured blocker evidence (LP-0MVV29YDQ00437N6 AC5): additive and
             # absent on earlier lines, so a refusal can be attributed to the
             # measured occupant hold instead of inferred from the aggregate

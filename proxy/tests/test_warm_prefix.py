@@ -130,3 +130,56 @@ def test_an_unknown_estimate_means_no_credit():
     warm_prefix.record(MODEL, CONVERSATION, total=10_000, cache=9_500)
 
     assert warm_prefix.lookup(MODEL, CONVERSATION, 0, server_config={}) is None
+
+
+def test_an_entry_larger_than_the_incoming_prompt_is_ignored():
+    """AC2: an entry larger than the incoming prompt is no credit for it."""
+    warm_prefix.record(MODEL, CONVERSATION, total=20_000, cache=19_000)
+    # Token estimate smaller than the stored measurement.
+    assert warm_prefix.lookup(MODEL, CONVERSATION, 10_000, server_config={}) is None
+    # Stored message list longer than the incoming one.
+    shorter = CONVERSATION[:1]
+    assert warm_prefix.lookup(MODEL, shorter, 20_000, server_config={}) is None
+
+
+def test_a_measured_ratio_of_point_six_credits_at_most_point_six():
+    """AC4: the credit can never exceed the measured reuse."""
+    warm_prefix.record(MODEL, CONVERSATION, total=10_000, cache=6_000)
+    credit = warm_prefix.lookup(MODEL, CONVERSATION, 10_000, server_config={})
+    assert credit is not None and credit <= 0.6 + 1e-9
+
+
+def test_malformed_entries_are_rejected():
+    """AC2/AC9: malformed or cold records are never indexed."""
+    assert warm_prefix.record(MODEL, CONVERSATION, total=0, cache=0) is False
+    assert warm_prefix.record(MODEL, CONVERSATION, total=-5, cache=100) is False
+    assert warm_prefix.record(MODEL, CONVERSATION, total="x", cache="y") is False
+    assert warm_prefix.record(MODEL, [], total=100, cache=50) is False
+    assert warm_prefix.record(None, CONVERSATION, total=100, cache=50) is False
+
+
+def test_admission_makes_no_upstream_http_call(monkeypatch):
+    """AC3/AC9: the admission lookup issues no HTTP to /slots, /metrics or /props."""
+    import urllib.request
+
+    import httpx
+
+    def _boom(*a, **k):
+        raise AssertionError("admission path must not issue HTTP")
+
+    monkeypatch.setattr(httpx.Client, "send", _boom)
+    monkeypatch.setattr(httpx.AsyncClient, "send", _boom)
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+
+    warm_prefix.record(MODEL, CONVERSATION, total=10_000, cache=9_500)
+    credit = warm_prefix.lookup(MODEL, CONVERSATION, 10_000, server_config={})
+    assert credit is not None and credit > 0.0
+
+
+def test_first_byte_write_then_fresh_session_admission_read():
+    """AC9: write at first byte (record), read at admission from another session."""
+    assert warm_prefix.record(MODEL, CONVERSATION, total=10_000, cache=9_800) is True
+    extended = CONVERSATION + [{"role": "user", "content": "follow up"}]
+    # No session identity is passed: any (fresh) session can read the entry.
+    credit = warm_prefix.lookup(MODEL, extended, 12_000, server_config={})
+    assert credit is not None and credit <= 0.98 * 0.9 + 1e-6

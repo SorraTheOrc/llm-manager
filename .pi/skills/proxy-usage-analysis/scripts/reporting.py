@@ -5603,11 +5603,14 @@ def _append_contention_prediction_section(
     )
     ap("| Metric | Value |")
     ap("|---|---:|")
-    ap(f"| ETA pricing basis (measured / predicted / unknown) | "
+    ap(f"| ETA pricing basis (measured / predicted / credited / unknown) | "
        f"{basis.get('measured', 0)} / {basis.get('predicted', 0)} / "
-       f"{basis.get('unknown', 0)} |")
+       f"{basis.get('credited', 0)} / {basis.get('unknown', 0)} |")
     ap(f"| Measured-basis share | {basis_share_label} "
        "(2026-11-21 baseline: 2.3 % ladder-gated) |")
+    credited_share = basis.get("credited_share_pct")
+    ap(f"| Credited share (cross-session measured prefix) | "
+       f"{f'{credited_share}%' if credited_share is not None else 'n/a'} |")
     ap(f"| Absolute relative error p50 / p90 | "
        f"{eta['accuracy']['p50_pct'] if eta['accuracy']['p50_pct'] is not None else '-'}% / "
        f"{eta['accuracy']['p90_pct'] if eta['accuracy']['p90_pct'] is not None else '-'}% "

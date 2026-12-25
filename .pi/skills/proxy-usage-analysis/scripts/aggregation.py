@@ -3366,12 +3366,18 @@ def prefill_eta_basis_share(summary: AnalysisResult) -> dict[str, object]:
     lines we can classify); ``None`` when neither basis was observed, so an
     empty window renders ``n/a`` rather than a fabricated ``0``.
     """
-    counts = {"measured": 0, "predicted": 0, "unknown": 0}
+    counts = {"measured": 0, "predicted": 0, "credited": 0, "unknown": 0}
     for event in getattr(summary, "local_admission_events", []) or []:
         eta = _float_or_none(getattr(event, "eta_prefill_s", None))
         if eta is None or eta <= 0.0:
             continue
         if getattr(event, "enforced", None) == "true":
+            continue
+        # Cross-session measured-prefix credit (LP-0MWRWBPFV00339XP AC7): its
+        # own bucket, distinct from measured (per-session residency) and
+        # predicted. A line without the additive field never lands here.
+        if getattr(event, "cache_ratio_source", None) == "measured_prefix":
+            counts["credited"] += 1
             continue
         basis = getattr(event, "eta_pricing_basis", None)
         if basis not in counts:
@@ -3379,14 +3385,21 @@ def prefill_eta_basis_share(summary: AnalysisResult) -> dict[str, object]:
         counts[basis] += 1
     total = sum(counts.values())
     classified = counts["measured"] + counts["predicted"]
+    credited_denominator = classified + counts["credited"]
     return {
         "measured": counts["measured"],
         "predicted": counts["predicted"],
+        "credited": counts["credited"],
         "unknown": counts["unknown"],
         "total": total,
         "measured_share_pct": (
             round(counts["measured"] / classified * 100.0, 1)
             if classified
+            else None
+        ),
+        "credited_share_pct": (
+            round(counts["credited"] / credited_denominator * 100.0, 1)
+            if credited_denominator
             else None
         ),
     }

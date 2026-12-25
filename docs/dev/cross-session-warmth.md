@@ -116,3 +116,31 @@ The index keys on **message fingerprints**, so it only recognises a prefix whose
 messages are identical. A prompt with the same text but a different tool-schema
 serialisation is not matched. That is deliberate: it can under-credit, never
 over-credit.
+
+## Post-deploy 24 h measurement (2026-12-23 05:00 → 2026-12-24 05:00 UTC) — LP-0MWRWBPFV00339XP AC6
+
+Restart-free window (proxy up since 2026-12-22 00:52:49 UTC, build `0e09f2e57`,
+includes the cross-session warmth pricing).
+
+- Cold-labelled sub-second population (`python3
+  proxy/scripts/analyse_cold_labelled_cache_hits.py --log-dir /var/log/llama-proxy
+  --start "2026-12-23 05:00:00" --end "2026-12-24 05:00:00" --json`):
+  3,775 dispatches, 1,417 cold-labelled, **203** cold-labelled sub-second with a
+  server measurement (coverage 100 %), measured reuse **99.68 %** (median
+  measured cached ratio 0.9977), implied prefill 55,188 tok/s, median first byte
+  552.5 ms.
+- Guard join over the cold-labelled sub-second pairs (`local_admission_guard
+  decision=admit` for the same session, nearest preceding within 600 s, 175
+  matched pairs): guard `eta_prefill_s` p50 **1.9 s** (baseline 2026-11-22:
+  29.7 s) and matched `prefill_eta_accuracy` p50 **355 %** (baseline: 10,764 %;
+  target < 1,000 % met). The < 1 s own-ETA sub-target needs the coded
+  coefficient of LP-0MWL0VHOY0065EI8 in the same build; with the cross-session
+  credit alone the floor is the coded term.
+- Usage report over the same window: `basis_split` measured 4,091 / predicted
+  799 (measured share 83.7 %, up from the 2.3 % baseline); the new `credited`
+  bucket counts admitted guard records whose ratio came from
+  `cache_ratio_source=measured_prefix`.
+
+The guard and routing lines now name `cache_ratio_source=measured_prefix` when
+the ratio came from the cross-session warm-prefix index, so the credit is
+visible per dispatch. Rollback: `server.local_cross_session_warmth_enabled: 0`.
