@@ -71,3 +71,22 @@ local target; the routing report should quote this arithmetic beside the
 
 Any of those is a product decision with its own item; none is a tuning of the
 bounds that already exist.
+
+## Equal-window measurement and measurability limit (LP-0MXNAMPL8005GAJU AC1/AC4)
+
+**Measurability limit (AC1):** the partial-coverage (< 1) and `no_slot`
+(reassigned-slot) classes are **not separable** from the logged residency fields
+used above — the log carries the per-rung attribution and the no-prefix
+(n_past_actual=0) class (43 %), but a partial-coverage-vs-reassigned split
+cannot be derived from these fields; recorded here as a limit rather than
+guessed.
+
+**Post-change equal 24 h window (2026-12-22 23:30 → 2026-12-23 23:30 UTC,
+restart-free):**
+
+| band (max context) | sessions | local requests | remote requests | local share | baseline |
+|---|---:|---:|---:|---:|---:|
+| 128–200k | 14 | 119 | 756 | **13.6 %** | 10 % |
+| >200k | 10 | 46 | 1,466 | **3.0 %** | 0 % |
+
+`too_large` promotion lines in the same window: **4,885**.
