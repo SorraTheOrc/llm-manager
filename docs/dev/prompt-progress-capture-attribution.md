@@ -42,3 +42,19 @@ stale measurement) was refuted by a 1 ms ordering check.
 Metadata only. No routing, admission or pricing behaviour changes, and the lines
 are emitted whatever the outcome, so a dispatch can never be silently
 unattributable.
+
+## Measured capture-rate split by cause (AC2) — 24 h window 2026-12-23 05:00 → 2026-12-24 05:00 UTC
+
+Restart-free window, counted from the committed log fields:
+
+| measure | count |
+|---|---:|
+| local dispatches (`dispatch_first_byte_ms` lines) | 3,775 |
+| with `cache_ratio_basis=measured` | **3,775 (100 %)** |
+| `prompt_progress_injection injected=true` | 5,176 (all `already_present=false`) |
+| `prompt_progress_capture_skipped reason=not_streaming` | 14 |
+| `injected=true` with no measured line | 0 |
+
+The capture gap this item was filed on (29 of 123 on 2026-12-12) is gone in the
+fresh window: every dispatch carries a measured basis. No defect fix was needed
+beyond the measurement path already shipped.
