@@ -183,3 +183,24 @@ def test_first_byte_write_then_fresh_session_admission_read():
     # No session identity is passed: any (fresh) session can read the entry.
     credit = warm_prefix.lookup(MODEL, extended, 12_000, server_config={})
     assert credit is not None and credit <= 0.98 * 0.9 + 1e-6
+
+
+def test_a_fake_warm_cross_session_credit_is_released_by_the_abort_backstop():
+    """AC5: a cross-session-credited dispatch that measures cold is aborted early."""
+    from proxy import measured_cache_abort
+
+    warm_prefix.record(MODEL, CONVERSATION, total=10_000, cache=9_500)
+    credit = warm_prefix.lookup(MODEL, CONVERSATION, 10_000, server_config={})
+    assert credit is not None
+    priced_new_tokens = int(10_000 * (1 - credit))
+
+    settings = measured_cache_abort.AbortSettings(
+        enabled=True, budget_seconds=None, model=MODEL
+    )
+    decision = measured_cache_abort.decide_measured_cache_abort(
+        {"total": 10_000, "cache": 0, "processed": 10_000},
+        priced_new_tokens,
+        settings,
+    )
+    assert decision.abort is True
+    assert decision.reason == measured_cache_abort.MEASURED_CACHE_DEFICIT_REASON
