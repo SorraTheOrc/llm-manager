@@ -135,6 +135,8 @@ authoritative evidence; same-slot and cross-slot rows are never merged.
   A deliberately mismatched head earned no credit, so the hit signal does not
   over-credit.
 - **Unattributed markers: 0** (`unattributed_markers: 0`).
+  Quoted result sentence (`proxy/benchmarks/results/invalidation-4/invalidation.json`
+  `verdict_sentence`): "Cross-slot and same-slot restore hit rates are identical (100% same-slot vs 100% cross-slot, delta +0 pp) for the working shapes (exact_replay, one_turn_extension, cross_slot); prefix_drift and cold_control are 0% controls by design."
 - **Corrected slot-relation reading:** the working shapes are 100% same-slot
   (`exact_replay`, `one_turn_extension`) vs 100% cross-slot (`cross_slot`) —
   **no difference**, so restored prefixes are fully reusable either way. The

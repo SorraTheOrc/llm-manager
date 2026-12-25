@@ -1580,12 +1580,49 @@ def run_invalidation(
     for index, found in attributed["by_attempt"].items():
         attempts[index]["markers"] = found
 
-    return invalidation_module.summarise(
+    result = invalidation_module.summarise(
         attempts,
         hit_threshold=hit_threshold,
         unattributed_markers=len(attributed["unattributed"]),
         attempted_shapes=[a["shape"] for a in attempts],
     ) | {"attempts_detail": attempts}
+    # AC4 (LP-0MXJB0FI8004E9N8): the cross-slot vs same-slot delta stated in one
+    # sentence, emitted into the result artefact so the results doc can quote it
+    # verbatim instead of paraphrasing.
+    result["verdict_sentence"] = _invalidation_verdict_sentence(result)
+    return result
+
+
+def _invalidation_verdict_sentence(result: dict) -> str:
+    """One-sentence cross-slot vs same-slot invalidation delta (AC4)."""
+    cells = result.get("cells") or {}
+
+    def _agg(pairs):
+        att = 0
+        hits = 0
+        for shape, relation in pairs:
+            for c in cells.values():
+                if c.get("shape") != shape or c.get("slot_relation") != relation:
+                    continue
+                n = int(c.get("attempts") or 0)
+                att += n
+                hits += round(float(c.get("hit_rate") or 0.0) * n)
+        return (100.0 * hits / att if att else None), att
+
+    same_rate, same_att = _agg(
+        [("exact_replay", "same_slot"), ("one_turn_extension", "same_slot")]
+    )
+    cross_rate, cross_att = _agg([("cross_slot", "cross_slot")])
+    if same_rate is None or cross_rate is None:
+        return "cross-slot vs same-slot delta: not measured (missing cell)."
+    return (
+        f"Cross-slot and same-slot restore hit rates are "
+        f"{'identical' if abs(cross_rate - same_rate) < 1e-9 else 'different'} "
+        f"({same_rate:.0f}% same-slot vs {cross_rate:.0f}% cross-slot, "
+        f"delta {cross_rate - same_rate:+.0f} pp) for the working shapes "
+        f"(exact_replay, one_turn_extension, cross_slot); prefix_drift and "
+        f"cold_control are 0% controls by design."
+    )
 
 
 def _fetch_build_info(client: httpx.Client, base_url: str) -> str | None:

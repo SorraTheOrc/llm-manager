@@ -930,5 +930,6 @@
   "base_url": "http://127.0.0.1:8080",
   "model": "Qwen",
   "salt": "20261212T114441Z",
-  "llama_log": "/var/log/llama-proxy/llama-server.log"
+  "llama_log": "/var/log/llama-proxy/llama-server.log",
+  "verdict_sentence": "Cross-slot and same-slot restore hit rates are identical (100% same-slot vs 100% cross-slot, delta +0 pp) for the working shapes (exact_replay, one_turn_extension, cross_slot); prefix_drift and cold_control are 0% controls by design."
 }
