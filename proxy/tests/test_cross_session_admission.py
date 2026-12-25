@@ -188,3 +188,28 @@ def test_no_credit_still_refuses_an_insufficient_own_measurement():
 
     assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
     assert facts.reuse_ratio == pytest.approx(0.2)
+
+
+def test_the_measured_cache_abort_backstop_stays_armed():
+    """AC5: the over-credit backstop is armed in the shipped config and aborts a fake-warm dispatch."""
+    from pathlib import Path
+
+    import yaml
+
+    from proxy import measured_cache_abort
+
+    cfg_path = Path(__file__).resolve().parents[1] / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    server = cfg.get("server", {}) or {}
+    assert server.get("local_measured_cache_abort_enabled", True) is True
+
+    settings = measured_cache_abort.AbortSettings.from_config(cfg, model=MODEL)
+    assert settings.enabled is True
+
+    # Fake-warm credit: priced a small new-token count, measured cold.
+    progress = {"total": 20000, "cache": 0, "processed": 20000}
+    decision = measured_cache_abort.decide_measured_cache_abort(
+        progress, 1000, settings
+    )
+    assert decision.abort is True
+    assert decision.reason == measured_cache_abort.MEASURED_CACHE_DEFICIT_REASON

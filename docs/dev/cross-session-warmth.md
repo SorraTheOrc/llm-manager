@@ -144,3 +144,15 @@ includes the cross-session warmth pricing).
 The guard and routing lines now name `cache_ratio_source=measured_prefix` when
 the ratio came from the cross-session warm-prefix index, so the credit is
 visible per dispatch. Rollback: `server.local_cross_session_warmth_enabled: 0`.
+
+## Fresh 24 h window — LP-0MXLSILDX006NBWU AC7 (2026-12-23 05:00 → 2026-12-24 05:00 UTC)
+
+- Residency admits by source: measured 684, measured_last_dispatch 442,
+  recorded_prefix 231, **cross_session 81** (14 sessions), routing_credit 2,
+  session_slot 1 — 1,441 admits over the window.
+- Realised dispatch reuse (`cache_ratio_basis=measured`): 4,091 measured-basis
+  guards (measured share 83.7 % in the usage report basis split).
+- Evictions attributable to `cross_session`: **0** (`attribute_admits_by_source`).
+- The measured-cache-abort backstop is armed in the shipped config
+  (`local_measured_cache_abort_enabled: true`) and asserted by
+  `test_cross_session_admission.py::test_the_measured_cache_abort_backstop_stays_armed`.
