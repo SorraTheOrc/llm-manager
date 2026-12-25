@@ -44,3 +44,17 @@ The honest summary of the deployed fix is: **the bound cap is delivering the val
 the starved skip is dormant.** If the goal is for the skip to matter, the
 measurement that would show it is an eviction under `/slots` unavailability, which
 the proxy already logs as `prefill_progress_unobservable`.
+
+## Fresh 24 h window (2026-12-23 05:00 → 2026-12-25 04:23 UTC) — AC4
+
+`python3 scripts/explain_abandonment_classes.py --log-dir /var/log/llama-proxy
+--start "2026-12-23 05:00:00" --hours 24 --json`
+
+- Abandonments: **457**; `starved`: **11** (10 `measured_cache_deficit`, 1
+  `no_progress_watchdog`); genuine: 446 (443 `no_progress_watchdog`, 2
+  `measured_cache_deficit`, 1 other).
+- Drain refusals by class: **genuine 314, starved 0** — the refusal count
+  attributable to starved sessions being retried immediately is **0**.
+- Verdict: `starved` is **reachable and fired**; AC4's zero is a real
+  measurement, not a vacuous one.
+- Conclusion also recorded on LP-0MWNEUJOH000KMG9 (AC5).
