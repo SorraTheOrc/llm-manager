@@ -95,7 +95,10 @@ def collect(log_dir: Path, since: dt.datetime, until: dt.datetime) -> dict:
                 if stamp is None or stamp < since or stamp > until:
                     continue
                 kv = _kv(line)
-                if "slot_ratio_seed" in line:
+                # ``slot_ratio_seed_capped`` is a different line (a cap applied,
+                # not a seed outcome) and must never be counted as an unknown
+                # seed (LP-0MX4UR1ET006Q4XF AC1).
+                if "slot_ratio_seed " in line:
                     outcome = kv.get("outcome", "unknown")
                     session = kv.get("session", "unknown")
                     outcomes[outcome] += 1

@@ -1,0 +1,41 @@
+# Residency sidecar coverage and idle-lease reuse — 24 h window (2026-12-23 05:00 → 2026-12-24 05:00 UTC)
+
+**Work item:** LP-0MX4UR1ET006Q4XF (AC1, AC4, AC5). Restart-free window (proxy
+process up since 2026-12-22T00:52:49Z, build `0e09f2e57`).
+
+## AC1 — sidecar coverage / seed-hit rate
+
+`scripts/explain_seed_quality.py` was counting `slot_ratio_seed_capped` lines
+(substring match) as "unknown" seeds; fixed to match `slot_ratio_seed ` only.
+After the fix, over the window:
+
+| metric | value |
+|---|---:|
+| seed lookups | 1,500 |
+| found | 1,488 |
+| **seed-hit rate** | **99.2 %** (target ≥ 90 %, baseline 72.5 %) |
+
+`scripts/attribute_missing_sidecar.py` — `missing_sidecar`: **3** seeds
+(eviction 2 — convertible; `no-save-in-window` 1 — structurally unconvertible);
+other outcomes: `missing_snapshot` 8, `prefix_mismatch` 1; writer `slot_busy`
+skips 7,698; `eviction_save_failed` 14.
+
+## AC5 — measurement window
+
+| metric | value |
+|---|---:|
+| local requests / total | 4,172 / 10,679 (**39.1 %** local share) |
+| GPU busy share (union) | **86.3 %** |
+| local busy (dispatch→finish) | 90.6 % (78,273.9 s busy of 86,400 s) |
+| resident admits | 1,633 (measured ratio share 80.9 %) |
+| `resident_prefix_insufficient` | 1,174 |
+| `local_concurrency_limit` | 4,638 |
+| cold-prefill share of admitted work | measured ratio 80.9 % of residency decisions |
+| wasted prefill tokens | 0 |
+| local prefill | 4,017 prefills; p50 2.1 s, p90 11.2 s; 21,552.5 slot-seconds |
+
+## AC4 — interactivity guard (priority=high)
+
+Dispatch first-byte for `priority=high` in the window: n=98, **p50 2,355.3 ms,
+p95 23,593.1 ms**; decode speed across the window: median **13.3 tok/s**
+(p10 7.8, p90 22.7; 6,431 samples); prompt-eval median 548.1 tok/s.
