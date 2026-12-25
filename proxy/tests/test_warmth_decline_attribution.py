@@ -138,25 +138,56 @@ def test_an_unknown_own_ratio_renders_none(caplog):
 def test_each_decline_reason_comes_from_its_own_scenario(
     decision, own, credit, min_ratio, expected
 ):
-    """The reason is derived, not guessed: one scenario per vocabulary value."""
-    # Mirror the derivation the verdict performs.
-    if credit is None:
-        reason = None
-    elif own >= min_ratio:
-        reason = "own_ratio_sufficient"
-    elif credit <= own:
-        reason = "credit_not_better"
-    else:
-        reason = "below_min_ratio"
-    if decision != "resident_prefix_insufficient":
-        reason = "not_reached"
+    """The reason is derived by the real helper, one scenario per vocabulary value."""
+    from types import SimpleNamespace
 
+    facts = SimpleNamespace(reuse_ratio=own, source="session_slot")
+    reason, own_out = provider.warmth_decline_reason(decision, facts, credit, min_ratio)
     assert reason == expected
+    assert own_out == own
+
+
+def test_a_credit_free_scenario_returns_none():
+    from types import SimpleNamespace
+
+    facts = SimpleNamespace(reuse_ratio=0.2, source="session_slot")
+    assert provider.warmth_decline_reason(
+        "resident_prefix_insufficient", facts, None, 0.5
+    ) == (None, None)
+
+
+def test_the_logged_line_is_byte_identical_without_a_credit(caplog):
+    """AC4: an explicit credit-free decision logs the same line as the old call."""
+    import logging
+
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    provider._log_residency_decision(
+        session_id=SESSION,
+        estimated_tokens=1000,
+        decision="admit",
+        model_name=MODEL,
+        min_ratio=0.5,
+    )
+    first = caplog.text
+    caplog.clear()
+    provider._log_residency_decision(
+        session_id=SESSION,
+        estimated_tokens=1000,
+        decision="admit",
+        model_name=MODEL,
+        min_ratio=0.5,
+        warmth_credit=None,
+        warmth_own_ratio=None,
+        warmth_decline=None,
+    )
+    second = caplog.text
+    assert first == second
+    assert "warmth_credit=" not in first
 
 
 def test_the_verdict_passes_the_derivation_through():
     """The call site wires the derivation, rather than logging the raw credit."""
     text = open(provider.__file__).read()
 
-    assert "def _warmth_decline(" in text
+    assert "def warmth_decline_reason(" in text
     assert "warmth_decline=_warmth_decline(" in text

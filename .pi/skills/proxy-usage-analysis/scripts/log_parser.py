@@ -338,6 +338,9 @@ RE_N_PAST_ACTUAL = re.compile(r"\bn_past_actual=(\d+|none)\b")
 RE_REUSE_RATIO = re.compile(r"\breuse_ratio=([\d.]+|none)\b")
 RE_SLOT_OWNER_SESSION = re.compile(r"\bslot_owner_session=(\S+)")
 RE_RESIDENCY_SOURCE = re.compile(r"\bresidency_source=([A-Za-z_]+)")
+#: Cross-session warmth decline attribution tail (LP-0MXM4UGM6004UVXZ AC5).
+RE_WARMTH_DECLINE = re.compile(r"\bwarmth_decline=([A-Za-z_]+)")
+RE_WARMTH_CREDIT = re.compile(r"\bwarmth_credit=([0-9.]+|none)")
 # Measurement provenance (LP-0MVT2PY3J00077W6 grammar, LP-0MVT2Q1SD009JLKD
 # vocabulary, LP-0MVT2QHMU0008F2V parsing): additive field emitted immediately
 # after ``residency_source=``. Exactly one closed-vocabulary value per line:
@@ -966,6 +969,9 @@ class LogEvent:
     reuse_ratio: float | None = None
     slot_owner_session: str | None = None
     residency_source: str | None = None
+    #: Cross-session warmth decline reason and credit (LP-0MXM4UGM6004UVXZ).
+    warmth_decline: str | None = None
+    warmth_credit: str | None = None
     # Measurement provenance (LP-0MVT2QHMU0008F2V AC4/AC2): the additive
     # ``measurement=`` value in its closed vocabulary (``measured`` or
     # ``unavailable:<reason>``), parsed verbatim. ``None`` when the line
@@ -1627,6 +1633,8 @@ def _parse_log_line(line: str) -> LogEvent | None:
             ),
             slot_owner_session=None if not owner or owner == "none" else owner,
             residency_source=_first(RE_RESIDENCY_SOURCE, msg),
+            warmth_decline=_first(RE_WARMTH_DECLINE, msg),
+            warmth_credit=_first(RE_WARMTH_CREDIT, msg),
             measurement=_first(RE_MEASUREMENT, msg),
             no_slot_cause=_first(RE_NO_SLOT_CAUSE, msg),
             id_slot_pinned=_bool(RE_ID_SLOT_PINNED, msg),

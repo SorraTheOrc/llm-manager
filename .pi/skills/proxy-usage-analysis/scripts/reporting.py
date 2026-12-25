@@ -6641,6 +6641,11 @@ def summary_to_json(
     _measured_decisions, _unmeasured_reasons = _residency_measurement_breakdown(
         summary
     )
+    _warmth_declines = Counter(
+        getattr(e, "warmth_decline", None)
+        for e in residency_events
+        if getattr(e, "warmth_decline", None)
+    )
     # Performance scorecard (LP-0MW1BUAQD001WL8X AC3): the per-metric
     # baseline/target/actual/verdict block plus its verdict counts, derived by
     # the same helpers the rendered table uses.
@@ -6741,6 +6746,10 @@ def summary_to_json(
         # values; ``unrecorded`` covers lines predating the field.
         "residency_measured_decisions": _measured_decisions,
         "residency_unmeasured_reasons": dict(_unmeasured_reasons),
+        # Cross-session warmth decline attribution (LP-0MXM4UGM6004UVXZ AC5):
+        # per-window counts of each `warmth_decline=` reason, beside the
+        # residency_source mix.
+        "residency_warmth_decline_counts": dict(_warmth_declines),
         # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the number
         # of pool-state changes the proxy logged (``slot_pool_exhausted``,
         # once per onset/change of holders) and the per-endpoint breakdown, so

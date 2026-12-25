@@ -5442,6 +5442,42 @@ def _should_skip_local(
     return verdict
 
 
+def warmth_decline_reason(
+    decision: str,
+    facts,
+    cross_session_ratio: float | None,
+    resident_prefix_min_ratio: float,
+) -> tuple[str | None, float | None]:
+    """Why the cross-session credit did not decide this verdict (or None).
+
+    Returns ``(reason, own_ratio)``. Only reported when a credit actually
+    existed, so a credit-free decision keeps the deployed grammar exactly.
+    Extracted to module level (LP-0MXM4UGM6004UVXZ AC4) so tests call the real
+    derivation instead of re-implementing it.
+    """
+    if cross_session_ratio is None:
+        return None, None
+    try:
+        credit = float(cross_session_ratio)
+    except (TypeError, ValueError):
+        return None, None
+    own = getattr(facts, "reuse_ratio", None)
+    if getattr(facts, "source", None) == RESIDENCY_SOURCE_CROSS_SESSION:
+        # The credit DID decide it — nothing declined.
+        return None, own
+    if decision == SKIP_REASON_RESIDENT_PREFIX and own is not None:
+        try:
+            own_f = float(own)
+        except (TypeError, ValueError):
+            return WARMTH_DECLINE_NOT_REACHED, None
+        if own_f >= resident_prefix_min_ratio:
+            return WARMTH_DECLINE_OWN_SUFFICIENT, own_f
+        if credit <= own_f:
+            return WARMTH_DECLINE_NOT_BETTER, own_f
+        return WARMTH_DECLINE_BELOW_MIN, own_f
+    return WARMTH_DECLINE_NOT_REACHED, own
+
+
 def _should_skip_local_verdict(
     model_name: str,
     session_id: str | None,
@@ -5676,32 +5712,9 @@ def _should_skip_local_verdict(
     # unmeasured-cold denial are distinguishable from the line alone. One
     # helper here means a future rung cannot forget to pass them.
     def _warmth_decline(decision: str, facts) -> tuple[str | None, float | None]:
-        """Why the cross-session credit did not decide this verdict (or None).
-
-        Returns ``(reason, own_ratio)``. Only reported when a credit actually
-        existed, so a credit-free decision keeps the deployed grammar exactly.
-        """
-        if cross_session_ratio is None:
-            return None, None
-        try:
-            credit = float(cross_session_ratio)
-        except (TypeError, ValueError):
-            return None, None
-        own = getattr(facts, "reuse_ratio", None)
-        if getattr(facts, "source", None) == RESIDENCY_SOURCE_CROSS_SESSION:
-            # The credit DID decide it — nothing declined.
-            return None, own
-        if decision == SKIP_REASON_RESIDENT_PREFIX and own is not None:
-            try:
-                own_f = float(own)
-            except (TypeError, ValueError):
-                return WARMTH_DECLINE_NOT_REACHED, None
-            if own_f >= resident_prefix_min_ratio:
-                return WARMTH_DECLINE_OWN_SUFFICIENT, own_f
-            if credit <= own_f:
-                return WARMTH_DECLINE_NOT_BETTER, own_f
-            return WARMTH_DECLINE_BELOW_MIN, own_f
-        return WARMTH_DECLINE_NOT_REACHED, own
+        return warmth_decline_reason(
+            decision, facts, cross_session_ratio, resident_prefix_min_ratio
+        )
 
     def _log_decision(decision: str, facts, min_ratio, tenancy=None) -> None:
         _log_residency_decision(
