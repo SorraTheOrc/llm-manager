@@ -3649,3 +3649,37 @@ def _log_session_header_resolution(
             srv.logger.info("No session header provided; proxy will generate session id")
     except Exception:
         pass
+
+
+async def save_idle_lease_owners_before_lend(
+    server_config: dict | None,
+    *,
+    endpoint: str | None = None,
+) -> list[dict]:
+    """Persist bound lease owners' snapshots before a verified-idle lend.
+
+    LP-0MXMI4T8N006NR8B AC1: at the verified-idle reuse decision the owner's KV
+    is still intact — saving it before another session is admitted onto the
+    slot keeps the warmth restorable. Every save goes through the existing
+    eviction gate (``plan_eviction_snapshot``), so a busy slot defers with a
+    named reason rather than blocking admission. Never raises: a save failure
+    must not refuse local work.
+    """
+    reports: list[dict] = []
+    try:
+        owners = [
+            owner
+            for key, owner in list(_slot_owners.items())
+            if endpoint is None or _slot_key_endpoint(key) in ("", endpoint)
+        ]
+    except Exception:
+        return reports
+    for owner in owners:
+        try:
+            report = await save_evicted_session_snapshot(
+                owner, server_config or {}, endpoint=endpoint, reason="idle_lease_lend"
+            )
+            reports.append(report)
+        except Exception:
+            continue
+    return reports

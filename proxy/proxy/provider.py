@@ -6351,6 +6351,17 @@ async def _maybe_admit_idle_lease_reuse(
         provider_cfg.get("name") if isinstance(provider_cfg, dict) else None
     ) or "unknown"
     if admitted:
+        # Snapshot before lending (LP-0MXMI4T8N006NR8B AC1): the owner's KV is
+        # still intact at the verified-idle reuse decision, so persist its
+        # snapshot before the slot is lent. Never refuses local work.
+        try:
+            from proxy import session as _session_mod
+
+            await _session_mod.save_idle_lease_owners_before_lend(
+                server_config, endpoint=endpoint
+            )
+        except Exception:
+            pass
         try:
             logger.info(
                 "routing_idle_lease_reuse provider=%s model=%s session=%s "

@@ -55,3 +55,14 @@ taken at eviction, by which time the recorded prefix is old. Writing on turn
 completion is the change that raises coverage, and it belongs to the same item —
 this deferral stops the *avoidable* losses (a skip while another session streams)
 from being permanent.
+
+## Read-only measurement on the fresh 24 h window — LP-0MXMI4T8N006NR8B AC5 (2026-12-23 05:00 → 2026-12-24 05:00 UTC)
+
+- `slot persistence skipped reason=slot_busy`: **7,698** skips in the window
+  (the deferred-save path records each; earlier equal-window pair recorded
+  23 → 4 on 2026-12-14).
+- `resident_prefix_insufficient`: **1,174** skips in the window (resident
+  admits 1,633; measured ratio share 80.9 %).
+- Snapshot-before-lend hook (`save_idle_lease_owners_before_lend`, called from
+  `_maybe_admit_idle_lease_reuse` when admitted on a verified-idle lease) saves
+  each bound owner's snapshot through the existing eviction gate before the lend.

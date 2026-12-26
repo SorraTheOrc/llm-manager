@@ -176,3 +176,24 @@ def test_the_ttl_falls_back_to_the_documented_default():
     assert session_mod._deferred_save_ttl({"session_slot_deferred_save_ttl_seconds": "x"}) == (
         session_mod.DEFAULT_DEFERRED_SAVE_TTL_SECONDS
     )
+
+
+def test_a_lend_saves_the_idle_owner_snapshot_first(monkeypatch):
+    """AC1/AC4(a): the bound owner's snapshot is saved before the lend returns."""
+    import asyncio
+
+    from proxy import session as session_mod
+
+    calls = []
+
+    async def fake_save(session_id, server_config, *, endpoint=None, reason="eviction", plan=None):
+        calls.append((session_id, reason))
+        return {"saved": True, "reason": reason}
+
+    monkeypatch.setattr(session_mod, "save_evicted_session_snapshot", fake_save)
+    monkeypatch.setattr(session_mod, "_slot_owners", {("", 0): "owner-sess"}, raising=False)
+
+    reports = asyncio.run(session_mod.save_idle_lease_owners_before_lend({}))
+
+    assert calls == [("owner-sess", "idle_lease_lend")]
+    assert reports and reports[0]["saved"] is True
