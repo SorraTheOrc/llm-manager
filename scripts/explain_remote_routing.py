@@ -178,9 +178,14 @@ def verdict(result: dict) -> str:
     if worst is None:
         return f"{head}. No local-preferred request was turned away in this window."
     label = worst["reason"] if worst["reason"] != "none" else f"{worst['outcome']} (no reason recorded)"
+    cause_share = (
+        f", {worst['count'] / preferred:.0%} of {preferred} local-preferred"
+        if preferred
+        else ""
+    )
     return (
         f"{head}. Largest lost-local cause: **{label}** "
-        f"({worst['count']} events on {worst['sessions']} session(s))."
+        f"({worst['count']} events on {worst['sessions']} session(s){cause_share})."
     )
 
 
