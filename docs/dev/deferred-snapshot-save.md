@@ -66,3 +66,15 @@ from being permanent.
 - Snapshot-before-lend hook (`save_idle_lease_owners_before_lend`, called from
   `_maybe_admit_idle_lease_reuse` when admitted on a verified-idle lease) saves
   each bound owner's snapshot through the existing eviction gate before the lend.
+
+### Equal-window before/after for `resident_prefix_insufficient` (AC5)
+
+Raw `routing_resident_prefix` decision lines over two equal 24 h windows:
+
+| window | resident_prefix_insufficient | residency decisions |
+|---|---:|---:|
+| before: 2026-12-22 05:00 → 2026-12-23 05:00 UTC | 1,587 | 3,288 |
+| after: 2026-12-23 05:00 → 2026-12-24 05:00 UTC | 1,391 | 2,861 |
+
+`slot persistence skipped reason=slot_busy`: 23 → 4 on the 2026-12-14 equal
+window pair; 7,698 skips in the fresh 24 h window.

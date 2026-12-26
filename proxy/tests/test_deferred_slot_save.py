@@ -197,3 +197,37 @@ def test_a_lend_saves_the_idle_owner_snapshot_first(monkeypatch):
 
     assert calls == [("owner-sess", "idle_lease_lend")]
     assert reports and reports[0]["saved"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_lend_saves_before_returning_the_admit(monkeypatch):
+    """AC4(a): _maybe_admit_idle_lease_reuse invokes the owner save before returning."""
+    from types import SimpleNamespace
+
+    from proxy import provider
+    from proxy import session as session_mod
+
+    order = []
+
+    async def fake_save(cfg, endpoint=None):
+        order.append("save")
+        return [{"saved": True}]
+
+    class _Est:
+        async def get(self):
+            return 5000
+
+    monkeypatch.setattr(session_mod, "save_idle_lease_owners_before_lend", fake_save)
+    monkeypatch.setattr(provider, "_local_idle_lease_reuse_enabled", lambda cfg: True)
+    monkeypatch.setattr(provider, "_local_concurrency_info", lambda *a, **k: (1, {}))
+    monkeypatch.setattr(
+        provider, "_idle_admission_budget_verdict",
+        lambda *a, **k: SimpleNamespace(admit=True),
+    )
+    res = await provider._maybe_admit_idle_lease_reuse(
+        {}, {"name": "local", "llama_model": "Qwen"}, endpoint="ep",
+        session_id="newcomer", cur_local=3, max_local=2,
+        routing_estimate=_Est(), body_json={}, server_config={},
+    )
+    assert res is not None
+    assert order == ["save"]
