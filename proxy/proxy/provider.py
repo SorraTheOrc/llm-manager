@@ -4377,7 +4377,25 @@ def _recorded_prompt_prefix_facts(
         coverage = None
         if stored_messages > 0 and incoming:
             coverage = min(1.0, stored_messages / float(len(incoming)))
-            credit = int(min(credit, round(coverage * float(estimated_tokens))))
+            bounded = int(min(credit, round(coverage * float(estimated_tokens))))
+            if bounded != credit:
+                # The applied coverage bound is logged on the rung itself
+                # (LP-0MXNCZJF3004O8VE AC2) so an over-credit is provable.
+                try:
+                    logger.info(
+                        "recorded_prefix_coverage_bound session=%s stored_messages=%d "
+                        "incoming_messages=%d coverage=%.4f uncapped_tokens=%d "
+                        "bounded_tokens=%d",
+                        session_id or "unknown",
+                        stored_messages,
+                        len(incoming),
+                        coverage,
+                        credit,
+                        bounded,
+                    )
+                except Exception:
+                    pass
+            credit = bounded
         if credit <= 0:
             return None
 

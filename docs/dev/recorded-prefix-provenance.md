@@ -64,3 +64,14 @@ Equal windows, after deploy: `measured_cache_abort` per hour against the 13/h
 measured here, joined by prior residency source, with `recorded_prefix` no longer
 the leading attributed rung. If the rung still leads, the parent item's revert
 trigger applies — the rung is removed, not tightened again.
+
+## Re-measurement and refutation (recorded 2026-12-24)
+
+- Equal-window measurement after the first change: `measured_cache_abort`
+  **8.6/h vs 15.6/h** prior, with **0** aborts attributed to `recorded_prefix`.
+- Later chain validation: **12 of 42 aborts still followed `recorded_prefix`**
+  (later join 13 of 44) — the sustained effect was **refuted**.
+- Disposition: reverted rather than tuned — `recorded_prefix` is excluded from
+  ETA pricing (`_ETA_MEASURED_SOURCES`, `proxy/proxy/provider.py:4875-4896`,
+  revert item `LP-0MXNT9QQE009RLFE`); full removal from the routing ladder is
+  owned by that filed revert item.
