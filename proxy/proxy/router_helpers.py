@@ -40,6 +40,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import logging  # noqa: E402
+
+logger = logging.getLogger("llama-proxy.router_helpers")
+
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -5316,6 +5320,17 @@ def evaluate_session_tenancy(
         except (TypeError, ValueError):
             lapsed = False
         if lapsed:
+            # LP-0MXMI4T8N006NR8B AC3: a tenancy lapse is never silent — the
+            # 180 s idle lapse logs a named, countable reason.
+            try:
+                logger.info(
+                    "tenancy_idle_lapse session=%s idle_seconds=%.1f "
+                    "reason=tenancy_idle_lapsed",
+                    owner,
+                    float(idle_seconds),
+                )
+            except Exception:
+                pass
             continue
         occupants.append(owner)
 

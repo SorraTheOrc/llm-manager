@@ -5459,3 +5459,21 @@ def test_residency_attribution_pins_are_owned_and_strict():
             f"{name}: implemented by {owners} — delete its xfail marker "
             "instead of leaving a skipped pin"
         )
+
+
+def test_a_tenancy_idle_lapse_logs_a_named_reason(caplog):
+    """AC3/AC4(c): a 180 s tenancy lapse logs a countable reason, never silent."""
+    import logging as _logging
+
+    caplog.set_level(_logging.INFO, logger="llama-proxy.router_helpers")
+    now = 1000.0
+    srv = _SrvStub()
+    srv.record("sess-a", now=now, ttl=500.0)
+
+    router_helpers.evaluate_session_tenancy(
+        srv, "sess-b", tenants=1, idle_seconds=180.0, now=now + 200.0
+    )
+
+    assert "tenancy_idle_lapse" in caplog.text
+    assert "reason=tenancy_idle_lapsed" in caplog.text
+    assert "session=sess-a" in caplog.text
