@@ -30,6 +30,7 @@ import gzip
 import hashlib
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -39,8 +40,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-import logging  # noqa: E402
 
 logger = logging.getLogger("llama-proxy.router_helpers")
 
