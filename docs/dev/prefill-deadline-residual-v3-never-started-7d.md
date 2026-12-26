@@ -166,3 +166,11 @@ The committed JSON carries every figure and the four verbatim commands (§ 3);
 rates from the recorded counts and pins the void certification, the band
 verdicts and the fell-or-relabelled sentence — a hand-edited finding fails the
 suite.
+
+## Gap statement (recorded 2026-12-26)
+
+Per-reason Σ `elapsed_s`/h, **p95 elapsed** and the **`task_started` split** are
+not reported because the armed 7-day restart-free window is **void** (longest
+restart-free gap 24.35 h): the JSON records only `p50`/`max` (`json:177-180`),
+and `by_reason` carries counts only (`json:70-73`). No valid 7-day data exists
+to compute them from; the void certification is the honest result.
