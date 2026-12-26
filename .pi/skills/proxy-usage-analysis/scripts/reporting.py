@@ -6646,6 +6646,12 @@ def summary_to_json(
         for e in (getattr(summary, "residency_events", []) or [])
         if getattr(e, "warmth_decline", None)
     )
+    # The residency_source mix sits beside the decline counts (AC5).
+    _residency_sources = Counter(
+        getattr(e, "residency_source", None)
+        for e in (getattr(summary, "residency_events", []) or [])
+        if getattr(e, "residency_source", None)
+    )
     # Performance scorecard (LP-0MW1BUAQD001WL8X AC3): the per-metric
     # baseline/target/actual/verdict block plus its verdict counts, derived by
     # the same helpers the rendered table uses.
@@ -6749,6 +6755,7 @@ def summary_to_json(
         # Cross-session warmth decline attribution (LP-0MXM4UGM6004UVXZ AC5):
         # per-window counts of each `warmth_decline=` reason, beside the
         # residency_source mix.
+        "residency_source_counts": dict(_residency_sources),
         "residency_warmth_decline_counts": dict(_warmth_declines),
         # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the number
         # of pool-state changes the proxy logged (``slot_pool_exhausted``,
