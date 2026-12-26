@@ -99,3 +99,15 @@ worse than no verdict.
 
 The sentence also names the shapes that fed it, so the figure can be audited
 without re-deriving the mix.
+
+## Expected hybrid-arch behaviour (recorded 2026-12-26)
+
+`forcing full prompt re-processing` on a restored snapshot is **expected
+hybrid-attention architectural behaviour with a cost**, never a defect: the
+table quantifies the cost as `full_reprocessing_rate` and
+`tokens_reprocessed_median` (proxy/benchmarks/invalidation.py) and the marker is
+parsed as expected. The prefix-drift control behaves as expected (near-zero
+usable prefix); the one-turn-extension shape is measured; the log-marker
+attribution method is documented above so another operator can reproduce the
+counts from raw logs. Limitation: `invalidation-4` has n=1 per cell and no p90
+(recorded in `proxy/benchmarks/results/invalidation-4/RESULTS_NOTE.md`).
