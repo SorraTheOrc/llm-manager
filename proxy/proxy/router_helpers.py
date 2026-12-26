@@ -41,8 +41,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger("llama-proxy.router_helpers")
-
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -56,6 +54,8 @@ from proxy import lease_hosts
 # (LP-0MVMBM467005BT4A). Read from the request's bound context so the shared
 # helpers keep their existing signatures.
 from proxy.turn_id import bind_turn_id, get_turn_id, turn_field
+
+logger = logging.getLogger("llama-proxy.router_helpers")
 
 
 # ---------------------------------------------------------------------------
