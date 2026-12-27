@@ -174,3 +174,16 @@ not reported because the armed 7-day restart-free window is **void** (longest
 restart-free gap 24.35 h): the JSON records only `p50`/`max` (`json:177-180`),
 and `by_reason` carries counts only (`json:70-73`). No valid 7-day data exists
 to compute them from; the void certification is the honest result.
+
+## Named baselines (recorded 2026-12-27)
+
+For AC4, the three named baselines quoted from the source work item:
+
+| Window | Rate | Events |
+|---|---|---|
+| Group-1 window (watchdog) | 0.160/h | 4 events |
+| Group-2 window (user) | 6.411/h | 173 events |
+| 2026-11-06 post-change | 0.125/h | — |
+
+Answer to "did the class fall or get relabelled": **the class rose, did not
+fall, and was not relabelled** (see the comparison table above).
