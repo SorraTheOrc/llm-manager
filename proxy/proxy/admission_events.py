@@ -107,6 +107,12 @@ EVICTION_BACKEND_RESTART = "backend_restart"
 #: The orphan-cleanup sweep released a dispatch with no live backend slot.
 EVICTION_ORPHAN_CLEANUP = "orphan_cleanup"
 
+#: The dispatch hit the no-first-byte fairness hold cap
+#: (LP-0MVOJ6KAW004EBV0 AC1): total pre-first-byte hold reached
+#: ``local_dispatch_no_first_byte_hold_seconds`` and the gate was released so
+#: a queued session could be admitted.
+EVICTION_NO_FIRST_BYTE_HOLD_CAP = "no_first_byte_hold_cap"
+
 #: The reasons an ACCEPTED-and-unserved dispatch can be released for
 #: (LP-0MVN4LCED00661MX AC1, extended by LP-0MVZVZLCS000LQNB AC3). Every one of
 #: these is an ERROR when it happens before the first byte.
@@ -123,6 +129,7 @@ EVICTION_REASONS_AFTER_ACCEPTANCE: tuple[str, ...] = (
     EVICTION_LEASE_EVICTED,
     EVICTION_SLOT_ASSIGNMENT_FREED,
     EVICTION_BACKEND_RESTART,
+    EVICTION_NO_FIRST_BYTE_HOLD_CAP,
 )
 
 #: The closed vocabulary of eviction reasons (AC6/AC7).
@@ -141,6 +148,7 @@ EVICTION_REASONS: tuple[str, ...] = (
     EVICTION_IDLE_TIMEOUT,
     EVICTION_ORPHAN_CLEANUP,
     EVICTION_BACKEND_RESTART,
+    EVICTION_NO_FIRST_BYTE_HOLD_CAP,
 )
 
 
@@ -286,7 +294,37 @@ def record_eviction_after_acceptance(
     # pre-existing keys, so a deployed positional parser is unaffected; caller
     # evidence (``extra_fields``) still comes last.
     _release_context = _release_context_fields(record, llama_task_id)
-    _suffix = _format_extra_fields({**_release_context, **(extra_fields or {})})
+    # Forecast error (LP-0MWM0CT2J006H0RX AC4): the admission-time forecast
+    # against the observed elapsed time, so the accuracy of the price that let
+    # this prompt onto the GPU is readable from the eviction line itself and
+    # never has to be re-derived from two separate log records. Signed:
+    # positive = the actual wait overran the forecast (under-forecast, the
+    # stall-causing direction). ``unknown`` when the admission carried no
+    # usable positive forecast.
+    try:
+        _eta_for_error = (
+            float(eta_prefill_s) if eta_prefill_s is not None else None
+        )
+    except (TypeError, ValueError):
+        _eta_for_error = None
+    if _eta_for_error is not None and _eta_for_error > 0.0:
+        _forecast_error_s: object = round(
+            float(elapsed_s or 0.0) - _eta_for_error, 3
+        )
+        _forecast_error_ratio: object = round(
+            (float(elapsed_s or 0.0) - _eta_for_error) / _eta_for_error, 3
+        )
+    else:
+        _forecast_error_s = "unknown"
+        _forecast_error_ratio = "unknown"
+    _suffix = _format_extra_fields(
+        {
+            **_release_context,
+            "eta_forecast_error_s": _forecast_error_s,
+            "eta_forecast_error_ratio": _forecast_error_ratio,
+            **(extra_fields or {}),
+        }
+    )
     try:
         logger.error(
             "local_eviction_after_acceptance session=%s reason=%s "

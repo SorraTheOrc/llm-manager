@@ -289,6 +289,7 @@ async def issue(
     config: dict | None = None,
     entry_point: str = "local_first",
     request=None,
+    priority: str = "low",
 ):
     """Issue *row*'s request; return ``(response, dispatches, request)``.
 
@@ -327,7 +328,9 @@ async def issue(
                 matrix._MutableConcurrency(*row.concurrency),
             )
         )
-        stack.enter_context(patch("proxy.provider.request_priority", return_value="low"))
+        stack.enter_context(
+            patch("proxy.provider.request_priority", return_value=priority)
+        )
         stack.enter_context(
             patch(
                 "proxy.router_helpers.evaluate_and_apply_compaction",

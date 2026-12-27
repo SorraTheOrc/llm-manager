@@ -35,11 +35,16 @@ source "$VENV_DIR/bin/activate"
 pip install --upgrade pip > /dev/null
 pip install -r "$PROXY_DIR/requirements.txt"
 
-# Vendor the Qwen3 tokenizer.json (checksum-verified; no runtime network
-# access needed — LP-0MSEQ71IF0003FRT). Idempotent: skips when the vendored
-# file already exists with the expected sha256.
+# Vendor the live `qwen` tokenizer.json (checksum-verified; no runtime network
+# access needed — LP-0MSEQ71IF0003FRT, renamed LP-0MXFC2AGX003PAQV). The
+# `qwen3` entry is retained for the rollback preset and vendored too.
+# Idempotent: skips when each vendored file already exists with the expected
+# sha256.
+if [ -x "$SCRIPT_DIR/scripts/vendor_qwen4_tokenizer.sh" ]; then
+    "$SCRIPT_DIR/scripts/vendor_qwen4_tokenizer.sh" || echo "WARNING: Qwen tokenizer vendoring failed (routing falls back to tiktoken+multiplier)" >&2
+fi
 if [ -x "$SCRIPT_DIR/scripts/vendor_qwen3_tokenizer.sh" ]; then
-    "$SCRIPT_DIR/scripts/vendor_qwen3_tokenizer.sh" || echo "WARNING: Qwen3 tokenizer vendoring failed (routing falls back to tiktoken+multiplier)" >&2
+    "$SCRIPT_DIR/scripts/vendor_qwen3_tokenizer.sh" || echo "WARNING: legacy Qwen3 tokenizer vendoring failed (rollback preset only)" >&2
 fi
 echo
 

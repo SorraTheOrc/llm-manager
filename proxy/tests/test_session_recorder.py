@@ -512,6 +512,73 @@ class TestEdgeCases:
         assert path.parent.name == session_id.replace("/", "_") or path.parent.name == session_id
 
 
+class TestSessionIdSanitisation:
+    """Session ids used as directory names cannot inject lines or escape the root."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "evil-session\r\nX-Injected: boom",
+            "line1\nline2",
+            "tab\there",
+            "nul\x00byte",
+            "del\x7fchar",
+            "c1\x85char",
+        ],
+    )
+    def test_control_chars_replaced(self, raw):
+        from proxy.session_recorder import SessionRecorder
+
+        safe = SessionRecorder._sanitise_session_id(raw)
+        assert safe, "sanitised id must not be empty"
+        assert all(ch.isprintable() for ch in safe)
+        assert "/" not in safe and "\\" not in safe
+
+    @pytest.mark.parametrize("raw", [".", "..", "", "   ", "...", "/", "\\", "\x00\r\n"])
+    def test_dot_and_empty_ids_fall_back(self, raw):
+        from proxy.session_recorder import SessionRecorder
+
+        safe = SessionRecorder._sanitise_session_id(raw)
+        assert safe not in ("", ".", "..")
+        assert safe.strip(". ") != ""
+        assert "/" not in safe and "\\" not in safe
+
+    @pytest.mark.asyncio
+    async def test_crlf_session_id_records_safely_and_round_trips(
+        self, recorder, temp_recording_dir
+    ):
+        raw = "evil-session\r\nX-Injected: boom"
+        fp = await recorder.record_request(raw, "client_to_proxy", {"msg": "safe"})
+        assert fp is not None
+        path = Path(fp)
+        assert path.parent.parent == Path(temp_recording_dir)
+        assert "\r" not in path.parent.name and "\n" not in path.parent.name
+        assert path.parent.name == "evil-session__X-Injected: boom"
+        assert os.path.isfile(fp)
+
+        recordings = recorder.get_recordings_list(raw)
+        assert len(recordings) == 1
+        content = recorder.get_recording(raw, recordings[0]["filename"])
+        assert content is not None
+        assert content["payload"]["msg"] == "safe"
+
+    @pytest.mark.asyncio
+    async def test_traversal_and_dot_session_ids_stay_inside_root(
+        self, recorder, temp_recording_dir
+    ):
+        for raw in ("../escape", "..", ".", "sess/../../escape"):
+            fp = await recorder.record_request(raw, "client_to_proxy", {"msg": "safe"})
+            assert fp is not None
+            path = Path(fp)
+            assert path.parent.parent == Path(temp_recording_dir)
+            assert path.parent.parent.resolve() == Path(temp_recording_dir).resolve()
+
+    def test_sanitise_non_string_session_id_falls_back(self):
+        from proxy.session_recorder import SessionRecorder
+
+        assert SessionRecorder._sanitise_session_id(None) == "unknown-session"
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Listing and retrieval helpers (AC8 — admin endpoint contract)
 # ═══════════════════════════════════════════════════════════════════════════

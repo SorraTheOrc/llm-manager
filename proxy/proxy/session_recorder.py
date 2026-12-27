@@ -1057,7 +1057,18 @@ class SessionRecorder:
     def _sanitise_session_id(session_id: str) -> str:
         """Sanitise a session ID for use as a directory name.
 
-        Replaces path separator characters (``/``, ``\\``) with underscores
-        to prevent directory traversal.
+        Replaces path separator characters (``/``, ``\\``) with underscores,
+        replaces non-printable/control characters (CR, LF, NUL, DEL, C1) with
+        underscores so a client-supplied id cannot inject extra lines or log
+        entries, and falls back to a safe placeholder for empty or dot-only
+        names (``.`` / ``..``) that would traverse the recordings directory.
         """
-        return session_id.replace("/", "_").replace("\\", "_")
+        if not isinstance(session_id, str):
+            return "unknown-session"
+        safe = "".join(
+            "_" if ch in ("/", "\\") or not ch.isprintable() else ch
+            for ch in session_id
+        )
+        if safe.strip(". ") == "":
+            return "unknown-session"
+        return safe

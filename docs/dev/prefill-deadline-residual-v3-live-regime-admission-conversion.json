@@ -1,0 +1,329 @@
+{
+  "bands": {
+    "20k-32k": {
+      "abandoned_share": 0.1667,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 0.3333,
+        "local_lease_active": 0.0
+      },
+      "admission_verdicts": {
+        "admit": 297,
+        "reject": 257
+      },
+      "conversion_share": 0.9773,
+      "converted": 43,
+      "evictions": 6,
+      "queue_abandoned": 1,
+      "queue_abandoned_by_cause": {
+        "queue_wait_expired": 1
+      },
+      "queue_abandoned_by_trigger": {
+        "concurrency_limit": 1
+      },
+      "queue_dispatched": 5,
+      "queue_dispatched_by_trigger": {
+        "concurrency_limit": 2,
+        "local_lease_active": 3
+      },
+      "queue_enqueued": 6,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 3,
+        "local_lease_active": 3
+      },
+      "queue_wait_seconds": 47.24,
+      "queued_waits": 6,
+      "rate_buckets": {
+        "cold": 297,
+        "solitary": 257
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 257
+      },
+      "sessions_admitted": 44,
+      "unconverted": 1
+    },
+    "32k-64k": {
+      "abandoned_share": 0.0,
+      "abandoned_share_by_trigger": {},
+      "admission_verdicts": {
+        "admit": 10,
+        "reject": 462
+      },
+      "conversion_share": 1.0,
+      "converted": 1,
+      "evictions": 8,
+      "queue_abandoned": 0,
+      "queue_abandoned_by_cause": {},
+      "queue_abandoned_by_trigger": {},
+      "queue_dispatched": 0,
+      "queue_dispatched_by_trigger": {},
+      "queue_enqueued": 0,
+      "queue_enqueued_by_trigger": {},
+      "queue_wait_seconds": 0.0,
+      "queued_waits": 0,
+      "rate_buckets": {
+        "cold": 10,
+        "solitary": 462
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 462
+      },
+      "sessions_admitted": 1,
+      "unconverted": 0
+    },
+    "8k-20k": {
+      "abandoned_share": 0.08,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 0.1818,
+        "local_lease_active": 0.0
+      },
+      "admission_verdicts": {
+        "admit": 698,
+        "reject": 35
+      },
+      "conversion_share": 0.9667,
+      "converted": 58,
+      "evictions": 37,
+      "queue_abandoned": 2,
+      "queue_abandoned_by_cause": {
+        "queue_wait_expired": 2
+      },
+      "queue_abandoned_by_trigger": {
+        "concurrency_limit": 2
+      },
+      "queue_dispatched": 23,
+      "queue_dispatched_by_trigger": {
+        "concurrency_limit": 9,
+        "local_lease_active": 14
+      },
+      "queue_enqueued": 25,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 11,
+        "local_lease_active": 14
+      },
+      "queue_wait_seconds": 234.4,
+      "queued_waits": 25,
+      "rate_buckets": {
+        "cold": 346,
+        "contended": 317,
+        "solitary": 68,
+        "solitary_fallback": 2
+      },
+      "reject_reasons": {
+        "eta_exceeds_budget": 2,
+        "eta_exceeds_budget_direct": 31,
+        "prefill_eta_exceeds_deadline": 1,
+        "prefill_eta_exceeds_safety_budget": 1
+      },
+      "sessions_admitted": 60,
+      "unconverted": 2
+    },
+    "<8k": {
+      "abandoned_share": 0.2016,
+      "abandoned_share_by_trigger": {
+        "concurrency_limit": 0.2422,
+        "local_lease_active": 0.1304
+      },
+      "admission_verdicts": {
+        "admit": 2629,
+        "reject": 169
+      },
+      "conversion_share": 0.977,
+      "converted": 85,
+      "evictions": 103,
+      "queue_abandoned": 51,
+      "queue_abandoned_by_cause": {
+        "queue_wait_expired": 51
+      },
+      "queue_abandoned_by_trigger": {
+        "concurrency_limit": 39,
+        "local_lease_active": 12
+      },
+      "queue_dispatched": 202,
+      "queue_dispatched_by_trigger": {
+        "concurrency_limit": 122,
+        "local_lease_active": 80
+      },
+      "queue_enqueued": 253,
+      "queue_enqueued_by_trigger": {
+        "concurrency_limit": 161,
+        "local_lease_active": 92
+      },
+      "queue_wait_seconds": 3440.51,
+      "queued_waits": 253,
+      "rate_buckets": {
+        "cold": 312,
+        "contended": 175,
+        "solitary": 2309,
+        "solitary_fallback": 2
+      },
+      "reject_reasons": {
+        "eta_exceeds_budget": 46,
+        "eta_exceeds_budget_direct": 108,
+        "prefill_eta_exceeds_deadline": 15
+      },
+      "sessions_admitted": 87,
+      "unconverted": 2
+    },
+    ">=64k": {
+      "abandoned_share": 0.0,
+      "abandoned_share_by_trigger": {},
+      "admission_verdicts": {
+        "admit": 0,
+        "reject": 555
+      },
+      "conversion_share": 0.0,
+      "converted": 0,
+      "evictions": 0,
+      "queue_abandoned": 0,
+      "queue_abandoned_by_cause": {},
+      "queue_abandoned_by_trigger": {},
+      "queue_dispatched": 0,
+      "queue_dispatched_by_trigger": {},
+      "queue_enqueued": 0,
+      "queue_enqueued_by_trigger": {},
+      "queue_wait_seconds": 0.0,
+      "queued_waits": 0,
+      "rate_buckets": {
+        "solitary": 555
+      },
+      "reject_reasons": {
+        "prefill_budget_exceeded": 555
+      },
+      "sessions_admitted": 0,
+      "unconverted": 0
+    }
+  },
+  "converted_sessions": 187,
+  "evictions": {
+    "by_reason": {
+      "measured_cache_deficit": 69,
+      "prefill_eta_exceeded": 85
+    },
+    "total": 154
+  },
+  "first_byte_without_admit": 0,
+  "log_dir": "/var/log/llama-proxy",
+  "log_files": [
+    "proxy.log-2026-12-18_00.gz",
+    "proxy.log.2026-12-17_21",
+    "proxy.log.2026-12-18_03",
+    "proxy.log.2026-12-18_09",
+    "proxy.log.2026-12-18_15",
+    "proxy.log.2026-12-18_215952"
+  ],
+  "log_files_scanned": [
+    "proxy.log",
+    "proxy.log-2026-12-13_00.gz",
+    "proxy.log-2026-12-14_00.gz",
+    "proxy.log-2026-12-15_00.gz",
+    "proxy.log-2026-12-16_00.gz",
+    "proxy.log-2026-12-17_00.gz",
+    "proxy.log-2026-12-18_00.gz",
+    "proxy.log-2026-12-19_00",
+    "proxy.log.2026-12-11_22.gz",
+    "proxy.log.2026-12-12_04.gz",
+    "proxy.log.2026-12-12_10.gz",
+    "proxy.log.2026-12-12_164413.gz",
+    "proxy.log.2026-12-12_220734.gz",
+    "proxy.log.2026-12-12_234815.gz",
+    "proxy.log.2026-12-13_00.gz",
+    "proxy.log.2026-12-13_004141.gz",
+    "proxy.log.2026-12-13_105433.gz",
+    "proxy.log.2026-12-13_113830.gz",
+    "proxy.log.2026-12-13_122210.gz",
+    "proxy.log.2026-12-13_130014.gz",
+    "proxy.log.2026-12-13_164358.gz",
+    "proxy.log.2026-12-13_18.gz",
+    "proxy.log.2026-12-13_181038.gz",
+    "proxy.log.2026-12-14_00.gz",
+    "proxy.log.2026-12-14_004701.gz",
+    "proxy.log.2026-12-14_114937.gz",
+    "proxy.log.2026-12-14_125619.gz",
+    "proxy.log.2026-12-14_140525.gz",
+    "proxy.log.2026-12-14_144841.gz",
+    "proxy.log.2026-12-14_162906.gz",
+    "proxy.log.2026-12-14_171705.gz",
+    "proxy.log.2026-12-14_175724.gz",
+    "proxy.log.2026-12-14_200301.gz",
+    "proxy.log.2026-12-14_211540.gz",
+    "proxy.log.2026-12-14_230306.gz",
+    "proxy.log.2026-12-15_00.gz",
+    "proxy.log.2026-12-15_003129.gz",
+    "proxy.log.2026-12-15_070746.gz",
+    "proxy.log.2026-12-15_080842.gz",
+    "proxy.log.2026-12-15_113521.gz",
+    "proxy.log.2026-12-15_123924.gz",
+    "proxy.log.2026-12-15_140259.gz",
+    "proxy.log.2026-12-15_160117.gz",
+    "proxy.log.2026-12-15_182116.gz",
+    "proxy.log.2026-12-15_193340.gz",
+    "proxy.log.2026-12-15_201926.gz",
+    "proxy.log.2026-12-15_212848.gz",
+    "proxy.log.2026-12-16_00.gz",
+    "proxy.log.2026-12-16_003155.gz",
+    "proxy.log.2026-12-16_06.gz",
+    "proxy.log.2026-12-16_12.gz",
+    "proxy.log.2026-12-16_18.gz",
+    "proxy.log.2026-12-17_00.gz",
+    "proxy.log.2026-12-17_005308.gz",
+    "proxy.log.2026-12-17_06.gz",
+    "proxy.log.2026-12-17_12.gz",
+    "proxy.log.2026-12-17_21",
+    "proxy.log.2026-12-17_215433",
+    "proxy.log.2026-12-18_03",
+    "proxy.log.2026-12-18_09",
+    "proxy.log.2026-12-18_15",
+    "proxy.log.2026-12-18_21",
+    "proxy.log.2026-12-18_215952",
+    "proxy.log.2026-12-19_04"
+  ],
+  "queue_banding": {
+    "own_enqueue": 0,
+    "own_outcome": 284,
+    "session_chain": 0,
+    "unknown": 0
+  },
+  "queued_waits_enqueued": 284,
+  "queued_waits_enqueued_unbanded": 0,
+  "since": "2026-12-17 21:55:00",
+  "totals": {
+    "abandoned_share": 0.1901,
+    "abandoned_share_by_trigger": {
+      "concurrency_limit": 0.24,
+      "local_lease_active": 0.1101
+    },
+    "admission_verdicts": {
+      "admit": 3634,
+      "reject": 1478
+    },
+    "conversion_share": 0.974,
+    "converted": 187,
+    "evictions": 154,
+    "queue_abandoned": 54,
+    "queue_abandoned_by_cause": {
+      "queue_wait_expired": 54
+    },
+    "queue_abandoned_by_trigger": {
+      "concurrency_limit": 42,
+      "local_lease_active": 12
+    },
+    "queue_dispatched": 230,
+    "queue_dispatched_by_trigger": {
+      "concurrency_limit": 133,
+      "local_lease_active": 97
+    },
+    "queue_enqueued": 284,
+    "queue_enqueued_by_trigger": {
+      "concurrency_limit": 175,
+      "local_lease_active": 109
+    },
+    "queue_wait_seconds": 3722.15,
+    "queued_waits": 284,
+    "rate_buckets": {},
+    "reject_reasons": {},
+    "sessions_admitted": 192,
+    "unconverted": 5
+  },
+  "until": "2026-12-18 21:55:00"
+}

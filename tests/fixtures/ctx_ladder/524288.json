@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "work_item": "LP-0MXGHV3DB0040X1Z",
+  "kind": "measured",
+  "ctx_size": 524288,
+  "role": "candidate",
+  "slots": 2,
+  "geometry": {
+    "requested_ctx": 524288,
+    "slots": 2,
+    "per_slot_ctx": 262144,
+    "per_slot_ctx_list": [
+      262144,
+      262144
+    ],
+    "source": "props",
+    "verified": true
+  },
+  "measured_at": "2026-12-09T20:00:00Z",
+  "harness_git_revision": "abc1234",
+  "command_line": "python3 scripts/ctx_ladder_harness.py run --size 262144 --size 524288",
+  "memory": {
+    "mem_total_mib": 127436.0,
+    "mem_available_warm_mib": 68900.0,
+    "rss_steady_mib": 5600.0,
+    "rss_high_water_mib": 41000.0,
+    "gtt_total_mib": 127428.0,
+    "gtt_used_mib": 47800.0,
+    "buffers": [
+      {
+        "device": "ROCm0",
+        "buffer": "model",
+        "mib": 36488.0
+      },
+      {
+        "device": "ROCm0",
+        "buffer": "KV",
+        "mib": 5440.0
+      },
+      {
+        "device": "ROCm0",
+        "buffer": "compute",
+        "mib": 1331.87
+      }
+    ]
+  },
+  "throughput": {
+    "prompt_eval_tok_s": {
+      "samples": 2,
+      "median": 98.4,
+      "p10": 84.1,
+      "p90": 580.0
+    },
+    "decode_tok_s": {
+      "samples": 2,
+      "median": 23.1,
+      "p10": 12.2,
+      "p90": 24.0
+    }
+  },
+  "cache": {
+    "cached_ratio": 0.9,
+    "cache_state_samples": 16,
+    "cache_prompts_max": 9,
+    "cache_peak_mib": 4200.0,
+    "evictions": 1
+  },
+  "allocation": {
+    "ok": true,
+    "failures": 0
+  },
+  "verdict": {
+    "passed": false,
+    "failing": [
+      "cached_ratio"
+    ],
+    "criteria": [
+      {
+        "name": "headroom_floor",
+        "met": true,
+        "value_mib": 68900.0,
+        "threshold_mib": 15292.3,
+        "detail": "68900.0 MiB >= 15292.3 MiB"
+      },
+      {
+        "name": "allocation",
+        "met": true,
+        "failures": 0,
+        "detail": "no allocation failure"
+      },
+      {
+        "name": "cached_ratio",
+        "met": false,
+        "value": 0.9,
+        "baseline": 0.98,
+        "tolerance": 0.05,
+        "regression": 0.08,
+        "detail": "0.98 -> 0.90 regressed 0.0800 (tolerance 0.0500)"
+      }
+    ]
+  },
+  "server_mode": "single-model"
+}

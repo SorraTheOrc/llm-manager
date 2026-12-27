@@ -187,13 +187,36 @@ def busy_slot_seconds(
     return max(0.0, total)
 
 
+#: GPUs in the host (LP-0MX4UR2ED003ELY6). The ledger's budget term is *GPU*
+#: seconds: ``busy_slot_seconds()`` returns the union of busy intervals, which is
+#: GPU-seconds on a shared GPU. Pricing the capacity as ``slots × horizon`` put the
+#: two terms in different units and overstated idle headroom by the slot count
+#: (≈2.4× at ``budget_ratio: 0.8`` with two slots). Default 1 is the single-GPU
+#: host; a multi-GPU deployment sets ``local_capacity_admission_gpu_count``.
+GPU_COUNT_KEY = "local_capacity_admission_gpu_count"
+DEFAULT_GPU_COUNT = 1
+
+
+def _gpu_count(config: dict | None) -> int:
+    """GPU count from ``server.local_capacity_admission_gpu_count`` (min 1)."""
+    server = _server_config(config)
+    try:
+        return max(1, int(server.get(GPU_COUNT_KEY, DEFAULT_GPU_COUNT) or DEFAULT_GPU_COUNT))
+    except (TypeError, ValueError):
+        return DEFAULT_GPU_COUNT
+
+
 def idle_slot_seconds(
     config: dict | None,
     horizon_seconds: float,
     now: float | None = None,
 ) -> float:
-    """Measured idle slot-seconds in the horizon (never negative)."""
-    capacity = _slots(config) * max(0.0, float(horizon_seconds))
+    """Measured idle GPU-seconds in the horizon (never negative).
+
+    Capacity is ``gpu_count × horizon`` — GPU-seconds — because
+    ``busy_slot_seconds()`` is the union of busy intervals, i.e. GPU-seconds.
+    """
+    capacity = _gpu_count(config) * max(0.0, float(horizon_seconds))
     return max(0.0, capacity - busy_slot_seconds(horizon_seconds, now=now))
 
 

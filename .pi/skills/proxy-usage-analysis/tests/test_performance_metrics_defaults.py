@@ -66,6 +66,27 @@ def test_each_calculation_copy_names_the_registered_data_source():
         )
 
 
+def test_prompt_cache_copy_states_the_measured_only_basis():
+    """LP-0MXHNB1IT005A0NU AC3: the qualifier is named wherever the metric is.
+
+    An unmeasured window must read ``n/a`` (never a predicted ``0.000``), so
+    the registry source and the committed ``why`` / ``calculation`` copy all
+    say the figure is *measured* and state the absence behaviour.
+    """
+    metric = pm.metric("prompt_cache_hit_ratio")
+    assert metric is not None
+    assert "measured" in _norm(metric.source)
+
+    copy = pm.detail_copy("prompt_cache_hit_ratio", pm.load_defaults())
+    text = _norm(f"{copy['why']} {copy['calculation']}")
+    assert "measured" in text
+    assert "unmeasured" in text
+    assert "n/a" in text
+    # The *importance* prose names it too, so a reader of the why alone is not
+    # left with a prediction-only definition.
+    assert "measured" in _norm(copy["why"])
+
+
 def test_gpu_busy_detail_copy_describes_the_attributable_scope():
     """LP-0MWG7KQVZ008DBZM: the why/calculation copy states the attributable
     scope (power ≥ 90 W **and** a busy local slot), the coverage-honest grid

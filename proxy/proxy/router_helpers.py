@@ -26,12 +26,15 @@ Includes:
 """
 
 import asyncio
+import gzip
 import hashlib
 import itertools
 import json
+import logging
 import math
 import os
 import re
+import socket
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -51,6 +54,8 @@ from proxy import lease_hosts
 # (LP-0MVMBM467005BT4A). Read from the request's bound context so the shared
 # helpers keep their existing signatures.
 from proxy.turn_id import bind_turn_id, get_turn_id, turn_field
+
+logger = logging.getLogger("llama-proxy.router_helpers")
 
 
 # ---------------------------------------------------------------------------
@@ -1362,6 +1367,85 @@ def _get_prefill_deadline_seconds(srv, request=None) -> float:
     return override if base <= 0 else max(base, override)
 
 
+#: Release/eviction reason for the no-first-byte hold cap
+#: (LP-0MVOJ6KAW004EBV0 AC1). Mirrors
+#: ``proxy.admission_events.EVICTION_NO_FIRST_BYTE_HOLD_CAP``.
+NO_FIRST_BYTE_HOLD_CAP_REASON = "no_first_byte_hold_cap"
+
+
+def _get_no_first_byte_hold_seconds(srv) -> float:
+    """Return the no-first-byte prefill hold cap in seconds (0 disables).
+
+    LP-0MVOJ6KAW004EBV0 AC1: bounds the *total* time a dispatch record may
+    hold the local gate before its first byte, regardless of which extension
+    signal (numeric progress, slot liveness, in-flight) would otherwise renew
+    it. The bound sits at or above ``local_prefill_deadline_seconds`` so it
+    cannot fire before the deadline's own cancellation.
+
+    Default (knob absent): ``local_prefill_deadline_seconds`` +
+    ``local_dispatch_lease_prefill_buffer_seconds`` (180 + 30 = 210 s at the
+    shipped config). A disabled prefill deadline (<= 0) disables the derived
+    bound too. An explicit positive value overrides the derivation; ``0``
+    (or any non-positive/non-finite value) disables the cap, restoring the
+    pre-change unbounded extension (rollback).
+    """
+    server_cfg = _server_config_of(srv)
+    raw = server_cfg.get("local_dispatch_no_first_byte_hold_seconds")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            if not math.isfinite(value) or value <= 0:
+                return 0.0
+            return value
+    try:
+        _, buffer_seconds = _get_prefill_lease_config(srv)
+        deadline = _get_prefill_deadline_seconds(srv)
+    except Exception:
+        return 0.0
+    if deadline <= 0:
+        return 0.0
+    return deadline + max(0.0, buffer_seconds)
+
+
+def _get_fairness_yield_holdoff_seconds(srv) -> float:
+    """Return the same-session fairness-yield hold-off in seconds (0 disables).
+
+    LP-0MVOJ6KAW004EBV0 AC2: when a session that already delivered a first
+    byte is re-acquiring the local gate between turns while other sessions
+    are queued in the contention queue, it yields the slot and may not
+    re-acquire for this hold-off window (so the waiter it woke wins the slot
+    first). ``0`` disables the fairness yield entirely, restoring the
+    pre-change unconditional same-session re-acquisition (rollback).
+    """
+    raw = _server_config_of(srv).get(
+        "local_dispatch_fairness_yield_holdoff_seconds", 2.0
+    )
+    try:
+        value = float(raw) if raw is not None else 2.0
+    except (TypeError, ValueError):
+        return 2.0
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return value
+
+
+def _get_contention_queue_lease_grace_seconds(srv) -> float:
+    """Return ``server.contention_queue_lease_grace_seconds`` (default 300)."""
+    raw = _server_config_of(srv).get(
+        "contention_queue_lease_grace_seconds", 300
+    )
+    try:
+        value = float(raw) if raw is not None else 300.0
+    except (TypeError, ValueError):
+        return 300.0
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return value
+
+
 # ===================================================================
 # Post-deadline prefill-thrash cooldown (LP-0MVKUKFHH005UDWL)
 # ===================================================================
@@ -1935,11 +2019,54 @@ LOCAL_GATE_REASON_PREFILL_THRASH_COOLDOWN = "prefill_thrash_cooldown"
 #: would burn its lease with zero ``prefill_progress_measured``. The refusal
 #: carries the remaining recorded drain window as its retry-after so the wait
 #: is bounded by the observed drain, never a fixed sleep.
+#: Distinct release reason for a **served** dispatch that stopped producing
+#: (LP-0MXKAD9MS0001MOM AC4). Deliberately outside the ``prefill_*`` family:
+#: the prefill cuts describe a dispatch that never produced a first byte, so
+#: reusing their token for a decode wedge would relabel the class the parent
+#: epic (LP-0MWM0B7IQ008W2FP) is closing. Defined with the other release/policy
+#: reason tokens so every consumer (the served-release bookkeeping below
+#: included) can reference it at import time.
+DECODE_STALLED_REASON = "decode_stalled"
+
 LOCAL_GATE_REASON_ABANDONED_DRAIN = "abandoned_slot_drain"
+
+#: The measured bound on the ``abandoned_slot_drain`` session deferral
+#: (LP-0MXAZW7JM009NOX2, parent AC3). The bound is the recorded
+#: ``cancel → stop processing`` latency: p90 **6.585 s**, one ``ubatch`` at
+#: the measured 155.51 tok/s prefill rate
+#: (``docs/dev/abandoned-prefill-release-cancel.md`` §3). It caps the
+#: *deferral* only; :data:`DEFAULT_ABANDONED_SLOT_TTL_SECONDS` still governs
+#: the annotation lifetime. Overridable through
+#: ``server.local_abandoned_drain_bound_seconds`` (``0`` disables the
+#: deferral).
+DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS = 6.6
+
+
+def _get_abandoned_drain_bound_seconds(config) -> float:
+    """Return the ``abandoned_slot_drain`` deferral bound in seconds.
+
+    ``server.local_abandoned_drain_bound_seconds`` is the rollback knob:
+    ``0`` disables the session deferral entirely (the abandonment annotation is
+    unchanged). A missing or malformed value falls back to
+    :data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS` so a config typo cannot
+    silently switch the protection off (mirrors
+    :func:`_get_prefill_thrash_cooldown_seconds`).
+    """
+    section = _prefill_thrash_config_section(config)
+    raw = section.get(
+        "local_abandoned_drain_bound_seconds",
+        DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS,
+    )
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS
+    return max(0.0, seconds)
 
 
 def _abandoned_drain_remaining_for_session(
     session_key: str | None,
+    config=None,
 ) -> float:
     """Seconds until the session's own abandoned drain window is expected to clear.
 
@@ -1947,23 +2074,63 @@ def _abandoned_drain_remaining_for_session(
     identity annotation LP-0MVUVHAQP001IRKK): when *session_key* has a live
     abandoned entry — recorded when the proxy gave up on a dispatch for this
     session — the proxy itself abandoned work there, and this session's
-    immediate retry would land behind that drain. Returns 0 when no own
+    immediate retry could land behind that drain. Returns 0 when no own
     abandoned entry is live (warm path — the gate then behaves exactly as
     before, LP-0MVD8S8DH008E4W4 AC4).
 
-    The returned value is the **remaining recorded drain window** (entry
-    ``abandoned_at + ttl - now``): a bounded wait (mechanism (c)), never a
-    fixed sleep. Expired entries are pruned lazily exactly as by every other
+    Only a **genuine** abandonment defers (LP-0MXAZW7JM009NOX2, parent AC1/AC2):
+    an entry classified :data:`ABANDONMENT_CLASS_STARVED` — zero measured
+    prefill progress and no resolved llama-server task id at eviction, so the
+    victim's work never started upstream and nothing can be draining — is
+    skipped. A missing/unknown class keeps the conservative ``genuine``
+    behaviour. The status-annotation readers are untouched: a starved entry is
+    still live for them.
+
+    The returned value is a **measured, bounded** wait (mechanism (c)), never a
+    fixed sleep: ``min(remaining registry lifetime, remaining measured drain
+    bound)``, where the bound is
+    :data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS` (the measured
+    ``cancel → stop processing`` p90 6.585 s, one ``ubatch`` at 155.51 tok/s)
+    measured from ``abandoned_at`` — never the 900 s registry TTL, which keeps
+    governing only the annotation lifetime. The knob is
+    ``server.local_abandoned_drain_bound_seconds`` (``0`` disables the
+    deferral). Expired entries are pruned lazily exactly as by every other
     registry reader, so a drain that has already cleared (or a fresh
-    ``/slots`` poll that cleared it — observability clears with
-    :func:`_clear_abandoned_slot`) unblocks the next gate call. Read-only with
-    respect to capacity; never assigns a slot.
+    ``/slots`` poll that cleared it earlier than the bound — observability
+    clears with :func:`_clear_abandoned_slot`) unblocks the next gate call.
+    Read-only with respect to capacity; never assigns a slot.
+    """
+    return _abandoned_drain_state_for_session(session_key, config)[0]
+
+
+def _abandoned_drain_state_for_session(
+    session_key: str | None,
+    config=None,
+) -> tuple[float, str | None]:
+    """Return ``(remaining_seconds, skipped_class)`` for the session's own drain.
+
+    ``remaining_seconds`` is exactly what
+    :func:`_abandoned_drain_remaining_for_session` returns — the bounded wait
+    for a **genuine** abandonment. ``skipped_class`` names the class of an own,
+    otherwise-deferrable entry the read *skipped* instead of deferring
+    (:data:`ABANDONMENT_CLASS_STARVED`), or ``None`` when the read only saw
+    deferrable entries or none at all. It exists solely so the gate can log a
+    starved skip distinctly from the no-entry warm path, which logs nothing
+    and must stay byte-identical (LP-0MXAZWA50007O7SI AC2).
+
+    Read-only with respect to capacity; never assigns a slot.
     """
     if not session_key:
-        return 0.0
+        return (0.0, None)
+    bound = _get_abandoned_drain_bound_seconds(config)
+    if bound <= 0.0:
+        # ``0`` disables the deferral entirely: nothing is deferred and no
+        # entry is skipped *for its class*, so there is no skip to report.
+        return (0.0, None)
     now = time.monotonic()
     _prune_abandoned_slots(now=now)
     best = 0.0
+    starved_skipped = False
     own_slot = None
     try:
         from proxy.session import _assigned_slot_for_session
@@ -1986,6 +2153,15 @@ def _abandoned_drain_remaining_for_session(
         # stay admissible). The parent AC3's drain is a slot, not an endpoint.
         if not _abandoned_slot_is_real_id(entry.get("slot_id")):
             continue
+        # A starved eviction (no measured progress, no resolved task id) never
+        # defers: nothing is draining, so the victim must be retried straight
+        # away (LP-0MXAZW7JM009NOX2 AC1). A missing/unknown class is the
+        # conservative ``genuine`` — it keeps deferring exactly as before.
+        # Checked after the identity guard so a skip is only reported for an
+        # entry that would otherwise have deferred.
+        if entry.get("class") == ABANDONMENT_CLASS_STARVED:
+            starved_skipped = True
+            continue
         # Prefer the entry on the session's own pinned slot when one exists.
         entry_slot = entry.get("slot_id")
         if own_slot is not None and entry_slot is not None and entry_slot != own_slot:
@@ -1998,9 +2174,21 @@ def _abandoned_drain_remaining_for_session(
             started = float(entry.get("abandoned_at", 0.0))
         except (TypeError, ValueError):
             started = 0.0
-        remainder = max(0.0, (started + ttl) - now)
+        registry_remaining = max(0.0, (started + ttl) - now)
+        # The deferral is the *measured* drain, bounded from ``abandoned_at``:
+        # min(remaining registry lifetime, remaining measured bound). Measuring
+        # the bound from abandonment (not ``min(ttl_remaining, bound)`` at read
+        # time) is what lets the deferral END at the bound instead of lingering
+        # until the 900 s annotation TTL (parent AC3).
+        drain_remaining = max(0.0, (started + bound) - now)
+        remainder = min(registry_remaining, drain_remaining)
         best = max(best, remainder)
-    return best
+    skipped = (
+        ABANDONMENT_CLASS_STARVED
+        if starved_skipped and best <= 0.0
+        else None
+    )
+    return (best, skipped)
 
 
 def _mark_local_dispatch_terminal(request, now=None) -> float | None:
@@ -2070,7 +2258,12 @@ def _local_dispatch_gate(
     attributable in ``proxy.log`` from the dispatch side (provider.py logs the
     same event from the chain side; ``entry=`` names the site). The existing
     log vocabulary is kept — ``routing_skip_local``,
-    ``prefill_thrash_cooldown_started``, ``lease_released``.
+    ``prefill_thrash_cooldown_started``, ``lease_released``. The
+    ``abandoned_slot_drain`` decision is appended after the existing keys
+    (``class=genuine bound_s=<s>`` when deferred, ``class=starved deferral=no``
+    when a starved entry is skipped instead), so one line answers "deferred or
+    skipped, and by what bound" without a join
+    (LP-0MXAZWA50007O7SI AC2).
 
     The free-GPU release (:func:`_release_prefill_thrash_cooldown_on_free_gpu`)
     is deliberately **not** attempted here. It belongs to provider.py's chain
@@ -2095,9 +2288,10 @@ def _local_dispatch_gate(
             entry,
         )
         return (True, LOCAL_GATE_REASON_POST_DEADLINE_TERMINAL, 0.0)
+    resolved_config = config if config is not None else _server_config_of(srv)
     remaining = _prefill_thrash_cooldown_remaining(
         session_key,
-        config if config is not None else _server_config_of(srv),
+        resolved_config,
         fingerprint=fingerprint,
     )
     if remaining > 0:
@@ -2112,34 +2306,83 @@ def _local_dispatch_gate(
     # Own-drain deferral (LP-0MVW8S8DH008E4W4 / parent AC3, mechanism (c) from
     # the AC1 record): a retry must never be admitted into a slot that is still
     # draining work the proxy abandoned for this session. The refusal is a
-    # bounded wait (cap = one batch tail, measured at p90 6.6 s) — it expends
-    # no lease and never expires a dispatch with zero measured progress. Warm
-    # path untouched: no own abandoned entry ⇒ 0 ⇒ admitted exactly as before.
-    drain_remaining = _abandoned_drain_remaining_for_session(session_key)
+    # bounded wait — capped at DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS (one
+    # measured batch tail, p90 6.6 s; see
+    # docs/dev/abandoned-prefill-release-cancel.md §3) — it expends no lease
+    # and never expires a dispatch with zero measured progress. Only a genuine
+    # abandonment defers: a starved one (no progress, no resolved task id) is
+    # annotated but never defers the victim (LP-0MXAZW7JM009NOX2). Warm path
+    # untouched: no own abandoned entry (or a starved one) ⇒ 0 ⇒ admitted
+    # exactly as before.
+    drain_remaining, drain_skipped_class = _abandoned_drain_state_for_session(
+        session_key, resolved_config
+    )
     if drain_remaining > 0:
+        # The applied decision is appended after ``entry=``: the class and the
+        # bound that capped the wait, so a capped genuine deferral is readable
+        # from the line alone (LP-0MXAZWA50007O7SI AC2).
+        bound = _get_abandoned_drain_bound_seconds(resolved_config)
         _log_local_dispatch_gate_skip(
             srv,
             session_key,
             LOCAL_GATE_REASON_ABANDONED_DRAIN,
             drain_remaining,
             entry,
+            decision=(
+                f" class={ABANDONMENT_CLASS_GENUINE} bound_s={bound:.1f}"
+            ),
         )
         return (True, LOCAL_GATE_REASON_ABANDONED_DRAIN, drain_remaining)
+    if drain_skipped_class == ABANDONMENT_CLASS_STARVED:
+        # A starved entry is skipped, not deferred: the retry is admitted. The
+        # skip is still logged — distinctly from the no-entry warm path, which
+        # logs nothing — so "how often was a deferral skipped by class" is
+        # countable from the log (LP-0MXAZWA50007O7SI AC2).
+        _log_local_dispatch_gate_skip(
+            srv,
+            session_key,
+            LOCAL_GATE_REASON_ABANDONED_DRAIN,
+            0.0,
+            entry,
+            decision=f" class={ABANDONMENT_CLASS_STARVED} deferral=no",
+            tail="→ not deferring local dispatch, admitting the retry",
+        )
     return (False, "", 0.0)
 
 
 def _log_local_dispatch_gate_skip(
-    srv, session_key, reason: str, remaining: float, entry: str
+    srv,
+    session_key,
+    reason: str,
+    remaining: float,
+    entry: str,
+    *,
+    decision: str = "",
+    tail: str = "→ refusing local dispatch, chain falls to next provider",
 ) -> None:
-    """Log a dispatch-side gate refusal (never raises; logging is optional)."""
+    """Log a dispatch-side gate refusal (never raises; logging is optional).
+
+    *decision* is appended **after** every pre-existing key
+    (``entry=`` last of them) and before the prose tail, so the line stays
+    append-only: a deployed positional parser sees the same fields in the same
+    order. It carries ``class=genuine bound_s=<s>`` on a capped abandoned-drain
+    deferral and ``class=starved deferral=no`` when a starved entry is skipped
+    (LP-0MXAZWA50007O7SI AC2). Empty by default, so every non-drain reason
+    renders byte-identically to before.
+
+    *tail* is the prose suffix; a starved skip is **not** a refusal, so it uses
+    a tail that says the retry was admitted.
+    """
     try:
         srv.logger.info(
             "routing_skip_local session=%s reason=%s cooldown_remaining=%.0fs "
-            "entry=%s → refusing local dispatch, chain falls to next provider",
+            "entry=%s%s %s",
             session_key if session_key else "unknown",
             reason,
             remaining,
             entry,
+            decision,
+            tail,
         )
     except Exception:
         pass
@@ -2193,6 +2436,17 @@ ABANDONED_SLOT_REASONS = frozenset(
 #: the annotation outlives the window in which the ghost can still be seen
 #: processing (the deadline is 90 s; a stuck prefill is capped far below this).
 DEFAULT_ABANDONED_SLOT_TTL_SECONDS = 900.0
+
+#: Why an abandonment is deferrable (LP-0MXAZW503008YHN2). ``starved``: the
+#: dispatch never produced a byte of measured prefill progress **and** never
+#: resolved a backend task id, so its work never started upstream — nothing is
+#: draining and a session retry must not be deferred for it. ``genuine``: some
+#: evidence of started work (measured progress or a resolved task id), so work
+#: may still be draining upstream; this is also the conservative default for
+#: evidence-absent paths, which keep deferring exactly as before.
+ABANDONMENT_CLASS_STARVED = "starved"
+ABANDONMENT_CLASS_GENUINE = "genuine"
+ABANDONMENT_CLASSES = (ABANDONMENT_CLASS_STARVED, ABANDONMENT_CLASS_GENUINE)
 
 ABANDONED_SLOT_ENDPOINT_WIDE: int = -1
 """Registry key for an abandonment whose **slot identity is unknown**.
@@ -2267,6 +2521,50 @@ def _abandoned_slot_is_real_id(slot_id: Any) -> bool:
     )
 
 
+def _abandonment_progress_observed(record: Mapping[str, Any] | None) -> bool:
+    """Return True when *record* carries measured numeric prefill progress.
+
+    The same evidence the eviction line publishes as ``progress_observed=``
+    (``last_progress > 0``): a liveness-only lease extension is deliberately
+    not counted as progress, and an absent/unparseable value is not progress.
+    """
+    try:
+        return float((record or {}).get("last_progress") or 0.0) > 0.0
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _abandonment_is_starved(
+    record: Mapping[str, Any] | None,
+    llama_task_id: int | None = None,
+) -> bool:
+    """Return True when *record* proves the dispatch never started upstream.
+
+    ``starved`` = no measured numeric progress (``last_progress <= 0``) **and**
+    no resolved llama-server task id. Any single piece of evidence (progress or
+    a task id) means work started upstream and may still be draining, so the
+    abandonment is ``genuine``.
+
+    Evidence-absent paths stay ``genuine`` — the conservative side that keeps
+    the session deferral exactly as before: no record at hand (the orphan
+    sweep, a legacy caller) is never starved, and neither is a record that does
+    not carry the guarded path's ``llama_task_id`` marker (a record created
+    outside the guarded routing path, which never claims an association).
+    """
+    if not isinstance(record, Mapping):
+        return False
+    if llama_task_id is None:
+        llama_task_id = record.get("llama_task_id")
+    if llama_task_id is not None:
+        return False
+    if "llama_task_id" not in record:
+        # The guarded routing path always stamps this key (``None`` when the
+        # task id is unavailable); its absence is an unguarded/legacy record,
+        # which must keep deferring exactly as today.
+        return False
+    return not _abandonment_progress_observed(record)
+
+
 def _record_abandoned_slot(
     slot_id: int | None,
     *,
@@ -2275,6 +2573,8 @@ def _record_abandoned_slot(
     reason: str,
     now: float | None = None,
     ttl: float | None = None,
+    progress_observed: bool = False,
+    abandonment_class: str = ABANDONMENT_CLASS_GENUINE,
 ) -> dict:
     """Record that the proxy gave up on *slot_id* for *reason*.
 
@@ -2285,6 +2585,24 @@ def _record_abandoned_slot(
     proxy-owned work (LP-0MVRMI5HK00558TB AC1). Re-recording the same slot
     refreshes the window (a slot abandoned twice must not expire from the
     first event).
+
+    *abandonment_class* / *progress_observed* carry the eviction's progress
+    evidence onto the entry (LP-0MXAZW503008YHN2): callers own the decision
+    (derived once, from the dispatch record, by
+    :func:`_abandonment_is_starved`) so this function never guesses. The
+    defaults are the conservative ``genuine`` / no-measured-progress pair, so
+    a caller that does not own the decision keeps today's deferral. The class
+    is **sticky-max**: re-recording a slot never downgrades a ``genuine``
+    entry to ``starved`` (a slot abandoned twice, once with observed progress,
+    stays ``genuine``), while the window, ``abandoned_at`` and attribution
+    refresh exactly as before.
+
+    *ttl* bounds the **annotation** lifetime only
+    (:data:`DEFAULT_ABANDONED_SLOT_TTL_SECONDS`, 900 s). It never bounds the
+    session's ``abandoned_slot_drain`` deferral: that wait is capped by the
+    measured drain bound (:data:`DEFAULT_ABANDONED_DRAIN_BOUND_SECONDS`, p90
+    6.6 s), and a ``starved`` entry creates no session deferral at all
+    (LP-0MXAZW7JM009NOX2 / parent AC1-AC3).
 
     **Never drops an abandonment** (LP-0MVUVHAQP001IRKK AC1): when *slot_id* is
     not a usable slot identity the entry is stored endpoint-wide under the
@@ -2301,6 +2619,9 @@ def _record_abandoned_slot(
         _ttl = DEFAULT_ABANDONED_SLOT_TTL_SECONDS
     if _ttl <= 0:
         _ttl = DEFAULT_ABANDONED_SLOT_TTL_SECONDS
+    if abandonment_class not in ABANDONMENT_CLASSES:
+        # Never guess: an unknown class is the conservative ``genuine``.
+        abandonment_class = ABANDONMENT_CLASS_GENUINE
     resolved_slot_id = int(slot_id) if _abandoned_slot_is_real_id(slot_id) else None
     scope = "slot" if resolved_slot_id is not None else "endpoint"
     key_id = (
@@ -2308,6 +2629,15 @@ def _record_abandoned_slot(
         if resolved_slot_id is not None
         else ABANDONED_SLOT_ENDPOINT_WIDE
     )
+    key = _abandoned_slot_key(endpoint, key_id)
+    existing = _abandoned_slots.get(key)
+    if existing is not None:
+        # Strongest class seen wins; a later starved-shaped event must not
+        # disarm a live genuine deferral for the same slot.
+        if bool(existing.get("progress_observed")):
+            progress_observed = True
+        if existing.get("class") == ABANDONMENT_CLASS_GENUINE:
+            abandonment_class = ABANDONMENT_CLASS_GENUINE
     entry = {
         "slot_id": resolved_slot_id,
         "endpoint": endpoint or "",
@@ -2316,8 +2646,10 @@ def _record_abandoned_slot(
         "abandoned_at": _now,
         "ttl_seconds": _ttl,
         "scope": scope,
+        "progress_observed": bool(progress_observed),
+        "class": abandonment_class,
     }
-    _abandoned_slots[_abandoned_slot_key(endpoint, key_id)] = entry
+    _abandoned_slots[key] = entry
     return entry
 
 
@@ -2581,6 +2913,8 @@ def _record_abandoned_identity(
     session_id: str | None,
     endpoint: str | None = None,
     reason: str,
+    record: Mapping[str, Any] | None = None,
+    llama_task_id: int | None = None,
 ) -> dict:
     """Record *identity* and publish the ``slot_source`` provenance on the log.
 
@@ -2595,9 +2929,25 @@ def _record_abandoned_identity(
     intake OPEN QUESTION (why attributable polls showed
     ``local_abandoned_slots=0``) is answerable from the logs alone. Never
     raises: an abandonment log line must never break the release path.
+
+    *record* is the released dispatch record when the caller still has it, and
+    *llama_task_id* is the backend task id resolved for it (the record's own
+    field normally carries it; the emitter re-resolves it from the cached
+    ``/slots`` snapshot first). Both feed :func:`_abandonment_is_starved` here,
+    at the recording site, so the class comes from the eviction's progress
+    evidence rather than from the ``reason`` string (LP-0MXAZW503008YHN2).
+    Evidence-absent callers (the orphan sweep, endpoint-wide records, records
+    created outside the guarded routing path) pass no record and record the
+    conservative ``genuine`` class, deferring exactly as before.
+
     Returns the entry that represents the abandonment (endpoint-wide when the
     identity was unresolvable or mismatched, else the exact entry).
     """
+    starved = _abandonment_is_starved(record, llama_task_id)
+    abandonment_class = (
+        ABANDONMENT_CLASS_STARVED if starved else ABANDONMENT_CLASS_GENUINE
+    )
+    progress_observed = _abandonment_progress_observed(record)
     logger = getattr(srv, "logger", None)
     recorded = identity.slot_id
     observed = identity.observed_slot_id
@@ -2625,6 +2975,8 @@ def _record_abandoned_identity(
             session_id=session_id,
             endpoint=endpoint,
             reason=reason,
+            progress_observed=progress_observed,
+            abandonment_class=abandonment_class,
         )
         _log_abandoned_slot_recorded(
             logger, exact_entry, identity.source, session_id, endpoint
@@ -2636,6 +2988,8 @@ def _record_abandoned_identity(
             session_id=session_id,
             endpoint=endpoint,
             reason=reason,
+            progress_observed=progress_observed,
+            abandonment_class=abandonment_class,
         )
         _log_abandoned_slot_recorded(
             logger, wide_entry, SLOT_SOURCE_ENDPOINT_WIDE, session_id, endpoint
@@ -2721,7 +3075,16 @@ def _log_abandoned_slot_recorded(
     session_id: str | None,
     endpoint: str | None,
 ) -> None:
-    """Emit one ``abandoned_slot_recorded`` line carrying the provenance."""
+    """Emit one ``abandoned_slot_recorded`` line carrying the provenance.
+
+    ``progress_observed=`` and ``class=`` are appended **after** every
+    pre-existing key (``ttl_s=`` last of them), matching the append-only
+    evidence convention the accepted-eviction line established
+    (LP-0MWKQJHSM000CI6W), so a deployed positional parser is unaffected and a
+    reader can tell a starved abandonment from a genuine one without joining
+    the eviction line (LP-0MXAZWA50007O7SI AC1). An entry that carries no
+    evidence renders the conservative ``progress_observed=no class=genuine``.
+    """
     if entry is None:
         return
     try:
@@ -2729,13 +3092,16 @@ def _log_abandoned_slot_recorded(
             return
         logger.info(
             "abandoned_slot_recorded session=%s endpoint=%s slot=%s "
-            "slot_source=%s reason=%s ttl_s=%.0f",
+            "slot_source=%s reason=%s ttl_s=%.0f "
+            "progress_observed=%s class=%s",
             session_id if session_id else "unknown",
             endpoint or "default",
             entry.get("slot_id"),
             slot_source,
             entry.get("reason"),
             entry.get("ttl_seconds", 0.0),
+            "yes" if entry.get("progress_observed") else "no",
+            entry.get("class") or ABANDONMENT_CLASS_GENUINE,
         )
     except Exception:
         pass
@@ -2757,23 +3123,58 @@ def _classify_cache_state(cached_ratio: float, source: str | None = None) -> str
       reaches the warm threshold, i.e. a restored-prefix win
       (LP-0MVGD9YXH008O304 AC4);
     - ``"warm"`` — *cached_ratio* >= _WARM_CACHE_RATIO_THRESHOLD;
-    - ``"cold"`` — everything else.
+    - ``"cold"`` — a numeric ratio below the threshold;
+    - ``"unknown"`` — no usable ratio (missing / non-numeric / NaN): an
+      absence of evidence, which must never be readable as a measured cold
+      cache (LP-0MXHNAWEG000Y9OE, parent LP-0MXHMKB22000800T).
 
     Keeping ``restored`` distinct from ``warm`` lets reporting separate
     restored-prefix wins from genuine prompt-cache hits. A restored ratio
     below the warm threshold classifies cold so a weak credit never inflates
     the restored/warm statistics.
 
-    Fail-open: non-numeric / NaN / missing values classify COLD so the
-    warm-cache p99 target is never diluted by unknown cases.
+    Fail-open: non-numeric / NaN / missing values classify UNKNOWN so a
+    predicted ``0.0`` placeholder is not mistaken for a measurement. Note that
+    this helper only sees a value, so a caller that can distinguish "never
+    recorded" from "recorded as 0.0" must do so itself
+    (``_lookup_dispatch_cache_state`` does, via
+    ``provider._has_cached_ratio``).
     """
     try:
         warm = float(cached_ratio) >= _WARM_CACHE_RATIO_THRESHOLD
     except (TypeError, ValueError):
-        return "cold"
+        return "unknown"
+    if math.isnan(float(cached_ratio)):
+        return "unknown"
     if warm and source == "restored":
         return "restored"
     return "warm" if warm else "cold"
+
+
+def _dispatch_cache_ratio_basis(
+    cache_state: str | None, window_ratio_basis: str | None
+) -> str:
+    """Return the provenance marker for a dispatch line's cache fields.
+
+    ``cache_ratio_basis`` says whether the ratio the line reports is
+    **evidence** or a **prediction**, so a predicted ``cached_ratio=0.000`` can
+    never again be read as "the cache stopped working"
+    (LP-0MXHNAWEG000Y9OE, parent AC1):
+
+    - ``"measured"`` — the same resolution that priced the line
+      (``prefill_eta.resolve_window_ratio``) produced a measurement; the
+      measurement always outranks the prediction;
+    - ``"unavailable"`` — there is no ratio at all (``cache_state=unknown``
+      with no measurement): nothing was measured and nothing was predicted;
+    - ``"predicted"`` — a routing ratio exists but no measurement does.
+
+    Pure and side-effect free: it never prices anything (parent AC4).
+    """
+    if window_ratio_basis == "measured":
+        return "measured"
+    if cache_state == "unknown":
+        return "unavailable"
+    return "predicted"
 
 
 def _lookup_dispatch_cache_state(model_name: str, session_id: str | None):
@@ -2785,16 +3186,36 @@ def _lookup_dispatch_cache_state(model_name: str, session_id: str | None):
     reported as ``restored`` rather than ``warm`` (LP-0MVGD9YXH008O304 AC4).
     Feeds the ``dispatch_first_byte_ms`` log line so warm-cache dispatches are
     identifiable and the warm-cache p99 can be measured
-    (LP-0MV6CFMU9005WU2E). Never raises: the metric path must not break the
-    streaming loop (provider failures classify cold/0.0).
+    (LP-0MV6CFMU9005WU2E).
+
+    An **unrecorded** ratio is ``unknown``, never ``cold``
+    (LP-0MXHNAWEG000Y9OE): no evidence is not a measurement. A recorded
+    ``0.0`` still classifies ``cold``. The returned ratio keeps its priced
+    meaning — the ``0.0`` conservative fallback — so pricing is unchanged.
+    Never raises: the metric path must not break the streaming loop (provider
+    failures resolve to unknown/0.0).
     """
     try:
-        from proxy.provider import _get_cached_ratio, _get_cached_ratio_source
+        from proxy.provider import (
+            _get_cached_ratio,
+            _get_cached_ratio_source,
+            _has_cached_ratio,
+        )
 
         ratio = float(_get_cached_ratio(model_name, session_id) or 0.0)
         source = _get_cached_ratio_source(model_name, session_id)
+        recorded = _has_cached_ratio(model_name, session_id)
     except Exception:
-        return "cold", 0.0
+        return "unknown", 0.0
+    if not recorded:
+        return "unknown", ratio
+    # A recorded placeholder 0.0 is a prediction, not a measurement: a seeded
+    # predicted cold value must never be stamped ``cold`` (LP-0MXHMKB22000800T
+    # AC1). A measured 0.0 (source ``usage``) is evidence and still classifies
+    # ``cold``; any recorded positive ratio keeps today's warm/restored/cold
+    # classification (labelled ``cache_ratio_basis=predicted``).
+    if ratio == 0.0 and source != "usage":
+        return "unknown", ratio
     return _classify_cache_state(ratio, source), ratio
 
 
@@ -3056,6 +3477,14 @@ async def _extend_lease_during_prefill(
     left untouched — it keeps the adaptive token-estimate value applied at
     acquisition rather than being dropped (fallback). When disabled
     (``local_dispatch_lease_prefill_poll_seconds: 0``) this is a no-op.
+
+    LP-0MVOJ6KAW004EBV0 AC1 (fairness hold cap): regardless of which signal
+    would have extended the lease, once the record's total first-byte-less
+    hold reaches ``local_dispatch_no_first_byte_hold_seconds`` (default
+    ``local_prefill_deadline_seconds + buffer``) the extension is refused and
+    the dispatch record + ``local_prefill_in_flight`` marker are released so
+    a queued session is admitted. A record that already delivered a first
+    byte is not capped here (AC2 handles between-turn fairness).
     """
     poll_seconds, buffer_seconds = _get_prefill_lease_config(srv)
     if poll_seconds <= 0 or buffer_seconds <= 0:
@@ -3090,15 +3519,12 @@ async def _extend_lease_during_prefill(
             in_flight_own = bool(_markers) and session_key in _markers
         except Exception:
             in_flight_own = False
-    if not advancing and not alive and not in_flight_own:
-        # Unobservable and not processing: no extension. Keeps the adaptive
-        # estimate applied at acquisition (fallback).
-        return last_progress, False
 
     # Preserve the caller's numeric baseline when only liveness is observed.
     observed_progress = progress if progress is not None else last_progress
-
+    hold_cap_seconds = _get_no_first_byte_hold_seconds(srv)
     extended = False
+    hold_capped = False
     try:
         lock = getattr(srv, "local_dispatch_records_lock", None)
         if lock is not None:
@@ -3111,55 +3537,103 @@ async def _extend_lease_during_prefill(
                 record_key = _dispatch_lease_key(endpoint, session_key)
                 record = srv.local_dispatch_records.get(record_key)
                 if record is not None and record.get("active"):
-                    record["expires_at"] = time.monotonic() + buffer_seconds
-                    if progress is not None:
-                        record["last_progress"] = progress
-                    # LP-0MVKUKFSO008GI6O AC4: an open request is not
-                    # progress. The in-flight signal (``prefill_in_flight``)
-                    # extends the lease but must NOT refresh the no-progress
-                    # clock, otherwise a wedged in-flight prefill defeats the
-                    # 180s watchdog and holds the pool for hours (2026-10-23
-                    # incident; ``last_progress_ts`` was refreshed every 10s
-                    # with ``progress=None alive=False in_flight=True``). The
-                    # clock advances only on observed numeric progress or
-                    # liveness — a genuinely progress-less in-flight record is
-                    # still released by ``_watchdog_no_progress``.
-                    if advancing or alive:
-                        record["last_progress_ts"] = time.monotonic()
-                    extended = True
-                    # LP-0MW8VOKB9002W2C1 AC1: distinguish a measured-
-                    # progress extension from a liveness-only or in-flight-only
-                    # one so the window can be analysed by reason.
-                    _extend_reason = (
-                        "measured_progress" if advancing
-                        else ("liveness" if alive else "in_flight")
-                    )
-                    try:
-                        srv.logger.info(
-                            "lease_extended_during_prefill session=%s progress=%s "
-                            "alive=%s in_flight=%s reason=%s buffer=%.0fs",
-                            session_key if session_key else "unknown",
-                            progress,
-                            alive,
-                            in_flight_own,
-                            _extend_reason,
-                            buffer_seconds,
+                    now = time.monotonic()
+                    # LP-0MVOJ6KAW004EBV0 AC1: cap the total no-first-byte
+                    # hold regardless of the extension signal (progress,
+                    # liveness or in-flight). A record that already delivered
+                    # its first byte is not capped here.
+                    if hold_cap_seconds > 0 and not record.get("first_byte_seen"):
+                        _hold_started = record.get(
+                            "no_first_byte_hold_started_at"
                         )
-                        if advancing:
-                            # Parent AC2: a bounded extension based on measured
-                            # tokens, logged under its own name so the rate is
-                            # directly countable.
+                        if _hold_started is None:
+                            _hold_started = record.get("started_at")
+                        try:
+                            _hold_started = float(_hold_started)
+                        except (TypeError, ValueError):
+                            _hold_started = None
+                        if (
+                            _hold_started is not None
+                            and now - _hold_started >= hold_cap_seconds
+                        ):
+                            hold_capped = True
+                    if hold_capped:
+                        try:
                             srv.logger.info(
-                                "lease_extended_on_measured_progress session=%s "
-                                "progress=%s buffer=%.0fs",
+                                "lease_hold_cap_exceeded session=%s held_s=%.1f "
+                                "bound_s=%.0fs progress=%s alive=%s in_flight=%s",
+                                session_key if session_key else "unknown",
+                                max(0.0, now - (_hold_started or now)),
+                                hold_cap_seconds,
+                                progress,
+                                alive,
+                                in_flight_own,
+                            )
+                        except Exception:
+                            pass
+                    elif advancing or alive or in_flight_own:
+                        record["expires_at"] = now + buffer_seconds
+                        if progress is not None:
+                            record["last_progress"] = progress
+                        # LP-0MVKUKFSO008GI6O AC4: an open request is not
+                        # progress. The in-flight signal (``prefill_in_flight``)
+                        # extends the lease but must NOT refresh the no-progress
+                        # clock, otherwise a wedged in-flight prefill defeats the
+                        # 180s watchdog and holds the pool for hours (2026-10-23
+                        # incident; ``last_progress_ts`` was refreshed every 10s
+                        # with ``progress=None alive=False in_flight=True``). The
+                        # clock advances only on observed numeric progress or
+                        # liveness — a genuinely progress-less in-flight record is
+                        # still released by ``_watchdog_no_progress``.
+                        if advancing or alive:
+                            record["last_progress_ts"] = now
+                        extended = True
+                        # LP-0MW8VOKB9002W2C1 AC1: distinguish a measured-
+                        # progress extension from a liveness-only or in-flight-only
+                        # one so the window can be analysed by reason.
+                        _extend_reason = (
+                            "measured_progress" if advancing
+                            else ("liveness" if alive else "in_flight")
+                        )
+                        try:
+                            srv.logger.info(
+                                "lease_extended_during_prefill session=%s progress=%s "
+                                "alive=%s in_flight=%s reason=%s buffer=%.0fs",
                                 session_key if session_key else "unknown",
                                 progress,
+                                alive,
+                                in_flight_own,
+                                _extend_reason,
                                 buffer_seconds,
                             )
-                    except Exception:
-                        pass
+                            if advancing:
+                                # Parent AC2: a bounded extension based on measured
+                                # tokens, logged under its own name so the rate is
+                                # directly countable.
+                                srv.logger.info(
+                                    "lease_extended_on_measured_progress session=%s "
+                                    "progress=%s buffer=%.0fs",
+                                    session_key if session_key else "unknown",
+                                    progress,
+                                    buffer_seconds,
+                                )
+                        except Exception:
+                            pass
     except Exception:
         pass
+    if hold_capped:
+        # AC1: release the gate at the bound so a queued session is admitted.
+        try:
+            await _release_unserved_dispatch(
+                srv,
+                session_key,
+                endpoint=endpoint,
+                release_reason=NO_FIRST_BYTE_HOLD_CAP_REASON,
+                eviction_reason=NO_FIRST_BYTE_HOLD_CAP_REASON,
+            )
+        except Exception:
+            pass
+        return observed_progress, False
     return observed_progress, extended
 
 
@@ -3867,6 +4341,9 @@ async def _increment_local_active_queries(
                         new_record = {
                             "backend": backend,
                             "started_at": now,
+                            # LP-0MVOJ6KAW004EBV0 AC1: first acquisition of this
+                            # no-first-byte hold chain.
+                            "no_first_byte_hold_started_at": now,
                             "active": True,
                             "expires_at": now + lease_timeout,
                             "model_name": model_name,
@@ -4039,10 +4516,12 @@ def _get_prefill_in_flight_count(srv) -> int:
     This is the *unfiltered* marker count, including orphans left behind by a
     deletion path that pruned the dispatch record without popping the marker
     (LP-0MWKWGLRT003AUG4). It is kept exported for observability/back-compat
-    and for tests that pin the marker bookkeeping itself, but it is **not** the
-    quantity the dispatch gate prices: ``_try_acquire_local_dispatch`` and the
-    denial evidence use :func:`_get_live_prefill_in_flight_count`, so a marker
-    with no live dispatch record cannot deny a dispatch (LP-0MWL5KL0J006ZVDG).
+    and for tests that pin the marker bookkeeping itself, and it is **not** a
+    pricing quantity anywhere: the dispatch gate (``_try_acquire_local_dispatch``,
+    the denial evidence — LP-0MWL5KL0J006ZVDG) and the contention-queue wake
+    predicate (``provider._local_slot_saturation`` — LP-0MWM8BQ5H008N3WF) both
+    use :func:`_get_live_prefill_in_flight_count`, so a marker with no live
+    dispatch record cannot deny a dispatch or hold back a queued waiter.
 
     Prefill-aware guard (LP-0MTJET4I5009EHNX): the live count caps concurrent
     prefills to ``parallel`` (``session_slot_pool_size`` / ``max_local``) so the
@@ -4154,6 +4633,13 @@ def _reclaim_orphaned_prefill_markers(srv) -> list[str]:
     loop's ``prefill_marker_reclaimed`` log line and for tests. An empty list
     means a healthy tick, which must log nothing at all. Never raises: the
     cleanup loop must keep ticking on an observability gap.
+
+    The sweep is ``await``-free by construction, so the wake it implies
+    (LP-0MWM8BQ5H008N3WF AC2: reclaiming a phantom marker frees a prefill slot
+    in ``_local_slot_saturation``, so queued waiters must re-evaluate the gate
+    rather than lose the rest of their budget) is issued by the async caller —
+    ``server._dispatch_cleanup_loop`` awaits ``contention_queue.wake(len(
+    reclaimed))`` on a non-empty result.
     """
     reclaimed: list[str] = []
     try:
@@ -4176,6 +4662,45 @@ def _reclaim_orphaned_prefill_markers(srv) -> list[str]:
     return reclaimed
 
 
+#: Multiple of an occupant's *measured* remaining prefill service by which its
+#: dispatch-lease hold may exceed it before the measured evidence takes over
+#: (LP-0MWL0LX3B004U3OR). The measured service is itself an optimistic,
+#: uncontended estimate (measured 2-4x optimistic), so the adaptive lease
+#: ceiling — a *retention* bound, not a wait — is allowed to dominate only up
+#: to this multiple; beyond it the measured remaining work is the honest wait.
+#: Non-configurable, like the lease-hold cure it bounds
+#: (``LP-0MVV29YDQ00437N6``).
+OCCUPANT_LEASE_HOLD_SERVICE_MULTIPLIER = 3.0
+
+#: Floor (seconds) under which the lease-hold cap never falls for an occupant
+#: whose measured service is observable but small (LP-0MWL0LX3B004U3OR). It
+#: absorbs estimator noise for a nearly-done occupant without ever pricing it
+#: at its minutes-long adaptive lease ceiling. Non-configurable.
+OCCUPANT_LEASE_HOLD_FLOOR_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class OccupantOccupancy:
+    """Measured occupancy owed by the live in-flight prefills, by component.
+
+    ``measured_service_seconds`` is the summed remaining *prefill service* of
+    the live occupants (the progress-based estimate);
+    ``lease_hold_seconds`` is the summed remaining dispatch-lease hold (the
+    adaptive retention ceiling); ``total_seconds`` is the summed per-record
+    priced term. The split is carried so the guard log can attribute a refusal
+    to the component that priced it (LP-0MWL0LX3B004U3OR AC4).
+    """
+
+    measured_service_seconds: float = 0.0
+    lease_hold_seconds: float = 0.0
+    total_seconds: float = 0.0
+    #: Number of foreign dispatch leases skipped as verified idle
+    #: (LP-0MXMI4TYQ002JJSC): a lease with no in-flight streaming token is
+    #: non-occupancy by the same predicate the concurrency-gate reuse uses.
+    #: Reported so a reduced occupancy is attributable from the guard log.
+    verified_idle_excluded: int = 0
+
+
 def _live_prefill_remaining_seconds(
     srv,
     *,
@@ -4185,11 +4710,30 @@ def _live_prefill_remaining_seconds(
 ) -> float:
     """Total remaining *hold* owed by the live in-flight prefills.
 
-    The term is per record ``max(remaining prefill service, remaining
-    dispatch-lease hold)``, summed over the live prefilling records — the
-    quantity the admission guard's occupancy term takes as a measured lower
-    bound on how long the occupied gate stays busy (see the two helpers below
-    for each component's fail-open rules).
+    Thin compatibility wrapper over :func:`_live_prefill_occupancy`, which
+    carries the priced components. See that function for the pricing contract.
+    """
+    return _live_prefill_occupancy(
+        srv,
+        exclude_session=exclude_session,
+        endpoint=endpoint,
+        now=now,
+    ).total_seconds
+
+
+def _live_prefill_occupancy(
+    srv,
+    *,
+    exclude_session: str | None = None,
+    endpoint: str | None = None,
+    now: float | None = None,
+) -> OccupantOccupancy:
+    """Measured occupancy owed by the live in-flight prefills, by component.
+
+    The per-record priced term is the quantity the admission guard's occupancy
+    term takes as a measured lower bound on how long the occupied gate stays
+    busy (see the helpers below for each component's fail-open rules); the
+    measured-service and lease-hold sums travel alongside it for the log.
 
     LP-0MVOFVCA2008DQVE: the admission guard's occupancy term must not price an
     occupant at the *newcomer's* own prefill. Each dispatch record carries the
@@ -4231,12 +4775,35 @@ def _live_prefill_remaining_seconds(
     had an admission decision — the holder kept the slot for the whole queue
     budget while the guard priced it as if it owed nothing. The dominant
     blocker class was ``prefill_in_flight`` (65.3 %), so each live prefilling
-    occupant now also prices its remaining **dispatch-lease hold**
-    (``expires_at``, the record's own monotonic bound on how long the slot stays
-    leased to it) and the per-record term is ``max(prefill service, lease
-    hold)``. That is measured evidence only: it can raise the symmetric floor
-    and never lower it, it is not configurable, and a record without either
-    signal contributes ``0.0`` exactly as before.
+    occupant also prices its remaining **dispatch-lease hold** (``expires_at``,
+    the record's own monotonic bound on how long the slot stays leased to it).
+    That is measured evidence only: it can raise the symmetric floor and never
+    lower it, it is not configurable, and a record without either signal
+    contributes ``0.0`` exactly as before.
+
+    LP-0MWL0LX3B004U3OR (lease *ceiling* must not price measured evidence):
+    the lease hold is an adaptive *retention* bound (base 180 s + estimated
+    prompt tokens x 0.015 s, capped at 1500 s) — ~4x the measured prefill rate
+    — so taking ``max(service, lease)`` priced a nearly-done occupant at its
+    minutes-long ceiling. Measured 2026-11-17: a 49-new-token follow-up was
+    refused at ``occupant_hold_s=316.9`` against an occupant that served its
+    first byte 3.7 s after dispatch. The per-record term is now bounded by the
+    measured service (see :func:`_occupant_hold_breakdown`)::
+
+        priced = max(service, min(lease, max(service * K, FLOOR)))
+
+    so a record with measured remaining prefill ``R`` adds at most
+    ``max(R * K, FLOOR)`` while the measured service is always honoured as a
+    lower bound. A record with *no* measured progress signal keeps the raw
+    lease ceiling — the under-pricing cure above must never be relaxed.
+
+    LP-0MXMI4TYQ002JJSC (verified-idle occupancy): a foreign lease with no
+    in-flight streaming dispatch token is verified idle by the same predicate
+    the routing concurrency gate uses (:func:`proxy.provider._is_foreign_
+    verified_idle_non_occupancy`), so it contributes **0** occupancy instead of
+    being priced from its lease age. Honours the same
+    ``local_idle_lease_reuse_enabled`` rollback key; the count of skipped
+    leases travels on :attr:`OccupantOccupancy.verified_idle_excluded`.
 
     Fail-open by construction (LP-0MVS9YK9P006M1NQ AC3): a missing/invalid
     ``new_tokens``, ``eta_prefill_s``, ``started_at`` or ``expires_at``,
@@ -4249,16 +4816,32 @@ def _live_prefill_remaining_seconds(
     try:
         records = getattr(srv, "local_dispatch_records", None) or {}
         if not isinstance(records, dict) or not records:
-            return 0.0
+            return OccupantOccupancy()
         _now = time.monotonic() if now is None else float(now)
         config = getattr(srv, "config", None)
+        # Verified-idle predicate (LP-0MXMI4TYQ002JJSC): reuse the gate's own
+        # predicate and rollback key rather than re-implementing liveness.
+        exclude_verified_idle = False
+        is_verified_idle = None
+        if exclude_session:
+            try:
+                from proxy.provider import (
+                    _is_foreign_verified_idle_non_occupancy,
+                    _local_idle_lease_reuse_enabled,
+                )
+
+                if _local_idle_lease_reuse_enabled(config):
+                    is_verified_idle = _is_foreign_verified_idle_non_occupancy
+                    exclude_verified_idle = True
+            except Exception:
+                exclude_verified_idle = False
+                is_verified_idle = None
+        service_total = 0.0
+        lease_total = 0.0
         total = 0.0
+        verified_idle_excluded = 0
         for key, record in list(records.items()):
             if not isinstance(record, dict):
-                continue
-            if not record.get("active"):
-                continue
-            if record.get("first_byte_seen"):
                 continue
             session_id = _dispatch_key_session_id(key)
             if exclude_session is not None and session_id == exclude_session:
@@ -4270,44 +4853,70 @@ def _live_prefill_remaining_seconds(
                 and record_endpoint != endpoint
             ):
                 continue
-            total += max(
-                _occupant_prefill_remaining_seconds(record, config, _now),
-                _occupant_lease_hold_seconds(record, _now),
-            )
-        return max(0.0, total)
+            if (
+                exclude_verified_idle
+                and is_verified_idle is not None
+                and is_verified_idle(key, record, exclude_session)
+            ):
+                # Counted before the ``active`` skip: an inactive retention
+                # lease is non-occupancy too, and the guard log must show the
+                # predicate was applied whenever it removed a lease.
+                verified_idle_excluded += 1
+                continue
+            if not record.get("active"):
+                continue
+            if record.get("first_byte_seen"):
+                continue
+            service, lease, priced = _occupant_hold_breakdown(record, config, _now)
+            service_total += service
+            lease_total += lease
+            total += priced
+        return OccupantOccupancy(
+            measured_service_seconds=max(0.0, service_total),
+            lease_hold_seconds=max(0.0, lease_total),
+            total_seconds=max(0.0, total),
+            verified_idle_excluded=verified_idle_excluded,
+        )
     except Exception:
-        return 0.0
+        return OccupantOccupancy()
 
 
 def _occupant_prefill_remaining_seconds(
     record: dict, config: dict | None, now: float
-) -> float:
+) -> float | None:
     """Remaining *prefill service* owed by one live occupant record, in s.
 
     LP-0MVS9YK9P006M1NQ's contract, unchanged: the remaining work is priced
     from the occupant's remaining uncached new tokens at the contended
-    co-residency rate. Returns ``0.0`` for every unobservable input (a missing
-    or invalid ``new_tokens`` / ``eta_prefill_s`` / ``started_at``, an
-    uncalibrated contended window) -- never a guessed multiplier.
+    co-residency rate. Returns ``None`` for every **unobservable** input (a
+    missing or invalid ``new_tokens`` / ``eta_prefill_s`` / ``started_at``, an
+    uncalibrated contended window) -- never a guessed multiplier -- so the
+    caller can tell "measured nearly done" from "cannot measure". A genuinely
+    observable zero (``new_tokens == 0`` or progress complete) returns ``0.0``.
+
+    LP-0MWL0LX3B004U3OR: the ``None`` sentinel is what lets
+    :func:`_occupant_hold_breakdown` keep the raw lease ceiling for a no-signal
+    occupant (the ``LP-0MVV29YDQ00437N6`` under-pricing cure) while bounding it
+    by the measured service when a signal exists.
     """
     try:
         eta = float(record.get("eta_prefill_s"))
     except (TypeError, ValueError):
-        return 0.0
+        return None
     if not math.isfinite(eta) or eta <= 0.0:
-        return 0.0
+        return None
     try:
         started_at = float(record.get("started_at"))
     except (TypeError, ValueError):
-        return 0.0
+        return None
     if not math.isfinite(started_at):
-        return 0.0
+        return None
     try:
         new_tokens = int(record.get("new_tokens"))
     except (TypeError, ValueError):
-        return 0.0
-    if new_tokens <= 0:
-        return 0.0
+        return None
+    if new_tokens < 0:
+        return None
     # Lazy import: keeps router_helpers free of proxy.* module-level
     # dependencies (mirrors provider.py's lazy ``prefill_eta`` use).
     from proxy.prefill_eta import estimate_prefill_seconds
@@ -4324,9 +4933,9 @@ def _occupant_prefill_remaining_seconds(
         # Never price from a guess: an uncalibrated contended window (with no
         # calibrated solitary fallback either) leaves the symmetric floor in
         # charge, byte-for-byte the old fail-open.
-        return 0.0
+        return None
     if full_contended_s <= 0.0:
-        return 0.0
+        return None
     # Progress is measured against the contended full service of the occupant's
     # whole token load -- never the optimistic recorded ETA, which would cap
     # progress at 1.0 the moment the occupant passed it and re-introduce the
@@ -4345,6 +4954,36 @@ def _occupant_prefill_remaining_seconds(
     return max(0.0, remaining_s)
 
 
+def _occupant_hold_breakdown(
+    record: dict, config: dict | None, now: float
+) -> tuple[float, float, float]:
+    """Return ``(measured_service_s, lease_hold_s, priced_s)`` for one record.
+
+    LP-0MWL0LX3B004U3OR: the priced term is the measured remaining prefill
+    service as a floor, with the dispatch-lease hold capped by a bounded
+    multiple of it and a small floor::
+
+        priced = max(service, min(lease, max(service * K, FLOOR)))
+
+    so for a record whose measured remaining prefill is ``R`` seconds the term
+    is ``<= max(R * K, FLOOR)`` -- never the raw ``expires_at`` -- while the
+    measured service is always honoured as a lower bound. A record with **no**
+    measured progress signal (``service is None``) keeps the raw lease ceiling:
+    the ``LP-0MVV29YDQ00437N6`` under-pricing cure says an occupant we cannot
+    measure must never be priced as if it owed nothing.
+    """
+    lease = _occupant_lease_hold_seconds(record, now)
+    service = _occupant_prefill_remaining_seconds(record, config, now)
+    if service is None:
+        # No measured progress: the lease ceiling is the only honest bound.
+        return 0.0, lease, lease
+    cap = max(
+        service * OCCUPANT_LEASE_HOLD_SERVICE_MULTIPLIER,
+        OCCUPANT_LEASE_HOLD_FLOOR_SECONDS,
+    )
+    return service, lease, max(service, min(lease, cap))
+
+
 def _occupant_lease_hold_seconds(record: dict, now: float) -> float:
     """Remaining dispatch-lease hold of one live occupant record, in seconds.
 
@@ -4360,6 +4999,11 @@ def _occupant_lease_hold_seconds(record: dict, now: float) -> float:
     or malformed record) or the lease has already expired -- never a guessed
     hold, and never a value that could *lower* the symmetric floor (the caller
     takes a maximum).
+
+    LP-0MWL0LX3B004U3OR: this is the adaptive *retention ceiling*, not the
+    occupant's expected wait. :func:`_occupant_hold_breakdown` is what prices
+    it, capping it by a bounded multiple of the measured remaining prefill
+    service for a record that has a progress signal.
     """
     try:
         expires_at = float(record.get("expires_at"))
@@ -4675,6 +5319,17 @@ def evaluate_session_tenancy(
         except (TypeError, ValueError):
             lapsed = False
         if lapsed:
+            # LP-0MXMI4T8N006NR8B AC3: a tenancy lapse is never silent — the
+            # 180 s idle lapse logs a named, countable reason.
+            try:
+                logger.info(
+                    "tenancy_idle_lapse session=%s idle_seconds=%.1f "
+                    "reason=tenancy_idle_lapsed",
+                    owner,
+                    float(idle_seconds),
+                )
+            except Exception:
+                pass
             continue
         occupants.append(owner)
 
@@ -4729,6 +5384,7 @@ def _record_local_eviction(
     *,
     endpoint: str | None = None,
     reason: str,
+    abort_reason: str | None = None,
     slot_id: int | None = None,
     slot_owner_session: str | None = None,
 ) -> bool:
@@ -4744,6 +5400,12 @@ def _record_local_eviction(
     is incremented. A reclaim discards the resident KV prefix, so the counter
     and this event describe the same handover, and the label reuses the
     ``reason`` the save/restore path already receives.
+
+    *abort_reason* names the distinct cause for the per-session abort registry
+    when it differs from the eviction event's ``reason`` (LP-0MXBBYHQJ004P07H):
+    the watchdog reports the umbrella ``tenancy_lease_expired`` on the
+    ``local_eviction`` line (grammar unchanged — AC4) while the stream-error
+    message must name the distinct verdict (``prefill_eta_exceeded``).
 
     Returns whether a snapshot save was planned (i.e. not gated off).
     """
@@ -4764,6 +5426,16 @@ def _record_local_eviction(
         from proxy.metrics import record_slot_steal
 
         record_slot_steal(reason)
+    except Exception:
+        pass
+
+    # Name the abort for the stream-error message (LP-0MX5CN15F003KJUR AC2): a
+    # ReadError that follows a proxy-side release must not be reported as a
+    # llama-server fault.
+    try:
+        from proxy.local_abort_reason import note_local_abort
+
+        note_local_abort(session_key, abort_reason or reason)
     except Exception:
         pass
 
@@ -4795,6 +5467,77 @@ def _record_local_eviction(
         from proxy.measured_prefill import clear_measured_prefill
 
         clear_measured_prefill(None, session_key)
+    except Exception:
+        pass
+
+    if plan is not None:
+        _spawn_detached_release(
+            _save_evicted_snapshot(
+                srv, session_key, endpoint=endpoint, plan=plan, reason=reason
+            )
+        )
+    return plan is not None
+
+
+def _record_served_dispatch_release(
+    srv,
+    session_key: str | None,
+    *,
+    endpoint: str | None = None,
+    reason: str = DECODE_STALLED_REASON,
+) -> bool:
+    """Release a **served** dispatch as normal churn (LP-0MXKAD9MS0001MOM AC3).
+
+    ``mark_local_first_byte`` states the contract: once a client-visible chunk
+    has been forwarded the dispatch is no longer "accepted and unserved", so a
+    later release is normal churn and must not be reported as an eviction
+    error (LP-0MVN4LCED00661MX AC3). Until this change the sweep still called
+    :func:`_record_local_eviction` and :func:`_record_abandoned_identity` for
+    such records, which is what converted a 14 s mid-decode cut into a 900 s
+    ``abandoned_slot_drain`` deferral for the whole session (2026-12-12,
+    ``herdr-1797070043-479323-23850``).
+
+    Kept from the eviction chokepoint because they are still correct for a
+    served release: the ``llama_slot_steal_total{reason}`` counter, the stale
+    measured-prefill clearing, and the KV snapshot save (so the next turn
+    restores warm). Deliberately dropped: the ERROR ``local_eviction`` event
+    and the abandoned-slot registry entry. Returns whether a snapshot save was
+    planned. Never raises.
+    """
+    plan = None
+    try:
+        from proxy import session as session_mod
+
+        plan = session_mod.plan_eviction_snapshot(
+            session_key, _server_config_of(srv), endpoint=endpoint
+        )
+    except Exception:
+        plan = None
+
+    try:
+        from proxy.metrics import record_slot_steal
+
+        record_slot_steal(reason)
+    except Exception:
+        pass
+
+    try:
+        from proxy.measured_prefill import clear_measured_prefill
+
+        clear_measured_prefill(None, session_key)
+    except Exception:
+        pass
+
+    try:
+        srv.logger.info(
+            "served_dispatch_released session=%s reason=%s endpoint=%s "
+            "snapshot_planned=%s → served dispatch released as normal churn "
+            "(no eviction event, no abandoned-slot drain)",
+            session_key if session_key else "unknown",
+            reason,
+            endpoint or "default",
+            plan is not None,
+        )
     except Exception:
         pass
 
@@ -4950,18 +5693,27 @@ def mark_local_first_byte(srv, session_key: str | None, endpoint: str | None = N
     After this the dispatch is no longer "accepted and unserved", so a later
     release is normal churn and must NOT be reported as an eviction error.
     Best-effort: a missing record or lock is a no-op.
+
+    LP-0MVOJ6KAW004EBV0 AC2: also records the per-session first-byte timestamp
+    in the contention queue so the fairness yield recognises a returning
+    session after its dispatch record is released/popped at turn end.
     """
     try:
         key = _dispatch_lease_key(endpoint, session_key)
         records = getattr(srv, "local_dispatch_records", None)
-        if records is None:
-            return
-        record = records.get(key)
-        if record is None:
-            # Legacy string-key form (pre per-endpoint keys).
-            record = records.get(session_key) if session_key else None
-        if record is not None:
-            record["first_byte_seen"] = True
+        if records is not None:
+            record = records.get(key)
+            if record is None:
+                # Legacy string-key form (pre per-endpoint keys).
+                record = records.get(session_key) if session_key else None
+            if record is not None:
+                record["first_byte_seen"] = True
+    except Exception:
+        pass
+    try:
+        from proxy import contention_queue
+
+        contention_queue.note_local_first_byte(session_key)
     except Exception:
         pass
 
@@ -4995,6 +5747,95 @@ def _emit_eviction_after_acceptance(
         )
     except Exception:
         return False
+
+
+def _should_yield_local_dispatch_for_fairness(
+    srv,
+    session_key: str | None,
+    own_record: dict | None,
+    request=None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Whether a returning session must yield the gate to queued sessions.
+
+    LP-0MVOJ6KAW004EBV0 AC2 (request-boundary yield): a session that already
+    delivered a local first byte and is re-acquiring between turns gives way
+    when another session is waiting in the contention queue (or while its own
+    yield hold-off is still in effect, so the woken waiter wins the slot).
+    In-request re-acquisitions (the request already carries a dispatch token)
+    and active streaming records are never yielded: this is a turn-boundary
+    decision, never a mid-stream kill (Appendix Q2).
+    """
+    if not session_key:
+        return False
+    if _get_fairness_yield_holdoff_seconds(srv) <= 0:
+        return False
+    if request is not None and _dispatch_token_from_request(request) is not None:
+        # Within-request re-acquisition (provider retry loop): not a boundary.
+        return False
+    try:
+        from proxy import contention_queue
+    except Exception:
+        return False
+    current = time.monotonic() if now is None else now
+    grace = _get_contention_queue_lease_grace_seconds(srv)
+    if not contention_queue.has_recent_local_first_byte(
+        session_key, grace, now=current
+    ):
+        return False
+    if isinstance(own_record, dict) and own_record.get("active"):
+        streaming = _dispatch_streaming_tokens(own_record)
+        # A legacy active record (no marker) or one still streaming a response
+        # is genuine in-flight work: never yield it mid-stream.
+        if streaming is None or streaming:
+            return False
+    if contention_queue.in_fairness_yield_holdoff(
+        session_key, now=current
+    ):
+        return True
+    return contention_queue.other_session_waiter_count(session_key) > 0
+
+
+async def _apply_fairness_yield(
+    srv, session_key: str, *, endpoint: str | None = None
+) -> bool:
+    """Release a yielding session's idle lease and start its hold-off.
+
+    Returns whether a dispatch record was released. The queued waiter is woken
+    (by the release, or explicitly when there was no idle record) so it can
+    claim the freed slot. Retention state is deliberately preserved: the
+    yielding session stays a recent local owner (warm-slot affinity, AC3).
+    """
+    holdoff = _get_fairness_yield_holdoff_seconds(srv)
+    released = False
+    try:
+        released = await _release_local_dispatch(
+            srv, session_key, endpoint=endpoint, reason="fairness_yield"
+        )
+    except Exception:
+        released = False
+    try:
+        from proxy import contention_queue
+
+        contention_queue.note_fairness_yield(
+            session_key, holdoff if holdoff > 0 else 0.0
+        )
+        if not released:
+            await contention_queue.wake(1)
+    except Exception:
+        pass
+    try:
+        srv.logger.info(
+            "local_dispatch_yield session=%s reason=other_sessions_queued "
+            "released_idle_lease=%s holdoff=%.0fs",
+            session_key or "unknown",
+            released,
+            holdoff,
+        )
+    except Exception:
+        pass
+    return released
 
 
 async def _try_acquire_local_dispatch(
@@ -5084,6 +5925,33 @@ async def _try_acquire_local_dispatch(
 
     lease_timeout = _get_adaptive_lease_timeout_seconds(srv, body_json)
     now = time.monotonic()
+
+    # LP-0MVOJ6KAW004EBV0 AC2 (request-boundary fairness yield): a returning
+    # session that already delivered a first byte yields the local gate to a
+    # queued other-session waiter instead of re-acquiring indefinitely. Own
+    # active streaming work and in-request re-acquisitions are exempt.
+    _fairness_preview = srv.local_dispatch_records.get(
+        _dispatch_lease_key(backend, session_key)
+    )
+    if not isinstance(_fairness_preview, dict) and session_key:
+        _fallback_preview = srv.local_dispatch_records.get(session_key)
+        if isinstance(_fallback_preview, dict):
+            _fairness_preview = _fallback_preview
+    if _should_yield_local_dispatch_for_fairness(
+        srv,
+        session_key,
+        _fairness_preview if isinstance(_fairness_preview, dict) else None,
+        request,
+        now=now,
+    ):
+        await _apply_fairness_yield(srv, session_key, endpoint=backend)
+        if request is not None:
+            try:
+                request._local_fairness_yield = True
+            except Exception:
+                pass
+        _holdoff = _get_fairness_yield_holdoff_seconds(srv)
+        return (False, None, 0, max(1.0, _holdoff))
 
     # Lock ordering: acquire local_active_queries_lock BEFORE
     # local_dispatch_records_lock so the occupancy count (records) and the
@@ -5291,6 +6159,10 @@ async def _try_acquire_local_dispatch(
                     srv.local_dispatch_records[record_key] = {
                         "backend": backend,
                         "started_at": now,
+                        # LP-0MVOJ6KAW004EBV0 AC1: first acquisition of this
+                        # no-first-byte hold chain. Preserved when a same-
+                        # session re-acquisition reuses the active record.
+                        "no_first_byte_hold_started_at": now,
                         "active": True,
                         "expires_at": now + lease_timeout,
                         "model_name": model_name,
@@ -5420,7 +6292,7 @@ def _client_identity_extra(request: Request | None) -> dict:
         return {}
 
 
-async def _release_local_dispatch(srv, session_id: str, request: Request | None = None, endpoint: str | None = None) -> bool:
+async def _release_local_dispatch(srv, session_id: str, request: Request | None = None, endpoint: str | None = None, *, reason: str = "explicit_release") -> bool:
     """Explicitly release the dispatch lease for *session_id*.
 
     Removes the dispatch record from ``local_dispatch_records`` under
@@ -5469,8 +6341,9 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     removed = True
                     try:
                         srv.logger.info(
-                            "lease_released session=%s reason=explicit_release",
+                            "lease_released session=%s reason=%s",
                             session_id if session_id else "unknown",
+                            reason,
 
                             extra=_client_identity_extra(request),
                         )
@@ -5480,7 +6353,7 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     _note_local_dispatch_release(
                         srv,
                         session_id,
-                        reason="explicit_release",
+                        reason=reason,
                         record=released_record,
                         record_key=record_key,
                         endpoint=endpoint,
@@ -5507,8 +6380,9 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     removed = True
                     try:
                         srv.logger.info(
-                            "lease_released session=%s reason=explicit_release",
+                            "lease_released session=%s reason=%s",
                             session_id[:8] if session_id else "unknown",
+                            reason,
                             extra=_client_identity_extra(request),
                         )
                     except Exception:
@@ -5517,7 +6391,7 @@ async def _release_local_dispatch(srv, session_id: str, request: Request | None 
                     _note_local_dispatch_release(
                         srv,
                         session_id,
-                        reason="explicit_release",
+                        reason=reason,
                         record=released_record,
                         record_key=(endpoint, session_id),
                         endpoint=endpoint,
@@ -6358,7 +7232,23 @@ async def _release_unserved_dispatch(
                 session_id=session_key,
                 endpoint=endpoint,
                 reason=release_reason,
+                record=released_record,
             )
+        except Exception:
+            pass
+        # Free the slot registry entry **last** (LP-0MXHNBSR0001E88G AC1): this
+        # path ends the dispatch, so the binding must not outlive it. It runs
+        # after the eviction snapshot, the abandoned-identity resolution and
+        # the record deletion — every one of which needs the assignment to
+        # still exist (the slot identity is read from it) — and before the
+        # caller returns. Without it the prefill-deadline and measured-cache
+        # early-abort paths deleted the record while leaving the session
+        # registered as the slot's holder, a leak that denied the pool to
+        # every other session until the idle-holder reap.
+        try:
+            from proxy.session import _free_slot_assignment
+
+            _free_slot_assignment(session_key, endpoint=endpoint)
         except Exception:
             pass
     return (removed, released_record)
@@ -7117,6 +8007,7 @@ def _release_client_disconnect_dispatch(
             session_id=session_key,
             endpoint=endpoint,
             reason="client_disconnect",
+            record=released_record,
         )
 
     if removed or marker_popped:
@@ -7157,7 +8048,7 @@ async def _release_completed_dispatch(
     acceptance reason=no_progress_watchdog`` for a request that **succeeded**.
     That eviction feeds the local entry-cooldown machinery (the sibling
     measured-deficit path, parent AC1), so a completed request could poison
-    the whole ``local-qwen3`` route.
+    the whole ``local-qwen`` route.
 
     Called from the router's single end-of-request owner
     (``router._cleanup_after_request``, the same place that decrements the
@@ -7223,12 +8114,18 @@ async def _release_completed_dispatch(
         # the records lock — the documented order — so it cannot be nested in
         # this read pass without inverting that order.
         candidates: list = []
+        served_record = None
         async with lock:
             for key in list(records.keys()):
                 if key == served_key:
                     # The endpoint the request completed on already owns this
                     # record's end-of-request transition; only leftovers are
-                    # ghosts.
+                    # ghosts. Its *slot* is still this release's to hand back
+                    # (LP-0MXHNBSR0001E88G AC1): the endpoint-scoped decrement
+                    # transitions the record but frees no assignment, so
+                    # completion used to leave a finished session bound to its
+                    # slot until the idle-holder TTL reaped it.
+                    served_record = records.get(key)
                     continue
                 if _dispatch_key_session_id(key) != session_key:
                     continue
@@ -7257,6 +8154,30 @@ async def _release_completed_dispatch(
             released.append(record)
     except Exception:
         return False
+
+    # Hand back the served endpoint's slot binding (LP-0MXHNBSR0001E88G AC1).
+    # A live credit still held on the shared record means a sibling dispatch of
+    # this session is in flight on the same endpoint: its slot is still in use,
+    # so it must not be freed. Reached for every normal (buffered or streamed)
+    # completion — the one terminal path that used to leak the served slot.
+    served_has_live_lease = isinstance(served_record, dict) and (
+        bool(served_record.get("active"))
+        or bool(_dispatch_credit_tokens(served_record))
+    )
+    served_should_free_slot = not served_has_live_lease
+    served_slot_endpoint = (
+        _endpoint_from_record(served_record)
+        if isinstance(served_record, dict)
+        else served_endpoint
+    )
+
+    if served_should_free_slot:
+        try:
+            from proxy.session import _free_slot_assignment
+
+            _free_slot_assignment(session_key, endpoint=served_slot_endpoint)
+        except Exception:
+            pass
 
     if not released:
         return False
@@ -7532,6 +8453,44 @@ def _queue_wait_gate(srv, record: dict, now: float | None = None) -> str | None:
     return "expired" if elapsed > budget else "hold"
 
 
+def _served_dispatch_release_reason(
+    srv, record: dict, *, now: float | None = None
+) -> str | None:
+    """Return the release reason for a *served* dispatch, or ``None``.
+
+    A dispatch whose ``first_byte_seen`` flag is set is on the decode clock:
+    ``router.py`` refreshes ``last_progress_ts`` on every forwarded data chunk
+    (the incident's record had ``stalled_for_s=0.0`` precisely because of
+    that), so silence since that stamp is the only evidence that serving has
+    stopped. The bound reuses
+    ``local_dispatch_no_progress_timeout_seconds`` (180 s) rather than
+    inventing a second knob: one window, one meaning -- "no forward progress
+    for this long", applied to whichever clock the dispatch is on. ``0``
+    disables it, matching every other kill switch in this family.
+
+    Returns ``decode_stalled`` on silence past the window and ``None``
+    otherwise. Never raises: the watchdog must not break a routing decision on
+    a malformed record.
+    """
+    try:
+        bound = _get_no_progress_timeout_seconds(srv)
+    except Exception:
+        return None
+    if bound <= 0:
+        return None
+    reference = record.get("last_progress_ts") or record.get("started_at")
+    if reference is None:
+        return None
+    current = time.monotonic() if now is None else float(now)
+    try:
+        silence = current - float(reference)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(silence):
+        return None
+    return DECODE_STALLED_REASON if silence > bound else None
+
+
 def _watchdog_release_reason(srv, record: dict) -> str | None:
     """Return the distinct reason a watchdog release applies, or ``None``.
 
@@ -7559,6 +8518,11 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
       unexpired the prefill attrition cuts below are suppressed entirely; only
       a finished queue wait releases it.
 
+    LP-0MXKAD9MS0001MOM: a record whose ``first_byte_seen`` flag is set has
+    left the prefill clock entirely, so none of the prefill cuts above can
+    describe it. It is bounded by :func:`_served_dispatch_release_reason`
+    instead (decode clock, distinct ``decode_stalled`` reason).
+
     Returns ``None`` for a record without a ``last_progress_ts`` baseline
     (legacy records) — the pre-existing expiry/orphan path owns those.
     """
@@ -7572,6 +8536,19 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
         return None
 
     started_at = record.get("started_at")
+
+    # LP-0MXKAD9MS0001MOM AC1: a dispatch that has served a client-visible
+    # byte is decoding, not prefilling. Every cut below prices a *prefill*
+    # (``eta_prefill_s x factor``, the prefill stall window, the prefill
+    # lifetime ceiling), and this branch's exemptions cannot rescue a served
+    # record: ``_projected_prefill_completion_s`` needs numeric
+    # ``last_progress`` (a ``/slots`` prefill count that is never set during
+    # decode), so the conservative elapsed bound -- measured 2026-12-12
+    # cutting 6 of 6 abortable dispatches *after* their first byte -- would
+    # fire. The decode clock below is the only bound a served record answers
+    # to.
+    if record.get("first_byte_seen"):
+        return _served_dispatch_release_reason(srv, record, now=now)
 
     # Backend-start gate (LP-0MX91FB4U003EV5J): queue time is not prefill time.
     # While the backend has not started this task, the prefill attrition cuts
@@ -7879,6 +8856,18 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                         record_key=sid,
                         endpoint=endpoint_from_record,
                     )
+                    # LP-0MXBBYHQJ004P07H: record the distinct watchdog verdict
+                    # now (before the deferred loop closes the upstream stream)
+                    # so the stream-error message can name the prefill abort
+                    # instead of the umbrella ``tenancy_lease_expired`` (the
+                    # local_eviction* and lease_released grammars stay
+                    # unchanged).
+                    try:
+                        from proxy.local_abort_reason import note_local_abort
+
+                        note_local_abort(session_key, _watchdog_reason)
+                    except Exception:
+                        pass
                     # Deferred: free slot assignment and preflight tracking
                     # after the lock, and close the upstream stream.
                     deferred_watchdog.append(
@@ -8163,11 +9152,37 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
             # tenancy that expired without observed activity — record it and
             # plan the KV snapshot before the assignment is freed, so a client
             # that comes back restores warm instead of pre-filling cold.
+            # LP-0MXKAD9MS0001MOM AC3: a record that has already served a
+            # client-visible byte is excluded — its release is normal churn,
+            # so it keeps the snapshot and the steal counter but emits no
+            # eviction event and arms no abandoned-slot drain.
+            _served_release = bool(released_record.get("first_byte_seen"))
+            if _served_release:
+                _record_served_dispatch_release(
+                    srv,
+                    session_key,
+                    endpoint=endpoint_from_record,
+                    reason=watchdog_reason,
+                )
+                try:
+                    from proxy.session import _free_slot_assignment
+
+                    _free_slot_assignment(
+                        session_key,
+                        endpoint=endpoint_from_record,
+                    )
+                except Exception:
+                    pass
+                _pop_prefill_marker(srv, session_key)
+                continue
             _record_local_eviction(
                 srv,
                 session_key,
                 endpoint=endpoint_from_record,
                 reason="tenancy_lease_expired",
+                # The eviction event keeps the umbrella reason (AC4 grammar);
+                # the abort registry carries the distinct watchdog verdict.
+                abort_reason=watchdog_reason,
             )
             # LP-0MVN4LCED00661MX AC1 (``no_progress_watchdog``): the watchdog
             # released an accepted dispatch that never produced a first byte.
@@ -8208,6 +9223,7 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                 session_id=session_key,
                 endpoint=endpoint_from_record,
                 reason="no_progress_watchdog",
+                record=released_record,
             )
             # Pop from preflight tracking (AC LP-0MWL5KLN1003E990: every
             # record deletion pops the marker).
@@ -8677,6 +9693,133 @@ def _note_local_dispatch_release(
         del history[: -LOCAL_DISPATCH_RELEASE_HISTORY_LIMIT]
     except Exception:
         pass
+
+
+#: The watchdog release reasons that are a *prefill* abort: the sweep cut an
+#: accepted dispatch before any client-visible byte was served
+#: (LP-0MXBBYHQJ004P07H). A stream that dies with one of these reasons in flight
+#: is a proxy policy decision about the prompt, not a llama-server fault. Kept
+#: as literals (mirroring ``proxy.admission_events.EVICTION_PREFILL_*``) so this
+#: hot module takes no import of the eviction sink.
+WATCHDOG_PREFILL_ABORT_REASONS: frozenset[str] = frozenset(
+    {
+        "prefill_eta_exceeded",
+        "prefill_stalled",
+        "prefill_max_exceeded",
+    }
+)
+
+#: The umbrella reason the watchdog eviction event carries when no distinct
+#: reason applies (mirrors ``admission_events.EVICTION_NO_PROGRESS_WATCHDOG``).
+WATCHDOG_UMBRELLA_REASON = "no_progress_watchdog"
+
+#: How long a recorded watchdog release may attribute a later stream error.
+#: The measured release -> ``ReadError`` gap is ~1 ms; generous but bounded so
+#: an old release cannot describe a new failure.
+WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS = 10.0
+
+
+def _watchdog_prefill_abort_reason(
+    srv,
+    session_id: str | None,
+    *,
+    endpoint: str | None = None,
+    slot_id: int | None = None,
+    now: float | None = None,
+    window_seconds: float | None = None,
+) -> str | None:
+    """Return the recent watchdog prefill-abort reason that released this dispatch.
+
+    LP-0MXBBYHQJ004P07H. The watchdog releases an accepted dispatch and closes
+    the pinned upstream stream; llama-server then drops the connection and the
+    stream loop's next read raises. The stream-error handler asks this helper
+    whether that death was a proxy prefill abort -- so it can detour before any
+    client-visible content (the retryable 503 the provider chain serves from a
+    remote provider) or, after content, name the prefill abort instead of
+    blaming llama-server health.
+
+    Two seams are consulted, newest evidence first:
+
+    * the bounded release history (:data:`LOCAL_DISPATCH_RELEASE_HISTORY_ATTR`)
+      written next to every ``lease_released`` line carries the distinct
+      watchdog verdict (``prefill_eta_exceeded`` / ``prefill_stalled`` /
+      ``prefill_max_exceeded``);
+    * the abandoned-slot seam (:func:`_abandoned_slot_for`, or the endpoint-wide
+      entry when there is no slot identity) proves a watchdog abandonment when
+      the history entry has already scrolled out, and the per-session abort
+      registry (:mod:`proxy.local_abort_reason`, written at the same
+      chokepoint) supplies the distinct verdict.
+
+    Only a recent release for this session attributes: a stale release, another
+    session's release, or a release for a non-watchdog reason returns ``None``.
+    Never raises.
+    """
+    if not session_id:
+        return None
+    try:
+        current = time.monotonic() if now is None else float(now)
+    except (TypeError, ValueError):
+        return None
+    try:
+        window = (
+            WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+            if window_seconds is None
+            else float(window_seconds)
+        )
+    except (TypeError, ValueError):
+        window = WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+    if not math.isfinite(window):
+        window = WATCHDOG_ABORT_ATTRIBUTION_WINDOW_SECONDS
+
+    try:
+        history = (
+            getattr(srv, LOCAL_DISPATCH_RELEASE_HISTORY_ATTR, None)
+            if srv is not None
+            else None
+        )
+    except Exception:
+        history = None
+    if isinstance(history, list):
+        for entry in reversed(history):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("session") != session_id:
+                continue
+            try:
+                age = current - float(entry.get("released_at"))
+            except (TypeError, ValueError):
+                continue
+            if age > window:
+                continue
+            reason = entry.get("reason")
+            return reason if reason in WATCHDOG_PREFILL_ABORT_REASONS else None
+
+    # Fallback: the abandoned-slot annotation proves a watchdog release when
+    # the history entry has scrolled out; the per-session abort registry names
+    # the distinct verdict.
+    try:
+        if slot_id is not None and _abandoned_slot_is_real_id(slot_id):
+            abandonment = _abandoned_slot_for(slot_id, endpoint=endpoint)
+        else:
+            abandonment = _abandoned_slot_endpoint_wide(endpoint=endpoint)
+    except Exception:
+        abandonment = None
+    if not isinstance(abandonment, dict):
+        return None
+    if abandonment.get("session_id") != session_id:
+        return None
+    abandonment_reason = abandonment.get("reason")
+    if abandonment_reason in WATCHDOG_PREFILL_ABORT_REASONS:
+        return abandonment_reason
+    if abandonment_reason not in (None, WATCHDOG_UMBRELLA_REASON):
+        return None
+    try:
+        from proxy.local_abort_reason import last_local_abort
+
+        reason = last_local_abort(session_id)
+    except Exception:
+        return None
+    return reason if reason in WATCHDOG_PREFILL_ABORT_REASONS else None
 
 
 def _unique_identifiers(values) -> str:
@@ -9913,13 +11056,13 @@ async def _schedule_recv_token_increment(
 # Local child-port discovery
 # ===================================================================
 
-_QWEN3_SPAWN_RE = re.compile(r"name=(\S+) on port (\d+)")
+_QWEN_SPAWN_RE = re.compile(r"name=(\S+) on port (\d+)")
 # Alias kept for backward-compat; new code uses _SPAWN_RE.
-_SPAWN_RE = _QWEN3_SPAWN_RE
+_SPAWN_RE = _QWEN_SPAWN_RE
 
 #: Live, rotation-proof child-port signal (LP-0MVP7525P008RXMF AC1). The router
 #: writes one of these per proxied request, e.g. ``srv  proxy_reques: proxying
-#: request to model Qwen3 on port 41395``. Unlike the spawn line it keeps
+#: request to model Qwen on port 41395``. Unlike the spawn line it keeps
 #: appearing for the whole life of the process, so it survives logrotate — the
 #: 2026-10-26 window had 38,761 of these and zero spawn lines in the current
 #: ``llama-server.log``, which is exactly why discovery returned ``None`` for the
@@ -9942,9 +11085,9 @@ _child_port_cache: dict[Any, int] = {}
 The router llama-server (port 8080) spawns child instances on dynamic ports
 (``--port 0``). The child port is discoverable from the llama-server log:
 
-1. ``spawning server instance with name=Qwen3 on port 58113`` — written once at
+1. ``spawning server instance with name=Qwen on port 58113`` — written once at
    startup and lost at the next logrotate.
-2. ``proxying request to model Qwen3 on port 58113`` — written for every
+2. ``proxying request to model Qwen on port 58113`` — written for every
    proxied request, so it is present in any non-trivial current log
    (LP-0MVP7525P008RXMF AC1).
 
@@ -9954,7 +11097,7 @@ direct), so availability/status/progress checks must target the child port.
 
 LP-0MTP1FQXH004JYEF: the lookup filters by target model, because the *first*
 spawn line is ``mxbai-embed`` (embeddings child); querying it reported
-``3/3`` idle while the Qwen3 child was busy.
+``3/3`` idle while the Qwen child was busy.
 
 Cache policy (LP-0MVP7525P008RXMF): only positives are cached here (a negative
 result is cached separately with a short TTL, so a signal that appears later is
@@ -9997,6 +11140,20 @@ def _child_port_miss_ttl() -> float:
         return max(0.0, float(os.environ.get("CHILD_PORT_MISS_TTL", "30")))
     except (TypeError, ValueError):
         return 30.0
+
+
+def _child_port_validate_timeout() -> float:
+    """Seconds allowed for the bounded child-port validation probe.
+
+    Kept sub-second (default 50 ms) so a status poll can never stall behind a
+    dead child port (LP-0MXVV1NUF008AZY3 AC4).
+    """
+    try:
+        return max(
+            0.001, float(os.environ.get("CHILD_PORT_VALIDATE_TIMEOUT", "0.05"))
+        )
+    except (TypeError, ValueError):
+        return 0.05
 
 
 _CHILD_PORT_FALLBACK_WARN_INTERVAL = 300.0
@@ -10083,8 +11240,58 @@ def _llama_log_path(srv) -> Path:
     return Path(__file__).parent / "logs" / "llama-server.log"
 
 
+_GZ_TAIL_DECOMPRESS_CAP_BYTES = 64 * 1024 * 1024
+"""Cap on decompressed bytes streamed from a gzip archive for a tail window.
+
+Gzip streams carry no seekable index, so a tail window has to stream the
+compressed stream into a rolling buffer. The cap keeps the status path bounded
+(never full-decompressing a pathologically large archive) while staying exact
+for realistic rotated logs (<= 64 MiB decompressed).
+"""
+
+
+def _read_gz_log_window(log_path: Path, *, tail: bool, window: int) -> str:
+    """Read a bounded head/tail window from a gzip-compressed log archive.
+
+    Head reads stop after *window* decompressed bytes. Tail reads keep a
+    rolling *window*-byte buffer over the decompressed stream, capped at
+    :data:`_GZ_TAIL_DECOMPRESS_CAP_BYTES` total decompressed bytes
+    (LP-0MXVV1N0G0076VBL AC2).
+    """
+    if window <= 0:
+        return ""
+    buf = bytearray()
+    chunk_size = 64 * 1024
+    try:
+        with gzip.open(log_path, "rb") as fh:
+            if not tail:
+                while len(buf) < window:
+                    chunk = fh.read(min(chunk_size, window - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            else:
+                decompressed = 0
+                while decompressed < _GZ_TAIL_DECOMPRESS_CAP_BYTES:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    decompressed += len(chunk)
+                    buf.extend(chunk)
+                    if len(buf) > window:
+                        del buf[:-window]
+        return bytes(buf).decode("utf-8", errors="replace").replace("\x00", "")
+    except Exception:
+        return ""
+
+
 def _read_log_window(log_path: Path, *, tail: bool, window: int) -> str:
     """Read up to *window* bytes from the head or tail of *log_path*.
+
+    Gzip-compressed rotated archives (``*.gz``) are read through a bounded
+    gzip-aware head/tail window (LP-0MXVV1N0G0076VBL AC2) — the decompressed
+    window is bounded, never a full decompression of a large archive on the
+    status path.
 
     Returns the decoded text with NUL padding (sparse logrotate files) stripped,
     or an empty string when the file is missing/unreadable/empty. A tail read
@@ -10094,6 +11301,8 @@ def _read_log_window(log_path: Path, *, tail: bool, window: int) -> str:
     try:
         if not log_path.exists():
             return ""
+        if log_path.suffix == ".gz":
+            return _read_gz_log_window(log_path, tail=tail, window=window)
         size = log_path.stat().st_size
         if size == 0 or window <= 0:
             return ""
@@ -10236,23 +11445,31 @@ def _scan_child_port_signals(
     return signal[1] if signal is not None else None
 
 
-def _rotated_log_candidates(log_path: Path) -> list[Path]:
+def _rotated_log_candidates(
+    log_path: Path, *, include_canonical: bool = True
+) -> list[Path]:
     """Return rotated llama-server logs, newest first, excluding *log_path*.
 
-    Scans both the log's own directory and the canonical
-    ``/var/log/llama-proxy`` location (so a worktree/test log dir can still
-    find a real spawn line); compressed archives are skipped.
+    Includes gzip-compressed archives (``llama-server.log-*.gz``,
+    ``llama-server.N.log.gz``) alongside uncompressed rotated files
+    (LP-0MXVV1N0G0076VBL AC1).
+
+    Scans both the log's own directory and (unless *include_canonical* is
+    False) the canonical ``/var/log/llama-proxy`` location (so a worktree/test
+    log dir can still find a real spawn line). Callers that must stay
+    tmp_path-isolated pass ``include_canonical=False``.
     """
     candidates: list[Path] = []
     try:
         parent = log_path.parent
-        for base in {parent, Path("/var/log/llama-proxy")}:
+        bases = {parent}
+        if include_canonical:
+            bases.add(Path("/var/log/llama-proxy"))
+        for base in bases:
             try:
                 if not base.exists():
                     continue
                 for p in base.glob("llama-server*.log*"):
-                    if p.suffix == ".gz":
-                        continue
                     try:
                         if p.resolve() == log_path.resolve():
                             continue
@@ -10270,6 +11487,84 @@ def _rotated_log_candidates(log_path: Path) -> list[Path]:
     return candidates
 
 
+def _validate_child_port(
+    port: int, host: str = "127.0.0.1", timeout: float | None = None
+) -> bool:
+    """Bounded TCP-connect probe for a candidate child port.
+
+    Runs only on a discovery miss / re-verification (the accepted port is then
+    cached in :data:`_child_port_cache`), so the hot ``/slots`` path pays no
+    per-request probe. The timeout is sub-second (:func:`_child_port_validate_timeout`)
+    and injectable/monkeypatchable so tests never open a real socket
+    (LP-0MXVV1NUF008AZY3 AC1/AC3/AC4).
+    """
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return False
+    if port_num <= 0 or port_num > 65535:
+        return False
+    if timeout is None:
+        timeout = _child_port_validate_timeout()
+    try:
+        timeout = max(0.001, float(timeout))
+    except (TypeError, ValueError):
+        timeout = 0.05
+    sock = None
+    try:
+        sock = socket.create_connection((str(host), port_num), timeout=timeout)
+        return True
+    except (OSError, TimeoutError, ValueError, TypeError):
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _invalidate_child_port(
+    port: int | None = None, cache_key: Any = None
+) -> int:
+    """Drop cached positive child-port entries (and their timestamps).
+
+    Called when a ``/slots`` poll fails with ``connection_error`` against the
+    resolved child port (LP-0MXVV1NUF008AZY3 AC2/AC3): removing the positive
+    cache entry forces the next :func:`_discover_local_child_port` call to
+    re-run full discovery instead of serving a dead port for the rest of the
+    TTL. With neither *port* nor *cache_key* every positive entry is cleared.
+    Returns the number of positive entries removed.
+    """
+    removed = 0
+    try:
+        if cache_key is not None:
+            keys = [key for key in list(_child_port_cache) if key == cache_key]
+        elif port is not None:
+            want = int(port)
+            keys = [
+                key
+                for key, value in list(_child_port_cache.items())
+                if value == want
+            ]
+        else:
+            keys = list(_child_port_cache)
+    except Exception:
+        keys = []
+    for key in keys:
+        if key in _child_port_cache:
+            _child_port_cache.pop(key, None)
+            removed += 1
+        _child_port_cache_at.pop(key, None)
+    if removed or port is None or cache_key is None:
+        # Drop orphaned timestamps and any stale negative miss so the next
+        # discovery re-scans immediately.
+        for key in [k for k in list(_child_port_cache_at) if k not in _child_port_cache]:
+            _child_port_cache_at.pop(key, None)
+        _child_port_miss_cache.clear()
+    return removed
+
+
 def _remember_child_port(cache_key: Any, port: int, now: float) -> int:
     """Cache a positive discovery result and return it."""
     _child_port_cache[cache_key] = int(port)
@@ -10277,10 +11572,10 @@ def _remember_child_port(cache_key: Any, port: int, now: float) -> int:
     return int(port)
 
 
-LAST_RESORT_MODEL_ID = "Qwen3"
+LAST_RESORT_MODEL_ID = "Qwen"
 """The documented **last-resort** model id (LP-0MVU7ZZIA0092AXW).
 
-Routers report model ids as presets (``Qwen3``, ``Qwen3-32B``, ``Qwen2.5-7B``,
+Routers report model ids as presets (``Qwen``, ``Qwen3-32B``,
 ``Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M``, …), so no single literal is universally
 resolvable. This value is used only when no ``srv.current_model``, no live
 child-port log signal and no cached anything is available; the fallback is
@@ -10509,9 +11804,9 @@ def _match_model_preset(candidate: str | None, ids: list[str]) -> str | None:
     """Case-insensitive match of *candidate* against router model ids.
 
     Presets are not one universal name: the router may report the alias
-    ``Qwen3`` while ``/models`` lists ``Qwen3-32B`` (or the reverse), so an
+    ``Qwen`` while ``/models`` lists ``Qwen3-32B`` (or the reverse), so an
     exact case-insensitive match wins, then an alias/preset prefix match
-    (``qwen3`` ↔ ``Qwen3-32B``). Returns the router's spelling of the id.
+    (``qwen`` ↔ ``Qwen3-32B``). Returns the router's spelling of the id.
     """
     want = str(candidate or "").strip().lower()
     if not want:
@@ -10617,7 +11912,7 @@ def _scan_child_port_with_alias(log_path: Path, target: str) -> int | None:
     """Scan for *target*'s child port, tolerating a preset/alias mismatch.
 
     The resolved id may be the ``/models`` preset (``Qwen3-32B``) while the log
-    only names the alias the router reported (``Qwen3``); when the direct scan
+    only names the alias the router reported (``Qwen``); when the direct scan
     finds nothing, retry with the newest signal model if it canonicalises to
     *target*.
     """
@@ -10654,10 +11949,18 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             :func:`resolve_local_model_id` (``srv.current_model`` → ``/models``
             preset → live child-port log signal → a *logged*
             :data:`LAST_RESORT_MODEL_ID`). Matching is case-insensitive, and a
-            preset/alias mismatch (``Qwen3-32B`` vs the log's ``Qwen3``) still
+            preset/alias mismatch (``Qwen3-32B`` vs the log's ``Qwen``) still
             resolves the port via :func:`_scan_child_port_with_alias`.
             Passing the wrong model previously returned the embed child port
             (first spawn line ``mxbai-embed``) — LP-0MTP1FQXH004JYEF.
+
+    When the live log has no matching signal, rotated candidates in the log's
+    own directory (including gzip-compressed archives, read through a bounded
+    gzip-aware window) are scanned newest-first: on a non-sparse log the live
+    spawn line may have rotated into an archive; during the copytruncate
+    empty-file window (current log size 0) only finalised ``*.gz`` archives
+    are trusted, never unvalidated uncompressed rotated spawn lines
+    (LP-0MXVV1N0G0076VBL AC3/AC4).
 
     Returns the port for the target model, or ``None`` when the log is
     missing/unreadable or contains no matching child-port signal (caller
@@ -10692,7 +11995,7 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             return None
         # Resolve the target model id: explicit arg → srv.current_model → the
         # router /models preset → the live log signal (canonicalised) → a
-        # *logged* last resort (LP-0MVU7ZZIA0092AXW — never a silent "Qwen3").
+        # *logged* last resort (LP-0MVU7ZZIA0092AXW — never a silent "Qwen").
         target, _model_source = resolve_local_model_id(srv, model)
         cache_key = (int(pid), target.lower())
         log_path = _llama_log_path(srv)
@@ -10701,10 +12004,10 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         cached = _child_port_cache.get(cache_key)
         if not isinstance(cached, int):
             # Compatibility: legacy cache used int pid -> port; honour it for
-            # the default Qwen3 target so old tests that populate {pid: port}
-            # still hit.
+            # the live default Qwen target (and its historical `Qwen3` spelling)
+            # so old tests that populate {pid: port} still hit.
             legacy = _child_port_cache.get(int(pid))  # type: ignore[arg-type]
-            if legacy is not None and target.lower() in ("qwen3",):
+            if legacy is not None and target.lower() in ("qwen", "qwen3"):
                 cached = legacy
         if isinstance(cached, int):
             at = _child_port_cache_at.get(cache_key, 0.0)
@@ -10716,10 +12019,15 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
             # we keep serving the last known-good port instead of regressing
             # to the router (LP-0MVP7525P008RXMF AC1 — sticky positive).
             fresh = _scan_child_port_with_alias(log_path, target)
-            if fresh is not None:
+            if fresh is not None and _validate_child_port(fresh):
                 return _remember_child_port(cache_key, fresh, now)
-            _child_port_cache_at[cache_key] = now
-            return cached
+            if fresh is None:
+                _child_port_cache_at[cache_key] = now
+                return cached
+            # A newer signal was found but failed validation: drop the stale
+            # positive entry and fall through to full discovery rather than
+            # pinning a dead port (LP-0MXVV1NUF008AZY3 AC3).
+            _invalidate_child_port(cached, cache_key=cache_key)
         # --- Negative cache (TTL-bounded so a late signal is picked up) ---
         miss_key = (int(pid), target.lower(), str(log_path))
         miss_at = _child_port_miss_cache.get(miss_key)
@@ -10736,25 +12044,62 @@ def _discover_local_child_port(srv, model: str | None = None) -> int | None:
         #    lines — the exact shape that previously pinned None for the whole
         #    pid lifetime). LP-0MVP7525P008RXMF AC1.
         port = _scan_child_port_with_alias(log_path, target)
-        if port is not None:
+        if port is not None and _validate_child_port(port):
             return _remember_child_port(cache_key, port, now)
+        try:
+            primary_size = log_path.stat().st_size
+        except Exception:
+            primary_size = -1
+        if primary_size == 0:
+            # Copytruncate empty-file window (LP-0MXVV1N0G0076VBL AC4): the
+            # current log was just truncated to 0 bytes. Uncompressed rotated
+            # files (llama-server.N.log) hold pre-truncation content whose
+            # spawn lines may belong to dead process generations, so they
+            # must never win unvalidated here. Only finalised, immutable .gz
+            # archives from the log's own directory are trusted, newest
+            # first (the live spawn line of the current generation, AC3).
+            # A missing file already returned above (tmp_path isolation).
+            try:
+                for cand in _rotated_log_candidates(
+                    log_path, include_canonical=False
+                )[:8]:
+                    if cand.suffix != ".gz":
+                        continue
+                    cand_port = _scan_child_port_with_alias(cand, target)
+                    if cand_port is not None and _validate_child_port(cand_port):
+                        return _remember_child_port(cache_key, cand_port, now)
+            except Exception:
+                pass
+            _child_port_miss_cache[miss_key] = now
+            return None
         # Primary had real content but no matching child-port signal for this
-        # target (e.g. test file "[58113] main: model loaded" or a
-        # non-Qwen3-only log) — do NOT fall back to global
-        # /var/log/llama-proxy rotated logs, otherwise tmp_path isolation
-        # leaks into tests. Only fall back when the primary is
-        # sparse/NUL-padded/empty (logrotate case) — LP-0MTP1FQXH004JYEF.
+        # target (e.g. test file "[58113] main: model loaded" or a router log
+        # with no proxying-request lines): newest rotated candidates from the
+        # log's own directory only may still hold the live spawn line
+        # (LP-0MXVV1N0G0076VBL AC3). Never the canonical /var/log/llama-proxy
+        # directory — otherwise tmp_path isolation leaks into tests
+        # (LP-0MTP1FQXH004JYEF).
         if not _is_sparse_log(log_path):
+            try:
+                for cand in _rotated_log_candidates(
+                    log_path, include_canonical=False
+                )[:8]:
+                    cand_port = _scan_child_port_with_alias(cand, target)
+                    if cand_port is not None and _validate_child_port(cand_port):
+                        return _remember_child_port(cache_key, cand_port, now)
+            except Exception:
+                pass
             _child_port_miss_cache[miss_key] = now
             return None
         # Sparse current log (e.g. NUL-padded after logrotate) — scan
-        # rotated logs (llama-server*.log) by mtime descending for the most
-        # recent matching signal. Only when the primary file exists but had
-        # no matching signal; a missing file already returned above.
+        # rotated logs (llama-server*.log*, including .gz archives) by mtime
+        # descending for the most recent matching signal. Only when the
+        # primary file exists but had no matching signal; a missing file
+        # already returned above.
         try:
             for cand in _rotated_log_candidates(log_path)[:8]:
                 cand_port = _scan_child_port_with_alias(cand, target)
-                if cand_port is not None:
+                if cand_port is not None and _validate_child_port(cand_port):
                     return _remember_child_port(cache_key, cand_port, now)
         except Exception:
             pass

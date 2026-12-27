@@ -1,0 +1,884 @@
+{
+  "schema_version": 1,
+  "work_item": "LP-0MXGHV4620098YTL",
+  "parent_work_item": "LP-0MXFC2R2Q001QFV1",
+  "title": "Measure the ladder and adopt a window",
+  "kind": "measured",
+  "measured_on": "2026-12-09/2026-12-10",
+  "host_geometry": {
+    "slots": 2,
+    "kv_quant": "q8_0",
+    "server_mode": "router",
+    "load_mode": "mmap",
+    "lazy_mode": "on",
+    "cache_ram_mib": 40960.0,
+    "runtime_command": "LLAMA_CTX_SIZE=<size> start-llama.sh (router mode, production launch)"
+  },
+  "pass_rule": {
+    "headroom_floor": "warm MemAvailable >= 15292.3 MiB (12 % of MemTotal)",
+    "allocation": "no allocation failure in the loader log",
+    "cached_ratio_tolerance": 0.05,
+    "worst_case_cache_check": "measured warm MemAvailable - cache-ram (40960 MiB) must still clear floor + co-tenant (32700.3 MiB)"
+  },
+  "inputs": {
+    "floor_mib": 15292.3,
+    "cotenant_mib": 17408.0,
+    "required_headroom_mib": 32700.3,
+    "budget_register": "docs/dev/context-budget-model-LP-0MXGHV2KI005HGO5.json",
+    "harness": "scripts/ctx_ladder_harness.py",
+    "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05"
+  },
+  "adoption": {
+    "ctx_size": 655360,
+    "per_slot_ctx": 327680,
+    "role": "adopted",
+    "reason": "largest measured rung that passes every declared criterion with the worst-case full prompt cache still clearing floor + co-tenant",
+    "rejected_next_increment": 786432,
+    "rejected_next_cost": {
+      "basis": "computed from the F1 budget model: this host never held a quiet window long enough to measure it",
+      "predicted_mem_available_mib": 71650.0,
+      "worst_case_cache_margin_mib": -2010.3,
+      "shortfall_vs_required_mib": 2010.3,
+      "cotenant_consumed_mib": 2010.3
+    },
+    "native_is_not_adopted_because": "the measured trend is inside the floor, but the co-tenant allowance and the prompt-cache worst case are consumed before 1,048,576; the arithmetic boundary is 631,435.5 tokens and the next coarse rung (786,432) is already 2,010.3 MiB short"
+  },
+  "records": [
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 262144,
+      "geometry": {
+        "per_slot_ctx": 131072,
+        "per_slot_ctx_list": [
+          131072,
+          131072
+        ],
+        "requested_ctx": 262144,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:01:44Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 41786.7578125,
+        "mem_available_warm_mib": 81334.5390625,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38938.39453125,
+        "rss_steady_mib": 1720.22265625
+      },
+      "role": "baseline",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 19.73,
+          "p10": 19.57,
+          "p90": 19.9,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 205253.1,
+          "warm": 134.5
+        },
+        "prompt_eval_tok_s": {
+          "median": 562.38,
+          "p10": 562.38,
+          "p90": 562.38,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "81334.5 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 81334.5390625
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144",
+      "ctx_size": 262144,
+      "geometry": {
+        "per_slot_ctx": 131072,
+        "per_slot_ctx_list": [
+          131072,
+          131072
+        ],
+        "requested_ctx": 262144,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "08157f93f5cb242c2b2b5c9cdd2f6ce9e7e772ed",
+      "kind": "measured",
+      "measured_at": "2026-12-10T00:28:26Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 45027.1796875,
+        "mem_available_warm_mib": 77780.08984375,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38938.51171875,
+        "rss_steady_mib": 1729.51953125
+      },
+      "role": "baseline",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 18.68,
+          "p10": 17.54,
+          "p90": 19.82,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 205376.1,
+          "warm": 131.1
+        },
+        "prompt_eval_tok_s": {
+          "median": 562.05,
+          "p10": 562.05,
+          "p90": 562.05,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "77780.1 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 77780.08984375
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 327680,
+      "geometry": {
+        "per_slot_ctx": 163840,
+        "per_slot_ctx_list": [
+          163840,
+          163840
+        ],
+        "requested_ctx": 327680,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:06:57Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 42932.8984375,
+        "mem_available_warm_mib": 80219.65625,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38939.6015625,
+        "rss_steady_mib": 1783.2265625
+      },
+      "role": "smaller_increment",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 19.02,
+          "p10": 18.78,
+          "p90": 19.25,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 298784.8,
+          "warm": 144.8
+        },
+        "prompt_eval_tok_s": {
+          "median": 486.04,
+          "p10": 486.04,
+          "p90": 486.04,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "80219.7 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 80219.65625
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 393216,
+      "geometry": {
+        "per_slot_ctx": 196608,
+        "per_slot_ctx_list": [
+          196608,
+          196608
+        ],
+        "requested_ctx": 393216,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:13:55Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 44080.8984375,
+        "mem_available_warm_mib": 79122.8828125,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38942.52734375,
+        "rss_steady_mib": 1787.95703125
+      },
+      "role": "smaller_increment",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 17.82,
+          "p10": 17.79,
+          "p90": 17.86,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 403424.4,
+          "warm": 160.2
+        },
+        "prompt_eval_tok_s": {
+          "median": 433.81,
+          "p10": 433.81,
+          "p90": 433.81,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "79122.9 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 79122.8828125
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 524288,
+      "geometry": {
+        "per_slot_ctx": 262144,
+        "per_slot_ctx_list": [
+          262144,
+          262144
+        ],
+        "requested_ctx": 524288,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:25:10Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 46376.8984375,
+        "mem_available_warm_mib": 76717.3125,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38938.953125,
+        "rss_steady_mib": 1880.1328125
+      },
+      "role": "candidate",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 15.52,
+          "p10": 15.52,
+          "p90": 15.53,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 658790.4,
+          "warm": 188.7
+        },
+        "prompt_eval_tok_s": {
+          "median": 356.08,
+          "p10": 356.08,
+          "p90": 356.08,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "76717.3 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 76717.3125
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 622592,
+      "geometry": {
+        "per_slot_ctx": 311296,
+        "per_slot_ctx_list": [
+          311296,
+          311296
+        ],
+        "requested_ctx": 622592,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:40:17Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 48098.7578125,
+        "mem_available_warm_mib": 74872.2109375,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38953.77734375,
+        "rss_steady_mib": 1949.5546875
+      },
+      "role": "finer_step",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 13.98,
+          "p10": 13.98,
+          "p90": 13.98,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 890058.6,
+          "warm": 211.6
+        },
+        "prompt_eval_tok_s": {
+          "median": 313.77,
+          "p10": 313.77,
+          "p90": 313.77,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "74872.2 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 74872.2109375
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    },
+    {
+      "allocation": {
+        "failures": 0,
+        "ok": true
+      },
+      "cache": {
+        "cache_peak_mib": 0.0,
+        "cache_prompts_max": 0,
+        "cache_state_prompt_counts": {},
+        "cache_state_samples": 0,
+        "cached_ratio": 1.0,
+        "cached_ratio_source": "eval-line-prefill",
+        "evictions": 0
+      },
+      "command_line": "/usr/bin/python3 /home/rgardler/projects/llm/.worklog/worktrees/wl-LP-0MXGHV4620098YTL-measure-the-ladder-and-adopt-a-window/scripts/ctx_ladder_harness.py --size 262144 --size 327680 --size 393216 --size 524288 --size 622592 --size 655360",
+      "ctx_size": 655360,
+      "geometry": {
+        "per_slot_ctx": 327680,
+        "per_slot_ctx_list": [
+          327680,
+          327680
+        ],
+        "requested_ctx": 655360,
+        "slots": 2,
+        "source": "slots",
+        "verified": true
+      },
+      "harness_git_revision": "cd29df887bcb6a8feb9dd910c556009114381c05",
+      "kind": "measured",
+      "measured_at": "2026-12-09T23:56:50Z",
+      "memory": {
+        "buffers": [],
+        "gtt_total_mib": 127436.49609375,
+        "gtt_used_mib": 48670.8984375,
+        "mem_available_warm_mib": 74299.62890625,
+        "mem_total_mib": 127436.49609375,
+        "rss_high_water_mib": 38939.09375,
+        "rss_steady_mib": 1991.671875
+      },
+      "role": "reject",
+      "schema_version": 1,
+      "server_mode": "router",
+      "slots": 2,
+      "throughput": {
+        "decode_tok_s": {
+          "median": 13.42,
+          "p10": 13.22,
+          "p90": 13.62,
+          "samples": 2
+        },
+        "first_byte_ms": {
+          "cold": 975353.3,
+          "warm": 221.4
+        },
+        "prompt_eval_tok_s": {
+          "median": 301.59,
+          "p10": 301.59,
+          "p90": 301.59,
+          "samples": 1
+        }
+      },
+      "verdict": {
+        "criteria": [
+          {
+            "detail": "74299.6 MiB warm MemAvailable vs floor 15292.3 MiB",
+            "met": true,
+            "name": "headroom_floor",
+            "threshold_mib": 15292.3,
+            "value_mib": 74299.62890625
+          },
+          {
+            "detail": "no allocation failure",
+            "failures": 0,
+            "met": true,
+            "name": "allocation"
+          },
+          {
+            "baseline": 1.0,
+            "detail": "1.0000 -> 1.0000 regressed +0.0000 (tolerance 0.0500)",
+            "met": true,
+            "name": "cached_ratio",
+            "regression": 0.0,
+            "tolerance": 0.05,
+            "value": 1.0
+          }
+        ],
+        "failing": [],
+        "passed": true
+      },
+      "work_item": "LP-0MXGHV3DB0040X1Z"
+    }
+  ],
+  "ladder": [
+    {
+      "ctx_size": 262144,
+      "per_slot_ctx": 131072,
+      "role": "baseline",
+      "measured_at": "2026-12-09T23:01:44Z",
+      "mem_available_warm_mib": 81334.5,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 66042.2,
+      "margin_vs_floor_plus_cotenant_mib": 48634.2,
+      "worst_case_cache_margin_mib": 7674.2,
+      "predicted_mem_available_mib": 78450.0,
+      "delta_measured_minus_predicted_mib": 2884.5,
+      "gtt_used_mib": 41786.8,
+      "rss_steady_mib": 1720.2,
+      "rss_high_water_mib": 38938.4,
+      "prompt_eval_tok_s": 562.38,
+      "decode_tok_s": 19.73,
+      "first_byte_ms_warm": 134.5,
+      "first_byte_ms_cold": 205253.1,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 262144,
+      "per_slot_ctx": 131072,
+      "role": "baseline",
+      "measured_at": "2026-12-10T00:28:26Z",
+      "mem_available_warm_mib": 77780.1,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 62487.8,
+      "margin_vs_floor_plus_cotenant_mib": 45079.8,
+      "worst_case_cache_margin_mib": 4119.8,
+      "predicted_mem_available_mib": 78450.0,
+      "delta_measured_minus_predicted_mib": -669.9,
+      "gtt_used_mib": 45027.2,
+      "rss_steady_mib": 1729.5,
+      "rss_high_water_mib": 38938.5,
+      "prompt_eval_tok_s": 562.05,
+      "decode_tok_s": 18.68,
+      "first_byte_ms_warm": 131.1,
+      "first_byte_ms_cold": 205376.1,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 327680,
+      "per_slot_ctx": 163840,
+      "role": "smaller_increment",
+      "measured_at": "2026-12-09T23:06:57Z",
+      "mem_available_warm_mib": 80219.7,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 64927.4,
+      "margin_vs_floor_plus_cotenant_mib": 47519.4,
+      "worst_case_cache_margin_mib": 6559.4,
+      "predicted_mem_available_mib": 77600.0,
+      "delta_measured_minus_predicted_mib": 2619.7,
+      "gtt_used_mib": 42932.9,
+      "rss_steady_mib": 1783.2,
+      "rss_high_water_mib": 38939.6,
+      "prompt_eval_tok_s": 486.04,
+      "decode_tok_s": 19.02,
+      "first_byte_ms_warm": 144.8,
+      "first_byte_ms_cold": 298784.8,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 393216,
+      "per_slot_ctx": 196608,
+      "role": "smaller_increment",
+      "measured_at": "2026-12-09T23:13:55Z",
+      "mem_available_warm_mib": 79122.9,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 63830.6,
+      "margin_vs_floor_plus_cotenant_mib": 46422.6,
+      "worst_case_cache_margin_mib": 5462.6,
+      "predicted_mem_available_mib": 76750.0,
+      "delta_measured_minus_predicted_mib": 2372.9,
+      "gtt_used_mib": 44080.9,
+      "rss_steady_mib": 1788.0,
+      "rss_high_water_mib": 38942.5,
+      "prompt_eval_tok_s": 433.81,
+      "decode_tok_s": 17.82,
+      "first_byte_ms_warm": 160.2,
+      "first_byte_ms_cold": 403424.4,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 524288,
+      "per_slot_ctx": 262144,
+      "role": "candidate",
+      "measured_at": "2026-12-09T23:25:10Z",
+      "mem_available_warm_mib": 76717.3,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 61425.0,
+      "margin_vs_floor_plus_cotenant_mib": 44017.0,
+      "worst_case_cache_margin_mib": 3057.0,
+      "predicted_mem_available_mib": 75050.0,
+      "delta_measured_minus_predicted_mib": 1667.3,
+      "gtt_used_mib": 46376.9,
+      "rss_steady_mib": 1880.1,
+      "rss_high_water_mib": 38939.0,
+      "prompt_eval_tok_s": 356.08,
+      "decode_tok_s": 15.52,
+      "first_byte_ms_warm": 188.7,
+      "first_byte_ms_cold": 658790.4,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 622592,
+      "per_slot_ctx": 311296,
+      "role": "finer_step",
+      "measured_at": "2026-12-09T23:40:17Z",
+      "mem_available_warm_mib": 74872.2,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 59579.9,
+      "margin_vs_floor_plus_cotenant_mib": 42171.9,
+      "worst_case_cache_margin_mib": 1211.9,
+      "predicted_mem_available_mib": 73775.0,
+      "delta_measured_minus_predicted_mib": 1097.2,
+      "gtt_used_mib": 48098.8,
+      "rss_steady_mib": 1949.6,
+      "rss_high_water_mib": 38953.8,
+      "prompt_eval_tok_s": 313.77,
+      "decode_tok_s": 13.98,
+      "first_byte_ms_warm": 211.6,
+      "first_byte_ms_cold": 890058.6,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    },
+    {
+      "ctx_size": 655360,
+      "per_slot_ctx": 327680,
+      "role": "reject",
+      "measured_at": "2026-12-09T23:56:50Z",
+      "mem_available_warm_mib": 74299.6,
+      "floor_mib": 15292.3,
+      "margin_vs_floor_mib": 59007.3,
+      "margin_vs_floor_plus_cotenant_mib": 41599.3,
+      "worst_case_cache_margin_mib": 639.3,
+      "predicted_mem_available_mib": 73350.0,
+      "delta_measured_minus_predicted_mib": 949.6,
+      "gtt_used_mib": 48670.9,
+      "rss_steady_mib": 1991.7,
+      "rss_high_water_mib": 38939.1,
+      "prompt_eval_tok_s": 301.59,
+      "decode_tok_s": 13.42,
+      "first_byte_ms_warm": 221.4,
+      "first_byte_ms_cold": 975353.3,
+      "cached_ratio": 1.0,
+      "cached_ratio_reference": 1.0,
+      "verdict_passed": true,
+      "verdict_failing": []
+    }
+  ],
+  "baseline_samples": [
+    {
+      "measured_at": "2026-12-09T23:01:44Z",
+      "mem_available_warm_mib": 81334.5,
+      "gtt_used_mib": 41786.8,
+      "note": "repeated 262144 rung; the 3,554.4 MiB spread between the two samples is reported, not averaged"
+    },
+    {
+      "measured_at": "2026-12-10T00:28:26Z",
+      "mem_available_warm_mib": 77780.1,
+      "gtt_used_mib": 45027.2,
+      "note": "repeated 262144 rung; the 3,554.4 MiB spread between the two samples is reported, not averaged"
+    }
+  ],
+  "not_measured": [
+    {
+      "ctx_size": 786432,
+      "reason": "quiet-window preflight refused: local_idle_seconds < 120 s and other local lease holders present (contended host); computed cost recorded instead"
+    },
+    {
+      "ctx_size": 1048576,
+      "reason": "same quiet-window refusals; native maximum, above the F1 arithmetic boundary"
+    }
+  ],
+  "open_questions": [
+    "The prompt cache never filled to cache-ram during any rung (cache_peak parse reported 0 MiB / 0 prompts), so the worst-case check above is a computed overlay on measured headroom, not a measured full-cache figure.",
+    "The two 262144 samples differ by 3,554.4 MiB of warm MemAvailable (GTT used differs by 3,240.4 MiB), so single-rung differences below ~3.5 GiB are inside measurement noise.",
+    "786,432 and 1,048,576 were never measured: the host could not be quiet while other agent sessions held local leases. A quiet-window probe remains an open follow-up."
+  ]
+}

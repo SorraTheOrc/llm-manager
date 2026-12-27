@@ -267,8 +267,8 @@
       "steal_pct_pool1_two_sessions": 95.0,
       "worst_case_extra_reprefill_tokens": 11500000.0,
       "reprefill_pool_increase_pct": 26.3,
-      "warm_ceiling_one_slot_with_cochange": 258048.0,
-      "warm_ceiling_one_slot_without_cochange": 120000.0,
+      "warm_ceiling_one_slot_with_cochange": 651264.0,
+      "warm_ceiling_one_slot_without_cochange": 300000.0,
       "pool_size": 2
     },
     "accept_ceiling": {
@@ -537,9 +537,9 @@
           "geometry_steal_pct_pool1_two_sessions": 95.0,
           "geometry_worst_case_extra_reprefill_tokens": 11500000.0,
           "geometry_reprefill_pool_increase_pct": 26.3,
-          "geometry_warm_ceiling_with_cochange": 258048.0,
-          "geometry_warm_ceiling_without_cochange": 120000.0,
-          "note": "Weight bytes are shared across slots and are weight-independent of ctx, KV (q8_0) and the ~2.0 GiB/prompt checkpoint term. One slot buys a 258 048-token clamp only with three co-changed knobs, at a 95 % steal rate and up to 11.5 M tokens/day of extra re-prefill."
+          "geometry_warm_ceiling_with_cochange": 651264.0,
+          "geometry_warm_ceiling_without_cochange": 300000.0,
+          "note": "Weight bytes are shared across slots and are weight-independent of ctx, KV (q8_0) and the per-prompt checkpoint term, which itself scales with the per-slot context. One slot buys a 651,264-token clamp only with three co-changed knobs, at a 95 % steal rate and up to 11.5 M tokens/day of extra re-prefill."
         },
         "local_share": {
           "token_share_delta_pp": 0.0197,

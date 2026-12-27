@@ -62,7 +62,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import proxy.observability as observability
 import proxy.provider as provider
+import proxy.session as session_registry
 import pytest
 from fastapi import Response
 from test_prefill_eta_warm_fit import (
@@ -168,26 +170,48 @@ def _seed_calibration(tokens: int = 100_000, ms_per_token: float = 3.9) -> None:
 
 @contextmanager
 def _guard_patches(
-    tokens: int, cached_ratio: float = 0.0, skip_reason: str | None = None
+    tokens: int,
+    cached_ratio: float = 0.0,
+    skip_reason: str | None = None,
+    measured_n_past: int | None = None,
 ):
     """Patch the estimate pipeline so the guard costs a known prompt size.
 
     *skip_reason* forces the local-eligibility gate to skip the local entry
     with that reason (used to reach the non-admission skip paths), and leaves
     today's ``(False, None)`` admission untouched when omitted.
+
+    *measured_n_past* stubs the residency resolver with a measured resident
+    prefix for this prompt (LP-0MWM0CT2J006H0RX): without it an unmeasured
+    prompt is priced conservatively whole-cold, so a warm-ETA fixture must
+    supply measured residency for the warm price it is asserting.
     """
-    with (
-        patch(
-            "proxy.provider._estimate_effective_prompt_tokens_for_routing",
-            new=AsyncMock(return_value=tokens),
-        ),
-        patch("proxy.provider._get_tokenizer_for_model", lambda *_: (None, 1.0)),
-        patch(
-            "proxy.provider._should_skip_local",
-            lambda *a, **k: (skip_reason is not None, skip_reason),
-        ),
-        patch("proxy.provider._get_cached_ratio", lambda *_: cached_ratio),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "proxy.provider._estimate_effective_prompt_tokens_for_routing",
+                new=AsyncMock(return_value=tokens),
+            )
+        )
+        stack.enter_context(
+            patch("proxy.provider._get_tokenizer_for_model", lambda *_: (None, 1.0))
+        )
+        stack.enter_context(
+            patch(
+                "proxy.provider._should_skip_local",
+                lambda *a, **k: (skip_reason is not None, skip_reason),
+            )
+        )
+        stack.enter_context(
+            patch("proxy.provider._get_cached_ratio", lambda *_: cached_ratio)
+        )
+        if measured_n_past is not None:
+            stack.enter_context(
+                patch(
+                    "proxy.provider._resolve_eta_residency",
+                    return_value=(measured_n_past, None),
+                )
+            )
         yield
 
 
@@ -360,7 +384,10 @@ async def test_warm_cache_prompt_is_admitted_and_queued(mixed_model_config, capl
         patch("proxy.server.proxy_to_remote", _remote),
         patch("proxy.provider._get_local_concurrency_info", concurrency),
         patch("proxy.provider.request_priority", return_value="low"),
-        _guard_patches(tokens=20_000, cached_ratio=0.9),
+        # A cache-warm prompt has a measured resident prefix (90 %); an
+        # unmeasured prompt is priced conservatively whole-cold instead
+        # (LP-0MWM0CT2J006H0RX).
+        _guard_patches(tokens=20_000, cached_ratio=0.9, measured_n_past=18_000),
     ):
         task = asyncio.create_task(
             provider.proxy_with_fallback(
@@ -3531,8 +3558,39 @@ def _capacity_cfg(**server_overrides) -> dict:
     The seeded cold window prices a 40k-token prompt at 3.9 * 1.2 = 4.68
     ms/token, so the capacity for the 90 s deadline is ~19 230 tokens —
     derived in each row, never hard-coded.
+
+    ``local_admission_guard_eta_percentile_min_tokens`` is raised above every
+    fixture prompt so the ETA uses the fast solitary calibration while the
+    capacity keeps the slow cold rate (LP-0MWM0CT2J006H0RX): with unmeasured
+    residency the conservative whole-cold price otherwise exceeds the deadline
+    on every capacity row, and the distinct capacity reason could not be
+    isolated.
     """
-    return _queue_cfg(local_prefill_deadline_seconds=90, **server_overrides)
+    return _queue_cfg(
+        local_prefill_deadline_seconds=90,
+        local_admission_guard_eta_percentile_min_tokens=1_000_000,
+        **server_overrides,
+    )
+
+
+def _seed_capacity_windows(
+    tokens: int = 40_000,
+    cold_ms_per_token: float = 3.9,
+    solitary_ms_per_token: float = 1.0,
+) -> None:
+    """Calibrate the cold (capacity) and solitary (ETA) windows apart.
+
+    The cold window sets the capacity (slow, 3.9 * 1.2 = 4.68 ms/token); the
+    solitary window prices the ETA (1.0 * 1.2 = 1.2 ms/token), so a prompt
+    above the capacity but inside the deadline isolates the capacity bound.
+    """
+    for _ in range(6):
+        prefill_eta.record_cold_measured_sample(
+            "Qwen3", tokens, 0.0, tokens, tokens * cold_ms_per_token
+        )
+        prefill_eta.record_dispatch_sample(
+            "Qwen3", tokens, 0.0, tokens * solitary_ms_per_token
+        )
 
 
 def _capacity_tokens(config: dict, tokens: int = 40_000) -> int:
@@ -3552,7 +3610,7 @@ async def test_direct_dispatch_capacity_refusal_falls_through_to_remote(
     not ``prefill_eta_exceeds_deadline``, because the predicted-warm ETA alone
     would have admitted it."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2  # still inside the same (16 384–65 536) bucket
@@ -3602,7 +3660,7 @@ async def test_direct_dispatch_admits_exactly_the_capacity(
     cold basis is admitted and dispatched locally (the comparison is ``>``),
     so an off-by-one cannot start refusing feasible prompts."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     calls: list[str] = []
@@ -3634,6 +3692,73 @@ async def test_direct_dispatch_admits_exactly_the_capacity(
 
 
 @pytest.mark.asyncio
+async def test_free_pool_deadline_price_applies_with_a_decoder_only_neighbour(
+    mixed_model_config, caplog
+):
+    """LP-0MXUAJS6G005RHW3 AC1/AC2: the production alternating-line pattern.
+
+    On 2026-12-19 session 01a28d18-33e6-7208-9768-b8710c745ea9 was admitted on
+    `busy_slots=0` lines with `budget_tokens=46153` and refused on
+    `busy_slots=1 in_flight_prefills=0 gate_occupancy=0` lines with
+    `budget_tokens=25000 deadline_capacity_tokens=unknown` for 30 869-38 451
+    new-token prompts. A slot running a decode is not a busy prefill gate, so
+    the cap is raised to the deadline capacity and the guard line says both
+    the cap it used and why.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    config = _queue_cfg(
+        local_prefill_deadline_seconds=180,
+        contention_queue_max_wait_seconds=120,
+        local_admission_guard_eta_percentile_min_tokens=1_000_000,
+        local_cold_prefill_budget_tokens=25_000,
+        local_free_pool_deadline_price=True,
+    )
+    _seed_capacity_windows()
+    prompt = 30_000
+    capacity = _capacity_tokens(config, tokens=prompt)
+    assert 25_000 < prompt < capacity, (
+        "fixture must sit between the flat cap and the deadline capacity"
+    )
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):
+        calls.append("remote")
+        return _ok_response()
+
+    with (
+        patch("proxy.router.proxy_to_local", _local),
+        patch("proxy.server.proxy_to_remote", _remote),
+        # One free slot, one decoder occupying another; no prefill in flight.
+        patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(1, 2)),
+        patch("proxy.provider._local_gate_occupancy", return_value=(1, 0)),
+        patch("proxy.provider.request_priority", return_value="low"),
+        _guard_patches(tokens=prompt),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(), "v1/chat/completions", mixed_model_config, config,
+        )
+
+    assert result.status_code == 200
+    assert calls == ["local"], (
+        "a decoder-only neighbour blocks no prefill gate; the deadline cap must "
+        f"admit a {prompt}-token prompt, got {calls}"
+    )
+    line = next(
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith("local_admission_guard decision=")
+    )
+    assert "busy_slots=1 in_flight_prefills=0 gate_occupancy=0" in line
+    assert f"budget_tokens={capacity}" in line
+    assert f"deadline_capacity_tokens={capacity}" in line
+    assert "free_pool_deadline_price=true" in line
+    assert "budget_cap_reason=free_pool_deadline_price" in line
+
+
+@pytest.mark.asyncio
 async def test_observe_policy_admits_the_capacity_refusal(
     mixed_model_config, caplog
 ):
@@ -3642,7 +3767,7 @@ async def test_observe_policy_admits_the_capacity_refusal(
     ``enforced=false``) and still dispatches locally — restoring today's
     routing while the number is validated in the log."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg(local_admission_guard_policy="observe")
     capacity = _capacity_tokens(config)
     calls: list[str] = []
@@ -3746,7 +3871,7 @@ async def test_pin_local_capacity_refusal_is_promoted_not_refused(
     the direct (free-slot) and the queue (busy-slot) paths that used to return
     the retryable deferrable 429 now serve remotely: ``200``, ``calls ==
     ["remote"]``, no local-admission refusal body and no retry timer."""
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -3807,7 +3932,7 @@ async def test_capacity_refusal_not_downgraded_by_coarse_fallback_reason(
     previously masked the capacity reason so the pin stayed and the refusal
     answered ``deferrable`` with a retry timer."""
     caplog.set_level(logging.INFO, logger="llama-proxy")
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -3855,7 +3980,7 @@ async def test_capacity_refusal_payload_keeps_reason_and_no_timer():
     verdict and no retry timer — the payload contract the observed 429
     violated (it answered ``local_admission_guard`` / ``deferrable`` /
     ``retryable``)."""
-    _seed_calibration(tokens=40_000, ms_per_token=3.9)
+    _seed_capacity_windows()
     config = _capacity_cfg()
     capacity = _capacity_tokens(config)
     prompt = capacity * 2
@@ -4047,7 +4172,13 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
         # Free slot: the direct-dispatch guard is the one that emits the line.
         patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(0, 1)),
         patch("proxy.provider.request_priority", return_value="low"),
-        _guard_patches(tokens=PINNED_TOKENS, cached_ratio=PINNED_CACHED_RATIO),
+        _guard_patches(
+            tokens=PINNED_TOKENS,
+            cached_ratio=PINNED_CACHED_RATIO,
+            # Measured resident prefix: the warm price is pinned on evidence,
+            # not on the predicted ratio (LP-0MWM0CT2J006H0RX).
+            measured_n_past=PINNED_TOKENS - PINNED_NEW_TOKENS,
+        ),
     ):
         result = await provider.proxy_with_fallback(
             _DummyRequest(),
@@ -4100,3 +4231,488 @@ async def test_warm_guard_line_attributes_an_over_priced_eta(
         prefill_eta.MAX_CODED_MS_PER_TOKEN, abs=1e-3
     )
     assert coded_tokens * coded_ms / 1000.0 > 0.8 * eta_s
+
+# ---------------------------------------------------------------------------
+# Recorded warm-prompt regression (LP-0MXUB6XBL009R0HK, parent
+# LP-0MXUAIZFZ004KO2E)
+#
+# 2026-12-18 18:36:09 session herdr-1797618818-2668634-11120:
+#   routing_check provider=local-qwen model=Qwen estimated_tokens=34219
+#     new_tokens=4 cached_ratio=1.00 cache_state=warm
+#   local_admission_guard decision=reject reason=prefill_budget_exceeded
+#     new_tokens=34215 budget_tokens=25000 capacity_basis=cold
+#     deadline_capacity_tokens=unknown eta_pricing_basis=measured
+#     eta_pricing_ratio=0.0001
+#   local_admission_guard_direct_fallback ... reason=prefill_budget_exceeded
+#     free_slot=true → routing to next provider
+#
+# The deployed llama.cpp /slots snapshot reports no n_past and carries the
+# cached prefix separately: n_prompt_tokens=34219,
+# n_prompt_tokens_cache=34215, n_prompt_tokens_processed=4. Reading the
+# processed count as the resident prefix priced 34215 new tokens against the
+# 25 000 flat cap and bounced a warm prompt remote. This test replays the
+# provider path end-to-end with that exact payload, built through the real
+# derive_slots_from_payload() snapshot derivation: the recorded warm case must
+# dispatch locally, never remote.
+#
+# LP-0MXUAJQS60060IO4: the misread fix (the cached prefix is the resident
+# prefix, never n_prompt_tokens_processed) landed, so this regression is now a
+# plain green test; the xfail marker that named the fix children is removed.
+# ---------------------------------------------------------------------------
+
+RECORDED_WARM_SESSION = "herdr-1797618818-2668634-11120"
+RECORDED_WARM_TOKENS = 34_219
+RECORDED_WARM_NEW_TOKENS = 4
+RECORDED_WARM_CACHED_TOKENS = RECORDED_WARM_TOKENS - RECORDED_WARM_NEW_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_recorded_warm_prompt_slot_snapshot_dispatches_local(
+    mixed_model_config, caplog
+):
+    """End-to-end replay of the recorded 18:36:09 warm prompt.
+
+    A warm ``routing_check`` (estimated 34219, new_tokens 4, cache_state=warm)
+    paired with the deployed ``/slots`` shape (``n_prompt_tokens=34219``,
+    ``n_prompt_tokens_cache=34215``, ``n_prompt_tokens_processed=4``) must be
+    admitted locally by the admission guard — no ``prefill_budget_exceeded``
+    refusal and no remote dispatch.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):  # pragma: no cover - must never run
+        calls.append("remote")
+        return _ok_response()
+
+    payload = [
+        {
+            "id": 0,
+            "is_processing": True,
+            "n_prompt_tokens": RECORDED_WARM_TOKENS,
+            "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+            "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+        }
+    ]
+    derived = observability.derive_slots_from_payload(payload)
+    assert derived is not None
+    _available, _total, slots = derived
+
+    previous_cache = list(observability._last_slot_details_cache)
+    previous_at = observability._last_slot_details_at
+    previous_owners = dict(session_registry._slot_owners)
+    try:
+        observability._last_slot_details_cache[:] = [dict(s) for s in slots]
+        observability._last_slot_details_at = time.monotonic() - 0.5
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners[("", 0)] = RECORDED_WARM_SESSION
+        with (
+            patch("proxy.router.proxy_to_local", _local),
+            patch("proxy.server.proxy_to_remote", _remote),
+            # Free slot: the direct-dispatch admission guard is the one the
+            # recorded case hit.
+            patch(
+                "proxy.provider._get_local_concurrency_info",
+                _MutableConcurrency(0, 1),
+            ),
+            patch("proxy.provider.request_priority", return_value="low"),
+            _guard_patches(
+                tokens=RECORDED_WARM_TOKENS,
+                cached_ratio=RECORDED_WARM_CACHED_TOKENS
+                / RECORDED_WARM_TOKENS,
+            ),
+        ):
+            result = await provider.proxy_with_fallback(
+                _DummyRequest(
+                    headers={
+                        "X-Local-Preference": "local-preferred",
+                        "x-session-id": RECORDED_WARM_SESSION,
+                    }
+                ),
+                "v1/chat/completions",
+                mixed_model_config,
+                # The recorded refusal carried the flat 25 000 cap
+                # (budget_tokens=25000), so the deadline raise is off.
+                _queue_cfg(
+                    local_cold_prefill_budget_tokens=25_000,
+                    local_free_pool_deadline_price=False,
+                ),
+            )
+    finally:
+        observability._last_slot_details_cache[:] = previous_cache
+        observability._last_slot_details_at = previous_at
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners.update(previous_owners)
+
+    assert result.status_code == 200, f"got {result.status_code}"
+    assert calls == ["local"], (
+        "a warm 34219-token prompt whose /slots snapshot reports "
+        f"n_prompt_tokens_cache={RECORDED_WARM_CACHED_TOKENS} and only "
+        f"{RECORDED_WARM_NEW_TOKENS} new tokens must dispatch locally, not "
+        f"remote; got {calls}"
+    )
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "routing_check " in messages
+    assert "cache_state=warm" in messages
+    assert "new_tokens=4 " in messages
+    assert "reason=prefill_budget_exceeded" not in messages
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXUAJQS60060IO4 — the resident prefix is the cached prefix, never
+# n_prompt_tokens_processed
+#
+# The deployed llama.cpp build reports the prompt state as
+# ``n_prompt_tokens`` / ``n_prompt_tokens_cache`` / ``n_prompt_tokens_processed``
+# and no ``n_past``. Reading ``n_prompt_tokens_processed`` (newly prefilled
+# tokens) as the resident prefix priced a warm 34 219-token prompt at 34 215
+# cold tokens; the ladder must read ``n_prompt_tokens_cache`` (falling back to
+# ``n_past`` on older builds) and treat unknown as unknown. Prefill-progress
+# reporting keeps its own field, unchanged.
+# ---------------------------------------------------------------------------
+
+DEPLOYED_WARM_PAYLOAD = [
+    {
+        "id": 0,
+        "is_processing": True,
+        "n_prompt_tokens": RECORDED_WARM_TOKENS,
+        "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+        "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+    }
+]
+
+
+@pytest.fixture
+def _isolate_slot_snapshot():
+    """Save/restore the cached ``/slots`` snapshot and ownership registry."""
+    previous_cache = list(observability._last_slot_details_cache)
+    previous_at = observability._last_slot_details_at
+    previous_owners = dict(session_registry._slot_owners)
+    try:
+        yield
+    finally:
+        observability._last_slot_details_cache[:] = previous_cache
+        observability._last_slot_details_at = previous_at
+        session_registry._slot_owners.clear()
+        session_registry._slot_owners.update(previous_owners)
+
+
+def _install_slots_snapshot(payload: list, owner_session: str) -> dict:
+    """Derive *payload* through the real snapshot path and install it."""
+    derived = observability.derive_slots_from_payload(payload)
+    assert derived is not None
+    _available, _total, slots = derived
+    observability._last_slot_details_cache[:] = [dict(s) for s in slots]
+    observability._last_slot_details_at = time.monotonic() - 0.5
+    session_registry._slot_owners.clear()
+    session_registry._slot_owners[("", 0)] = owner_session
+    return slots[0]
+
+
+def test_derived_snapshot_separates_cached_prefix_from_progress(
+    _isolate_slot_snapshot,
+):
+    """AC1/AC2: the snapshot carries the cached prefix as its own field.
+
+    ``cached_prefix_tokens`` is ``n_prompt_tokens_cache`` (34 215), while
+    ``context_tokens`` keeps the prefill-progress semantics (4) — the two
+    quantities are no longer overloaded onto one field.
+    """
+    slot = _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+    assert slot["cached_prefix_tokens"] == RECORDED_WARM_CACHED_TOKENS
+    assert slot["context_tokens"] == RECORDED_WARM_NEW_TOKENS
+
+
+def test_resolve_resident_prefix_prices_cached_prefix_not_processed(
+    _isolate_slot_snapshot,
+):
+    """AC1/AC3: the ladder returns the cached-prefix count, not the
+    processed count, and the recorded case prices ~4 new tokens.
+    """
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    facts = provider.resolve_resident_prefix(
+        RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == RECORDED_WARM_CACHED_TOKENS, (
+        "the resident prefix must be n_prompt_tokens_cache "
+        f"({RECORDED_WARM_CACHED_TOKENS}), not n_prompt_tokens_processed "
+        f"({RECORDED_WARM_NEW_TOKENS})"
+    )
+    assert facts.reuse_ratio == pytest.approx(
+        RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS
+    )
+    # The recorded regression's price: ~4 new tokens, never 34 215.
+    priced_new_tokens = RECORDED_WARM_TOKENS - min(
+        facts.n_past_actual, RECORDED_WARM_TOKENS
+    )
+    assert priced_new_tokens == RECORDED_WARM_NEW_TOKENS
+
+
+def test_resolve_resident_prefix_eta_pricing_uses_cached_prefix(
+    _isolate_slot_snapshot,
+):
+    """The admission guard's ETA prices from the cached-prefix measurement."""
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    measured_n_past, facts = provider._resolve_eta_residency(
+        None, RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert measured_n_past == RECORDED_WARM_CACHED_TOKENS
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+
+
+def test_unknown_cached_prefix_stays_unknown(_isolate_slot_snapshot):
+    """A build reporting only ``n_prompt_tokens_processed`` leaves the
+    prefix **unknown**: rung 1 must not fire on the processed count.
+    """
+    _install_slots_snapshot(
+        [
+            {
+                "id": 0,
+                "is_processing": True,
+                "n_prompt_tokens": RECORDED_WARM_TOKENS,
+                "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+            }
+        ],
+        RECORDED_WARM_SESSION,
+    )
+
+    facts = provider.resolve_resident_prefix(
+        RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    # Unknown size + live ownership: the restore-path rung, never a measured
+    # 4-token prefix.
+    assert facts.source == provider.RESIDENCY_SOURCE_SESSION_SLOT
+    assert facts.n_past_actual is None
+
+
+def test_cached_prefix_falls_back_to_n_past(_isolate_slot_snapshot):
+    """An older build with ``n_past`` and no cache field still measures."""
+    _install_slots_snapshot([{"id": 0, "n_past": 500}], "sess-old-build")
+
+    facts = provider.resolve_resident_prefix("sess-old-build", 1_000)
+
+    assert facts.source == provider.RESIDENCY_SOURCE_MEASURED
+    assert facts.n_past_actual == 500
+
+
+def test_prefill_progress_source_semantics_unchanged():
+    """AC2: the progress consumer keeps ``max(n_past, n_prompt_tokens_processed)``."""
+    assert (
+        observability._slot_context_tokens(
+            {"n_past": 10, "n_prompt_tokens_processed": 4}
+        )
+        == 10
+    )
+    # Deployed shape: progress is the processed count, as before.
+    assert (
+        observability._slot_context_tokens(
+            {
+                "n_prompt_tokens": RECORDED_WARM_TOKENS,
+                "n_prompt_tokens_cache": RECORDED_WARM_CACHED_TOKENS,
+                "n_prompt_tokens_processed": RECORDED_WARM_NEW_TOKENS,
+            }
+        )
+        == RECORDED_WARM_NEW_TOKENS
+    )
+    assert observability._slot_context_tokens({}) is None
+
+
+def test_cached_prefix_source_preference():
+    """AC1: the cached-prefix source prefers the cache field, then ``n_past``,
+    and never the processed count.
+    """
+    assert (
+        observability._slot_cached_prefix_tokens(
+            {"n_prompt_tokens_cache": 7, "n_past": 3}
+        )
+        == 7
+    )
+    assert observability._slot_cached_prefix_tokens({"n_past": 3}) == 3
+    assert (
+        observability._slot_cached_prefix_tokens(
+            {"n_prompt_tokens_processed": 4}
+        )
+        is None
+    )
+    assert observability._slot_cached_prefix_tokens({}) is None
+
+
+def test_admission_reserve_live_pricing_uses_cached_prefix(_isolate_slot_snapshot):
+    """The reservation path prices the reusable prefix from the cached prefix."""
+    _install_slots_snapshot(DEPLOYED_WARM_PAYLOAD, RECORDED_WARM_SESSION)
+
+    ratio, source = admission_reserve._resolve_cached_ratio(
+        0.0, RECORDED_WARM_SESSION, RECORDED_WARM_TOKENS
+    )
+
+    assert source == "live"
+    assert ratio == pytest.approx(
+        RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate/guard pricing reconciliation (LP-0MXUAJRHO005ROMN)
+#
+# The routing gate can prove a prompt warm (`cached_ratio=1.00`,
+# `new_tokens=4`) while the admission guard's own measured prefix is
+# implausibly small (the recorded 4-token/34 215-cold split). Reconciliation
+# prices from the gate's warm evidence when that evidence is concrete
+# (`cached_ratio >= 0.9`) AND the guard resolved a measured prefix; a
+# genuinely unmeasured prompt still prices whole-cold (LP-0MWM0CT2J006H0RX).
+# ---------------------------------------------------------------------------
+
+def _gate_guard_config():
+    return _queue_cfg(
+        local_cold_prefill_budget_tokens=25_000,
+        local_free_pool_deadline_price=False,
+    )
+
+
+def test_gate_warm_reconciles_implausibly_small_guard_measured_prefix(caplog):
+    """AC1/AC3: gate-confirmed warm cache overrides a tiny measured prefix."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        1.0,
+        "low",
+        residency_measured=True,
+        measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        gate_cached_ratio=1.0,
+        gate_new_tokens=RECORDED_WARM_NEW_TOKENS,
+    )
+
+    assert decision.admit is True
+    assert decision.reason != "prefill_budget_exceeded"
+    assert decision.new_tokens == RECORDED_WARM_NEW_TOKENS
+    # Both estimators' prices stay on the decision.
+    assert decision.guard_new_tokens == RECORDED_WARM_CACHED_TOKENS
+    assert decision.gate_new_tokens == RECORDED_WARM_NEW_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GATE
+
+    prefill_eta.record_guard_decision(decision, model="Qwen3", priority="low")
+    line = "\n".join(
+        r.getMessage()
+        for r in caplog.records
+        if "local_admission_guard" in r.getMessage()
+    )
+    assert "new_tokens=4 " in line
+    assert f"gate_new_tokens={RECORDED_WARM_NEW_TOKENS}" in line
+    assert f"guard_new_tokens={RECORDED_WARM_CACHED_TOKENS}" in line
+    assert "new_tokens_source=gate" in line
+    assert "gate_cached_ratio=1.0000" in line
+
+
+def test_unmeasured_residency_still_prices_cold_despite_warm_gate():
+    """AC2: unmeasured residency keeps the LP-0MWM0CT2J006H0RX cold price."""
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        1.0,
+        "low",
+        residency_measured=False,
+        measured_n_past=None,
+        gate_cached_ratio=1.0,
+        gate_new_tokens=RECORDED_WARM_NEW_TOKENS,
+    )
+
+    assert decision.admit is False
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.new_tokens == RECORDED_WARM_TOKENS
+    assert decision.pricing_basis == prefill_eta.PRICING_BASIS_COLD_ASSUMED
+    assert decision.guard_new_tokens == RECORDED_WARM_TOKENS
+    assert decision.gate_new_tokens == RECORDED_WARM_NEW_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GUARD
+
+
+def test_gate_ratio_below_the_warm_threshold_does_not_reconcile():
+    """A weak gate ratio is not concrete warmth evidence (bare guess guard)."""
+    _seed_calibration(tokens=RECORDED_WARM_TOKENS, ms_per_token=3.9)
+
+    decision = prefill_eta.evaluate_admission(
+        _gate_guard_config(),
+        "Qwen3",
+        RECORDED_WARM_TOKENS,
+        0.89,
+        "low",
+        residency_measured=True,
+        measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        gate_cached_ratio=0.89,
+        gate_new_tokens=int(RECORDED_WARM_TOKENS * 0.11),
+    )
+
+    assert decision.admit is False
+    assert decision.reason == "prefill_budget_exceeded"
+    assert decision.guard_new_tokens == RECORDED_WARM_CACHED_TOKENS
+    assert decision.new_tokens_source == prefill_eta.NEW_TOKENS_SOURCE_GUARD
+
+
+@pytest.mark.asyncio
+async def test_gate_warm_with_tiny_guard_measured_prefix_dispatches_local(
+    mixed_model_config, caplog
+):
+    """Recorded warm prompt end-to-end with a tiny guard measurement still local."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    calls: list[str] = []
+
+    async def _local(_req, _path):
+        calls.append("local")
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):  # pragma: no cover - must never run
+        calls.append("remote")
+        return _ok_response()
+
+    with (
+        patch("proxy.router.proxy_to_local", _local),
+        patch("proxy.server.proxy_to_remote", _remote),
+        patch(
+            "proxy.provider._get_local_concurrency_info",
+            _MutableConcurrency(0, 1),
+        ),
+        patch("proxy.provider.request_priority", return_value="low"),
+        # The gate trusts the recorded warm ratio, while the guard's own
+        # measured prefix covers only 4 tokens of the 34 219-token prompt.
+        _guard_patches(
+            tokens=RECORDED_WARM_TOKENS,
+            cached_ratio=RECORDED_WARM_CACHED_TOKENS / RECORDED_WARM_TOKENS,
+            measured_n_past=RECORDED_WARM_NEW_TOKENS,
+        ),
+    ):
+        result = await provider.proxy_with_fallback(
+            _DummyRequest(
+                headers={
+                    "X-Local-Preference": "local-preferred",
+                    "x-session-id": RECORDED_WARM_SESSION,
+                }
+            ),
+            "v1/chat/completions",
+            mixed_model_config,
+            _gate_guard_config(),
+        )
+
+    assert result.status_code == 200, f"got {result.status_code}"
+    assert calls == ["local"], (
+        "a gate-confirmed warm prompt with an implausibly small guard "
+        f"measurement must dispatch locally, not remote; got {calls}"
+    )
+    messages = " ".join(r.getMessage() for r in caplog.records)
+    assert "reason=prefill_budget_exceeded" not in messages
+    assert "new_tokens_source=gate" in messages

@@ -35,15 +35,15 @@
 #   management). Example:
 #
 #     models:
-#       qwen3:
+#       qwen:
 #         providers:
-#           - name: local-qwen3-server-1
+#           - name: local-qwen-server-1
 #             type: local
-#             llama_model: Qwen3
+#             llama_model: Qwen
 #             endpoint: http://192.168.0.199:8080
-#           - name: local-qwen3-server-2
+#           - name: local-qwen-server-2
 #             type: local
-#             llama_model: Qwen3
+#             llama_model: Qwen
 #             endpoint: http://192.168.0.200:8080
 #
 # FreeUsageLimitError cooldown (LP-0MSMCM5UG00378G8):
@@ -242,7 +242,7 @@
 #   assistant-model:
 #     type: local
 #     aliases: ["assistant", "asst"]
-#     llama_model: gemma4
+#     llama_model: Qwen
 #     system_prompt:
 #       mode: "prepend"   # "override" or "prepend" (required)
 #       file: "proxy/prompts/assistant.txt"  # path relative to repo root
@@ -429,7 +429,7 @@ models:
     - embeddings
     - embed
   # Private model: the local route only — no remote tier, so nothing here can
-  # be promoted. Uses the Qwen3 llama_model. A request still DEFERS when the
+  # be promoted. Uses the Qwen llama_model. A request still DEFERS when the
   # local slot is busy: it queues, and a ``local-preferred`` request that
   # cannot fit the wait budget gets the retryable 429 with real retry timing
   # (unchanged behaviour, never a paid fallback). ``local-preferred`` promotion
@@ -437,14 +437,19 @@ models:
   # promote: its prompts are bounded by the local capacity limits instead.
   private:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
     aliases:
     - private
     force_full_prompt: true
-    tokenizer: qwen3
-  # Cascading fallback: local Qwen3 first, then MunitoAI, then OpenCode Go,
+    # Live tokenizer (LP-0MXFC2AGX003PAQV): the version-free `qwen` entry
+    # (renamed from the Qwen4 entry of LP-0MXFC28I70071WZQ) holds
+    # Qwen4-35B-A3B's tokenizer-compat file, which matches the server's own
+    # /tokenize exactly; the retained Qwen3.6 file over-counts decomposed
+    # Unicode.
+    tokenizer: qwen
+  # Cascading fallback: local Qwen first, then MunitoAI, then OpenCode Go,
   # OpenCode Go #2, then DeepSeek direct.
   # Slot exhaustion on the local model falls through to remote tiers.
   # Requires OPENCODE_API_KEY and DEEPSEEK_API_KEY env vars (or pi auth.json fallback).
@@ -463,10 +468,10 @@ models:
   # entry share one rate_limit_rpm window — only the behaviour differs.
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: opencode-go-3
         priorities: [low, medium, high]
         display_name: OpenCode Go 3
@@ -655,15 +660,17 @@ models:
     force_full_prompt: true
     # Native tokenizer for exact routing/persistence token estimates
     # (LP-0MSEQ71IF0003FRT); replaces the server-level
-    # token_estimate_multiplier heuristic for this model.
-    tokenizer: qwen3
+    # token_estimate_multiplier heuristic for this model. Bound to the live
+    # version-free `qwen` entry (LP-0MXFC2AGX003PAQV; formerly the Qwen4
+    # entry, LP-0MXFC28I70071WZQ).
+    tokenizer: qwen
 
   author:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       # MunitoAI Free: free-tier remote fallback, sits immediately after
       # local. Uses a separate auth.json key (``munitoai-free`` →
       # ``MUNITOAI_FREE_API_KEY``). No available_times window — eligible
@@ -818,8 +825,8 @@ models:
     aliases:
     - author
     force_full_prompt: true
-    # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen3-native counts.
-    tokenizer: qwen3
+    # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen4-native counts.
+    tokenizer: qwen
     # Wiki authoring guidelines (LP-0MUYJHQ2W002I0CE, LP-0MV5S5IMX0091DZ5):
     # auto-inject proxy/prompts/author.txt so authoring terminology,
     # openness classification, citation and first-mention naming rules apply
@@ -832,10 +839,10 @@ models:
 
   code:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       # MunitoAI Free: free-tier remote fallback, sits immediately after
       # local. Uses a separate auth.json key (``munitoai-free`` →
       # ``MUNITOAI_FREE_API_KEY``). No available_times window — eligible
@@ -990,8 +997,8 @@ models:
     aliases:
     - code
     force_full_prompt: true
-    # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen3-native counts.
-    tokenizer: qwen3
+    # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen4-native counts.
+    tokenizer: qwen
 
   # Remote-only compaction summarizer chain (LP-0MTT0O74N009E7N2): the
   # proxy-side session compaction summarizer routes through here instead of
@@ -1437,7 +1444,7 @@ server:
   # ratio check becomes unreachable dead code (LP-0MSI2M5BT004BCDP).
   #
   # CAVEAT (ctx-size eval F2/F3, LP-0MSAOQTJS000FFVM): prompt token estimates
-  # use tiktoken (cl100k), which undercounts Qwen3-native tokens ~1.69x for
+  # use tiktoken (cl100k), which undercounts Qwen-native tokens ~1.69x for
   # dense prose. A prompt can pass this clamp yet exceed the KV slot at decode
   # time -> llama-server HTTP 400 -> remote fallback. See docs/llama-router.md
   # and follow-up LP-0MSEGPO77005CYCQ (token_estimate_multiplier / native
@@ -1482,14 +1489,36 @@ server:
   # problem, not a capacity one. Resolves to 120000 at 1-2 slots (physical
   # clamp 258048 / 126976) and is still bounded by the 83285 physical clamp
   # at 3 slots.
-  local_large_context_warm_cache_threshold: 120000
+  #
+  # RAISED 120000 -> 300000 by LP-0MXGHV5TT0045D1W with the window raise
+  # (models.ini [Qwen] ctx-size 262144 -> 655360, adopted by
+  # LP-0MXGHV50F002J7BU from the measured ladder in
+  # docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md). DERIVED, not
+  # chosen: it is the economic-ceiling ratio applied to the new window —
+  #   round(0.4578 x 655360) = 300,024 -> 300,000 (rounded down to a clean
+  #   thousand so the cap stays below the physical clamp)
+  # so the share of the window that may route local is unchanged while the
+  # absolute the operator actually experiences grows with the window. At the
+  # shipped 4-slot geometry (LP-0MXXWGOKK004NA6U) the physical clamp is
+  # 655360 // 4 - 4096 = 159,744 and it caps the effective warm threshold
+  # (min(159744, 300000) = 159744); the configured 300,000 absolute remains
+  # an upper bound, and the economic cap binds only at <= 2 slots.
+  #
+  # LATENCY CONSEQUENCE (measured, child 3 of LP-0MXFC2R2Q001QFV1): prompt
+  # processing at the new window runs 301.6 t/s versus 562.4 t/s at 262144, so
+  # a COLD 300,000-token prompt now prefills in ~995 s (versus ~213 s for the
+  # old 120,000 cap at the old throughput). That is the price of serving long
+  # sessions locally instead of diverting them; warm prompts are unaffected
+  # (measured warm first byte 221 ms, cached_ratio 1.000 across the ladder).
+  # Lower this value (and the ratio with it) if the cold tail is unacceptable.
+  local_large_context_warm_cache_threshold: 300000
 
   # Engine cross-check divergence threshold, in percent
   # (LP-0MVNWULLI006ZYXX). The proxy-usage-analysis report compares its
   # proxy-inferred per-phase slot-seconds (prefill / decode, from the proxy
   # log's stream and first-byte events) against llama-server's own summed
   # per-task eval durations (`prompt eval time` / `eval time`, attributed to
-  # the Qwen3 child port). When a phase's ABSOLUTE percentage delta exceeds
+  # the Qwen child port). When a phase's ABSOLUTE percentage delta exceeds
   # this value the report raises a warning recommendation (severity medium;
   # high at >= 2x the threshold).
   #
@@ -1550,8 +1579,16 @@ server:
   #   LP-0MVN3KMGI009BZ0D once shipped) is evaluated against the *measured*
   #   new-token count rather than the predicted one.
   #
-  # Default: 0.5 (50 % of the prompt must still be resident).
-  local_resident_prefix_min_ratio: 0.5
+  # Default: 0.45 (shipped default — 45 % of the prompt must still be
+  # resident), tuned from 0.50 by LP-0MXRHC70A0063RQW: admits near-threshold
+  # large prompts
+  # (measured reuse ratio 0.45-0.50 whose priced new_tokens fit the rung-4
+  # cold cap, `local_large_context_cold_cache_threshold`: 38 000) at rung 2
+  # instead of refusing them `resident_prefix_insufficient`, without relaxing
+  # the rung-4 cap or the 2-slot geometry. ROLLBACK — one line: set
+  # `local_resident_prefix_min_ratio: 0.5` (the pre-tune value); no code
+  # revert.
+  local_resident_prefix_min_ratio: 0.45
 
   # Unmeasured is COLD (LP-0MW81DFML006O5KL) and its SINGLE rollback
   # (LP-0MW81DJZ60049X5W). When no measurement of the session's reusable prefix
@@ -1578,6 +1615,50 @@ server:
   # Default: true — the intended post-rollout behaviour (unmeasured is cold).
   local_unmeasured_residency_cold_enabled: true
 
+  # Sidecar writer full coverage (LP-0MXB3EIRL00627QL, parent LP-0MX4UR1ET006Q4XF
+  # AC1/AC6). Closes the writer paths that save a slot snapshot without its
+  # routing-ratio sidecar so the restored-prefix credit can fire:
+  #
+  # - **Eviction save after a divergence-corrected turn.** A dispatch whose
+  #   measured ``prompt_progress`` proved the *previous* prefix was not reused
+  #   caps the session's routing-credit prefix at the measured reusable tokens
+  #   (often 0). The snapshot saved at eviction still holds the whole measured
+  #   prompt, so pairing it with the routing-credit value stranded it as
+  #   ``missing_sidecar``. With this key on, the eviction writer pairs the
+  #   snapshot with the *uncapped measured* prompt (the same measurement, with
+  #   the same message fingerprints) instead.
+  # - **Router save without an extractable usage block.** A completed local
+  #   turn with no usage block still carries llama-server's measured
+  #   ``prompt_progress`` total; with this key on it is recorded as the sidecar
+  #   measurement so the router save pairs from a measurement rather than only
+  #   the token estimate.
+  # - **Engine-written adoption and eviction timeout sizing.** When the routing
+  #   prefix was zeroed by the divergence ceiling, seed-time adoption falls back
+  #   to the uncapped measurement (LP-0MXRHC78N009URL9), and the eviction save
+  #   sizes its adaptive timeout from it instead of the 3 s base.
+  #
+  # Completion and deferred save paths also write a sidecar from the same
+  # trustworthy count (never an estimate on the eviction path). Neither path
+  # invents a ``cached_tokens`` value: both use a measurement
+  # (the usage block's ``prompt_tokens`` or llama-server's measured
+  # ``n_tokens``) paired with the session's recorded message fingerprints. A
+  # session with no trustworthy measurement still saves its snapshot, writes no
+  # sidecar and logs ``slot_sidecar_write_skipped reason=no_trustworthy_count``
+  # exactly as before.
+  #
+  # ROLLBACK — one value, byte-for-byte: set
+  # `local_residency_sidecar_full_coverage_enabled: false`. The uncapped-
+  # measurement fallback is not consulted, so the eviction and router writers
+  # reproduce the pre-change coverage exactly (a divergence-corrected or
+  # unmeasured save writes no sidecar and logs the skip). `false` / `0` /
+  # `off` / `no` are all accepted; a missing or malformed value keeps the
+  # default (a typo never silently disables the coverage). No code revert and
+  # no extra restart-ordering constraint beyond the usual process restart.
+  #
+  # Default: true — the intended post-rollout behaviour (pair every snapshot
+  # that has a trustworthy measured prompt).
+  local_residency_sidecar_full_coverage_enabled: true
+
   # Session tenancy bound (LP-0MVN1IQTF0037WTG AC2). Per-request dispatch
   # leases bound *in-flight* requests but not *which* sessions occupy the
   # pool over time: 27 distinct sessions cycled through 2 slots in 5.4 h on
@@ -1587,9 +1668,9 @@ server:
   # beyond the bound a new session's prompt follows the normal fallback chain
   # (skip reason `tenant_limit`) instead of evicting a resident.
   #
-  # - Default: the resolved slot count (`session_slot_pool_size`, i.e. 2), so
+  # - Default: the resolved slot count (`session_slot_pool_size`, i.e. 4), so
   #   "N tenants, N slots". The key ships **absent** rather than as a literal
-  #   `2`, so the bound tracks the pool instead of drifting from it after a
+  #   `4`, so the bound tracks the pool instead of drifting from it after a
   #   slot-count change (LP-0MW3GKX7F006VSJ0); an explicit value still
   #   overrides the derivation. Uncomment the last line to pin a bound.
   # - `0` disables the bound (unlimited tenants).
@@ -1598,7 +1679,7 @@ server:
   # - Occupancy is read from the existing dispatch records plus the residency
   #   view (a session whose slot is `is_processing` is holding its prefix).
   #   No new lifecycle machinery, no `/slots` call.
-  # local_session_tenants: 2
+  # local_session_tenants: 4
 
   # Idle-lapse for a session tenancy (seconds, LP-0MVN1IQTF0037WTG AC2/AC6).
   # A tenancy is a lease, not a lock: once a resident session has shown no
@@ -1619,17 +1700,61 @@ server:
   #   instantly and silently disable the bound.
   local_session_tenancy_idle_seconds: 180
 
+  # Verified-idle foreign-lease reuse at the routing concurrency gate
+  # (LP-0MXB3EO7T0073POF, parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). The routing
+  # gate used to read a pool as "full" whenever foreign dispatch records were
+  # merely *leased* — measuring 5,693 (13.8 %) `local_concurrency_limit`
+  # refusals in the parent's 48 h window while nothing was generating. With this
+  # key on, a spillover-only "full" pool is priced with the shared cold-prefill
+  # ETA guard (`proxy.prefill_eta.evaluate_admission`, through the one existing
+  # implementation); on an admit a foreign lease with **no in-flight streaming
+  # dispatch** (`active: False`, or finished-but-not-released with an empty
+  # `streaming_dispatch_tokens` set) is non-occupancy and the newcomer is served
+  # locally. A live `lease_state=generating` slot holds at least one streaming
+  # token, so it is never a candidate and its KV is never invalidated; the
+  # request is counted/acquired through the existing registry seams only.
+  #
+  # The verdict remains attributable and additive: a refusal keeps the existing
+  # `local_concurrency_limit` fall-through (so its denominator stays comparable)
+  # and adds a `routing_idle_lease_reuse outcome=admitted|refused
+  # candidates=<n> [reason=<guard reason>]` line. The ETA guard's own
+  # `AdmissionDecision` is threaded to the dispatch record, so the prefill
+  # budget / deadline maths is never re-priced.
+  #
+  # ROLLBACK — one value, byte-for-byte: set
+  # `local_idle_lease_reuse_enabled: false`. A foreign idle lease counts as
+  # occupancy again and the request falls through with `local_concurrency_limit`
+  # exactly as before this change; no reuse line is emitted. The admission
+  # guard's occupancy pricing uses the same predicate and rollback key
+  # (LP-0MXMI4TYQ002JJSC), so `false` restores its pre-change pricing too.
+  # `false` / `0` /
+  # `off` / `no` are all accepted; a missing or malformed value keeps the
+  # default (a typo never silently disables the reuse). No code revert and no
+  # extra restart-ordering constraint beyond the usual process restart.
+  #
+  # Default: true — the intended post-rollout behaviour (reuse verified-idle
+  # foreign leases when the ETA guard admits).
+  local_idle_lease_reuse_enabled: true
+
   # Latency-derived economic-ceiling ratio for the WARM threshold
   # (LP-0MU466L1X003RTHN). The ceiling scales linearly with the model context
   # size (not the slot count) so a profile change (smaller model, different
   # slot count) needs no manual threshold recalculation. Shipped 0.4578 =
   # 120000 / 262144 (was 0.3815 = 100000/262144, LP-0MVHSET0A008VU95), which
   # keeps the ~37 tok/s @100K prefill floor as the reference point while
-  # letting the ceiling reach the configured 120K warm cap: warm contexts are
+  # letting the ceiling reach the configured warm cap: warm contexts are
   # capped at ~30-46% of the model context. 0 falls back to the absolute
   # local_large_context_warm_cache_threshold; both 0 disables the warm cap.
   # This ratio and the absolute warm value are a CO-CHANGE — raising the
   # absolute alone is a silent no-op (LP-0MVHSET0A008VU95).
+  #
+  # UNCHANGED by the window raise (LP-0MXGHV5TT0045D1W): 0.4578 is the
+  # *share* of the model context that is allowed to route local, i.e. the
+  # latency policy, and the policy does not change because the KV cache can
+  # now hold more. The absolute it produces does: round(0.4578 x 655360) =
+  # 300,024 tokens, rounded down to the 300,000 warm cap below. A
+  # drift guard (proxy/tests/test_window_derived_constants_drift.py) pins
+  # ratio x models.ini ctx-size == the configured absolute.
   local_large_context_economic_ceiling_ratio: 0.4578
 
   # `local_hard_routing_cap_ratio_fast` RETIRED (LP-0MTVXP7DG00613ZB AC3):
@@ -1638,7 +1763,7 @@ server:
   # gate remains only as a defensive fallback.
 
   # Total context size of the local model (across ALL slots). Must match the
-  # per-model ctx-size in models.ini for the local model (e.g. [Qwen3]
+  # per-model ctx-size in models.ini for the local model (e.g. [Qwen]
   # ctx-size). Used to compute the
   # actual per-slot context (ctx_size / active_slots) which clamps the
   # large-context routing thresholds (LP-0MSAZXXDY005AWA1). 0 disables the
@@ -1651,7 +1776,17 @@ server:
   # rate-limited (opencode 429s observed 2026-08-18); the runtime already
   # serves 262144 ctx and the 120 GB GPU has headroom (context ~47 GB at
   # 3x262144 q8_0).
-  local_model_ctx_size: 262144
+  #
+  # RAISED 262144 -> 655360 by LP-0MXGHV5TT0045D1W (2026-12-10), matching
+  # models.ini [Qwen] ctx-size exactly. Nothing derives this value from
+  # models.ini at startup (config_merge.py only hashes the file), so the two
+  # must be edited together and a drift guard now fails the suite when they
+  # disagree (proxy/tests/test_window_derived_constants_drift.py). The size
+  # is the measured adoption of the context ladder — see
+  # docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md: 2 slots, q8_0
+  # K/V, warm MemAvailable 74,299.6 MiB (floor + co-tenant still clear by
+  # 639 MiB with a full 40 GiB prompt cache).
+  local_model_ctx_size: 655360
   # Session context-pressure advisory (LP-0MSDCLQ2W001LGWC; unified by
   # LP-0MTVXP7DG00613ZB AC3): the advisory fires at the single
   # `compaction_trigger_ratio` below — the legacy
@@ -1666,12 +1801,19 @@ server:
   # Operator request 2026-09-17: DISABLED. 0 disables (docs/llama-router.md);
   # the proxy no longer summarises/compacts sessions. Restore 0.70 to re-enable.
   compaction_trigger_ratio: 0
-  # Summariser model: dedicated small model for in-proxy summarisation.
-  # LP-0MTXCQA8I0038J4X — isolates summarizer from main Qwen3 slot to
-  # avoid timeout under load (the summariser gets parallel=1 in models.ini).
+  # Summariser model: session compaction runs on the chat preset.
+  # LP-0MXFC29HM0015GO8 removed the dedicated small-model backend, so the
+  # summariser now names the surviving chat preset: it always resolves to the
+  # one engine that is already resident, and no request can autoload a third
+  # preset (LP-0MXF2VNIM008ACMI). Consequence accepted with the rebind: the
+  # old parallel=1 isolation from user traffic is gone, so a summarisation call
+  # takes one of the shared session slots (session_slot_pool_size). The
+  # boundary-compaction path avoids that by summarising on the session's own
+  # pinned slot (build_slot_pinned_summarizer); the assembly-time path below is
+  # disabled (compaction_trigger_ratio: 0), so nothing competes today.
   summarizer_model:
     type: local
-    llama_model: Qwen2.5-7B
+    llama_model: Qwen
   # Summariser context size (tokens): sufficient for short summarisation prompt
   # + middle turns; avoids unnecessary KV cache footprint.
   summarizer_ctx_size: 8192
@@ -1686,9 +1828,14 @@ server:
   # ``reasoning.effort`` for openai-responses providers. Set to null to use the
   # upstream default (not recommended for Muse).
   summarizer_reasoning_effort: minimal
-  # Disable Qwen3 "thinking" for the local summarizer via the llama-server
-  # chat_template_kwargs.enable_thinking flag. Harmless when the remote
-  # ``compact`` chain is in use (LP-0MU58PBRD004OV1I).
+  # Disable model "thinking" for the local summarizer via the llama-server
+  # chat_template_kwargs.enable_thinking flag. Qwen4 keeps that flag as a
+  # backward-compatible alias for reasoning_effort=off (its chat template maps
+  # enable_thinking=false to effort 'off'), so the summariser's thinking-off
+  # path is unchanged by the preset swap (LP-0MXFC28I70071WZQ; verified live
+  # against the Qwen4 server — see
+  # docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md). Harmless when the
+  # remote ``compact`` chain is in use (LP-0MU58PBRD004OV1I).
   summarizer_disable_thinking: true
   # Warn-only dry-run mode (LP-0MTGBPICV003JMXI/LP-0MTGBQ01A000ZFT9):
   # advisory logging only, zero dispatch change. TRUE until the AC8
@@ -1814,6 +1961,17 @@ server:
   #   a dead backend. Setting this to 0 disables the watchdog and therefore
   #   the fail-closed extension too (a stale expired active record is then
   #   orphan-cleaned).
+  #   NOTE (LP-0MXKAD9MS0001MOM): the same window bounds a *served* dispatch's
+  #   DECODE clock. Once a record carries ``first_byte_seen`` it is decoding and
+  #   the prefill cuts (``prefill_eta_exceeded`` / ``prefill_stalled`` /
+  #   ``prefill_max_exceeded``) no longer describe it — measured 2026-12-12, the
+  #   runaway-ETA cut released 6 of 6 abortable dispatches *after* their first
+  #   byte at 2x a prefill ETA they could never meet. A served dispatch is
+  #   released only for silence past this timeout, with the distinct reason
+  #   ``decode_stalled``, and the release is normal churn: no ``local_eviction``
+  #   event and no abandoned-slot entry, so the session is not deferred by
+  #   ``abandoned_slot_drain``. ``0`` disables the decode bound as it disables
+  #   the prefill one.
   # local_dispatch_max_prefill_seconds: Hard ceiling on a single local dispatch
   #   record's lifetime (default 900s; 0 disables). A record active for longer than
   #   this is released regardless of observed progress or in-flight liveness —
@@ -1948,16 +2106,74 @@ server:
   #
   # Server restart required to change this value (no hot reload).
   # This value IS the slot geometry — it is the only place the pool size is
-  # set, and it is not structurally pinned to 2. It currently reads 2 on the
-  # strength of the N=2 verdict (LP-0MV9UNGEB009XUZ5 / LP-0MVCGYAI80084PCZ);
-  # bursts are absorbed by the bounded contention queue below. A switch to a
-  # single slot is a config change analysed in
+  # set, and it is not structurally pinned to 2. It reads 4 since
+  # LP-0MXXWGOKK004NA6U (655,360 total => 163,840 per slot; routing clamp
+  # 655360 // 4 - 4096 = 159,744), superseding the earlier N=2 verdict
+  # (LP-0MV9UNGEB009XUZ5 / LP-0MVCGYAI80084PCZ) now that the window is
+  # 655,360; bursts are absorbed by the bounded contention queue below. A
+  # switch to a single slot is a config change analysed in
   # docs/dev/single-slot-impact.md (LP-0MVTF26NP003KXKJ), which lists the
-  # keys a *coherent* switch must change together — this one alone leaves the
-  # effective warm ceiling at 120000, so the doubled per-slot context routes
-  # nothing extra. No routing policy change ever restarts the proxy or
-  # llama-server again (LP-0MVDT94F0003VHUA AC4).
-  session_slot_pool_size: 2
+  # keys a *coherent* switch must change together. No routing policy change
+  # ever restarts the proxy or llama-server again (LP-0MVDT94F0003VHUA AC4).
+  session_slot_pool_size: 4
+
+  # Idle-holder TTL for the slot-ownership registry (LP-0MXHNBSR0001E88G).
+  #
+  # ``proxy.session._slot_owners`` binds a session to a slot for the duration
+  # of its dispatch; every terminal path hands the binding back (normal
+  # completion, streamed completion, client disconnect, abandonment, eviction,
+  # refused admission, exception). A binding that nevertheless outlives its
+  # dispatch is a stale registry entry, not a lease — and with the pool at N
+  # such an entry refuses the pool to every other session.
+  #
+  # On each admission the proxy therefore reaps a binding whose holder is no
+  # longer live (no dispatch record, i.e. neither active nor inside its
+  # post-stream cooldown) once it is older than this TTL, logging
+  # ``slot_owner_reaped session=... slot=... endpoint=... held_s=...``. A
+  # session with a live dispatch record is never reaped.
+  #
+  # Why 900 s (15 min):
+  #   - far longer than a normal turn, so a genuinely idle-but-live session is
+  #     never robbed of its warm prefix;
+  #   - far shorter than the hours-long exhaustion observed on 2026-12-10
+  #     (25.0 % of denials happened while **both** slots were idle, and the
+  #     binding set only cleared when demand lapsed), so a leak self-heals
+  #     without a proxy restart;
+  #   - below the adaptive dispatch-lease cap (1500 s), so the reaper never
+  #     fires while a lease can still be legitimately live.
+  #
+  # Non-positive disables the reaper (operator opt-out); absent reads as 900.
+  slot_owner_ttl_s: 900
+
+  # -----------------------------------------------------------------------
+  # Slot pinning: serve the slot the session owns (LP-0MXHNBJYD008YTRO)
+  # -----------------------------------------------------------------------
+  # Candidate-first admission assigns (and measures) a slot for every local
+  # admission, but llama.cpp picks the served slot per request unless the
+  # request names it. Without a pin, the registry entry is fiction: on
+  # 2026-12-10 321 of 330 measured decisions read ``n_past_actual=0`` even
+  # when the deciding session was the registry holder, so resident admission
+  # stayed at 0 with contention cleared.
+  #
+  # With pinning on, a local dispatch whose session owns slot N forwards
+  # ``id_slot: N`` to llama-server (on a copy of the body — the recorded
+  # client payload never gains the key). A dispatch with no ownership is
+  # forwarded byte-for-byte unchanged. The pin is best-effort: a build that
+  # rejects ``id_slot`` degrades to an unpinned dispatch after one non-
+  # generating retry, logging ``slot_pin_fallback`` (never a client error).
+  # Each ``routing_resident_prefix`` decision line records
+  # ``id_slot_pinned=true|false``, so the effect is measurable per window.
+  #
+  # Queueing consequence: a pinned slot serialises the session's own
+  # concurrent requests behind that one slot (the per-slot lock already did
+  # this for the owned slot) and llama-server may queue a pinned request
+  # behind another request holding it. That is the price of reusing the
+  # prefix; the eviction/ETA guards are unchanged.
+  #
+  # ROLLBACK: set ``local_slot_pin_enabled: 0`` (false/off/no accepted). One
+  # value restores the pre-change unpinned dispatch byte-for-byte. Absent or
+  # malformed keeps the shipped default (enabled).
+  local_slot_pin_enabled: true
 
   # -----------------------------------------------------------------------
   # Prefill serialisation (LP-0MVGDUUV3001XFRJ)
@@ -2006,7 +2222,12 @@ server:
   #   projected_s = prefill ETA (calibrated from dispatch_first_byte_ms)
   #                 + local_capacity_admission_decode_seconds
   #   budget_s    = local_capacity_admission_budget_ratio *
-  #                 (slots * horizon - union(busy slot intervals in horizon))
+  #                 (gpu_count * horizon - union(busy slot intervals in horizon))
+  # The capacity term is GPU-seconds (not slots x horizon): busy_slot_seconds()
+  # is the union of busy intervals, so the two terms must share units. With two
+  # slots on one GPU the old formula overstated idle headroom by 2x — ~2.4x at
+  # budget_ratio 0.8 (LP-0MX4UR2ED003ELY6). gpu_count is
+  # ``local_capacity_admission_gpu_count`` (default 1, the single-GPU host).
   # The prefill-ETA admission guard (LP-0MVGDUV5E005UWBQ) and prefill
   # serialisation (LP-0MVGDUUV3001XFRJ) supply the admission control this
   # depends on.
@@ -2045,6 +2266,9 @@ server:
   # widening a fixed threshold; capacity-based admission is used instead.
   local_capacity_admission_enabled: false
   local_capacity_admission_budget_ratio: 0.8
+  # GPUs in the host for the capacity ledger (LP-0MX4UR2ED003ELY6). 1 is the
+  # single-GPU host; the capacity term is gpu_count * horizon GPU-seconds.
+  local_capacity_admission_gpu_count: 1
   local_capacity_admission_horizon_seconds: 3600
   # Decode allowance per admitted request (seconds). 5 (was 30): measured
   # 2026-11-01 13:12-14:00, local completions are tiny — 5 027 completion
@@ -2145,14 +2369,31 @@ server:
   # defaults to ``fallback``, so nothing queues and those numbers never
   # apply. Only the shipped values below govern the running proxy.
   #
-  # KNOWN INTERACTION (LP-0MVWADQ06004GLV7):
-  # ``contention_queue_eta_promotion_seconds`` (30, below) now equals this
-  # wait budget, so its starvation promotion can no longer fire before the
-  # wait expires. Kept as-is here (the sweep changes only the two caps);
-  # whether to lower the bound or retire it as inert is tracked separately.
+  # STARVATION GUARD (LP-0MVWADQ06004GLV7):
+  # ``contention_queue_eta_promotion_seconds`` (15, below) is deliberately kept
+  # strictly BELOW this wait budget. Promotion only fires for a waiter already
+  # older than the bound, so a bound equal to or above the budget would be
+  # inert — the waiter expires before promotion can help it. The invariant
+  # ``eta_promotion_seconds < max_wait_seconds`` is pinned by
+  # ``test_contention_queue_eta_ordering``.
   contention_queue_policy: queue
   contention_queue_max_wait_seconds: 30   # swept 60 → 30 (LP-0MVT1146V007WXA4: 142 of 180 losses burned the full budget; 30 s retains ~34 % of wins, 57.9 % of baseline wins land at/below 30 s); Server restart required to change.
   contention_queue_max_depth: 2           # swept 8 → 2 (LP-0MVT1146V007WXA4: straggler net, not the observed 7-deep parking lot)
+  # Warm-cache remote-ok queue wait (LP-0MXW0AKJB000VA4E). A remote-ok
+  # request whose session has MEASURED warm local-cache evidence (a prompt_progress
+  # capture or a usage-sourced cached ratio with positive reuse) enters the
+  # contention queue and waits up to this many seconds for a local slot before
+  # falling through remote. Cold, unmeasured, restored/predicted-only and
+  # too_large requests keep today's immediate remote fall-through. This wait
+  # also applies at ``high`` priority (work sessions log priority=high):
+  # the high never-queue rule is superseded for this warm remote-ok case only.
+  # Non-zero bounds the wait; the warm remote-ok budget is independent of
+  # ``contention_queue_max_wait_seconds`` (which stays 30 s for other queue
+  # waiters). ``0`` disables the warm-queue behaviour and restores the
+  # immediate remote-ok fall-through. Raised 30 → 45 by operator request
+  # 2026-12-20. Server restart required to change.
+  # Rollback: remote_ok_warm_queue_max_wait_seconds: 0
+  remote_ok_warm_queue_max_wait_seconds: 45
   # Bounded deferral for pin-local clients (LP-0MVUH9PL0005PW90). A
   # ``local-preferred`` request that keeps being told "retry later" used to be
   # told that for ever: refusals 1, 2 and 3 are unchanged (retryable 429 with
@@ -2165,8 +2406,12 @@ server:
   # ``X-Local-Fallback-Reason: deferral_refusals_exhausted`` (distinct from a
   # ``too_large`` promotion), no ``Retry-After``, and one
   # ``local_deferral_escalated`` line naming the session, the count and this
-  # threshold. The counter resets on a local serve, on a non-retryable refusal
-  # or ``too_large`` promotion, on TTL expiry and when this value changes.
+  # threshold. The counter resets on a local serve, on an escalation promotion
+  # (the budget belongs to the retry loop: the request after an escalation is
+  # pinned to local again with a fresh count — LP-0MXNUGB970046L8P), on a
+  # non-retryable refusal or ``too_large`` promotion, on TTL expiry and when
+  # this value changes. Policy review for work sessions and the rollout/rollback
+  # keys: docs/dev/local-preferred-rollout.md.
   # 0 disables the escalation (today's unbounded deferral — the rollback).
   # A chain with no remote entry (e.g. ``private``) never escalates. A request
   # with no resolvable session id is never counted. Server restart required to
@@ -2184,7 +2429,10 @@ server:
   # Starvation bound for ETA ordering: a waiter that has waited this long is
   # promoted to the front of its retention class (treated as ETA 0), so a
   # long prefill that keeps losing to shorter ones still gets the slot.
-  contention_queue_eta_promotion_seconds: 30
+  # MUST stay strictly below contention_queue_max_wait_seconds (30): at 15 s a
+  # promoted waiter still has 15 s of the budget to reach the front, whereas a
+  # bound equal to the budget can never fire (LP-0MVWADQ06004GLV7).
+  contention_queue_eta_promotion_seconds: 15
   # Lease-owner retention priority (LP-0MVI2VRT2000V1AP). A session that
   # already holds a local lease, or was granted one within this grace window
   # AND still has local cache history, is placed ahead of non-retained
@@ -2317,6 +2565,14 @@ server:
   # was priced over the deadline and admitted by a path that never enforced the
   # bound.
   # The rung's accepted rate is therefore 26 / 24 h, not 126 / 24 h.
+  #
+  # DISPOSITION LP-0MXBETZGJ004QT8G (parent LP-0MX5CN1ST00631Q7 AC3): the
+  # 429 -> 766 within-budget rise correlated with the occupancy hold on the
+  # direct (free-slot) path, where gate_occupancy was 1 on 97.3 % of refusals
+  # and this rung never fired. The rung now also bounds the direct free-slot
+  # path when one in-flight prefill occupies the gate (the caller has a free
+  # slot and waits only behind that occupant); the queue-entry path still keeps
+  # the queue bound, and the deadline + safety bounds still refuse.
   local_admission_guard_free_gate_deadline_budget: true
   #
   # The comparison is OCCUPANCY-AWARE (LP-0MVICD2YW004DJPV): the quantity
@@ -2533,10 +2789,14 @@ server:
   # refused because last turn's prediction prized it as cold (measured
   # 2026-11-21: predicted p50 34.95 s vs observed p50 3.44 s, an 863 % median
   # error). A slot-owning session with no measured size (``session_slot``), and
-  # every unmeasured/absent/stale residency view, keep the predicted ratio — no
-  # measurement is inferred from absent data. ROLLBACK (parent AC6): set to
-  # ``predicted`` to restore the pre-change predicted-ratio pricing
-  # byte-for-byte at BOTH the guard and the stamped dispatch evidence.
+  # every unmeasured/absent/stale residency view, are priced at the
+  # conservative assumed ratio — the whole prompt cold
+  # (LP-0MWM0CT2J006H0RX): no measurement is inferred from absent data, and a
+  # predicted/credited warm ratio is not evidence (the group-2 43 319-token
+  # dispatch priced 99.5 % warm from a prior-turn ratio and stalled the full
+  # 180.1 s deadline). ROLLBACK (parent AC6): set to ``predicted`` to restore
+  # the pre-change predicted-ratio pricing byte-for-byte at BOTH the guard and
+  # the stamped dispatch evidence.
   local_eta_pricing_basis: measured
   # Prompt size used for the published estimate on /llama/local/status when
   # no dispatch has been observed yet for the current model. Aligned with the
@@ -2595,6 +2855,17 @@ server:
   # local_prefill_deadline_seconds, so a band-slow prompt cannot slip past the
   # flat token cap.
   local_cold_prefill_budget_tokens: 25000
+  # Free-pool deadline price (LP-0MXMI4WQ7006KYS4). The flat 25 000-token cap is
+  # ~1.8x tighter than the deadline it protects (the logged
+  # deadline capacity is 46 153 tokens), and 68 % of size refusals happen with a
+  # FREE pool — a prefill started there blocks nothing. When the prefill gate is
+  # free and the caller is non-interactive, price up to the deadline-derived
+  # capacity instead of the flat cap. ``high`` priority keeps the flat cap in
+  # every pool state, and the derived number is the CALIBRATED cold rate (at the
+  # p10 rate the ceiling collapses back to ~25k, which is why a global cap raise
+  # would be wrong). Code default is off; ``false`` restores the flat cap
+  # everywhere byte-for-byte.
+  local_free_pool_deadline_price: true
   # DEADLINE TOKEN CAPACITY (LP-0MW957RB3000ER79, AC5): the flat cap above is
   # the tighter bound for an ordinary cold prompt (a request over 25000 NEW
   # tokens is refused as ``prefill_budget_exceeded`` first). The capacity
@@ -2717,6 +2988,24 @@ server:
   #   the measured p50-p75 queue wait (~26-57 s). 0 = disabled.
   local_dispatch_queue_wait_budget_seconds: 45
   local_prefill_deadline_seconds: 180
+  # Fairness hold cap (LP-0MVOJ6KAW004EBV0 AC1): maximum total time a local
+  # dispatch record may hold the gate before its first byte, regardless of the
+  # extension signal (numeric progress, slot liveness or in-flight). Once the
+  # bound is reached the extension is refused and the dispatch record +
+  # ``local_prefill_in_flight`` marker are released so a queued session is
+  # admitted. Default when absent: local_prefill_deadline_seconds +
+  # local_dispatch_lease_prefill_buffer_seconds (210 s at the shipped 180 + 30)
+  # so it never fires before the prefill deadline's own cancellation. 0 =
+  # disabled (rollback to the pre-change unbounded extension).
+  local_dispatch_no_first_byte_hold_seconds: 210
+  # Same-session fairness yield (LP-0MVOJ6KAW004EBV0 AC2): when a session that
+  # has already delivered a first byte re-acquires the local gate between turns
+  # while other sessions are queued in the contention queue, it yields the slot
+  # (releasing its idle lease and waking the queued waiter) and may not
+  # re-acquire for this hold-off window. Retention priority is preserved so the
+  # returning session keeps warm-slot affinity. 0 = disabled (rollback to
+  # unconditional same-session re-acquisition). Default 2 s.
+  local_dispatch_fairness_yield_holdoff_seconds: 2
   # DEADLINE TOKEN CAPACITY (LP-0MW957RB3000ER79). The deadline above is also
   # expressed as an explicit number of COLD tokens, derived from the same cold
   # calibration the admission guard prices cold large prompts with (the cold
@@ -2821,6 +3110,56 @@ server:
   local_prefill_thrash_recovery_fraction: 0.9
 
   # -----------------------------------------------------------------------
+  # Session-level abandoned-slot drain bound
+  # (LP-0MXAZW7JM009NOX2, parent LP-0MWNEUJOH000KMG9 AC3)
+  # -----------------------------------------------------------------------
+  # When the proxy gives up on a local dispatch it keeps that session's next
+  # local retry off local for a **bounded** wait
+  # (``routing_skip_local … reason=abandoned_slot_drain
+  # cooldown_remaining=Ns``) so the retry is not admitted behind work the proxy
+  # itself abandoned. The wait is the measured ``cancel → stop processing``
+  # drain: p90 **6.585 s**, one ``ubatch`` at the measured 155.51 tok/s prefill
+  # rate (``docs/dev/abandoned-prefill-release-cancel.md`` §3) — this knob,
+  # default **6.6 s**. ``DEFAULT_ABANDONED_SLOT_TTL_SECONDS`` (900 s) keeps
+  # governing only how long the abandonment stays attributable as a slot
+  # annotation; it never bounds the deferral.
+  #
+  # Only a **genuine** abandonment defers: an eviction with measured prefill
+  # progress or a resolved llama-server task id, i.e. work that may still be
+  # draining upstream. A **starved** eviction (zero measured progress and no
+  # task id — the victim's work never started because another session held the
+  # only prefill slot) is still recorded for the annotation, but never defers
+  # the session (LP-0MXAZW503008YHN2 / LP-0MXAZW7JM009NOX2). A ``/slots``
+  # observation that proves the slot free still clears the deferral earlier
+  # than the bound.
+  #
+  # ROLLBACK: ``0`` disables the session deferral entirely (the annotation is
+  # unchanged). A missing or malformed value falls back to 6.6 s, so a typo
+  # cannot silently switch the protection off.
+  # -----------------------------------------------------------------------
+  # Cross-session prompt-cache warmth (LP-0MWRWBPFV00339XP)
+  # -----------------------------------------------------------------------
+  # llama-server's prompt cache is GLOBAL across sessions: a matching prefix is
+  # restored into any slot for any session. The proxy prices from per-session KV
+  # residency, so a fresh session whose system prompt + history are already warm
+  # was priced as a full cold prefill and queued or refused behind work it would
+  # never do (measured 2026-11-21: 572 cold-labelled dispatches under 800 ms with
+  # 99.94 % of their prompt tokens reused).
+  #
+  # With this on, the admission path may RAISE the predicted ratio to the measured
+  # reuse of a matching prefix that another session already produced. It is
+  # read-only, fail-open, and can never lower a ratio or relabel a prediction as a
+  # measurement. The credit is capped by ``session_slot_ratio_safety_margin`` and
+  # by the matched prompt's coverage, and entries expire (30 min) and are bounded
+  # (512) because llama-server evicts its own cache oldest-first by bytes.
+  #
+  # ROLLBACK: ``0`` disables the read path and restores the pre-change per-session
+  # pricing exactly. A malformed value keeps the target behaviour.
+  local_cross_session_warmth_enabled: 1
+
+  local_abandoned_drain_bound_seconds: 6.6
+
+  # -----------------------------------------------------------------------
   # Local-route starvation detector (LP-0MVWFKIVO007EGDU, parent AC11)
   # -----------------------------------------------------------------------
   # One bounded WARNING (``local_route_starved``) when the local route is armed
@@ -2883,7 +3222,7 @@ server:
   # DEFER it exactly as they defer a cold-start 503: no
   # ``provider_cooldown_seconds`` entry cooldown is applied, the failure
   # counter is not bumped, and every OTHER session keeps its local route. A
-  # ``Skipping provider=local-qwen3 ... in cooldown
+  # ``Skipping provider=local-qwen ... in cooldown
   # reason=local_provider_cooldown`` line therefore implies a real local fault
   # (an unmarked 5xx, a post-grace connection error or slot exhaustion), never
   # this detour. Only the aborting session is kept off local, by the
@@ -3141,21 +3480,39 @@ server:
   # deficit_ratio=0.659``).
   #
   # When the content appended AFTER the session's recorded prompt prefix
-  # (``provider.record_prompt_prefix``) exceeds this many BYTES, the
-  # pre-dispatch price forces a full prefill (``cached_ratio = 0``), so the
-  # cold threshold is evaluated against the real prefill work. Only the append
-  # counts: a large *resident* prefix plus a small new turn keeps the measured
-  # ratio. With no recorded prefix (e.g. a ratio restored from the slot-snapshot
-  # sidecar) the append boundary is unknown and the measured ratio is used
-  # unchanged — the rule never treats a whole prompt as an append.
+  # (``provider.record_prompt_prefix``) exceeds this many BYTES, the append
+  # **bounds** the pre-dispatch price: ``cached_ratio`` is capped at
+  # ``1 - appended_tokens / estimated_tokens``, so the append itself is never
+  # credited as cached while a resident prefix llama-server will reuse is.
+  # A prompt that is entirely append still prices ``0``.
+  #
+  # Only the append counts: a large *resident* prefix plus a small new turn
+  # keeps the measured ratio. With no recorded prefix (e.g. a ratio restored
+  # from the slot-snapshot sidecar) the append boundary is unknown and the
+  # measured ratio is used unchanged — the rule never treats a whole prompt as
+  # an append.
   #
   # Default 32768 (32 KiB, ≈8k tokens). ``0`` is the disable sentinel: the rule
   # is off and the price is byte-for-byte the previous behaviour. A missing or
   # malformed value keeps the default (a typo must not disable the rule).
-  # Sizing: a lower value is more conservative (more prompts priced cold, more
-  # remote fallbacks above the cold threshold); a higher value trusts the
-  # measured ratio for larger appends.
+  # Sizing: a lower value caps more prompts (more of the prompt priced as new
+  # work); a higher value trusts the measured ratio for larger appends.
+  #
+  # HISTORY (LP-0MXMI4S79001IMJP): the rule originally zeroed the WHOLE price,
+  # which discarded a reusable resident prefix — measured 2026-12-13/14, 1 086
+  # force-colds on a median 111 486-byte append (~27.9k tokens) against this
+  # 32 KiB threshold, 886 of them within 10 s of a size refusal in the same
+  # session. Do NOT raise this threshold to compensate: the 2026-11-03 incident
+  # (priced 173 new tokens, prefilled 13 002, 53 s TTFT, deficit 0.659) is the
+  # documented under-pricing failure that the append bound now prevents by
+  # pricing the append honestly (12 986 predicted against 13 002 actual).
   local_large_append_bytes_threshold: 32768
+  # Bytes of message content per token, used to price the append above:
+  # appendix_tokens = ceil(appended_bytes / this). Default 4, which is the ratio
+  # the 32 KiB threshold already implied (≈8k tokens) and is calibrated against
+  # the recorded 2026-11-03 incident. Non-positive or malformed values fall back
+  # to 4, so a bad knob can only make the price more conservative.
+  local_large_append_bytes_per_token: 4
 
   # -----------------------------------------------------------------------
   # Divergence feedback into the session pricing model (LP-0MW81DS4W008DKDV)
@@ -3170,7 +3527,12 @@ server:
   # shape at 55,492 tokens, evicted at 180.1 s.
   #
   # Feedback applied on a divergence (measured deficit at or above the ratio
-  # below):
+  # below, AND the admission predicted at least that much reuse:
+  # ``(total - priced_new_tokens) / total >= min_deficit_ratio``). A cold-priced
+  # turn is therefore not a divergence: its prompt was just prefilled and is
+  # now resident, so the full measured prefix is recorded and the returning
+  # session can earn recorded-prefix credit before a live-zero refusal
+  # (LP-0MXRHC78N009URL9):
   #   * the session's measured ratio becomes the measured ``cache / total``;
   #   * the next turn's prefix credit is capped at the ``cache`` tokens the
   #     dispatch proved resident, so the corrected price is the measured work
@@ -3324,6 +3686,75 @@ server:
   # Enabled explicitly here (the deployed config turns the gate on). Set to
   # false to disable it.
   session_slot_skip_when_busy: true
+  # A save skipped by the busy gate is DEFERRED, not dropped
+  # (LP-0MXMI4T8N006NR8B): the intent is recorded and retried on the next idle
+  # window, so a snapshot skipped while another session streams is not lost
+  # permanently. Measured 2026-12-14: 276 `slot_busy` skips, and eviction-only
+  # snapshots covered a median 12 % of the prompt. An entry older than this TTL
+  # is abandoned with `reason=ttl` so an uncaptured snapshot is counted rather
+  # than silently lost. ``0`` abandons immediately (a pure measurement mode).
+  # The flush sizes each retry with the adaptive timeout above (from the
+  # recorded estimate) and reconciles a timed-out save whose snapshot is stable
+  # on disk (LP-0MXRHC78N009URL9).
+  session_slot_deferred_save_ttl_seconds: 900
+  # Refresh the session's KV snapshot after each SERVED LOCAL TURN
+  # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of the
+  # prompt (observed 9/66, 5/205, 20/77), and a residency credit is capped at its
+  # coverage — so a third-size snapshot capped every credit at a third and the
+  # admission guard then priced the rest of the prompt cold. The save runs
+  # detached from the response path, through the same planner an eviction uses
+  # (pool size, busy gate, context cap, circuit breaker), and never fails a
+  # response. A successful completion save pairs its routing-ratio sidecar
+  # like the eviction/router writers, so served-turn snapshots are seedable
+  # (LP-0MXRHC78N009URL9). Set to false for the eviction-only behaviour
+  # byte-for-byte.
+  session_slot_completion_save_enabled: true
+  # Minimum seconds between completion saves for one session. A save costs
+  # 0.13-0.58 s p50 at 38-100k tokens (LP-0MVKU2ID0005FOJN), so a busy session
+  # must not turn every turn into a KV write. 0 disables the limit.
+  session_slot_completion_save_min_interval_seconds: 60
+  # -----------------------------------------------------------------------
+  # Per-turn virtual-slot scheduler with a bounded LRU snapshot pool
+  # (LP-0MXNUGC3H006THEC, epic LP-0MXNUFNZM003YTA9 step 4).
+  #
+  # The physical geometry is preserved: session_slot_pool_size is 4
+  # (LP-0MXXWGOKK004NA6U; it was 2 when this scheduler landed) and
+  # local_model_ctx_size stays 655,360 (163,840 per slot, clamp 159,744). The
+  # scheduler instead multiplexes N *virtual* session slots over those physical slots at
+  # per-turn granularity: a session's physical slot lease is released at turn
+  # end (not held for the post-stream cooldown) while its warm snapshot stays in
+  # a bounded LRU pool; the next turn (of any session) restores its snapshot
+  # into any free physical slot when the predicted cached ratio clears the
+  # break-even threshold, else falls back to cold prefill.
+  #
+  # Disabled when absent so existing behaviour is byte-for-byte unchanged;
+  # shipped `true` here after the busy-gate-fixed bake-off (GO, evidence in
+  # proxy/benchmarks/results/pool_bakeoff_virtual_2026_12_15/ and
+  # docs/dev/virtual-slot-scheduler-LP-0MXNUGC3H006THEC.md).
+  session_virtual_slot_enabled: true
+  # Logical (virtual) session slots over the physical slots. >= 4 so at least
+  # four sessions interleave locally; default 8 (the virtual-slot spike size).
+  session_virtual_slot_pool_size: 8
+  # Configured disk budget for retained snapshots: LRU pruning deletes the
+  # oldest snapshot together with its .ratio.json sidecar until the total fits.
+  # 20 GiB matches the cleanup budget (scripts/cleanup-slot-cache.sh).
+  session_snapshot_pool_max_gib: 20
+  # Entry cap on the retained snapshot pool (default = the virtual slot count).
+  # session_snapshot_pool_max_entries: 8
+  # Restore break-even gate: skip a restore whose predicted cached ratio is
+  # below max(floor, restore_cost_s * cold_rate / prompt_tokens). The floor
+  # stops a low-confidence prediction being restored on a large prompt; the
+  # economic term prices the measured restore cost (0.02-0.09 s) against the
+  # measured cold prefill rate (156-254 tok/s). Below the threshold the request
+  # falls back to cold prefill (slot_restore_skipped reason=below_break_even).
+  session_snapshot_restore_min_cached_ratio: 0.05
+  # Cooldown after a failed or invalidated (hybrid-attention) restore for that
+  # session: prevents restoring the same unprofitable snapshot every turn.
+  session_snapshot_restore_cooldown_seconds: 300
+  # Window in which a returning session's retained snapshot keeps eviction
+  # priority (it is evicted only after non-priority entries; the pool always
+  # enforces its caps, so priority cannot starve the bound).
+  session_snapshot_retention_priority_seconds: 900
   # Circuit breaker: after this many consecutive save/restore failures for
   # a slot, stop issuing persistence calls for that slot until the cooldown
   # expires. Prevents piling doomed KV-cache copies onto a wedged GPU.
@@ -3359,7 +3790,7 @@ server:
   # When the upstream stops sending data without emitting a [DONE] event
   # or closing the connection, the proxy waits this long for the next
   # chunk before synthesising a final finish_reason:stop event and ending
-  # the stream.  Increased from 30 to 120 for local Qwen3 reasoning models
+  # the stream.  Increased from 30 to 120 for local Qwen reasoning models
   # which can have long pauses during complex reasoning (LP-0MS14PM7J003XPS8).
   # Default: 120 seconds.
   stream_idle_timeout_seconds: 120
@@ -3389,7 +3820,7 @@ server:
   # reasoning models (e.g. opencode-go/deepseek-v4.1-flash on large contexts)
   # which can pause >30s between chunks while still being alive
   # (LP-0MS9FR9LG002AJ4C). Matches the local stream_idle_timeout_seconds
-  # (120s) used for Qwen3 reasoning pauses (LP-0MS14PM7J003XPS8).
+  # (120s) used for Qwen reasoning pauses (LP-0MS14PM7J003XPS8).
   # Since retries now only occur while zero content has been delivered, a
   # genuinely dead upstream fails fast once content starts flowing.
   # Raised from 120 to 240s (LP-0MSF5I7XN009ENWQ / LP-0MSF1PUM90099ZSW F4):

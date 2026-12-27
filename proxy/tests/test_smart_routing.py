@@ -58,9 +58,9 @@ class TestLastCachedRatio:
         """Different models should have independent ratios."""
         from proxy.provider import _last_cached_ratio, update_cached_ratio
         update_cached_ratio("Qwen3", "sess_a", cached_tokens=80, prompt_tokens=100)
-        update_cached_ratio("gemma4", "sess_a", cached_tokens=10, prompt_tokens=100)
+        update_cached_ratio("Qwen3-Coder", "sess_a", cached_tokens=10, prompt_tokens=100)
         assert _last_cached_ratio[("Qwen3", "sess_a")] == 0.8
-        assert _last_cached_ratio[("gemma4", "sess_a")] == 0.1
+        assert _last_cached_ratio[("Qwen3-Coder", "sess_a")] == 0.1
 
     def test_multiple_sessions_independent(self):
         """Different sessions should have independent ratios."""
@@ -198,7 +198,7 @@ class TestExtractCachedTokens:
         # Different session under same model → cold (0.0)
         assert _get_cached_ratio("Qwen3", "other_session") == 0.0
         # Different model under same session → cold (0.0)
-        assert _get_cached_ratio("gemma4", "sess_real") == 0.0
+        assert _get_cached_ratio("Qwen3-Coder", "sess_real") == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +838,7 @@ class TestProductionWiring:
 
         # Set up cached ratio entries
         update_cached_ratio("Qwen3", "sess_a", cached_tokens=80, prompt_tokens=100)
-        update_cached_ratio("gemma4", "sess_a", cached_tokens=10, prompt_tokens=100)
+        update_cached_ratio("Qwen3-Coder", "sess_a", cached_tokens=10, prompt_tokens=100)
         update_cached_ratio("Qwen3", "sess_b", cached_tokens=50, prompt_tokens=100)
         assert len(_last_cached_ratio) == 3
 
@@ -852,7 +852,7 @@ class TestProductionWiring:
 
         # sess_a entries should be cleared; sess_b should remain
         assert ("Qwen3", "sess_a") not in _last_cached_ratio
-        assert ("gemma4", "sess_a") not in _last_cached_ratio
+        assert ("Qwen3-Coder", "sess_a") not in _last_cached_ratio
         assert ("Qwen3", "sess_b") in _last_cached_ratio
         assert _last_cached_ratio[("Qwen3", "sess_b")] == 0.5
 

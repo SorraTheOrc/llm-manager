@@ -73,25 +73,27 @@ from lib.proxy_logs import (  # noqa: E402
 MIB = 1024 * 1024
 
 # --- llama-server prompts -------------------------------------------------
+# The logger tag in front of ``id N | task M`` differs across builds
+# (``slot update_slots:`` on older builds, ``slot operator():`` on the b13115
+# build used by the Qwen4 deployment) and the router-mode child may omit the
+# leading ``[pid]``, so the tag and pid are both wildcarded here.
+_SLOT_TASK = r"slot\s+\S+:\s+id\s+(?P<slot>\d+) \| task (?P<task>\d+) \| "
 _NEW_PROMPT_RE = re.compile(
-    r"slot update_slots: id\s+(?P<slot>\d+) \| task (?P<task>\d+) \| "
-    r"new prompt, n_ctx_slot = (?P<ctx>\d+), n_keep = (?P<keep>\d+), "
+    _SLOT_TASK
+    + r"new prompt, n_ctx_slot = (?P<ctx>\d+), n_keep = (?P<keep>\d+), "
     r"task\.n_tokens = (?P<tokens>\d+)"
 )
 _PROGRESS_RE = re.compile(
-    r"slot update_slots: id\s+(?P<slot>\d+) \| task (?P<task>\d+) \| "
-    r"prompt processing progress, n_tokens = (?P<n_tokens>\d+), "
+    _SLOT_TASK
+    + r"prompt processing progress, n_tokens = (?P<n_tokens>\d+), "
     r"batch\.n_tokens = (?P<batch>\d+)"
 )
 _DONE_RE = re.compile(
-    r"slot update_slots: id\s+(?P<slot>\d+) \| task (?P<task>\d+) \| "
-    r"prompt processing done, n_tokens = (?P<n_tokens>\d+), "
+    _SLOT_TASK
+    + r"prompt processing done, n_tokens = (?P<n_tokens>\d+), "
     r"batch\.n_tokens = (?P<batch>\d+)"
 )
-_FORCE_RE = re.compile(
-    r"slot update_slots: id\s+(?P<slot>\d+) \| task (?P<task>\d+) \| "
-    r"forcing full prompt re-processing"
-)
+_FORCE_RE = re.compile(_SLOT_TASK + r"forcing full prompt re-processing")
 # llama-server eval-timing lines, e.g.
 #   [32999] prompt eval time = 29504.01 ms / 11449 tokens ( 2.58 ms per token, 388.05 tokens per second)
 #   [32999]        eval time =  3776.71 ms /   153 tokens (24.68 ms per token,  40.51 tokens per second)
@@ -104,7 +106,15 @@ _EVAL_RE = re.compile(
 )
 # proxy.log: client-visible first-byte latency (LP-0MTJET616005S7PN).
 _FIRST_BYTE_RE = re.compile(r"dispatch_first_byte_ms=(?P<ms>[0-9.]+)")
-_CKPT_RE = harness._LLAMA_CHECKPOINT_RE
+# Checkpoint lines: ``slot update_slots:`` on older builds, ``slot
+# create_check:`` on b13115; the pid prefix is optional in router-mode logs.
+_CKPT_RE = re.compile(
+    r"(?:\[(?P<pid>\d+)\]\s+)?slot\s+\S+:\s+id\s+(?P<slot>\d+) \| "
+    r"task (?P<task>\d+) \| "
+    r"created context checkpoint (?P<ckpt>\d+) of (?P<total>\d+) "
+    r"\(pos_min = \d+, pos_max = \d+, "
+    r"n_tokens = \d+, size = (?P<size>[0-9.]+) [MGT]iB\)"
+)
 
 # --- cache bookkeeping ----------------------------------------------------
 # [37623] srv        update:  - cache state: 6 prompts, 6644.301 MiB (limits: 8192.000 MiB, 262656 tokens, 393209 est)
@@ -161,6 +171,11 @@ class _Metrics:
     forced_full_prefills: int = 0
     prefill_wall_ms: float = 0.0
     prefill_eval_lines: int = 0
+    # Tokens actually evaluated by the engine (``prompt eval time`` lines). The
+    # b13115 build logs no per-batch ``prompt processing progress`` lines at
+    # default verbosity, so this is the prefill-token total when the progress
+    # accounting is empty.
+    prefill_eval_tokens: int = 0
     prompt_eval_tok_s: list[float] = field(default_factory=list)
     decode_tok_s: list[float] = field(default_factory=list)
     eviction_sizes_mib: list[float] = field(default_factory=list)
@@ -294,6 +309,7 @@ def collect(
                 if m.group("kind") == "prompt eval time":
                     metrics.prefill_wall_ms += float(m.group("ms"))
                     metrics.prefill_eval_lines += 1
+                    metrics.prefill_eval_tokens += int(m.group("tokens"))
                     metrics.prompt_eval_tok_s.append(float(m.group("tok_s")))
                 else:
                     metrics.decode_tok_s.append(float(m.group("tok_s")))
@@ -326,6 +342,11 @@ def collect(
     # Finalise everything still open at end of corpus.
     for task in tasks.values():
         _finalise(metrics, task, large_tokens)
+    # Older builds log per-batch progress lines, which give the prefilled-token
+    # total directly. When a build logs none (b13115), fall back to the sum of
+    # ``prompt eval time`` token counts — the same quantity, engine-reported.
+    if metrics.tokens_prefilled == 0 and metrics.prefill_eval_tokens:
+        metrics.tokens_prefilled = metrics.prefill_eval_tokens
     metrics.checkpoint_per_prompt = list(ckpt_per_task.values())
     return metrics
 

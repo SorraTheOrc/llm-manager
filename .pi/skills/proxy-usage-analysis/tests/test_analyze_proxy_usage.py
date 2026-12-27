@@ -363,7 +363,6 @@ class TestLogLineParsing:
     @pytest.mark.parametrize(
         "line",
         [
-            fixtures.ROUTING_CHECK_IGNORED,
             fixtures.SESSION_HEADER_IGNORED,
             fixtures.LEASE_RENEWED_IGNORED,
             fixtures.REQUEST_ROUTING_IGNORED,
@@ -2993,8 +2992,11 @@ server:
         schedules = bucketing.ModeScheduleMap.from_profiles(
             configs["profiles"], configs["analysis_mode"], None
         )
-        assert schedules.ctx_for("fast") == 262144
-        assert schedules.ctx_for("cheap") == 262144
+        # Re-derived at the 655,360-token window (LP-0MXGHV5TT0045D1W): the
+        # loader must follow proxy/config.yaml's local_model_ctx_size so
+        # bucketing attribution stays aligned with the router.
+        assert schedules.ctx_for("fast") == 655360
+        assert schedules.ctx_for("cheap") == 655360
 
 
 # ---------------------------------------------------------------------------
@@ -5389,6 +5391,132 @@ class TestEndToEnd:
         )
         assert log_dir / "proxy.log-2026-08-02_13.gz" in result.files
         assert list(result.summary.sessions) == ["gzsession"]
+
+
+class TestReportRepopulationEndToEnd:
+    """LP-0MXHNBVHZ0046E5F: the report must not go dark again.
+
+    End-to-end over a synthetic window whose llama-server lines use the
+    current ``slot print_timing`` shape (the ``[<port>] <sec>.<msec>.<usec> I
+    slot print_timing: id N | task N |`` wrapper that broke the anchored
+    regex). Drives the real CLI so the rendered ``report.md`` **and** its
+    ``--json`` output are both pinned: non-empty ``## Decode speed`` /
+    ``## Prompt eval speed`` sample tables, both ``## Engine cross-check``
+    phases with numeric deltas, and non-null ``decode_speed`` /
+    ``prompt_eval_speed`` performance-metric actuals.
+    """
+
+    # One local stream: a 30 s prefill (dispatch -> first byte) then a 10 s
+    # decode, so the engine cross-check has a proxy side for both phases.
+    PROXY_LINES = (
+        "2026-08-02 14:00:30,000 - INFO - Stream started: provider=local "
+        "model=Qwen session=s1 request=[]",
+        "2026-08-02 14:00:40,000 - INFO - Stream finished: reason=stop "
+        "tokens=100/10/110 session=s1 provider=local model=Qwen request=[]",
+        "2026-08-02 14:00:30,000 - INFO - dispatch_first_byte_ms=30000 "
+        "dispatch_to_first_byte_ms=29999.0 cache_state=warm cached_ratio=0.900 "
+        "queue_wait_ms=1.0 session=s1 model=Qwen",
+    )
+
+    def _write_window(self, tmp_path: Path) -> Path:
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir()
+        (log_dir / "proxy.log").write_text("\n".join(self.PROXY_LINES) + "\n")
+        llama_log = fixtures.write_llama_log(
+            log_dir,
+            [
+                fixtures.QWEN_SPAWN_LINE,
+                *fixtures.slot_print_timing_lines(fixtures.QWEN_PORT),
+            ],
+        )
+        # The live llama-server log must look written inside the window.
+        mtime = datetime(2026, 8, 2, 14, 30, 0).timestamp()
+        os.utime(llama_log, (mtime, mtime))
+        return log_dir
+
+    @staticmethod
+    def _section(md: str, title: str) -> str:
+        return md.split(title, 1)[1].split("\n## ", 1)[0]
+
+    @staticmethod
+    def _engine_row(section: str, label: str) -> list[str]:
+        for line in section.splitlines():
+            if line.startswith(f"| {label} ("):
+                return [cell.strip() for cell in line.strip().strip("|").split("|")]
+        raise AssertionError(f"no {label!r} row in the engine cross-check section")
+
+    def test_new_shape_window_repopulates_report_and_json(self, tmp_path, capsys):
+        import analyze_proxy_usage as cli
+
+        log_dir = self._write_window(tmp_path)
+        out_dir = tmp_path / "usage"
+
+        code = cli.main(
+            [
+                "--log-dir",
+                str(log_dir),
+                "--llama-log-dir",
+                str(log_dir),
+                "--start",
+                "2026-08-02 14:00:00",
+                "--end",
+                "2026-08-02 15:00:00",
+                "--output-dir",
+                str(out_dir),
+                "--no-discord",
+                "--json",
+            ]
+        )
+        assert code == 0
+        data = json.loads(capsys.readouterr().out)
+        md = (out_dir / "report.md").read_text()
+
+        # --- rendered report: both speed sections carry a sample row -----
+        decode = self._section(md, "## Decode speed")
+        assert "No llama-server eval timing samples" not in decode
+        assert "| Qwen | Total | 1 | 26.3 |" in decode
+        prompt_eval = self._section(md, "## Prompt eval speed")
+        assert "No llama-server eval timing samples" not in prompt_eval
+        assert "| Qwen | Total | 1 | 65.1 |" in prompt_eval
+
+        # --- rendered report: both cross-check phases measured, with deltas
+        engine = self._section(md, "## Engine cross-check")
+        assert "_Unavailable — prefill:" not in engine
+        assert "_Unavailable — decode:" not in engine
+        for label, proxy_seconds in (("Prefill", 30.0), ("Decode", 10.0)):
+            cells = self._engine_row(engine, label)
+            assert cells[1] != "-", cells
+            assert cells[2] != "-", cells
+            # Delta (s) and delta (%) are numeric, never the placeholder.
+            assert cells[3] not in ("", "-"), cells
+            assert cells[4].endswith("%") and cells[4] not in ("-", "%"), cells
+            delta_seconds = float(cells[3].replace(",", ""))
+            delta_pct = float(cells[4].rstrip("%").replace(",", "").lstrip("+"))
+            assert delta_seconds != 0.0
+            assert delta_pct != 0.0
+            assert float(cells[1].replace(",", "")) == pytest.approx(proxy_seconds)
+
+        # --- --json: speed samples and both cross-check deltas -----------
+        assert data["decode_speed"]["samples"] == 1
+        assert data["prompt_eval_speed"]["samples"] == 1
+        cross = data["engine_cross_check"]
+        assert cross["status"] == "ok"
+        assert cross["available_phases"] == ["prefill", "decode"]
+        for phase in ("prefill", "decode"):
+            assert cross[phase]["available"] is True
+            assert isinstance(cross[phase]["delta_seconds"], float)
+            assert isinstance(cross[phase]["delta_pct"], float)
+
+        # --- --json: performance-metric actuals are non-null -------------
+        metrics = data["performance_metrics"]
+        assert metrics["decode_speed"]["actual"] is not None
+        assert metrics["decode_speed"]["actual"] == pytest.approx(
+            data["decode_speed"]["median_tok_s"]
+        )
+        assert metrics["prompt_eval_speed"]["actual"] is not None
+        assert metrics["prompt_eval_speed"]["actual"] == pytest.approx(
+            data["prompt_eval_speed"]["median_tok_s"]
+        )
 
 
 class TestDefaultOutputDir:
@@ -8623,6 +8751,88 @@ class TestResidencyMeasurementProvenance:
 
 
 # ---------------------------------------------------------------------------
+# No-slot cause attribution: grammar (LP-0MXHNB0N2002WBOT)
+# ---------------------------------------------------------------------------
+
+#: The closed ``no_slot_cause=`` vocabulary (AC2).
+NO_SLOT_CAUSES = ("first_dispatch", "pool_exhausted", "reassigned_in_turn")
+
+
+class TestNoSlotCauseProvenance:
+    """The additive ``no_slot_cause=`` grammar on ``unavailable:no_slot`` lines.
+
+    The parent defect (LP-0MXHML0OJ0045WL6) is that 99.1 % of unmeasured
+    residency decisions collapse into one ``unavailable:no_slot`` token, while
+    the three populations behind it need different fixes. The proxy now names
+    the acquisition outcome on the line (``first_dispatch`` /
+    ``pool_exhausted`` / ``reassigned_in_turn``), so the report can aggregate
+    them instead of inferring them by joining ``slot_owner_session=`` against
+    ``session=``.
+
+    Backward compatibility: a line predating the field (or a line that is not
+    a no-slot decision) reads ``None`` — its cause is never fabricated.
+    """
+
+    TS = "2026-12-10 11:20:17,225"
+    PREFIX = (
+        f"{TS} - INFO - routing_resident_prefix provider=local model=Qwen3 "
+        "decision=resident_prefix_insufficient n_past_actual=none "
+        "estimated_tokens=208534 reuse_ratio=none "
+        "slot_owner_session=audit-sess residency_source=non_resident "
+        "measurement=unavailable:no_slot min_ratio=0.50 tenants=none "
+        "occupants=0 session=sess-c threshold_applied=cold "
+        "threshold_value=38000 admission_overhead_ms=0.412 "
+        "slot_candidate=none new_tokens=none"
+    )
+
+    def _line(self, suffix: str = "") -> str:
+        return self.PREFIX + suffix
+
+    @pytest.mark.parametrize("cause", NO_SLOT_CAUSES)
+    def test_parser_reads_each_cause_verbatim(self, cause):
+        """AC5: the parser reads the closed-vocabulary cause verbatim."""
+        ev = log_parser.parse_log_line(
+            self._line(f" no_slot_cause={cause}")
+        )
+
+        assert ev is not None
+        assert ev.kind == "residency_decision"
+        assert ev.measurement == NO_SLOT
+        assert ev.no_slot_cause == cause
+
+    def test_parser_reads_the_holders_token_without_disturbing_the_cause(self):
+        """A pool_exhausted line also names holders; the cause still parses."""
+        ev = log_parser.parse_log_line(
+            self._line(
+                " no_slot_cause=pool_exhausted "
+                "no_slot_holders=sess-a@slot0:912.4s,sess-b@slot1:0.5s"
+            )
+        )
+
+        assert ev.no_slot_cause == "pool_exhausted"
+
+    def test_legacy_no_slot_line_has_no_cause(self):
+        """A pre-change line has no cause and is never reclassified."""
+        ev = log_parser.parse_log_line(self._line())
+
+        assert ev.measurement == NO_SLOT
+        assert ev.no_slot_cause is None
+
+    def test_non_no_slot_line_has_no_cause(self):
+        """Only a no-slot measurement carries the field."""
+        ev = log_parser.parse_log_line(
+            "2026-12-10 11:20:17,225 - INFO - routing_resident_prefix "
+            "provider=local model=Qwen3 decision=admit n_past_actual=49103 "
+            "estimated_tokens=49103 reuse_ratio=1.0000 "
+            "slot_owner_session=sess-a residency_source=measured "
+            "measurement=measured min_ratio=0.50 tenants=2 occupants=1 "
+            "session=sess-a"
+        )
+
+        assert ev.no_slot_cause is None
+
+
+# ---------------------------------------------------------------------------
 # Explicit no-usage marker (LP-0MVMBM6N400541EH)
 # ---------------------------------------------------------------------------
 
@@ -9226,16 +9436,39 @@ class TestPerformanceMetricInputs:
     # -- prompt cache ------------------------------------------------------
 
     def test_prompt_cache_stats_median_ratio_and_state_shares(self):
+        """The median medians measured ratios (LP-0MXHNAX6N000XIZ7)."""
         events = [
-            _ttft_event(WINDOW_START, cached_ratio=0.9, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.5, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.1, cache_state="cold"),
-            _ttft_event(WINDOW_START, cached_ratio=0.7, cache_state="restored"),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.9,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.5,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.1,
+                cache_state="cold",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.7,
+                cache_state="restored",
+                cache_ratio_basis="measured",
+            ),
         ]
         stats = aggregation.prompt_cache_stats(events)
         assert stats is not None
         assert stats.metric_id == "prompt_cache_hit_ratio"
         assert stats.samples == 4
+        assert stats.measured_samples == 4
+        assert stats.unmeasured_samples == 0
         assert stats.median_cached_ratio == 0.6
         # ``restored`` counts in neither share, so the shares need not sum to 100.
         assert stats.stated_samples == 4
@@ -9261,8 +9494,18 @@ class TestPerformanceMetricInputs:
         """``cached_ratio`` is logged to two decimals; a one-decimal median
         would collapse 0.935 onto 0.9 and hide a real improvement."""
         events = [
-            _ttft_event(WINDOW_START, cached_ratio=0.95, cache_state="warm"),
-            _ttft_event(WINDOW_START, cached_ratio=0.92, cache_state="warm"),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.95,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
+            _ttft_event(
+                WINDOW_START,
+                cached_ratio=0.92,
+                cache_state="warm",
+                cache_ratio_basis="measured",
+            ),
         ]
         stats = aggregation.prompt_cache_stats(events)
         assert stats is not None
@@ -9648,3 +9891,414 @@ class TestPerformanceMetricInputs:
             _events(lines), WINDOW_START, WINDOW_END, _schedule()
         )
         assert summary.local_prompt_samples == [("s-local", 600)]
+
+
+# ---------------------------------------------------------------------------
+# Cache-ratio provenance — LP-0MXHNASKA004FDEX (parent AC1/AC2/AC4)
+# ---------------------------------------------------------------------------
+#
+# Test-first contract for the four layers of the parent bug
+# (LP-0MXHMKB22000800T: ``prompt_cache_hit_ratio`` reads ``0.000`` from a
+# predicted placeholder because nothing distinguishes "measured cold" from
+# "not measured"). The wire carries the measurement already; what is missing is
+# the provenance that lets the parser, the aggregation and the report consume
+# it and name its absence instead of reporting a fabricated zero.
+#
+# Pinned surface
+# --------------
+# * ``ttft`` ``LogEvent`` gains ``window_cached_ratio`` /
+#   ``window_ratio_basis`` / ``cache_ratio_basis``; all three are ``None`` —
+#   never ``0`` — on lines that predate the fields.
+# * ``PromptCacheStats`` gains ``measured_samples``, ``unmeasured_samples``,
+#   ``unmeasured_reasons`` (``(reason, count)`` pairs like ``state_counts``)
+#   and ``median_na_reason`` (a stated reason, ``None`` when measured).
+#   ``median_cached_ratio`` is the median of **measured** ratios only: a
+#   window of predicted-only dispatches yields ``None`` (rendered ``n/a``),
+#   never ``0.000``.
+# * ``cache_state=unknown`` stays visible in ``state_counts`` but counts in
+#   neither the warm nor the cold share.
+# * the scorecard row for ``prompt_cache_hit_ratio`` renders ``n/a`` with a
+#   reason sentence and the measured/unmeasured dispatch counts when nothing
+#   was measured, and the measured median when dispatches were measured.
+#
+# These cells were written ``pytest.mark.xfail(strict=True)`` (repository
+# convention for a test-only slice landing green before its implementation
+# items): a strict xfail becomes an XPASS **failure** as soon as the behaviour
+# ships, which forces the marker to be removed by the owning impl item. All
+# the cells below are live now: the parser/stamp slice (LP-0MXHNAWEG000Y9OE),
+# the measured-only metric (LP-0MXHNAX6N000XIZ7) and the rendering of both the
+# measured median and the n/a-with-reason absence (LP-0MXHNB1IT005A0NU).
+
+#: A dispatch line in the pre-change wire format: a predicted placeholder
+#: ``cached_ratio=0.000``, no ``window_cached_ratio`` / basis tokens.
+_LEGACY_DISPATCH_LINE = (
+    "2026-08-02 14:30:00,100 - INFO - "
+    "dispatch_first_byte_ms=109.0 dispatch_to_first_byte_ms=106.0 "
+    "cache_state=cold cached_ratio=0.000 queue_wait_ms=3.0 "
+    "session=s-legacy model=Qwen3"
+)
+
+#: The same dispatch after the provenance stamp: the measured window ratio is
+#: present, so the placeholder is labelled and the basis is explicit.
+_STAMPED_DISPATCH_LINE = (
+    "2026-08-02 14:31:00,100 - INFO - "
+    "dispatch_first_byte_ms=109.0 dispatch_to_first_byte_ms=106.0 "
+    "cache_state=unknown cached_ratio=0.000 queue_wait_ms=3.0 "
+    "session=s-stamped model=Qwen3 priority=high estimated_tokens=22726 "
+    "window_cached_ratio=0.9996 window_ratio_basis=measured "
+    "cache_ratio_basis=unavailable"
+)
+
+
+def _prompt_cache_summary(events: list[log_parser.LogEvent]) -> aggregation.AnalysisResult:
+    """Aggregate bare TTFT events into a summary the report can render."""
+    return aggregation.aggregate(list(events), WINDOW_START, WINDOW_END, _schedule())
+
+
+def _predicted_cold_event(session: str = "s1") -> log_parser.LogEvent:
+    """A predicted-only dispatch: a ``0.0`` placeholder and no measurement."""
+    return _ttft_event(
+        WINDOW_START,
+        session=session,
+        cached_ratio=0.0,
+        cache_state="cold",
+        window_cached_ratio=None,
+        window_ratio_basis="predicted",
+        cache_ratio_basis="predicted",
+    )
+
+
+def _measured_event(measured_ratio: float, session: str = "s1") -> log_parser.LogEvent:
+    """A dispatch whose predicted placeholder is corrected by a measurement."""
+    return _ttft_event(
+        WINDOW_START,
+        session=session,
+        cached_ratio=0.0,
+        cache_state="warm",
+        window_cached_ratio=measured_ratio,
+        window_ratio_basis="measured",
+        cache_ratio_basis="measured",
+    )
+
+
+def _metrics_section(report: str) -> str:
+    """The scorecard table plus its detail blocks, and nothing else."""
+    section = report.split("## Performance metrics summary", 1)[1]
+    return section.split("\n## ", 1)[0]
+
+
+def _scorecard_actual(report: str, label: str) -> str:
+    """The ``Actual`` cell of one scorecard row (columns: metric … Result)."""
+    for line in _metrics_section(report).splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if cells and cells[0] == label:
+            return cells[4]
+    raise AssertionError(f"scorecard row {label!r} not found in the report")
+
+
+def _ttft_section(report: str) -> str:
+    """The prompt-cache data section (the TTFT section and its body)."""
+    section = report.split("## Time to first token", 1)[1]
+    return section.split("\n## ", 1)[0]
+
+
+class TestPromptCacheProvenance:
+    """Provenance parsing, the measured-only metric and its rendering."""
+
+    # -- parser ---------------------------------------------------------
+
+    def test_ttft_parses_the_three_provenance_fields(self):
+        ev = log_parser.parse_log_line(_STAMPED_DISPATCH_LINE)
+        assert ev is not None
+        assert ev.kind == "ttft"
+        assert ev.window_cached_ratio == pytest.approx(0.9996)
+        assert ev.window_ratio_basis == "measured"
+        assert ev.cache_ratio_basis == "unavailable"
+        # The pre-existing fields keep their meaning and position.
+        assert ev.cache_state == "unknown"
+        assert ev.cached_ratio == pytest.approx(0.0)
+
+    def test_pre_change_dispatch_line_leaves_the_fields_none_not_zero(self):
+        ev = log_parser.parse_log_line(_LEGACY_DISPATCH_LINE)
+        assert ev is not None
+        assert ev.kind == "ttft"
+        assert ev.window_cached_ratio is None
+        assert ev.window_ratio_basis is None
+        assert ev.cache_ratio_basis is None
+
+    # -- aggregation ----------------------------------------------------
+
+    def test_predicted_only_window_has_no_measured_median(self):
+        """Parent AC2's unit test: predicted-cold only ⇒ ``n/a``, not 0.000."""
+        stats = aggregation.prompt_cache_stats(
+            [_predicted_cold_event(f"s{i}") for i in range(3)]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio is None
+        assert stats.measured_samples == 0
+        assert stats.unmeasured_samples == 3
+        assert dict(stats.unmeasured_reasons) == {"predicted": 3}
+        assert stats.median_na_reason
+        assert re.search(r"measure", stats.median_na_reason.lower())
+        # The prediction stays visible — it simply is not a measurement.
+        assert dict(stats.state_counts) == {"cold": 3}
+
+    def test_measured_window_medians_the_measured_ratio(self):
+        """The real symptom: ``cached_ratio=0.000`` but measured ~0.99."""
+        stats = aggregation.prompt_cache_stats(
+            [_measured_event(0.99), _measured_event(0.97, session="s2")]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.98)
+        assert stats.measured_samples == 2
+        assert stats.unmeasured_samples == 0
+        assert stats.median_na_reason is None
+
+    def test_measured_ratio_falls_back_to_the_cached_ratio_when_it_is_measured(
+        self,
+    ):
+        """A measured ``cached_ratio`` (no window field) is still a measurement."""
+        event = _ttft_event(
+            WINDOW_START,
+            cached_ratio=0.7,
+            cache_state="warm",
+            cache_ratio_basis="measured",
+        )
+        stats = aggregation.prompt_cache_stats([event])
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.7)
+        assert stats.measured_samples == 1
+
+    def test_pre_change_line_is_unmeasured_never_a_measured_zero(self):
+        """A line predating the fields cannot be read as a measured 0.0."""
+        ev = log_parser.parse_log_line(_LEGACY_DISPATCH_LINE)
+        stats = aggregation.prompt_cache_stats([ev])
+        assert stats is not None
+        assert stats.median_cached_ratio is None
+        assert stats.measured_samples == 0
+        assert stats.unmeasured_samples == 1
+        assert sum(dict(stats.unmeasured_reasons).values()) == 1
+
+    def test_unknown_state_stays_outside_the_warm_and_cold_shares(self):
+        """``unknown`` is visible in ``state_counts``, not a cold measurement."""
+        stats = aggregation.prompt_cache_stats(
+            [
+                _ttft_event(
+                    WINDOW_START,
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                )
+            ]
+        )
+        assert stats is not None
+        assert dict(stats.state_counts) == {"unknown": 1}
+        assert stats.warm_share_pct == 0.0
+        assert stats.cold_share_pct == 0.0
+        assert stats.median_cached_ratio is None
+
+    def test_the_metric_input_is_none_on_a_prediction_only_window(self):
+        """End to end: the scorecard actual stays ``None``, never ``0.0``."""
+        summary = _prompt_cache_summary([_predicted_cold_event()])
+        inputs = aggregation.performance_metric_inputs(summary)
+        assert inputs["prompt_cache_hit_ratio"] is None
+
+    def test_mixed_window_medians_only_the_measured_ratio(self):
+        """Predictions are counted and named, but never enter the median."""
+        stats = aggregation.prompt_cache_stats(
+            [
+                _measured_event(0.98),
+                _predicted_cold_event("s2"),
+                _measured_event(0.96, session="s3"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s4",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        assert stats is not None
+        assert stats.median_cached_ratio == pytest.approx(0.97)
+        assert stats.measured_samples == 2
+        assert stats.unmeasured_samples == 2
+        assert dict(stats.unmeasured_reasons) == {"predicted": 1, "unavailable": 1}
+        # The window is measured, so there is nothing to explain.
+        assert stats.median_na_reason is None
+
+    # -- reporting ------------------------------------------------------
+
+    def test_unmeasured_window_renders_na_with_a_reason_and_counts(self):
+        summary = _prompt_cache_summary(
+            [_predicted_cold_event(f"s{i}") for i in range(3)]
+        )
+        report = reporting.build_report(summary, None)
+        assert _scorecard_actual(report, "Prompt cache hit ratio") == "n/a"
+        text = " ".join(_metrics_section(report).lower().split())
+        assert "0.000 ratio" not in text
+        # A stated reason plus the measured / unmeasured dispatch counts.
+        assert "no measured" in text
+        assert re.search(r"(?:measured[^.]{0,40}\b0\b|\b0\b[^.]{0,40}measured)", text)
+        assert re.search(
+            r"(?:unmeasured[^.]{0,40}\b3\b|\b3\b[^.]{0,40}unmeasured)", text
+        )
+
+    def test_measured_window_renders_the_measured_median(self):
+        summary = _prompt_cache_summary(
+            [_measured_event(0.99), _measured_event(0.97, session="s2")]
+        )
+        report = reporting.build_report(summary, None)
+        assert _scorecard_actual(report, "Prompt cache hit ratio") == "0.980 ratio"
+        # A measured window needs no absence explanation.
+        assert "no measured prompt-cache ratio" not in report
+
+    def test_the_data_section_states_measured_and_unmeasured_counts(self):
+        """Parent AC3: the data section names both counts and the reasons."""
+        summary = _prompt_cache_summary(
+            [
+                _measured_event(0.99),
+                _predicted_cold_event("s2"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s3",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        text = " ".join(_ttft_section(report).lower().split())
+        assert "1 of 3 local dispatches measured" in text
+        assert "2 were unmeasured" in text
+        assert "predicted 1" in text
+        assert "unavailable 1" in text
+
+    def test_the_json_block_repeats_the_rendered_counts(self):
+        """The ``--json`` block and the Markdown can never disagree."""
+        summary = _prompt_cache_summary(
+            [
+                _measured_event(0.99),
+                _measured_event(0.97, session="s2"),
+                _predicted_cold_event("s3"),
+                _ttft_event(
+                    WINDOW_START,
+                    session="s4",
+                    cache_state="unknown",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="unavailable",
+                ),
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        block = reporting.summary_to_json(summary)["prompt_cache"]
+        assert block is not None
+        assert block["measured_samples"] == 2
+        assert block["unmeasured_samples"] == 2
+        assert block["unmeasured_reasons"] == {"predicted": 1, "unavailable": 1}
+        assert block["median_cached_ratio"] == pytest.approx(0.98)
+        assert block["median_na_reason"] is None
+        # The rendered provenance line states the very same counts.
+        text = " ".join(_ttft_section(report).lower().split())
+        assert f"{block['measured_samples']} of 4 local dispatches measured" in text
+        assert f"{block['unmeasured_samples']} were unmeasured" in text
+        for reason, count in block["unmeasured_reasons"].items():
+            assert f"{reason} {count}" in text
+
+    def test_the_json_block_is_null_without_a_cache_evidence_window(self):
+        """No dispatch evidence states nothing — never a measured ``0.0``."""
+        summary = _prompt_cache_summary([])
+        assert reporting.summary_to_json(summary)["prompt_cache"] is None
+
+    def test_provenance_renders_without_a_ttft_bucket_sample(self):
+        """A cache-evidence line without a first-byte figure still counts.
+
+        The ``## Time to first token`` table has no sample for it, but the
+        provenance line must still state the split, or the Markdown would
+        silently omit the counts the ``--json`` block reports.
+        """
+        summary = _prompt_cache_summary(
+            [
+                _ttft_event(
+                    WINDOW_START,
+                    ttft_ms=None,
+                    cache_state="cold",
+                    cached_ratio=0.0,
+                    cache_ratio_basis="predicted",
+                )
+            ]
+        )
+        report = reporting.build_report(summary, None)
+        text = " ".join(_ttft_section(report).lower().split())
+        assert "0 of 1 local dispatches measured" in text
+        assert "1 were unmeasured" in text
+        assert reporting.summary_to_json(summary)["prompt_cache"][
+            "unmeasured_samples"
+        ] == 1
+
+
+# ---------------------------------------------------------------------------
+# The run-failure exception (LP-0MXALN4B0008DD17)
+# ---------------------------------------------------------------------------
+
+
+class TestAnalysisError:
+    """``AnalysisError`` is the CLI's failure contract, so pin its shape.
+
+    LP-0MXALN4B0008DD17 renamed ``AnalysisFailure`` to an Error-suffixed name
+    (ruff N818). ``main()`` catches exactly this class, so the name and the
+    ``detail``/``code`` pair it carries — the operator-facing text plus the
+    exit code the run returns — are both part of the contract.
+    """
+
+    def test_exception_class_is_error_suffixed(self):
+        """A non-Error-suffixed name regresses the ruff N818 finding."""
+        import analyze_proxy_usage as cli
+
+        assert cli.AnalysisError.__name__.endswith("Error")
+
+    def test_carries_operator_detail_and_exit_code(self):
+        import analyze_proxy_usage as cli
+
+        exc = cli.AnalysisError("window start must be before window end", 2)
+
+        assert exc.detail == "window start must be before window end"
+        assert exc.code == 2
+        assert str(exc) == "window start must be before window end"
+
+    def test_exit_code_defaults_to_one(self):
+        """The soft-error default is the plain failure exit code."""
+        import analyze_proxy_usage as cli
+
+        assert cli.AnalysisError("nope").code == 1
+
+    def test_main_maps_the_exception_to_its_exit_code_and_stderr(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """A soft error becomes ``error: <detail>`` on stderr plus its code."""
+        import analyze_proxy_usage as cli
+
+        def _boom(**_kwargs):
+            raise OSError("log dir vanished")
+
+        monkeypatch.setattr(cli.reporting, "run_analysis", _boom)
+
+        code = cli.main(
+            [
+                "--log-dir",
+                str(tmp_path),
+                "--start",
+                "2026-11-03 15:00:00",
+                "--end",
+                "2026-11-04 15:00:00",
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--no-discord",
+            ]
+        )
+
+        assert code == 1
+        assert "error: log dir vanished" in capsys.readouterr().err

@@ -202,7 +202,12 @@ class TestSaturationLabel:
     def test_saturation_reports_prefill_at_cap(self, srv, monkeypatch):
         from proxy.provider import _local_slot_saturation
 
+        # LP-0MWM8BQ5H008N3WF AC3: a genuine prefill (marker backed by an
+        # ``active`` dispatch record) still reports prefill saturation.
         srv.local_prefill_in_flight = {"sess-a": True}
+        srv.local_dispatch_records = {
+            "sess-a": {"active": True, "expires_at": time.monotonic() + 60.0}
+        }
 
         assert _local_slot_saturation(_config(), POOL) == "prefill"
 
@@ -211,11 +216,23 @@ class TestSaturationLabel:
 
         assert _local_slot_saturation(_config(), POOL) is None
 
+    def test_saturation_ignores_orphan_marker(self, srv):
+        """LP-0MWM8BQ5H008N3WF AC1: an unbacked marker is not saturation."""
+        from proxy.provider import _local_slot_saturation
+
+        srv.local_prefill_in_flight = {"sess-a": True}
+        srv.local_dispatch_records = {}
+
+        assert _local_slot_saturation(_config(), POOL) is None
+
     def test_saturation_open_when_disabled(self, srv):
         """With the gate disabled the cap is the pool, so 1 in flight passes."""
         from proxy.provider import _local_slot_saturation
 
         srv.local_prefill_in_flight = {"sess-a": True}
+        srv.local_dispatch_records = {
+            "sess-a": {"active": True, "expires_at": time.monotonic() + 60.0}
+        }
 
         assert (
             _local_slot_saturation(
@@ -242,6 +259,9 @@ class TestQueueStampsPrefillSaturation:
         from proxy import provider
 
         srv.local_prefill_in_flight = {"sess-a": True}
+        srv.local_dispatch_records = {
+            "sess-a": {"active": True, "expires_at": time.monotonic() + 60.0}
+        }
 
         async def _no_dispatch(**_kwargs):
             return None  # caps exceeded → caller falls back (today's behaviour)

@@ -514,15 +514,63 @@ class TestAllowlistSelfTest:
 class TestScanCost:
     """The fence is cheap enough to run on every changed-scope gate."""
 
+    #: CPU-time ceiling for one full scan of the proxy package.
+    #:
+    #: Deliberately generous.  ``process_time`` avoids wall-clock scheduling
+    #: noise (LP-0MX58DM0F008X74D), but it still inflates under load: cache
+    #: pressure, GC helper threads and CPU frequency changes all add CPU time
+    #: even though the scan's own work is unchanged.  On a heavily loaded
+    #: machine (many concurrent agent sessions) a scan costing ~0.9 s in
+    #: isolation crossed a 1.0 s budget and reddened the dev-push gate for
+    #: unrelated changes (LP-0MXHQEPDJ007L1WT).
+    #:
+    #: 5 s keeps the coarse blow-up signal (an O(n^2) re-parse is an order of
+    #: magnitude away) without being load-flaky; the deterministic fence is
+    #: ``test_scan_parses_each_file_exactly_once`` below.
+    CPU_BUDGET_SECONDS = 5.0
+
     def test_scan_is_offline_and_under_one_second(self):
         # Measure CPU time, not wall-clock: the fence runs inside the
         # full-suite gate where other tests contend for the CPU, so wall-clock
-        # elapsed can exceed 1 s purely from scheduling while the scan's own
-        # cost is unchanged.  ``process_time`` still catches a real regression
-        # (an accidental network call or O(n^2) blow-up) without being flaky
-        # under load (LP-0MX58DM0F008X74D).
+        # elapsed can exceed the budget purely from scheduling while the scan's
+        # own cost is unchanged (LP-0MX58DM0F008X74D).  The name is kept for
+        # continuity with the gate's failure history; the ceiling it asserts is
+        # ``CPU_BUDGET_SECONDS``, documented above (LP-0MXHQEPDJ007L1WT).
         started = time.process_time()
         result = scan_tree()
         elapsed = time.process_time() - started
         assert result.scanned, "the scan read no files"
-        assert elapsed < 1.0, f"scan CPU time {elapsed:.2f}s (budget 1.0s)"
+        assert elapsed < self.CPU_BUDGET_SECONDS, (
+            f"scan CPU time {elapsed:.2f}s (budget {self.CPU_BUDGET_SECONDS:.1f}s)"
+        )
+
+    def test_scan_parses_each_file_exactly_once(self, tmp_path, monkeypatch):
+        """Deterministic cost fence: one AST parse per file, never per site.
+
+        Timing alone is load-sensitive, so the primary regression signal is the
+        number of parses: an O(n^2) rewrite that re-parses a file for every
+        site it finds multiplies these calls, while a well-behaved scan makes
+        exactly ``len(scanned)`` of them regardless of machine load.
+        """
+        for index in range(5):
+            (tmp_path / f"mod_{index}.py").write_text(
+                "def slots_url(port):\n"
+                '    return f"http://localhost:{port}/slots?model=m"\n',
+                encoding="utf-8",
+            )
+
+        parses: list[str] = []
+        real_parse = ast.parse
+
+        def counting_parse(source, *args, **kwargs):
+            parses.append(source)
+            return real_parse(source, *args, **kwargs)
+
+        monkeypatch.setattr(ast, "parse", counting_parse)
+        result = scan_tree(tmp_path)
+
+        assert len(result.scanned) == 5, "the scan read an unexpected file set"
+        assert len(parses) == 5, (
+            f"expected one AST parse per scanned file, got {len(parses)} "
+            f"for {len(result.scanned)} files"
+        )

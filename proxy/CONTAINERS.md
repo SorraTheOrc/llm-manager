@@ -30,7 +30,7 @@ podman run -d \
   --name llama-server-local \
   -p 8080:8080 \
   -v /var/lib/llama-models:/models:ro \
-  llama-proxy/llama-server:local qwen3
+  llama-proxy/llama-server:local qwen
 ```
 
 Notes

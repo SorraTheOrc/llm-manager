@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import ClassVar
 
+import attribute_residency_residuals
 import bucketing
 import capacity_signals
 from bucketing import ModeTransition
@@ -765,6 +766,16 @@ class AnalysisResult:
     # applied (``false`` in ``observe`` mode), and the projected prefill ETA /
     # wait budget in seconds.
     local_admission_events: list[LogEvent] = field(default_factory=list)
+    # Pre-dispatch reserve-endpoint refusals (LP-0MXHMXRI0009E2QK AC4): one
+    # event per ``local_admission_reserve admit=false`` line, carrying the
+    # refusal ``reason`` and ``pricing_basis`` so the report's refusal figures
+    # attribute reserve refusals instead of only the guard's denials.
+    local_admission_reserve_refusals: list[LogEvent] = field(default_factory=list)
+    # Local routing-gate decisions (LP-0MXUB6XBL009R0HK): one event per
+    # ``routing_check`` line in window, carrying the gate's warm evidence
+    # (``cache_state`` / ``new_tokens``) for the warm→remote fallback metric.
+    # Kept out of every pre-existing counter, so those fields stay unchanged.
+    routing_check_events: list[LogEvent] = field(default_factory=list)
     # Status-poll payload events (LP-0MVGR2OXT0096OGK M3): one event per
     # ``status_request`` line inside the window, carrying the calibrated
     # ``prefill_eta_seconds`` prediction and the published ``capacity_hint``.
@@ -787,6 +798,11 @@ class AnalysisResult:
     # decision time and whether the ratio came from the live measurement, from
     # slot ownership, or was unavailable.
     residency_events: list[LogEvent] = field(default_factory=list)
+    # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): one event per
+    # pool-state change (onset, or a change of holders) on a local backend
+    # whose pool is fully bound. Counted by the report so starvation is
+    # attributable per window instead of inferred from a raw log scan.
+    pool_exhausted_events: list[LogEvent] = field(default_factory=list)
     # Post-acceptance eviction events (LP-0MVN1IQTF0037WTG AC6): a resident
     # session's lease/slot was reclaimed, with the closed ``reason`` vocabulary
     # and whether its KV snapshot was persisted for the returning client.
@@ -878,6 +894,11 @@ class AnalysisResult:
     #: per-session maximum. Lines without usage (``tokens=missing``) carry no
     #: prompt figure and are therefore absent — never recorded as ``0``.
     local_prompt_samples: list[tuple[str | None, int]] = field(default_factory=list)
+    #: Raw log lines the residency-residual classifier joins on
+    #: (LP-0MXBECOW0007Q1PJ): collected in one streaming pass so the report
+    #: reuses ``attribute_residency_residuals`` over the same evidence instead
+    #: of re-reading the log directory. Never counted as parsed events.
+    residency_attribution_lines: list[str] = field(default_factory=list)
 
     @property
     def restart_events_sorted(self) -> list[LogEvent]:
@@ -2445,9 +2466,12 @@ def aggregate(
     contention_dispatch_events: list[LogEvent] = []
     contention_fallback_events: list[LogEvent] = []
     local_admission_events: list[LogEvent] = []
+    local_admission_reserve_refusals: list[LogEvent] = []
+    routing_check_events: list[LogEvent] = []
     status_request_events: list[LogEvent] = []
     idle_admit_events: list[LogEvent] = []
     residency_events: list[LogEvent] = []
+    pool_exhausted_events: list[LogEvent] = []
     eviction_events: list[LogEvent] = []
     eviction_after_acceptance_events: list[LogEvent] = []
     prefill_deadline_events: list[LogEvent] = []
@@ -2468,6 +2492,7 @@ def aggregate(
     unattributed = 0
     lines_skipped = 0
     total_lines = 0
+    attribution_lines: list[str] = []
     # Measured-usage coverage (LP-0MVMHNVKT003PRIK AC4): terminal lines seen
     # and terminal lines whose payload carried no ``tokens=``.
     streams_finished = 0
@@ -2503,6 +2528,15 @@ def aggregate(
     restart_events: list[LogEvent] = []
 
     for ev in events:
+        # Residency-residual attribution evidence (LP-0MXBECOW0007Q1PJ):
+        # collect the raw lines the classifier joins on before any counter or
+        # window filter; an evidence-only event contributes nothing else.
+        if ev.raw is not None and attribute_residency_residuals.is_evidence_line(
+            ev.raw
+        ):
+            attribution_lines.append(ev.raw)
+        if ev.kind == "residency_attribution_evidence":
+            continue
         if ev.kind == "mode_switch":
             if ev.mode in ("fast", "cheap"):
                 mode_transitions.append(
@@ -2530,6 +2564,14 @@ def aggregate(
             local_stream_events.append(ev)
         if ev.kind == "ttft" and ev.provider in (None, LOCAL_PROVIDER):
             local_ttft_events.append(ev)
+        if ev.kind == "routing_check":
+            # Routing-gate evidence (LP-0MXUB6XBL009R0HK) feeds only the
+            # additive warm→remote metric; collected in-window and skipped
+            # before any pre-existing counter/line tally so those outputs are
+            # unchanged.
+            if window_start <= ev.ts <= window_end:
+                routing_check_events.append(ev)
+            continue
         if not (window_start <= ev.ts <= window_end):
             continue
         total_lines += 1
@@ -2646,6 +2688,9 @@ def aggregate(
         if ev.kind == "contention_fallback_after_queue":
             contention_fallback_events.append(ev)
             continue
+        if ev.kind == "local_admission_reserve_refusal":
+            local_admission_reserve_refusals.append(ev)
+            continue
         if ev.kind == "local_admission_guard":
             local_admission_events.append(ev)
             if ev.session and ev.new_tokens is not None:
@@ -2659,6 +2704,9 @@ def aggregate(
             continue
         if ev.kind == "residency_decision":
             residency_events.append(ev)
+            continue
+        if ev.kind == "slot_pool_exhausted":
+            pool_exhausted_events.append(ev)
             continue
         if ev.kind == "local_eviction_after_acceptance":
             # Must precede nothing else: the parser classifies it as its own
@@ -2804,11 +2852,14 @@ def aggregate(
         contention_dispatch_events=contention_dispatch_events,
         contention_fallback_events=contention_fallback_events,
         local_admission_events=local_admission_events,
+        local_admission_reserve_refusals=local_admission_reserve_refusals,
+        routing_check_events=routing_check_events,
         status_request_events=status_request_events,
         capacity_signals=capacity_signal_aggregate,
         denial_attributions=denial_attributions,
         idle_admit_events=idle_admit_events,
         residency_events=residency_events,
+        pool_exhausted_events=pool_exhausted_events,
         eviction_events=eviction_events,
         eviction_after_acceptance_events=eviction_after_acceptance_events,
         prefill_deadline_events=prefill_deadline_events,
@@ -2826,6 +2877,7 @@ def aggregate(
         streams_without_usage=streams_without_usage,
         streams_without_usage_by_provider=streams_without_usage_by_provider,
         local_prompt_samples=local_prompt_samples,
+        residency_attribution_lines=attribution_lines,
     )
 
 
@@ -2900,12 +2952,23 @@ def _float_or_none(value: object) -> float | None:
 class PromptCacheStats:
     """Prompt-cache outcome of the window's local dispatches.
 
-    ``median_cached_ratio`` is the median of the already-parsed
-    ``cached_ratio=`` field; ``warm_share_pct`` / ``cold_share_pct`` are the
-    shares of the samples that carried a ``cache_state=`` token, so a
-    ``restored`` dispatch counts in neither. ``state_counts`` preserves every
-    observed state (including future ones) so a new token is visible rather
-    than silently folded into a known bucket.
+    ``median_cached_ratio`` medians the **measured** ratios only
+    (``window_cached_ratio`` when ``window_ratio_basis=measured``, else
+    ``cached_ratio`` when ``cache_ratio_basis=measured``): a prediction is not
+    evidence, so a prediction-only window leaves it ``None`` (rendered ``n/a``)
+    instead of a ``0.000`` that reads as "the cache stopped working"
+    (LP-0MXHNAX6N000XIZ7, parent AC2/AC3). ``measured_samples`` and
+    ``unmeasured_samples`` carry the provenance — ``unmeasured_reasons``
+    names each reason (``predicted`` / ``unavailable`` / ``unrecorded``) and
+    ``median_na_reason`` states why the median is absent, ``None`` when it is
+    measured. ``samples`` stays the count of dispatches that logged a numeric
+    ``cached_ratio=`` (measured or predicted), for existing readers.
+
+    ``warm_share_pct`` / ``cold_share_pct`` are the shares of the samples that
+    carried a ``cache_state=`` token, so a ``restored`` dispatch counts in
+    neither. ``state_counts`` preserves every observed state (including
+    ``unknown`` and future ones) so a new token is visible rather than
+    silently folded into a known bucket.
     """
 
     metric_id: ClassVar[str] = PROMPT_CACHE_METRIC_ID
@@ -2916,6 +2979,51 @@ class PromptCacheStats:
     warm_share_pct: float | None
     cold_share_pct: float | None
     state_counts: tuple[tuple[str, int], ...] = ()
+    measured_samples: int = 0
+    unmeasured_samples: int = 0
+    unmeasured_reasons: tuple[tuple[str, int], ...] = ()
+    median_na_reason: str | None = None
+
+
+#: Basis token the proxy stamps when a cache figure is a measurement
+#: (``proxy/docs/routing.md``); anything else is a prediction or unavailable.
+CACHE_RATIO_BASIS_MEASURED = "measured"
+
+#: Reason recorded for a dispatch line that predates the provenance stamp: it
+#: cannot be read as a measured ``0.0``, but nothing says what it was either.
+CACHE_RATIO_BASIS_UNRECORDED = "unrecorded"
+
+
+def _measured_cache_ratio(event: LogEvent) -> float | None:
+    """The dispatch's measured prompt-cache ratio, ``None`` without one.
+
+    The resolved window ratio wins when it is a measurement (it already folds
+    in the observed prefill), else a ``cached_ratio`` explicitly stamped
+    ``measured`` is used. A predicted or unavailable figure — and every line
+    that predates the provenance fields — returns ``None``, never ``0.0``.
+    """
+    window_ratio = _float_or_none(getattr(event, "window_cached_ratio", None))
+    if (
+        getattr(event, "window_ratio_basis", None) == CACHE_RATIO_BASIS_MEASURED
+        and window_ratio is not None
+    ):
+        return window_ratio
+    cached_ratio = _float_or_none(getattr(event, "cached_ratio", None))
+    if (
+        getattr(event, "cache_ratio_basis", None) == CACHE_RATIO_BASIS_MEASURED
+        and cached_ratio is not None
+    ):
+        return cached_ratio
+    return None
+
+
+def _unmeasured_cache_reason(event: LogEvent) -> str:
+    """Why *event* carries no measured ratio today."""
+    return str(
+        getattr(event, "cache_ratio_basis", None)
+        or getattr(event, "window_ratio_basis", None)
+        or CACHE_RATIO_BASIS_UNRECORDED
+    )
 
 
 def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
@@ -2923,23 +3031,51 @@ def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
 
     *events* are the in-window TTFT events (``AnalysisResult.ttft_events``): the
     local ``dispatch_first_byte_ms=`` line is the only one that carries
-    ``cached_ratio=`` / ``cache_state=``, and remote ``ttft_seconds=`` lines
-    parse to ``None`` for both fields. Returns ``None`` when the window carries
-    neither a ratio nor a state — i.e. no cache evidence at all.
+    ``cached_ratio=`` / ``cache_state=`` / the provenance fields, and remote
+    ``ttft_seconds=`` lines parse to ``None`` for all of them (they are ignored
+    rather than counted as unmeasured). Returns ``None`` when the window carries
+    no cache evidence at all.
     """
     ratios: list[float] = []
+    measured_ratios: list[float] = []
     states: Counter = Counter()
+    unmeasured_reasons: Counter = Counter()
+    unmeasured = 0
     for event in events:
         ratio = _float_or_none(getattr(event, "cached_ratio", None))
+        state = getattr(event, "cache_state", None)
+        has_evidence = bool(
+            ratio is not None
+            or state
+            or getattr(event, "window_cached_ratio", None) is not None
+            or getattr(event, "window_ratio_basis", None)
+            or getattr(event, "cache_ratio_basis", None)
+        )
+        if not has_evidence:
+            continue
         if ratio is not None:
             ratios.append(ratio)
-        state = getattr(event, "cache_state", None)
         if state:
             states[str(state)] += 1
-    if not ratios and not states:
+        measured_ratio = _measured_cache_ratio(event)
+        if measured_ratio is None:
+            unmeasured += 1
+            unmeasured_reasons[_unmeasured_cache_reason(event)] += 1
+        else:
+            measured_ratios.append(measured_ratio)
+    if not ratios and not states and not unmeasured:
         return None
     stated = sum(states.values())
-    median_ratio = _interpolated_percentile(sorted(ratios), 50)
+    median_ratio = _interpolated_percentile(sorted(measured_ratios), 50)
+    reasons = tuple(sorted(unmeasured_reasons.items()))
+    median_na_reason = None
+    if median_ratio is None:
+        stated_reasons = ", ".join(f"{reason} {count}" for reason, count in reasons)
+        median_na_reason = (
+            "no measured prompt-cache ratio in the window "
+            f"(0 measured, {unmeasured} unmeasured"
+            f"{': ' + stated_reasons if stated_reasons else ''})"
+        )
     return PromptCacheStats(
         samples=len(ratios),
         # ``cached_ratio`` is logged to two decimals; three keeps the median
@@ -2951,6 +3087,10 @@ def prompt_cache_stats(events: Iterable[LogEvent]) -> PromptCacheStats | None:
         warm_share_pct=_share_pct(states.get(CACHE_STATE_WARM, 0), stated),
         cold_share_pct=_share_pct(states.get(CACHE_STATE_COLD, 0), stated),
         state_counts=tuple(sorted(states.items())),
+        measured_samples=len(measured_ratios),
+        unmeasured_samples=unmeasured,
+        unmeasured_reasons=reasons,
+        median_na_reason=median_na_reason,
     )
 
 
@@ -3226,12 +3366,18 @@ def prefill_eta_basis_share(summary: AnalysisResult) -> dict[str, object]:
     lines we can classify); ``None`` when neither basis was observed, so an
     empty window renders ``n/a`` rather than a fabricated ``0``.
     """
-    counts = {"measured": 0, "predicted": 0, "unknown": 0}
+    counts = {"measured": 0, "predicted": 0, "credited": 0, "unknown": 0}
     for event in getattr(summary, "local_admission_events", []) or []:
         eta = _float_or_none(getattr(event, "eta_prefill_s", None))
         if eta is None or eta <= 0.0:
             continue
         if getattr(event, "enforced", None) == "true":
+            continue
+        # Cross-session measured-prefix credit (LP-0MWRWBPFV00339XP AC7): its
+        # own bucket, distinct from measured (per-session residency) and
+        # predicted. A line without the additive field never lands here.
+        if getattr(event, "cache_ratio_source", None) == "measured_prefix":
+            counts["credited"] += 1
             continue
         basis = getattr(event, "eta_pricing_basis", None)
         if basis not in counts:
@@ -3239,14 +3385,21 @@ def prefill_eta_basis_share(summary: AnalysisResult) -> dict[str, object]:
         counts[basis] += 1
     total = sum(counts.values())
     classified = counts["measured"] + counts["predicted"]
+    credited_denominator = classified + counts["credited"]
     return {
         "measured": counts["measured"],
         "predicted": counts["predicted"],
+        "credited": counts["credited"],
         "unknown": counts["unknown"],
         "total": total,
         "measured_share_pct": (
             round(counts["measured"] / classified * 100.0, 1)
             if classified
+            else None
+        ),
+        "credited_share_pct": (
+            round(counts["credited"] / credited_denominator * 100.0, 1)
+            if credited_denominator
             else None
         ),
     }

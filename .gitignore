@@ -57,6 +57,9 @@ proxy/grandfathering-state.json
 # Provider availability (cooldowns + usage-limit quarantine) persisted across
 # proxy restarts (LP-0MUI6KB67005X44B) — runtime state, not committed
 proxy/provider-state.json
+# Prefill-ETA calibration snapshot persisted across proxy restarts
+# (LP-0MXRHA4W70039U80) — runtime state, not committed
+proxy/prefill-eta-state.json
 # llama-server signature recorded on start (model/parallel/router mode/config hash)
 # — runtime state used for restart-lifecycle preservation, not committed
 # (LP-0MUD2G0V8004EXXZ; was accidentally tracked by LP-0MUCEFCL6001ZXYN)

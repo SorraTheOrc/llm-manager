@@ -1,0 +1,76 @@
+{
+  "meta": {
+    "generated_at": "2026-12-09T17:22:09",
+    "log_dir": "/var/log/llama-proxy",
+    "glob": "llama-server.1.log,llama-server.log",
+    "globs": [
+      "llama-server.1.log",
+      "llama-server.log"
+    ],
+    "cache_ram_filter_mib": null,
+    "proxy_log_dir": "/var/log/llama-proxy",
+    "proxy_glob": "proxy.log,proxy.log.2026-12-09_162859",
+    "proxy_globs": [
+      "proxy.log",
+      "proxy.log.2026-12-09_162859"
+    ],
+    "proxy_files": [
+      "proxy.log",
+      "proxy.log.2026-12-09_162859"
+    ],
+    "large_tokens_threshold": 10000,
+    "files": [
+      "llama-server.log",
+      "llama-server.1.log"
+    ]
+  },
+  "summary": {
+    "requests": 0,
+    "prompt_tokens_requested": 0,
+    "tokens_reused": 0,
+    "reuse_pct": 0.0,
+    "tokens_prefilled": 435678,
+    "full_prefill_requests": 0,
+    "forced_full_prefills": 0,
+    "small_full_prefill_requests": 0,
+    "small_full_prefill_tokens": 0,
+    "large_full_prefill_requests": 0,
+    "large_full_prefill_tokens": 0,
+    "large_full_prefill_share_of_prefill_pct": 0.0,
+    "large_tokens_threshold": 10000,
+    "prefill_wall_seconds": 630.2,
+    "prefill_eval_lines": 180,
+    "evictions": 0,
+    "eviction_mean_mib": 0.0,
+    "eviction_max_mib": 0.0,
+    "cache_states": 0,
+    "cache_limit_mib": 8192.0,
+    "cache_peak_mib": 0.0,
+    "cache_saturated_samples": 0,
+    "cache_saturated_pct": 0.0,
+    "cache_prompts_max": 0,
+    "checkpoint_size_mib": 0.0,
+    "checkpoints_per_slot_max": 0,
+    "checkpoint_overhead_per_prompt_mib": 0.0,
+    "checkpoints_observed": 0,
+    "prompt_eval_tok_s": {
+      "samples": 180,
+      "median": 516.8,
+      "p10": 45.6,
+      "p90": 874.9
+    },
+    "decode_tok_s": {
+      "samples": 180,
+      "median": 25.4,
+      "p10": 16.5,
+      "p90": 26.9
+    },
+    "first_byte_ms": {
+      "samples": 194,
+      "median": 1134.0,
+      "p10": 181.6,
+      "p90": 7628.9
+    },
+    "files": 2
+  }
+}

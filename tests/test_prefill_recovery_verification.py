@@ -476,6 +476,34 @@ class WedgeDenialAttributionTest(unittest.TestCase):
         self.assertEqual(w.productive_holder_denials, 1)
         self.assertTrue(w.clean)
 
+    def test_self_denial_is_a_fairness_yield_not_productive_holder(self):
+        # LP-0MVOJ6KAW004EBV0 AC2: a returning productive session yields to a
+        # queued other session; the self-denial must not be counted as a
+        # productive holder denying a victim.
+        lines = self._hold("owner", 0, 300)
+        lines.insert(1, self._local_start("10:00:10", "owner"))
+        lines.append(self._deny("10:06:05", "owner", "owner"))
+        w = prv.measure_wedge_denials(lines, bound_seconds=300)
+        self.assertEqual(w.wedge_denials, 0)
+        self.assertEqual(w.productive_holder_denials, 0)
+        self.assertEqual(w.fairness_yield_denials, 1)
+        self.assertTrue(w.clean)
+
+    def test_local_dispatch_yield_line_is_counted_separately(self):
+        # LP-0MVOJ6KAW004EBV0 AC2: the distinct yield log line also increments
+        # the fairness-yield diagnostic and never a denial class.
+        lines = [
+            self._ext("10:00:00", "owner"),
+            self._local_start("10:00:10", "owner"),
+            "2026-10-23 10:01:00,000 - INFO - local_dispatch_yield "
+            "session=owner retry_after=2s",
+            self._deny("10:01:05", "victim", "owner"),
+        ]
+        w = prv.measure_wedge_denials(lines, bound_seconds=300)
+        self.assertEqual(w.wedge_denials, 0)
+        self.assertEqual(w.fairness_yield_denials, 1)
+        self.assertEqual(w.productive_holder_denials, 1)
+
     def test_short_unproductive_hold_is_not_a_wedge(self):
         lines = [
             self._ext("10:00:00", "owner"),

@@ -31,7 +31,11 @@ import logging
 
 import httpx
 import pytest
-from proxy.provider import _last_prompt_prefix, record_prompt_prefix
+from proxy.provider import (
+    _last_prompt_prefix,
+    _last_sidecar_prefix,
+    record_prompt_prefix,
+)
 from proxy.session import (
     _build_slot_context,
     _call_slot_endpoint,
@@ -57,9 +61,11 @@ def _clean_state():
     """Isolate the process-global slot registry / recorded prefix between tests."""
     _slot_owners.clear()
     _last_prompt_prefix.clear()
+    _last_sidecar_prefix.clear()
     yield
     _slot_owners.clear()
     _last_prompt_prefix.clear()
+    _last_sidecar_prefix.clear()
 
 
 def _config(tmp_path) -> dict:

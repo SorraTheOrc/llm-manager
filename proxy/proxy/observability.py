@@ -34,7 +34,9 @@ HTTP JSON parsing and URL building patterns found in both
   known capacity instead of ``total_slots=0``.
 - ``_query_slots_detail(llama_port, timeout, model)`` — Query the ``/slots``
   endpoint with an optional ``model`` query parameter, returning a list of
-  per-slot dicts with keys ``slot_id``, ``is_processing``, and ``n_decoded``.
+  per-slot dicts with keys ``slot_id``, ``is_processing``, ``n_decoded``,
+  ``context_tokens`` (prefill progress) and ``cached_prefix_tokens``
+  (resident prefix; LP-0MXUAJQS60060IO4).
   Both query helpers derive their values from one shared payload via
   ``derive_slots_from_payload()`` (LP-0MVVXGLTM008ROJ9).
 - ``_query_slots_progress(llama_port, timeout, model)`` — Query the ``/slots``
@@ -716,6 +718,16 @@ def local_slots_max_snapshot_age_seconds(config: dict | None = None) -> float:
     An unparseable, non-positive or absent value falls through to the next
     source, so a bad setting **never** disables the bound or raises inside the
     status endpoint — the ceiling is a safety limit, not a preference.
+
+    This is the status-surface *presentation* ceiling (default
+    ``max(120, 10 × STATUS_POLL_CADENCE_SECONDS)`` = 300 s): it bounds what
+    ``/llama/local/status`` and ``/health`` may present as live. It is
+    deliberately looser than the 5 s residency *measurement* ceiling
+    (:data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`), which gates
+    whether admission may trust the snapshot's ``context_tokens`` and fails
+    open to unknown past it — see ``docs/local-slots-observability.md``
+    (LP-0MXBECPK70033O2U; decided policy LP-0MXBECO6U003HK6O keeps the 5 s
+    ceiling strict and hardens the refresh path instead).
     """
     server_cfg = {}
     if isinstance(config, dict):
@@ -1401,7 +1413,9 @@ def derive_slots_from_payload(
 
     The per-slot dict shape is unchanged from the previous detail query
     (``slot_id``, ``is_processing``, ``n_decoded``, ``context_tokens``,
-    ``id_task``) so payload parity holds for consumers (AC4).
+    ``id_task``) plus the additive ``cached_prefix_tokens`` resident-prefix
+    measurement (LP-0MXUAJQS60060IO4), so payload parity holds for consumers
+    (AC4).
     """
     if not isinstance(payload, list):
         return None
@@ -1424,6 +1438,7 @@ def derive_slots_from_payload(
                 "n_decoded": n_decoded,
                 "context_tokens": _slot_context_tokens(raw),
                 "id_task": raw.get("id_task"),
+                "cached_prefix_tokens": _slot_cached_prefix_tokens(raw),
             }
         )
     total = len(slots)
@@ -2047,7 +2062,7 @@ def _resolve_slots_model_id(model: str | None) -> str:
         resolved, _source = resolve_local_model_id(_srv())
         return resolved or LAST_RESORT_MODEL_ID
     except Exception:
-        return "Qwen3"
+        return "Qwen"
 
 
 async def _query_slots(
@@ -2105,6 +2120,7 @@ async def _query_slots(
             status_out=status_out,
         )
         if snapshot.ok:
+            _record_slots_query_success()
             if snapshot.total_slots > 0:
                 _record_last_slot_counts(
                     snapshot.available_slots, snapshot.total_slots
@@ -2120,14 +2136,14 @@ async def _query_slots(
             # flight. Nothing failed (yet), so no failure metric and no stale
             # reason are recorded: the caller's caches serve the poll.
             return 0, 0
-        _record_slots_query_failure(snapshot.reason or "unknown")
+        _record_slots_query_failure(snapshot.reason or "unknown", port=llama_port)
         return 0, 0
     except TimeoutError:
-        _record_slots_query_failure("timeout")
+        _record_slots_query_failure("timeout", port=llama_port)
         _set_slots_status_out(status_out, reason="timeout")
     except Exception as exc:
         reason = classify_slots_transport_failure(exc)
-        _record_slots_query_failure(reason)
+        _record_slots_query_failure(reason, port=llama_port)
         _set_slots_status_out(status_out, reason=reason)
     return 0, 0
 
@@ -2195,7 +2211,154 @@ def _record_last_slot_counts(available_slots: int, total_slots: int) -> None:
     _last_slot_counts_cache = (available_slots, total_slots, time.monotonic())
 
 
-def _record_slots_query_failure(reason: str) -> None:
+def _invalidate_child_port_on_connection_error(
+    reason: str | None, port: int | None
+) -> None:
+    """Drop a cached positive child-port entry after a connection failure.
+
+    A ``/slots`` poll failing with ``connection_error`` against a previously
+    discovered child port means the port is dead (the child moved/restarted).
+    Clearing the positive cache entry forces the next discovery to re-run and
+    validate a fresh signal instead of pinning the dead port until the 300 s
+    TTL expires (LP-0MXVV1NUF008AZY3 AC2/AC3). Best-effort: discovery must
+    never break failure recording.
+    """
+    if reason != "connection_error" or port is None:
+        return
+    try:
+        from proxy.router_helpers import _invalidate_child_port
+
+        _invalidate_child_port(port)
+    except Exception:
+        pass
+
+
+# ===================================================================
+# Sustained connection_error escalation (LP-0MXVV1OMS007LDKR)
+#
+# The 2026-12-20 blackout was a sustained ~0.3/s connection_error stream
+# against a dead discovered child port. The existing ``rate > 1`` alert never
+# fired, the per-failure cache invalidation was not enough to force a fresh
+# discovery window, and nothing reached proxy.log. Track consecutive
+# connection_error failures inside a rolling window; once the threshold is
+# reached, invalidate the child-port positive cache through the
+# LP-0MXVV1NUF008AZY3 hook (forcing re-discovery within the normal cadence) and
+# emit a throttled WARNING naming the sustained condition. A success or any
+# non-connection_error outcome resets the streak.
+# ===================================================================
+
+_SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT = 3
+_SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT = 60.0
+_SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT = 300.0
+
+_sustained_connection_error_lock = threading.Lock()
+_sustained_connection_error_events: list[float] = []
+_sustained_connection_error_last_warn_ts: float | None = None
+
+
+def _sustained_connection_error_threshold() -> int:
+    """Consecutive connection_error failures required to escalate."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_SUSTAINED_THRESHOLD",
+        str(_SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT),
+    )
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_THRESHOLD_DEFAULT
+
+
+def _sustained_connection_error_window_seconds() -> float:
+    """Rolling window (seconds) over which failures must stay consecutive."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_SUSTAINED_WINDOW_SECONDS",
+        str(_SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT),
+    )
+    try:
+        return max(0.001, float(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_WINDOW_SECONDS_DEFAULT
+
+
+def _sustained_connection_error_warn_interval_seconds() -> float:
+    """Minimum seconds between repeated sustained-condition warnings."""
+    raw = os.environ.get(
+        "SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS",
+        str(_SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT),
+    )
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return _SLOTS_CONNECTION_ERROR_WARN_INTERVAL_SECONDS_DEFAULT
+
+
+def reset_sustained_connection_error_state() -> None:
+    """Clear the sustained connection_error tracker (test isolation)."""
+    global _sustained_connection_error_last_warn_ts
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events.clear()
+        _sustained_connection_error_last_warn_ts = None
+
+
+def _record_slots_query_success() -> None:
+    """Reset the consecutive connection_error streak after a good /slots read."""
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events.clear()
+
+
+def _track_sustained_connection_error(
+    reason: str | None, port: int | None
+) -> None:
+    """Track connection_error streaks and escalate once sustained.
+
+    Escalation is throttled: while the condition persists, re-invalidation and
+    the WARNING happen at most once per
+    :func:`_sustained_connection_error_warn_interval_seconds`.
+    """
+    global _sustained_connection_error_last_warn_ts
+    if reason != "connection_error":
+        _record_slots_query_success()
+        return
+    now = time.monotonic()
+    threshold = _sustained_connection_error_threshold()
+    window = _sustained_connection_error_window_seconds()
+    warn_interval = _sustained_connection_error_warn_interval_seconds()
+    with _sustained_connection_error_lock:
+        _sustained_connection_error_events[:] = [
+            ts
+            for ts in _sustained_connection_error_events
+            if now - ts <= window
+        ]
+        _sustained_connection_error_events.append(now)
+        count = len(_sustained_connection_error_events)
+        if count < threshold:
+            return
+        last_warn = _sustained_connection_error_last_warn_ts
+        if last_warn is not None and now - last_warn < warn_interval:
+            return
+        _sustained_connection_error_last_warn_ts = now
+        span = now - _sustained_connection_error_events[0]
+        escalation = (count, span)
+    try:
+        from proxy.router_helpers import _invalidate_child_port
+
+        _invalidate_child_port(port)
+    except Exception:
+        pass
+    try:
+        _srv().logger.warning(
+            "slots_connection_error_sustained: %d consecutive /slots "
+            "connection_error failures within %.1fs (port=%s); "
+            "invalidated cached child port and forcing re-discovery",
+            escalation[0],
+            escalation[1],
+            port,
+        )
+    except Exception:
+        pass
+
+
+def _record_slots_query_failure(reason: str, port: int | None = None) -> None:
     """Increment the /slots query failure metric and record the stale reason.
 
     Best-effort on both counts (LP-0MW1VVIPG008896N): the metric increment is
@@ -2203,6 +2366,11 @@ def _record_slots_query_failure(reason: str) -> None:
     ``slots_stale_reason`` vocabulary and recorded for the status payload. The
     metric *label* is passed through unchanged, so
     ``monitoring/slots_query_alerts.yaml`` keeps matching.
+
+    *port* is the resolved target port (optional, keyword-compatible): on a
+    ``connection_error`` the matching positive child-port cache entry is
+    invalidated so the next discovery re-runs instead of serving a dead port
+    (LP-0MXVV1NUF008AZY3 AC2/AC3).
     """
     try:
         from proxy.metrics import record_slots_query_failure
@@ -2211,10 +2379,12 @@ def _record_slots_query_failure(reason: str) -> None:
     except Exception:
         pass
     record_slots_stale_reason(classify_slots_failure_reason(reason))
+    _invalidate_child_port_on_connection_error(reason, port)
+    _track_sustained_connection_error(reason, port)
 
 
 def _slot_context_tokens(slot: dict) -> int | None:
-    """Return the slot's current context-token usage (prompt progress).
+    """Return the slot's current **prefill progress** (tokens processed).
 
     The maximum of the slot's ``n_past`` and ``n_prompt_tokens_processed``
     fields when present (older llama.cpp builds that still report per-slot
@@ -2223,6 +2393,11 @@ def _slot_context_tokens(slot: dict) -> int | None:
     (LP-0MSUO5Z0K007HBSS), so ``None`` is the *honest* value on modern
     builds — the caller must not fabricate a context size (LP-0MVGDUVGE0024YAI
     AC3/AC7: null ETA rather than a misleading estimate).
+
+    This is **not** the resident (cached) prefix size: on the deployed build
+    ``n_prompt_tokens_processed`` is the count of *newly prefilled* tokens
+    (LP-0MXUAJQS60060IO4). Residency reads
+    :func:`_slot_cached_prefix_tokens` instead.
     """
     candidates = [
         c
@@ -2230,6 +2405,28 @@ def _slot_context_tokens(slot: dict) -> int | None:
         if isinstance(c, (int, float)) and c >= 0
     ]
     return int(max(candidates)) if candidates else None
+
+
+def _slot_cached_prefix_tokens(slot: dict) -> int | None:
+    """Return the slot's resident (cached) prefix size, or ``None``.
+
+    Prefers ``n_prompt_tokens_cache`` — the count llama-server reports as
+    served from its prompt cache — and falls back to ``n_past`` on older
+    builds that report no cache field. ``n_prompt_tokens_processed`` is
+    deliberately **not** a candidate: it counts newly prefilled tokens, not
+    the resident prefix (LP-0MXUAJQS60060IO4). ``None`` is the honest
+    *unknown* (a build that reports neither field) and must never be read as
+    a zero-size prefix.
+    """
+    for key in ("n_prompt_tokens_cache", "n_past"):
+        value = slot.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value >= 0
+        ):
+            return int(value)
+    return None
 
 
 async def _query_slots_detail(
@@ -2281,6 +2478,12 @@ async def _query_slots_detail(
       :func:`slot_task_id_from_cache` to attribute a dispatch to a backend
       task (LP-0MW959RRO008AAH9 AC10b). Appended last so the pre-existing
       keys keep their positions.
+    - ``cached_prefix_tokens`` (int or ``None``) — the resident (cached)
+      prefix size (:func:`_slot_cached_prefix_tokens`: ``n_prompt_tokens_cache``
+      else ``n_past``, ``None`` when unknown), kept separate from the
+      prefill-progress ``context_tokens`` so the admission ladder never reads
+      newly prefilled tokens as resident (LP-0MXUAJQS60060IO4). Appended last
+      so the pre-existing keys keep their positions.
 
     Returns an empty list on any failure (HTTP error, connection error,
     timeout, or unexpected response shape).
@@ -2321,12 +2524,17 @@ async def _query_slots_detail(
                 provenance_out=provenance_out,
                 status_out=status_out,
             )
+        if not snapshot.reason and not snapshot.pending:
+            _record_slots_query_success()
         if snapshot.reason and not snapshot.pending:
             # LP-0MW3ED73W007JYGI: publish the phase outcome (opt-in via
             # ``status_out``) so the status handler can record the failure
             # reason instead of the detail path swallowing it into a debug log
             # (the measured 36 % failure rate was invisible in the metrics
             # surface).
+            _invalidate_child_port_on_connection_error(
+                snapshot.reason, llama_port
+            )
             _srv().logger.debug(
                 "Slot detail query failed [%s] for %s", snapshot.reason, url
             )
@@ -2340,7 +2548,9 @@ async def _query_slots_detail(
         # LP-0MWCOMI160011F6C AC3: httpx transport errors are classified, not
         # collapsed into ``unknown`` (the shared mapping keeps the label
         # vocabulary identical to ``_query_slots``).
-        _set_slots_status_out(status_out, reason=classify_slots_transport_failure(exc))
+        reason = classify_slots_transport_failure(exc)
+        _invalidate_child_port_on_connection_error(reason, llama_port)
+        _set_slots_status_out(status_out, reason=reason)
         _srv().logger.debug(
             "Slot detail query failed [%s] for %s: %s",
             type(exc).__name__, url, exc,
@@ -2492,8 +2702,9 @@ async def _sample_slot_occupancy(srv) -> dict | None:
         url, _SLOT_METRICS_TIMEOUT_SECONDS
     )
     if payload is None:
-        _record_slots_query_failure(reason or "unknown")
+        _record_slots_query_failure(reason or "unknown", port=llama_port)
         return None
+    _record_slots_query_success()
     return summarise_slot_occupancy(payload, sampled_at=time.time())
 
 
@@ -2682,6 +2893,238 @@ Set only when a fresh ``/slots`` query populated
 ``_last_slot_details_cache`` (never when the last-known cache is reused), so
 ``proxy.residency`` can age the measurement and fail open when it is stale.
 """
+
+
+# ---------------------------------------------------------------------------
+# Budget-aware ``/slots`` poll timeout (LP-0MXBECO6U003HK6O, Option 2)
+#
+# ``_periodic_broadcast_loop`` is the single writer of ``_last_slot_details_at``
+# (through ``_resolve_slot_details_for_enrichment``) — documented in
+# LP-0MXBECPK70033O2U (docs/local-slots-observability.md) together with the
+# four failure modes that leave the stamp unadvanced (timeout, empty
+# response, skip sentinel, server not running). A poll that times out
+# consumes its whole timeout without advancing the stamp, so the pre-fix loop
+# (1 s sleep + 5 s poll timeout + 1 s sleep) aged the snapshot past the 5 s
+# residency ceiling after a single failed poll -- the ``refresh_stalled``
+# attribution class (1,045 of 1,257 ``unavailable:stale_view`` decisions,
+# 83.1 %).
+#
+# Each attempt's timeout is now bounded to half the remaining trust budget, so
+# a failed or slow poll always leaves room for the next poll to land inside the
+# ceiling. A failed poll never advances the stamp (no fabricated freshness),
+# and once the ceiling is already blown the loop falls back to one full-cap
+# best-effort attempt per iteration (natural backoff: a hard-down backend is
+# polled at the slow cadence instead of hammered).
+# ---------------------------------------------------------------------------
+
+#: Per-attempt cap for a ``/slots`` poll (the pre-fix inline 5.0 s timeout;
+#: used when the freshness budget is already exhausted or no stamp exists yet).
+_SLOTS_POLL_TIMEOUT_SECONDS: float = 5.0
+
+#: Minimum worth-attempting poll budget; below this an attempt cannot land
+#: useful data inside the ceiling and the full-cap best-effort attempt is used.
+_SLOTS_POLL_MIN_ATTEMPT_SECONDS: float = 0.5
+
+
+def _slots_poll_attempt_timeout() -> float:
+    """Timeout (seconds) for the next ``/slots`` poll attempt.
+
+    Bounded to half of the remaining residency freshness budget so that a
+    timed-out attempt still leaves room for the following poll to land inside
+    :data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`. When the
+    ceiling is already blown (or no snapshot stamp exists yet) the full
+    per-attempt cap is used best-effort: a successful poll fully restores
+    freshness either way. Fail-open: never raises and never returns less than
+    :data:`_SLOTS_POLL_MIN_ATTEMPT_SECONDS` while the ceiling is intact.
+    """
+    try:
+        from proxy.residency import RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS
+
+        stamp = float(_last_slot_details_at or 0.0)
+        if _last_slot_details_cache and stamp > 0.0:
+            remaining = RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS - (
+                time.monotonic() - stamp
+            )
+            if remaining > _SLOTS_POLL_MIN_ATTEMPT_SECONDS:
+                return max(
+                    _SLOTS_POLL_MIN_ATTEMPT_SECONDS,
+                    min(_SLOTS_POLL_TIMEOUT_SECONDS, remaining / 2.0),
+                )
+    except Exception:
+        pass
+    return _SLOTS_POLL_TIMEOUT_SECONDS
+
+
+# ===================================================================
+# Residency refresh-outcome record (LP-0MXBECMTA006JU7R)
+#
+# The decision line's ``residency_snapshot_age_s=`` says how old the snapshot
+# was; this record says *why* — the outcome of the most recent refresh attempt
+# that feeds ``_last_slot_details_cache`` / ``_last_slot_details_at``. It is
+# the small module-level record updated by the refresh path
+# (``_periodic_broadcast_loop`` and the SSE initial payload), read by
+# ``proxy.provider._log_residency_decision`` and mapped onto a closed
+# vocabulary so a failed poll is distinguishable from an aged snapshot.
+#
+# Fail-open by contract: the refresh path must never break because a metric
+# recorder failed, so every function here swallows its own faults and the
+# published value is always a member of
+# :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY`.
+# ===================================================================
+
+#: The snapshot stamp advanced inside the residency age ceiling.
+RESIDENCY_REFRESH_OUTCOME_FRESH = "fresh"
+#: A snapshot exists but its stamp is older than the residency age ceiling.
+RESIDENCY_REFRESH_OUTCOME_AGED = "aged"
+#: Never sampled (no snapshot stamp / no snapshot).
+RESIDENCY_REFRESH_OUTCOME_ABSENT = "absent"
+#: The most recent poll returned an empty/failed response.
+RESIDENCY_REFRESH_OUTCOME_POLL_FAILED = "poll_failed"
+#: The most recent poll timed out.
+RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT = "poll_timeout"
+#: The most recent poll was skipped by the ``_resolve_local_slots_target``
+#: ``(None, None)`` sentinel — no ``/slots`` request was issued.
+RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED = "poll_skipped"
+
+#: The whole closed vocabulary of ``residency_refresh_outcome=`` values.
+RESIDENCY_REFRESH_OUTCOME_VOCABULARY: tuple[str, ...] = (
+    RESIDENCY_REFRESH_OUTCOME_FRESH,
+    RESIDENCY_REFRESH_OUTCOME_AGED,
+    RESIDENCY_REFRESH_OUTCOME_ABSENT,
+    RESIDENCY_REFRESH_OUTCOME_POLL_FAILED,
+    RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT,
+    RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED,
+)
+
+#: Internal refresh-attempt outcomes accepted by
+#: :func:`record_slots_refresh_outcome`. A successful attempt is rendered as
+#: ``fresh`` or ``aged`` from the snapshot stamp at decision time; the failure
+#: attempts map 1:1 onto their published tokens.
+SLOTS_REFRESH_ATTEMPT_SUCCESS = "success"
+SLOTS_REFRESH_ATTEMPT_TIMEOUT = "timeout"
+SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE = "empty_response"
+SLOTS_REFRESH_ATTEMPT_SKIPPED = "skipped"
+SLOTS_REFRESH_ATTEMPT_VOCABULARY: tuple[str, ...] = (
+    SLOTS_REFRESH_ATTEMPT_SUCCESS,
+    SLOTS_REFRESH_ATTEMPT_TIMEOUT,
+    SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE,
+    SLOTS_REFRESH_ATTEMPT_SKIPPED,
+)
+
+_REFRESH_OUTCOME_LOCK = threading.Lock()
+_last_slots_refresh_attempt: str | None = None
+
+
+def record_slots_refresh_outcome(outcome: str | None) -> None:
+    """Record the outcome of the most recent refresh attempt (fail-open).
+
+    *outcome* is one of :data:`SLOTS_REFRESH_ATTEMPT_VOCABULARY` (``success``
+    / ``timeout`` / ``empty_response`` / ``skipped``); ``None`` clears the
+    record. An unrecognised value is ignored rather than stored, so a typo or
+    a future producer cannot widen the vocabulary; a fault in the recorder is
+    swallowed so the refresh path can never fail on observability.
+    """
+    global _last_slots_refresh_attempt
+    try:
+        if outcome is None:
+            with _REFRESH_OUTCOME_LOCK:
+                _last_slots_refresh_attempt = None
+        elif outcome in SLOTS_REFRESH_ATTEMPT_VOCABULARY:
+            with _REFRESH_OUTCOME_LOCK:
+                _last_slots_refresh_attempt = outcome
+    except Exception:
+        pass
+
+
+def last_slots_refresh_attempt() -> str | None:
+    """The recorded refresh-attempt outcome, or ``None`` (fail-open)."""
+    try:
+        with _REFRESH_OUTCOME_LOCK:
+            return _last_slots_refresh_attempt
+    except Exception:
+        return None
+
+
+def reset_slots_refresh_outcome() -> None:
+    """Clear the refresh-outcome record (test isolation)."""
+    record_slots_refresh_outcome(None)
+
+
+def _record_slots_refresh_result(
+    slot_details,
+    *,
+    status_out=None,
+    skipped: bool = False,
+) -> None:
+    """Classify one refresh attempt's result and record its outcome.
+
+    Distinguishes the four refresh-path outcomes the decision line reports:
+
+    - ``skipped`` (the resolver's ``(None, None)`` skip sentinel — no request);
+    - a non-empty detail list ⇒ ``success``;
+    - an empty list whose ``status_out`` reason is ``timeout`` ⇒ ``timeout``;
+    - any other empty list (HTTP/connection error, invalid payload, empty
+      slot list) ⇒ ``empty_response``.
+
+    Never raises: observability must not become a refresh failure mode.
+    """
+    try:
+        if skipped:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_SKIPPED)
+            return
+        if slot_details:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_SUCCESS)
+            return
+        reason = None
+        if isinstance(status_out, dict):
+            reason = status_out.get("reason")
+        if reason == "timeout":
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_TIMEOUT)
+        else:
+            record_slots_refresh_outcome(SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE)
+    except Exception:
+        pass
+
+
+def residency_refresh_outcome(*, now: float | None = None) -> str:
+    """The closed-vocabulary ``residency_refresh_outcome=`` for a decision.
+
+    Derived from the recorded refresh attempt plus the snapshot stamp:
+
+    - the last attempt's failure reasons map directly (``poll_timeout`` /
+      ``poll_failed`` / ``poll_skipped``), because they explain *why* the
+      snapshot is not being refreshed;
+    - a successful attempt (or no recorded attempt, e.g. a snapshot installed
+      directly) is aged against :data:`proxy.residency.RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS`:
+      inside the ceiling ⇒ ``fresh``, older ⇒ ``aged``, missing stamp/cache
+      ⇒ ``absent``.
+
+    *now* freezes the monotonic clock for deterministic tests. Never raises and
+    always returns a member of
+    :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY` (``absent`` on any fault).
+    """
+    try:
+        attempt = last_slots_refresh_attempt()
+        if attempt == SLOTS_REFRESH_ATTEMPT_TIMEOUT:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_TIMEOUT
+        if attempt == SLOTS_REFRESH_ATTEMPT_EMPTY_RESPONSE:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_FAILED
+        if attempt == SLOTS_REFRESH_ATTEMPT_SKIPPED:
+            return RESIDENCY_REFRESH_OUTCOME_POLL_SKIPPED
+        if not _last_slot_details_cache:
+            return RESIDENCY_REFRESH_OUTCOME_ABSENT
+        stamp = float(_last_slot_details_at or 0.0)
+        if stamp <= 0.0:
+            return RESIDENCY_REFRESH_OUTCOME_ABSENT
+        from proxy.residency import RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS
+
+        current = time.monotonic() if now is None else float(now)
+        age = max(0.0, current - stamp)
+        if age <= RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS:
+            return RESIDENCY_REFRESH_OUTCOME_FRESH
+        return RESIDENCY_REFRESH_OUTCOME_AGED
+    except Exception:
+        return RESIDENCY_REFRESH_OUTCOME_ABSENT
 
 
 # ---------------------------------------------------------------------------
@@ -3304,6 +3747,12 @@ def _extract_progress_data_from_log(line: str) -> tuple | None:
 
         slot update_slots: id=5 n_tokens=4096 progress=0.17
 
+    The deployed llama.cpp build logs the same prompt-progress fields on the
+    ``print_timing`` line instead (``slot print_timing: id  0 | task 76519 |
+    prompt processing, n_tokens = 8192, progress = 0.90, ...``); both shapes
+    are parsed so the log-derived progress cache carries the real slot id for
+    either build.
+
     Returns ``None`` if the line does not contain valid progress data.
     """
     if not isinstance(line, str):
@@ -3313,7 +3762,7 @@ def _extract_progress_data_from_log(line: str) -> tuple | None:
         return None
     try:
         m_slot = re.search(
-            r'slot\s+update_slots:.*?id\s+(\d+)|slot\s+(\d+)',
+            r'slot\s+(?:update_slots|print_timing):.*?id\s+(\d+)|slot\s+(\d+)',
             text, flags=re.IGNORECASE,
         )
         m_tokens = re.search(r'\bn_tokens\s*=\s*(\d+)\b', text, flags=re.IGNORECASE)
@@ -3875,7 +4324,7 @@ def local_provider_entries(config: dict | None) -> list[dict]:
     """Every ``type: local`` provider entry declared by *config*, deduplicated.
 
     ``/llama/local/status`` is model-agnostic while local entries live inside
-    each model's ``providers`` list (``local-qwen3`` is referenced by several
+    each model's ``providers`` list (``local-qwen`` is referenced by several
     models), so the distinct entry names are collected across every model in
     declaration order. A missing/unreadable config yields ``[]`` — the caller's
     payload then stays well-formed and absent-safe (AC10b).
@@ -3905,7 +4354,7 @@ def _local_entry_serves_model(entry: dict, model: str) -> bool:
 
     ``llama_model`` is matched case-insensitively, tolerating the preset/alias
     mismatch the child-port resolver already tolerates (``Qwen3-32B`` vs the
-    log's ``Qwen3``): equal, or one a prefix of the other on a ``-`` boundary.
+    log's ``Qwen``): equal, or one a prefix of the other on a ``-`` boundary.
     Without this filter the embed entry (``mxbai-embed``) would decide the chat
     route's availability — and vice versa.
     """
@@ -4046,6 +4495,7 @@ def _build_status_slot_owners(srv) -> dict[int, dict]:
     try:
         from proxy.router_helpers import _dispatch_key_session_id
         from proxy.session import (
+            _dispatch_record_is_live,
             _slot_key_endpoint,
             _slot_key_slot_id,
             _slot_owners,
@@ -4080,10 +4530,13 @@ def _build_status_slot_owners(srv) -> dict[int, dict]:
                 # A slot binding without a dispatch record is a stale
                 # registry entry, not a lease: do not report it as leased.
                 continue
-            remaining = max(0.0, float(rec.get("expires_at", 0) or 0) - now)
-            active = bool(rec.get("active"))
-            if not active and remaining <= 0:
+            # The same liveness predicate the idle-holder reaper uses
+            # (LP-0MXHNBSR0001E88G AC3), so the reported lease state and the
+            # reap decision cannot disagree.
+            if not _dispatch_record_is_live(rec, now):
                 continue  # expired lease: the slot is genuinely free
+            active = bool(rec.get("active"))
+            remaining = max(0.0, float(rec.get("expires_at", 0) or 0) - now)
             endpoint = _slot_key_endpoint(key)
             # A slot id can be registered on several backends; prefer the
             # local (empty-endpoint) registry entry for the local status.
@@ -4549,6 +5002,12 @@ async def _periodic_broadcast_loop():
                 slot_details: list[dict] = []
                 server_running = llama_status.get("llama_server_running")
                 if server_running:
+                    # LP-0MXBECMTA006JU7R: the refresh attempt's outcome is
+                    # recorded (timeout vs empty response vs skip sentinel vs
+                    # success) so a decision line can report why its snapshot
+                    # was not refreshed. Fail-open: the recorder never raises.
+                    detail_status: dict = {}
+                    refresh_skipped = False
                     try:
                         server_cfg = srv.config.get("server", {})
                         llama_port = int(server_cfg.get("llama_server_port", 8080) or 8080)
@@ -4569,7 +5028,7 @@ async def _periodic_broadcast_loop():
                             )
                             # LP-0MTP1FQXH004JYEF: filter to the current model
                             # so the SSE broadcast does not query the embed
-                            # child (idle 256-ctx slots) when Qwen3 is busy.
+                            # child (idle 256-ctx slots) when Qwen is busy.
                             _, llama_port = _resolve_local_slots_target(
                                 srv, model=model_name, router_port=llama_port
                             )
@@ -4586,12 +5045,26 @@ async def _periodic_broadcast_loop():
                         # (LP-0MVJML600003CQ6Y, AC5).
                         if llama_port is None:
                             slot_details = []
+                            refresh_skipped = True
                         else:
+                            # LP-0MXBECO6U003HK6O: the attempt's timeout is
+                            # bounded to the remaining freshness budget so a
+                            # failed or slow poll cannot leave the snapshot
+                            # unadvanced past the residency ceiling while a
+                            # successful fetch is still obtainable.
                             slot_details = await _query_slots_detail(
-                                llama_port, timeout=5.0, model=model_name,
+                                llama_port,
+                                timeout=_slots_poll_attempt_timeout(),
+                                model=model_name,
+                                status_out=detail_status,
                             )
                     except Exception:
-                        pass
+                        slot_details = []
+                    _record_slots_refresh_result(
+                        slot_details,
+                        status_out=detail_status,
+                        skipped=refresh_skipped,
+                    )
 
                 # Read llama-server log for supplemental progress data
                 _update_slot_progress_from_log()

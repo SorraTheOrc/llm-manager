@@ -53,6 +53,9 @@ NEXT_HEADING = "### Response headers"
 #: refused with. Union of the matrix rows, the canonical reason-token table and
 #: the admission-guard reasons — see the module docstring.
 DOCUMENTED_EXIT_TOKENS = {
+    # Too-large promotion (LP-0MXMHWQ77004W6LY): the outcome line names the
+    # reason instead of reporting ``none``.
+    "too_large",
     # Admission guard, queue path.
     "eta_exceeds_budget",
     "prefill_eta_exceeds_deadline",
@@ -288,7 +291,10 @@ def test_promoting_rows_are_exactly_the_implementation_too_large_reasons():
     # neither fails here, and a cause that stops promoting fails too
     # (LP-0MVUH9PL0005PW90).
     expected_promoting = set(admission_reserve.CAPACITY_TOO_LARGE_REASONS) | {
-        admission_reserve.LOCAL_FALLBACK_DEFERRAL_EXHAUSTED
+        admission_reserve.LOCAL_FALLBACK_DEFERRAL_EXHAUSTED,
+        # LP-0MXMHWQ77004W6LY: the too-large promotion names its reason now, so
+        # the documented promoting exits include the token it reports.
+        admission_reserve.LOCAL_FALLBACK_TOO_LARGE,
     }
     assert promoting == expected_promoting, (
         "routing.md must mark exactly the implementation's promotion reasons as "

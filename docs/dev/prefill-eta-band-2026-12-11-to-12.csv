@@ -1,0 +1,44 @@
+section,metric,value,numerator,denominator,unit,threshold,verdict,source
+window,start,2026-12-11 16:06:08,,,UTC timestamp,,,proxy restart attribution
+window,end,2026-12-12 16:44:19,,,UTC timestamp,,,next restart attribution
+window,duration_hours,24.6364,,,h,,,window bounds
+window,loaded_build,7d68e842a,,,,,,anchor restart attribution
+restart_integrity,restart_free,True,,,,,,wasted_compute.restart_free
+restart_integrity,proxy_restarts_in_window,0,,,,,,wasted_compute
+restart_integrity,backend_restarts_in_window,0,,,,,,wasted_compute
+ac1_precondition,resident_admissions,87,,,decisions,,met,routing_resident_prefix measured admits
+ac1_precondition,measured_basis_share_all_guard_decisions,48.56,2821,5809,%,,,local_admission_guard eta_pricing_basis; header denominator
+ac1_precondition,measured_basis_share_adjudicated_guard_decisions,47.47,2631,5542,%,,,local_admission_guard excluding inert admits
+ac1_precondition,measured_basis_share_admitted_eta_priced,83.9,2030,2419,%,,,report prefill_eta_error.basis_split (not matched pairs only)
+ac1_precondition,measured_basis_share_matched_pairs,88.97,1919,2157,%,,context only; not the headline,matched prefill-ETA pairs
+ac1_precondition,residency_measured_share_all_decisions,36.13,1578,4368,%,,context; like-for-like vs 2.3 % baseline,routing_resident_prefix measurement=measured
+ac1_precondition,residency_unavailable_no_prior_measurement,2343,,,decisions,,,routing_resident_prefix measurement
+ac1_precondition,residency_unavailable_stale_view,406,,,decisions,,,routing_resident_prefix measurement
+ac1_precondition,residency_unavailable_no_slot,41,,,decisions,,,routing_resident_prefix measurement
+ac2_accuracy,matched_pairs,2157,,,pairs,,,prefill_eta_error.matched
+ac2_accuracy,prefill_eta_accuracy_p50,7116.5,,,%,,,prefill_eta_error.accuracy.p50_pct
+ac2_accuracy,prefill_eta_accuracy_p90,8831.6,,,%,,,prefill_eta_error.accuracy.p90_pct
+ac2_accuracy,predicted_p50_s,8.4,,,s,,,prefill_eta_error.matched.predicted_p50
+ac2_accuracy,observed_p50_s,0.12,,,s,,,prefill_eta_error.matched.observed_p50
+ac2_accuracy,baseline_2026_11_21_p50,863.4,,,%,,,docs/dev/prefill-admission-conversion.md
+ac2_accuracy,delta_vs_2026_11_21_p50,6253.1,,,pp,,worse (over-predicts),computed
+ac2_accuracy,baseline_field_review_2026_12_08_to_09_p50,172.1,,,%,,,LP-0MWRQ6LSV009DVP4 field review
+ac2_band_ac5,local_request_share,24.67,2183,8849,%,>= 18.3,met,report local/remote requests
+ac2_band_ac5,eta_guard_refusal_rate,61.17,3390,5542,%,<= 61.3,met,local_admission_guard reject/(reject+admit exclusive inert)
+ac2_band_ac5,local_eviction_after_acceptance,39,,,events,<= 57,met,local_evictions_after_acceptance
+ac2_band_ac5,band_met,True,,,,,met,all three thresholds
+ac3_refusal_path,reserve_admit_false_total,505,,,events,,,local_admission_reserve admit=false
+ac3_refusal_path,reserve_admit_false_prefill_budget_exceeded,484,,,events,,,local_admission_reserve admit=false reason
+ac3_refusal_path,reserve_admit_false_eta_exceeds_budget,20,,,events,,,local_admission_reserve admit=false reason
+ac3_refusal_path,reserve_admit_false_prefill_eta_exceeds_deadline,1,,,events,,,local_admission_reserve admit=false reason
+ac3_refusal_path,reserve_admit_true,140,,,events,,,local_admission_reserve admit=true
+ac3_refusal_path,local_dispatch_outcome_remote,6668,,,events,,,local_dispatch_outcome
+ac3_refusal_path,local_dispatch_outcome_local_accepted,2239,,,events,,,local_dispatch_outcome
+ac3_refusal_path,local_dispatch_outcome_local_refused,306,,,events,,,local_dispatch_outcome
+ac3_refusal_path,guard_reject_prefill_budget_exceeded,3351,,,events,,,local_admission_guard decision=reject reason
+ac3_refusal_path,guard_reject_eta_exceeds_budget_direct,29,,,events,,,local_admission_guard decision=reject reason
+ac3_refusal_path,guard_reject_prefill_eta_exceeds_deadline,8,,,events,,,local_admission_guard decision=reject reason
+ac3_refusal_path,guard_reject_eta_exceeds_budget,2,,,events,,,local_admission_guard decision=reject reason
+ac3_refusal_path,guard_admit_eta_exceeds_budget_direct,2123,,,events,,,local_admission_guard decision=admit reason
+ac3_refusal_path,guard_admit_inert_admit,267,,,events,,,local_admission_guard decision=admit reason
+ac3_refusal_path,guard_admit_within_budget,29,,,events,,,local_admission_guard decision=admit reason

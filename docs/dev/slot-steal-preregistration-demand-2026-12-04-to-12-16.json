@@ -1,0 +1,442 @@
+{
+  "purpose": "Per-day and per-hour local demand behind the re-registered single-slot 24 h span (LP-0MXRHGIKP00992IV), superseding the lapsed 2026-12-14 span.",
+  "generated_at_utc": "2026-12-17T11:38:44Z",
+  "work_item": "LP-0MXRHGIKP00992IV",
+  "parent_item": "LP-0MW3FSMVQ008PGK8",
+  "supersedes": {
+    "record": "docs/dev/slot-steal-preregistration-window-2026-12-14.md",
+    "evidence_json": "docs/dev/slot-steal-preregistration-demand-2026-11-28-to-12-10.json",
+    "lapsed_span_utc": "2026-12-14T07:00:00Z -> 2026-12-15T07:00:00Z",
+    "lapse_reason": "Downtime dispatch was disabled from 2026-12-08 20:12Z (.herdr-downtime-disabled; downtime-dispatches.log last entry 2026-12-08 19:50Z), so the scheduled startOn never produced a session; the span lapsed unused and no measurement was taken in it."
+  },
+  "sources": {
+    "nightly_reports": [
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-06",
+        "window": "2026-12-04 05:00:01 -> 2026-12-05 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-07",
+        "window": "2026-12-05 05:00:01 -> 2026-12-06 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-07_2",
+        "window": "2026-12-06 05:00:01 -> 2026-12-07 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-08_2",
+        "window": "2026-12-07 05:00:01 -> 2026-12-08 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-10",
+        "window": "2026-12-08 05:00:01 -> 2026-12-09 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-10_2",
+        "window": "2026-12-09 05:00:01 -> 2026-12-10 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-12",
+        "window": "2026-12-10 05:00:01 -> 2026-12-11 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-13",
+        "window": "2026-12-11 05:00:01 -> 2026-12-12 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-14",
+        "window": "2026-12-12 05:00:01 -> 2026-12-13 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-15",
+        "window": "2026-12-13 05:00:01 -> 2026-12-14 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-16",
+        "window": "2026-12-14 05:00:01 -> 2026-12-15 05:00:01"
+      },
+      {
+        "dir": "/home/rgardler/proxy-usage-reports/2026-12-17",
+        "window": "2026-12-15 05:00:01 -> 2026-12-16 05:00:01"
+      }
+    ],
+    "nightly_reports_span": "2026-12-04 05:00 -> 2026-12-16 05:00 (12 consecutive 24 h nightly windows)",
+    "hourly_activity_section": "## Summary by hour (Requests started / Local attempts / Local served / Local dispatch)",
+    "gpu_corroboration": "gpu_computing_attributable_pct_mean is the mean of the report's hourly 'GPU computing (attributable)' column over the days where it is numeric (not 'unknown'); it is corroboration only, not the pre-registered rule"
+  },
+  "per_day": [
+    {
+      "report_dir": "2026-12-06",
+      "window": "2026-12-04 05:00:01 -> 2026-12-05 05:00:01",
+      "weekday": "Friday",
+      "local_served": 2498,
+      "local_attempts": 2789,
+      "requests_started": 17647,
+      "local_dispatch": 3197
+    },
+    {
+      "report_dir": "2026-12-07",
+      "window": "2026-12-05 05:00:01 -> 2026-12-06 05:00:01",
+      "weekday": "Saturday",
+      "local_served": 3523,
+      "local_attempts": 3894,
+      "requests_started": 18342,
+      "local_dispatch": 4303
+    },
+    {
+      "report_dir": "2026-12-07_2",
+      "window": "2026-12-06 05:00:01 -> 2026-12-07 05:00:01",
+      "weekday": "Sunday",
+      "local_served": 2404,
+      "local_attempts": 2695,
+      "requests_started": 12998,
+      "local_dispatch": 2994
+    },
+    {
+      "report_dir": "2026-12-08_2",
+      "window": "2026-12-07 05:00:01 -> 2026-12-08 05:00:01",
+      "weekday": "Monday",
+      "local_served": 1459,
+      "local_attempts": 1592,
+      "requests_started": 13492,
+      "local_dispatch": 1862
+    },
+    {
+      "report_dir": "2026-12-10",
+      "window": "2026-12-08 05:00:01 -> 2026-12-09 05:00:01",
+      "weekday": "Tuesday",
+      "local_served": 694,
+      "local_attempts": 792,
+      "requests_started": 7246,
+      "local_dispatch": 995
+    },
+    {
+      "report_dir": "2026-12-10_2",
+      "window": "2026-12-09 05:00:01 -> 2026-12-10 05:00:01",
+      "weekday": "Wednesday",
+      "local_served": 786,
+      "local_attempts": 1071,
+      "requests_started": 7899,
+      "local_dispatch": 1281
+    },
+    {
+      "report_dir": "2026-12-12",
+      "window": "2026-12-10 05:00:01 -> 2026-12-11 05:00:01",
+      "weekday": "Thursday",
+      "local_served": 5665,
+      "local_attempts": 6183,
+      "requests_started": 22719,
+      "local_dispatch": 6864
+    },
+    {
+      "report_dir": "2026-12-13",
+      "window": "2026-12-11 05:00:01 -> 2026-12-12 05:00:01",
+      "weekday": "Friday",
+      "local_served": 4827,
+      "local_attempts": 5129,
+      "requests_started": 14824,
+      "local_dispatch": 5837
+    },
+    {
+      "report_dir": "2026-12-14",
+      "window": "2026-12-12 05:00:01 -> 2026-12-13 05:00:01",
+      "weekday": "Saturday",
+      "local_served": 1069,
+      "local_attempts": 1143,
+      "requests_started": 10052,
+      "local_dispatch": 1387
+    },
+    {
+      "report_dir": "2026-12-15",
+      "window": "2026-12-13 05:00:01 -> 2026-12-14 05:00:01",
+      "weekday": "Sunday",
+      "local_served": 1520,
+      "local_attempts": 1552,
+      "requests_started": 10484,
+      "local_dispatch": 1739
+    },
+    {
+      "report_dir": "2026-12-16",
+      "window": "2026-12-14 05:00:01 -> 2026-12-15 05:00:01",
+      "weekday": "Monday",
+      "local_served": 3003,
+      "local_attempts": 3069,
+      "requests_started": 12029,
+      "local_dispatch": 3474
+    },
+    {
+      "report_dir": "2026-12-17",
+      "window": "2026-12-15 05:00:01 -> 2026-12-16 05:00:01",
+      "weekday": "Tuesday",
+      "local_served": 2712,
+      "local_attempts": 2766,
+      "requests_started": 12046,
+      "local_dispatch": 3480
+    }
+  ],
+  "weekday_local_served_means": {
+    "Monday": 2231.0,
+    "Tuesday": 1703.0,
+    "Wednesday": 786.0,
+    "Thursday": 5665.0,
+    "Friday": 3662.5,
+    "Saturday": 2296.0,
+    "Sunday": 1962.0
+  },
+  "per_hour_of_day": [
+    {
+      "hour_local": "00:00-01:00",
+      "days": 12,
+      "local_served_mean_per_hour": 117.42,
+      "local_attempts_mean_per_hour": 123.0,
+      "requests_started_mean_per_hour": 759.42,
+      "local_dispatch_mean_per_hour": 144.33,
+      "gpu_computing_attributable_pct_mean": 42.4,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "01:00-02:00",
+      "days": 12,
+      "local_served_mean_per_hour": 107.08,
+      "local_attempts_mean_per_hour": 116.17,
+      "requests_started_mean_per_hour": 120.0,
+      "local_dispatch_mean_per_hour": 129.58,
+      "gpu_computing_attributable_pct_mean": 42.6,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "02:00-03:00",
+      "days": 12,
+      "local_served_mean_per_hour": 51.33,
+      "local_attempts_mean_per_hour": 58.33,
+      "requests_started_mean_per_hour": 58.33,
+      "local_dispatch_mean_per_hour": 69.67,
+      "gpu_computing_attributable_pct_mean": 26.8,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "03:00-04:00",
+      "days": 12,
+      "local_served_mean_per_hour": 76.92,
+      "local_attempts_mean_per_hour": 84.75,
+      "requests_started_mean_per_hour": 84.75,
+      "local_dispatch_mean_per_hour": 93.33,
+      "gpu_computing_attributable_pct_mean": 30.3,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "04:00-05:00",
+      "days": 12,
+      "local_served_mean_per_hour": 103.92,
+      "local_attempts_mean_per_hour": 114.0,
+      "requests_started_mean_per_hour": 884.92,
+      "local_dispatch_mean_per_hour": 138.08,
+      "gpu_computing_attributable_pct_mean": 41.0,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "05:00-06:00",
+      "days": 12,
+      "local_served_mean_per_hour": 100.83,
+      "local_attempts_mean_per_hour": 109.17,
+      "requests_started_mean_per_hour": 550.83,
+      "local_dispatch_mean_per_hour": 123.08,
+      "gpu_computing_attributable_pct_mean": 31.9,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "06:00-07:00",
+      "days": 12,
+      "local_served_mean_per_hour": 41.25,
+      "local_attempts_mean_per_hour": 44.42,
+      "requests_started_mean_per_hour": 44.58,
+      "local_dispatch_mean_per_hour": 52.33,
+      "gpu_computing_attributable_pct_mean": 14.5,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "07:00-08:00",
+      "days": 12,
+      "local_served_mean_per_hour": 63.33,
+      "local_attempts_mean_per_hour": 66.5,
+      "requests_started_mean_per_hour": 66.5,
+      "local_dispatch_mean_per_hour": 69.75,
+      "gpu_computing_attributable_pct_mean": 18.3,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "08:00-09:00",
+      "days": 12,
+      "local_served_mean_per_hour": 81.17,
+      "local_attempts_mean_per_hour": 85.58,
+      "requests_started_mean_per_hour": 85.58,
+      "local_dispatch_mean_per_hour": 90.58,
+      "gpu_computing_attributable_pct_mean": 26.0,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "09:00-10:00",
+      "days": 12,
+      "local_served_mean_per_hour": 54.83,
+      "local_attempts_mean_per_hour": 59.83,
+      "requests_started_mean_per_hour": 59.83,
+      "local_dispatch_mean_per_hour": 64.75,
+      "gpu_computing_attributable_pct_mean": 21.3,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "10:00-11:00",
+      "days": 12,
+      "local_served_mean_per_hour": 117.5,
+      "local_attempts_mean_per_hour": 132.25,
+      "requests_started_mean_per_hour": 931.92,
+      "local_dispatch_mean_per_hour": 156.17,
+      "gpu_computing_attributable_pct_mean": 39.7,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "11:00-12:00",
+      "days": 12,
+      "local_served_mean_per_hour": 125.92,
+      "local_attempts_mean_per_hour": 136.42,
+      "requests_started_mean_per_hour": 883.58,
+      "local_dispatch_mean_per_hour": 163.17,
+      "gpu_computing_attributable_pct_mean": 38.3,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "12:00-13:00",
+      "days": 12,
+      "local_served_mean_per_hour": 110.58,
+      "local_attempts_mean_per_hour": 121.75,
+      "requests_started_mean_per_hour": 743.83,
+      "local_dispatch_mean_per_hour": 145.25,
+      "gpu_computing_attributable_pct_mean": 43.9,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "13:00-14:00",
+      "days": 12,
+      "local_served_mean_per_hour": 122.42,
+      "local_attempts_mean_per_hour": 132.75,
+      "requests_started_mean_per_hour": 773.42,
+      "local_dispatch_mean_per_hour": 163.75,
+      "gpu_computing_attributable_pct_mean": 43.1,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "14:00-15:00",
+      "days": 12,
+      "local_served_mean_per_hour": 134.25,
+      "local_attempts_mean_per_hour": 149.75,
+      "requests_started_mean_per_hour": 885.0,
+      "local_dispatch_mean_per_hour": 183.25,
+      "gpu_computing_attributable_pct_mean": 50.4,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "15:00-16:00",
+      "days": 12,
+      "local_served_mean_per_hour": 154.17,
+      "local_attempts_mean_per_hour": 164.0,
+      "requests_started_mean_per_hour": 761.92,
+      "local_dispatch_mean_per_hour": 177.0,
+      "gpu_computing_attributable_pct_mean": 44.3,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "16:00-17:00",
+      "days": 12,
+      "local_served_mean_per_hour": 106.75,
+      "local_attempts_mean_per_hour": 118.0,
+      "requests_started_mean_per_hour": 806.5,
+      "local_dispatch_mean_per_hour": 145.42,
+      "gpu_computing_attributable_pct_mean": 37.0,
+      "gpu_computing_attributable_days": 12
+    },
+    {
+      "hour_local": "17:00-18:00",
+      "days": 12,
+      "local_served_mean_per_hour": 117.5,
+      "local_attempts_mean_per_hour": 125.08,
+      "requests_started_mean_per_hour": 670.5,
+      "local_dispatch_mean_per_hour": 142.17,
+      "gpu_computing_attributable_pct_mean": 42.2,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "18:00-19:00",
+      "days": 12,
+      "local_served_mean_per_hour": 94.67,
+      "local_attempts_mean_per_hour": 107.33,
+      "requests_started_mean_per_hour": 582.33,
+      "local_dispatch_mean_per_hour": 120.33,
+      "gpu_computing_attributable_pct_mean": 33.3,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "19:00-20:00",
+      "days": 12,
+      "local_served_mean_per_hour": 134.33,
+      "local_attempts_mean_per_hour": 143.83,
+      "requests_started_mean_per_hour": 713.08,
+      "local_dispatch_mean_per_hour": 159.75,
+      "gpu_computing_attributable_pct_mean": 42.6,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "20:00-21:00",
+      "days": 12,
+      "local_served_mean_per_hour": 108.75,
+      "local_attempts_mean_per_hour": 120.5,
+      "requests_started_mean_per_hour": 863.0,
+      "local_dispatch_mean_per_hour": 138.33,
+      "gpu_computing_attributable_pct_mean": 42.8,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "21:00-22:00",
+      "days": 12,
+      "local_served_mean_per_hour": 119.75,
+      "local_attempts_mean_per_hour": 126.08,
+      "requests_started_mean_per_hour": 628.83,
+      "local_dispatch_mean_per_hour": 138.42,
+      "gpu_computing_attributable_pct_mean": 35.8,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "22:00-23:00",
+      "days": 12,
+      "local_served_mean_per_hour": 132.08,
+      "local_attempts_mean_per_hour": 139.92,
+      "requests_started_mean_per_hour": 608.17,
+      "local_dispatch_mean_per_hour": 153.33,
+      "gpu_computing_attributable_pct_mean": 40.5,
+      "gpu_computing_attributable_days": 11
+    },
+    {
+      "hour_local": "23:00-00:00",
+      "days": 12,
+      "local_served_mean_per_hour": 136.58,
+      "local_attempts_mean_per_hour": 143.42,
+      "requests_started_mean_per_hour": 747.67,
+      "local_dispatch_mean_per_hour": 155.92,
+      "gpu_computing_attributable_pct_mean": 42.4,
+      "gpu_computing_attributable_days": 11
+    }
+  ],
+  "conclusion": {
+    "quietest_hour_local": "06:00-07:00",
+    "quietest_hour_detail": "06:00-07:00: 41.25 local served/h, 44.42 attempts/h, 44.58 requests/h, 52.33 dispatch/h, 14.5 % GPU attributable (11 observed days)",
+    "trough_hours_local": "06:00-07:00 is the minimum; the next lowest hours are 02:00-03:00 (51.33 served/h) and 09:00-10:00 (54.83 served/h)",
+    "full_24h_invariance": "Every contiguous 24 h span contains each hour-of-day bucket exactly once, so total expected local demand is invariant to the start hour; the hour choice only moves the two restart edges.",
+    "day_choice": "Retaining the lapsed registration's Mon/Tue/Wed low-demand cluster (means: Mon 2231.0, Tue 1703.0, Wed 786.0 vs Thu 5665.0, Fri 3662.5, Sat 2296.0, Sun 1962.0), Monday 2026-12-21 is the earliest future day in that cluster from 2026-12-17. Wednesday is the lowest mean (786.0) and Sunday (1962.0) now sits below Monday in this sample; the method's cluster rule is unchanged and Sunday is not in the cluster.",
+    "recent_regime": "12-day mean 2513.3 local served/day; the 12-day sample includes the low-demand 12-10..12-15 regime and the higher 12-10..12-11 weekdays (5665, 4827 local served).",
+    "new_span_start_utc": "2026-12-21T06:00:00Z",
+    "new_span_end_utc": "2026-12-22T06:00:00Z",
+    "new_span_start_epoch": 1797832800,
+    "new_span_end_epoch": 1797919200,
+    "new_span_length_hours": 24,
+    "new_span_weekday": "Monday 06:00 -> Tuesday 06:00 (local = GMT)"
+  }
+}

@@ -29,7 +29,7 @@ import yaml
 from proxy.priority import PRIORITY_LOW, provider_chain_for_priority, proxy_dir
 
 PLAN = "plan"
-LOCAL_TIER = "local-qwen3"
+LOCAL_TIER = "local-qwen"
 FREE_TIER = "munitoai-free"
 OPENCODE_NAMES = ["opencode-go-3", "opencode-go-2", "opencode-go"]
 

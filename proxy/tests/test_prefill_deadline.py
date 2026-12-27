@@ -246,8 +246,9 @@ async def test_deadline_path_releases_an_expired_queue_wait_with_its_own_reason(
     prefill the backend never ran."""
     import logging
 
-    from proxy import observability
     from proxy.router_helpers import _release_prefill_deadline_dispatch
+
+    from proxy import observability
 
     srv = _monitor_srv()
     srv.config["server"]["local_dispatch_no_progress_timeout_seconds"] = 20

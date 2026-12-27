@@ -13,7 +13,7 @@ Usage:
   slot_geometry_arm.py show [--config proxy/config.yaml] [--json]   # both arms + live config
   slot_geometry_arm.py apply --arm A|B [--config proxy/config.yaml] [--write]
   slot_geometry_arm.py verify --arm A|B [--llama-url http://127.0.0.1:8080] \\
-      [--model Qwen3] [--config ...] [--json]
+      [--model Qwen] [--config ...] [--json]
 
 Exit codes:
   0 - ok (apply dry-run prepared / verify matched)
@@ -340,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("--arm", choices=sorted(ARMS), required=True)
     verify.add_argument("--config", type=Path)
     verify.add_argument("--llama-url", default="http://127.0.0.1:8080")
-    verify.add_argument("--model", default="Qwen3")
+    verify.add_argument("--model", default="Qwen")
     verify.add_argument("--timeout", type=float, default=5.0)
     verify.add_argument("--json", action="store_true")
 

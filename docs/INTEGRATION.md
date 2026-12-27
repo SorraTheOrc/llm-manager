@@ -106,7 +106,7 @@ SSH session (see LP-0MS6R13CP009VO24). They follow the same convention as the
 
 - **pytest markers:** `e2e_live` (live proxy), `tts_integration` (live TTS),
   `live_port_kill` (spawns/kills real OS processes) — defined in
-  `proxy/pytest.ini`.
+  `pytest.ini`.
 - **Environment gates:**
 
   | Variable | Enables |

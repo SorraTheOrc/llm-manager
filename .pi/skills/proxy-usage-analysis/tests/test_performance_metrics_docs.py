@@ -161,6 +161,24 @@ def test_docs_describe_the_three_redefined_metric_semantics():
         assert "above 100 %" in doc, f"{name} omits the unbounded-error guarantee"
 
 
+def test_reference_documents_the_prompt_cache_provenance_surface():
+    """LP-0MXHNB1IT005A0NU AC3: the new fields and the n/a-with-reason rule.
+
+    An unmeasured window must never read as a cache collapse, so the reference
+    documents the provenance counts, the stated reason and the additive
+    ``--json`` block that repeats them.
+    """
+    reference = _read(REFERENCE_DOC)
+
+    assert "measured_samples" in reference
+    assert "unmeasured_samples" in reference
+    assert "unmeasured_reasons" in reference
+    assert "median_na_reason" in reference
+    assert "`prompt_cache`" in reference
+    assert "`n/a`" in reference
+    assert "stated reason" in reference
+
+
 def _section(text: str, heading: str) -> str:
     """Body of the ``heading`` section (up to the next heading of any level)."""
     lines = text.splitlines()

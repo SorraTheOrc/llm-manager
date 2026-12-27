@@ -82,6 +82,9 @@ def _slot(
         "is_processing": processing,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
     entry["id_task"] = id_task
     return entry
@@ -432,6 +435,8 @@ def test_eviction_line_is_append_only(caplog):
         "queue_wait_s",
         "prompt_fp",
         "turn",
+        "eta_forecast_error_s",
+        "eta_forecast_error_ratio",
     ]
 
 
@@ -487,8 +492,10 @@ def test_admission_line_appends_slot_candidate_last(caplog, tmp_path):
     """AC10e: ``slot_candidate=`` is appended after every pre-existing key.
 
     The priced ``new_tokens=`` this group appends last
-    (LP-0MW959SE30012HJJ AC6b) follows it, so ``slot_candidate`` remains a
-    suffix field that no deployed parser reads positionally.
+    (LP-0MW959SE30012HJJ AC6b) follows it, and the slot-affinity field
+    (``id_slot_pinned=``, LP-0MXHNBJYD008YTRO AC4) follows that, so
+    ``slot_candidate`` remains a suffix field that no deployed parser reads
+    positionally.
     """
     _admit_through_the_ladder(
         caplog, tmp_path, owner=SESSION, slot=_slot(0, context_tokens=50_000)
@@ -496,12 +503,21 @@ def test_admission_line_appends_slot_candidate_last(caplog, tmp_path):
 
     line = _admission_line(caplog)
     keys = [part.split("=", 1)[0] for part in line.split() if "=" in part]
-    assert keys[-2] == "slot_candidate"
+    assert keys[-7] == "slot_candidate"
+    assert keys[-6] == "new_tokens"
+    assert keys[-5] == "id_slot_pinned"
+    # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis are appended
+    # after the slot-affinity field.
+    assert keys[-4] == "dispatch_estimated_tokens"
+    assert keys[-3] == "pricing_basis"
+    # LP-0MXBECMTA006JU7R: decision-time residency provenance is appended last.
+    assert keys[-2] == "residency_snapshot_age_s"
+    assert keys[-1] == "residency_refresh_outcome"
     assert line.startswith("routing_resident_prefix provider=local model=")
     assert keys[:3] == ["provider", "model", "decision"]
     assert "measurement" in keys and "residency_source" in keys
     # Every pre-existing key still precedes the appended fields.
-    assert keys[-3] == "admission_overhead_ms"
+    assert keys[-8] == "admission_overhead_ms"
 
 
 def test_refused_admission_records_no_association_and_no_lease(caplog, tmp_path):

@@ -249,7 +249,7 @@ def _extract_skip_reason(rest: str) -> dict:
     """Extract structured skip info from a skip_reason line.
 
     Examples:
-      routing_skip_local provider=local-qwen3-next model=Qwen3 estimated_tokens=83494
+      routing_skip_local provider=local-qwen-next model=Qwen estimated_tokens=83494
       cold_threshold=38000 warm_threshold=83285 new_tokens=40 cached_ratio=1.00
       reason=context_too_large → skipping local, routing to next remote provider
       session=herdr-1787941523-285389-9160

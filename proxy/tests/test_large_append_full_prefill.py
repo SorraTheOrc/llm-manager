@@ -9,19 +9,22 @@ message was appended, the price came out as ``cached_ratio=0.99
 new_tokens=173``, and llama-server then prefilled 13,002 tokens (53.2 s to
 first byte, ``measured_cache_abort deficit_ratio=0.659``).
 
-The rule under test: when the content **appended after the recorded prefix**
-exceeds ``server.local_large_append_bytes_threshold`` bytes, the pre-dispatch
-price forces a full prefill (``cached_ratio = 0``) instead of trusting the
-in-memory residency ratio, so the cold threshold is evaluated against the real
-prefill work.  ``0`` disables the rule (the sentinel) and restores the previous
-price byte-for-byte.
+The rule under test (as corrected by LP-0MXMI4S79001IMJP): when the content
+**appended after the recorded prefix** exceeds
+``server.local_large_append_bytes_threshold`` bytes, the pre-dispatch price is
+capped at ``1 - appended_tokens / estimated_tokens`` — the append itself can
+never be credited as cached, and a prompt that is entirely append still prices
+``0``.  The earlier form zeroed the *whole* price, which discarded a resident
+prefix llama-server would have reused (1 086 force-colds on a median 111 486-byte
+append).  ``0`` disables the rule (the sentinel) and restores the previous price
+byte-for-byte.
 
 AC coverage:
 
-- AC1 (rule): a large append forces ``cached_ratio = 0`` and therefore falls
-  under the cold threshold (``large_context_bypass``);
-- AC2 (the incident): the 51,945-byte tool-append case is priced as a full
-  prefill;
+- AC1 (rule): a large append caps the ratio at the tokens the append cannot
+  cover, and a prompt that is entirely append prices ``0``;
+- AC2 (the incident): the 51,945-byte tool-append case is priced at the work
+  llama-server actually did (13 002 tokens prefilled, priced 12 986);
 - AC3 (configurability): the threshold is configurable (flat and nested),
   documented (``proxy/config.yaml`` + ``proxy/docs/routing.md``) and disabled
   by the ``0`` sentinel without changing any other behaviour.
@@ -34,6 +37,7 @@ import logging
 import pytest
 from proxy.provider import (
     DEFAULT_LARGE_APPEND_BYTES_THRESHOLD,
+    LARGE_APPEND_BYTES_PER_TOKEN_KEY,
     LARGE_APPEND_BYTES_THRESHOLD_KEY,
     _cached_ratio_source,
     _last_cached_ratio,
@@ -133,29 +137,50 @@ def _route(messages, *, server_config=None, estimated_tokens=LARGE_PROMPT_TOKENS
 
 
 class TestLargeAppendForcesFullPrefill:
-    def test_incident_append_is_priced_as_a_full_prefill(self):
-        """AC2: the 51,945-byte tool append prices ``cached_ratio = 0``."""
+    def test_incident_append_is_priced_at_the_prefill_it_caused(self):
+        """AC2: the incident prices the work llama-server actually did.
+
+        51 945 appended bytes ≈ 12 986 tokens, and llama-server prefilled
+        13 002 — so the append alone predicts the real cost to within 0.2 %.
+        Pricing the whole 19 628-token prompt cold (the pre-correction rule)
+        overstated it by 51 %; trusting the warm ratio priced 173 tokens and
+        understated it by 99 %.
+        """
         base = _prime_warm_session()
         assert _price(base) == pytest.approx(0.99)  # no append: ratio trusted
 
         incoming = base + [_append_message(INCIDENT_APPEND_BYTES)]
-        assert _price(incoming) == 0.0
+        ratio = _price(incoming, estimated_tokens=19_628)
+        priced_new = round(19_628 * (1.0 - ratio))
 
-    def test_large_append_falls_under_the_cold_threshold(self):
-        """AC1: full-prefill pricing sends the large prompt remote."""
+        assert priced_new == pytest.approx(13_002, rel=0.01)
+        assert ratio > 0.0
+
+    def test_a_prompt_that_is_entirely_append_still_prices_cold(self):
+        """The append earns no credit: an all-append prompt is a full prefill."""
+        set_cached_ratio(MODEL, SESSION, 0.0)
+        record_prompt_prefix(MODEL, SESSION, 1, [{"role": "user", "content": "x"}])
+
+        incoming = [_append_message(400_000)]
+        assert _price(incoming, estimated_tokens=1_000) == 0.0
+
+    def test_a_capped_append_no_longer_falls_under_the_cold_threshold(self):
+        """AC1: the cap sends only what genuinely exceeds the budget remote."""
         base = _prime_warm_session()
         incoming = base + [_append_message(INCIDENT_APPEND_BYTES)]
 
         # With the rule disabled the same request is admitted on the warm
-        # ratio (today's behaviour) — this is the miss the rule closes.
+        # ratio — the miss the original rule closed, and the over-correction
+        # this item fixes.
         assert _route(incoming, server_config={LARGE_APPEND_BYTES_THRESHOLD_KEY: 0}) == (
             False,
             None,
         )
 
-        skip, reason = _route(incoming)
-        assert skip is True
-        assert reason == "large_context_bypass"
+        # Capped: the append (≈12 986 new tokens) is priced honestly, which is
+        # under the 38 000 cold threshold, so the request is admitted on a
+        # price that reflects the work.
+        assert _route(incoming) == (False, None)
 
     def test_small_append_keeps_the_measured_ratio(self):
         """The rule only fires for a large append; a normal turn is unchanged."""
@@ -179,9 +204,10 @@ class TestLargeAppendForcesFullPrefill:
         incoming = long_prefix + [{"role": "user", "content": "next"}]
         assert _price(incoming) == pytest.approx(0.99)
 
-        # The same session with a big append beyond the prefix is forced cold.
-        forced = long_prefix + [_append_message(INCIDENT_APPEND_BYTES)]
-        assert _price(forced) == 0.0
+        # The same session with a big append beyond the prefix is capped: the
+        # prefix credit survives, bounded by the tokens the append cannot occupy.
+        capped = long_prefix + [_append_message(INCIDENT_APPEND_BYTES)]
+        assert 0.0 < _price(capped) < 0.99
 
     def test_append_exactly_at_the_threshold_is_not_forced(self):
         """The rule fires when the append *exceeds* the threshold."""
@@ -196,21 +222,38 @@ class TestLargeAppendForcesFullPrefill:
                 over_threshold,
                 server_config={LARGE_APPEND_BYTES_THRESHOLD_KEY: threshold},
             )
-            == 0.0
+            < 0.99
         )
 
-    def test_large_append_price_is_logged(self, caplog):
-        """The forced price is attributable from the log alone."""
+    def test_capped_price_is_logged_and_distinguishable_from_cold(self, caplog):
+        """The two outcomes never share a name, and both explain themselves."""
         base = _prime_warm_session()
         incoming = base + [_append_message(INCIDENT_APPEND_BYTES)]
 
         with caplog.at_level(logging.INFO, logger="llama-proxy.provider"):
-            assert _price(incoming) == 0.0
+            ratio = _price(incoming)
 
-        records = [r.getMessage() for r in caplog.records if "routing_large_append_full_prefill" in r.getMessage()]
-        assert records, "forced full-prefill price must be logged"
-        assert f"appended_bytes={INCIDENT_APPEND_BYTES}" in records[0]
-        assert f"threshold={DEFAULT_LARGE_APPEND_BYTES_THRESHOLD}" in records[0]
+        assert ratio > 0.0
+        capped = [r.getMessage() for r in caplog.records if "routing_large_append_capped" in r.getMessage()]
+        assert capped, "a capped price must be logged"
+        assert f"appended_bytes={INCIDENT_APPEND_BYTES}" in capped[0]
+        assert f"threshold={DEFAULT_LARGE_APPEND_BYTES_THRESHOLD}" in capped[0]
+        assert "append_cap=" in capped[0] and "ratio_after=" in capped[0]
+        assert not [r for r in caplog.records if "routing_large_append_full_prefill" in r.getMessage()]
+
+    def test_a_fully_cold_append_keeps_the_deployed_event_name(self, caplog):
+        """`full_prefill` keeps its deployed meaning: nothing was creditable."""
+        base = _base_messages()
+        set_cached_ratio(MODEL, SESSION, 0.0)
+        record_prompt_prefix(MODEL, SESSION, 1, base)
+
+        # An append far larger than the whole estimate: the cap is 0, so the
+        # append is the entire prompt and nothing can be credited.
+        with caplog.at_level(logging.INFO, logger="llama-proxy.provider"):
+            assert _price(base + [_append_message(400_000)], estimated_tokens=1_000) == 0.0
+
+        assert [r for r in caplog.records if "routing_large_append_full_prefill" in r.getMessage()]
+        assert not [r for r in caplog.records if "routing_large_append_capped" in r.getMessage()]
 
     def test_no_recorded_prefix_keeps_the_measured_ratio(self):
         """With no recorded prefix the append boundary is unknown: unchanged.
@@ -238,14 +281,16 @@ class TestThresholdConfiguration:
         # Default threshold (32 KiB): 8 KiB is not a large append.
         assert _price(incoming) == pytest.approx(0.99)
 
-        # A lower configured threshold makes the same append large.
-        assert _price(incoming, server_config={LARGE_APPEND_BYTES_THRESHOLD_KEY: 4_096}) == 0.0
+        # A lower configured threshold makes the same append large, so it caps
+        # the price (8 KiB ≈ 2 048 tokens of a 43 000-token prompt).
+        capped = _price(incoming, server_config={LARGE_APPEND_BYTES_THRESHOLD_KEY: 4_096})
+        assert 0.0 < capped < 0.99
 
     def test_nested_server_section_is_read(self):
         base = _prime_warm_session()
         incoming = base + [_append_message(INCIDENT_APPEND_BYTES)]
         server_config = {"server": {LARGE_APPEND_BYTES_THRESHOLD_KEY: 4_096}}
-        assert _price(incoming, server_config=server_config) == 0.0
+        assert 0.0 < _price(incoming, server_config=server_config) < 0.99
 
     @pytest.mark.parametrize("sentinel", [0, -1])
     def test_sentinel_disables_the_rule(self, sentinel):
@@ -298,3 +343,67 @@ class TestAppendedContentBytes:
     @pytest.mark.parametrize("messages", [None, "not-a-list", 7])
     def test_non_list_input_is_zero(self, messages):
         assert appended_content_bytes(messages, []) == 0
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXMI4S79001IMJP — the append bounds the price instead of replacing it
+# ---------------------------------------------------------------------------
+
+
+class TestAppendBoundsThePrice:
+    """A warm session with a large paste pays for the paste, not the history."""
+
+    def test_the_resident_prefix_survives_a_large_append(self):
+        """The measured ratio is reduced by the append, not discarded."""
+        base = _prime_warm_session(prev_prompt_tokens=30_000)
+        incoming = base + [_append_message(40_000)]  # 10 000 tokens appended
+
+        ratio = _price(incoming, estimated_tokens=40_000)
+
+        assert ratio == pytest.approx(0.75, abs=0.01)  # 1 - 10 000/40 000
+        assert ratio < 0.99, "the append must not be credited"
+        assert ratio > 0.0, "the resident prefix must survive"
+
+    def test_the_price_is_the_append_and_never_more_than_the_append(self):
+        """Whatever the ratio, the new tokens priced are ≥ the append size."""
+        base = _prime_warm_session(prev_prompt_tokens=30_000)
+        estimate = 40_000
+        appended_tokens = 10_000
+        ratio = _price(base + [_append_message(appended_tokens * 4)], estimated_tokens=estimate)
+
+        assert round(estimate * (1.0 - ratio)) >= appended_tokens
+
+    def test_a_weak_prefix_is_not_raised_to_the_cap(self):
+        """min() is symmetric: the cap can only lower a price, never lift it."""
+        base = _base_messages()
+        set_cached_ratio(MODEL, SESSION, 0.0)  # nothing measured as cached
+        record_prompt_prefix(MODEL, SESSION, 1_000, base)  # a weak prefix
+        ratio = _price(base + [_append_message(40_000)], estimated_tokens=40_000)
+
+        # The prefix credit (0.9 × 1 000 / 40 000) is what wins — the 0.75 cap
+        # does not raise it.
+        assert ratio == pytest.approx(0.9 * 1_000 / 40_000, abs=0.005)
+
+    def test_bytes_per_token_is_configurable_and_never_falls_below_one(self):
+        from proxy.provider import (
+            DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN,
+            large_append_bytes_per_token,
+        )
+
+        base = _prime_warm_session(prev_prompt_tokens=30_000)
+        incoming = base + [_append_message(40_000)]
+
+        # A larger bytes-per-token values the same append at fewer tokens.
+        generous = _price(
+            incoming,
+            estimated_tokens=40_000,
+            server_config={LARGE_APPEND_BYTES_PER_TOKEN_KEY: 8},
+        )
+        strict = _price(incoming, estimated_tokens=40_000)
+        assert generous > strict
+
+        for bad in (0, -1, "nonsense"):
+            assert (
+                large_append_bytes_per_token({LARGE_APPEND_BYTES_PER_TOKEN_KEY: bad})
+                == DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN
+            )

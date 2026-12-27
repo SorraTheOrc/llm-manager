@@ -91,6 +91,40 @@ TENANT_LIMIT = (
     "tenants=2 occupants=2 session=sess-e"
 )
 
+# --- ``unavailable:no_slot`` decisions by cause (LP-0MXHNB0N2002WBOT) --------
+#
+# The three causes are the acquisition outcomes behind the no-slot token. A
+# pool_exhausted line also names the holders and their ages (AC2); the report
+# only aggregates the cause, so the holder token is carried verbatim.
+NO_SLOT_FIRST_DISPATCH = (
+    f"{TS} - INFO - routing_resident_prefix provider=local model=Qwen3 "
+    "decision=resident_prefix_insufficient n_past_actual=none "
+    "estimated_tokens=49103 reuse_ratio=none "
+    "slot_owner_session=none residency_source=non_resident "
+    "measurement=unavailable:no_slot min_ratio=0.50 tenants=none "
+    "occupants=0 session=sess-f slot_candidate=none new_tokens=none "
+    "no_slot_cause=first_dispatch"
+)
+NO_SLOT_POOL_EXHAUSTED = (
+    f"{TS} - INFO - routing_resident_prefix provider=local model=Qwen3 "
+    "decision=resident_prefix_insufficient n_past_actual=none "
+    "estimated_tokens=49103 reuse_ratio=none "
+    "slot_owner_session=sess-a residency_source=non_resident "
+    "measurement=unavailable:no_slot min_ratio=0.50 tenants=none "
+    "occupants=0 session=sess-g slot_candidate=none new_tokens=none "
+    "no_slot_cause=pool_exhausted "
+    "no_slot_holders=sess-a@slot0:912.4s,sess-b@slot1:0.5s"
+)
+NO_SLOT_REASSIGNED = (
+    f"{TS} - INFO - routing_resident_prefix provider=local model=Qwen3 "
+    "decision=resident_prefix_insufficient n_past_actual=none "
+    "estimated_tokens=49103 reuse_ratio=none "
+    "slot_owner_session=none residency_source=non_resident "
+    "measurement=unavailable:no_slot min_ratio=0.50 tenants=none "
+    "occupants=0 session=sess-h slot_candidate=0 new_tokens=none "
+    "no_slot_cause=reassigned_in_turn"
+)
+
 # --- Post-acceptance evictions (both a defect and a waste signal) -----------
 
 POST_ACCEPTANCE_PREFILL_DEADLINE = (
@@ -221,6 +255,15 @@ def _has_token(text: str, token: str) -> bool:
     return re.search(
         rf"(?<![\d.]){re.escape(token)}(?![\d.])", _digits(text)
     ) is not None
+
+
+def _summary_from(lines: list[str]) -> aggregation.AnalysisResult:
+    events = [
+        event
+        for event in (log_parser.parse_log_line(line) for line in lines)
+        if event is not None
+    ]
+    return aggregation.aggregate(events, WINDOW_START, WINDOW_END, _SCHEDULE)
 
 
 def test_report_renders_the_residency_retention_effectiveness_section(tmp_path):
@@ -430,6 +473,177 @@ def test_summary_json_key_set_is_additive():
         assert type(payload[key]).__name__ == expected_type, (
             f"pre-change key {key!r} was retyped: "
             f"expected {expected_type}, got {type(payload[key]).__name__}"
+        )
+
+
+#: The ``residency_effectiveness`` block's keys immediately before
+#: LP-0MXHNB0N2002WBOT added the no-slot cause keys. The block may only grow:
+#: the re-measurement item and the nightly report compare windows through it.
+PRE_CHANGE_EFFECTIVENESS_KEYS = frozenset(
+    {
+        "baseline",
+        "evicted_denials",
+        "gpu_busy_share",
+        "local_input_tokens",
+        "local_output_tokens",
+        "local_tokens_processed",
+        "measurable_decisions",
+        "measured_decisions",
+        "measured_ratio_gate",
+        "measured_ratio_gate_met",
+        "measured_ratio_share",
+        "measured_ratio_share_measurable",
+        "post_acceptance_evictions",
+        "post_acceptance_evictions_by_reason",
+        "resident_admits",
+        "resident_prefix_insufficient_skips",
+        "residency_decisions",
+        "unmeasurable_decisions",
+        "unmeasured_reasons",
+        "wasted_prefill_tokens",
+        "within_budget_refusals",
+    }
+)
+
+
+def test_residency_effectiveness_no_slot_keys_are_additive():
+    """AC3: the no-slot keys are additive — no existing block key changes.
+
+    The pre-change key set stays present with the same names and types, and
+    the three new keys are added. A renamed or retyped existing key would
+    break the window-to-window comparison even if the Markdown still looked
+    right.
+    """
+    payload = reporting.summary_to_json(_summary())["residency_effectiveness"]
+
+    assert PRE_CHANGE_EFFECTIVENESS_KEYS <= set(payload), (
+        "a pre-change residency_effectiveness key disappeared: "
+        f"{sorted(PRE_CHANGE_EFFECTIVENESS_KEYS - set(payload))}"
+    )
+    # Stable, data-independent types — the optional/None-able figures
+    # (gpu_busy_share, measured_ratio_share, …) are covered by the key-set
+    # superset assertion above.
+    stable_types = {
+        "residency_decisions": int,
+        "measured_decisions": int,
+        "measurable_decisions": int,
+        "unmeasurable_decisions": int,
+        "unmeasured_reasons": dict,
+        "measured_ratio_gate": float,
+        "resident_admits": int,
+        "evicted_denials": int,
+        "post_acceptance_evictions": int,
+        "post_acceptance_evictions_by_reason": dict,
+        "within_budget_refusals": int,
+        "resident_prefix_insufficient_skips": int,
+        "wasted_prefill_tokens": int,
+        "local_tokens_processed": int,
+        "local_input_tokens": int,
+        "local_output_tokens": int,
+        "baseline": dict,
+    }
+    for key, expected_type in stable_types.items():
+        assert type(payload[key]) is expected_type, (
+            f"pre-change key {key!r} was retyped: expected "
+            f"{expected_type.__name__}, got {type(payload[key]).__name__}"
+        )
+    for key in (
+        "no_slot_causes",
+        "no_slot_cause_shares",
+        "slot_pool_exhaustion_share",
+    ):
+        assert key in payload, f"the new key {key!r} is missing"
+
+
+def test_report_aggregates_no_slot_causes_by_acquisition_outcome(tmp_path):
+    """AC1/AC4: counts and shares per cause, in the report and the JSON.
+
+    Two first dispatches, one exhausted pool and one re-assignment make up the
+    four no-slot decisions: 50.0 % / 25.0 % / 25.0 %, with the pool-exhaustion
+    share at 25.0 %. The rendered table and the machine-readable block read the
+    same computation, so they cannot disagree.
+    """
+    summary = _summary_from(
+        [
+            NO_SLOT_FIRST_DISPATCH,
+            NO_SLOT_FIRST_DISPATCH,
+            NO_SLOT_POOL_EXHAUSTED,
+            NO_SLOT_REASSIGNED,
+        ]
+    )
+    metrics = reporting._residency_effectiveness_metrics(summary)
+
+    assert metrics["no_slot_causes"] == {
+        "first_dispatch": 2,
+        "pool_exhausted": 1,
+        "reassigned_in_turn": 1,
+    }
+    assert metrics["no_slot_cause_shares"] == {
+        "first_dispatch": 0.5,
+        "pool_exhausted": 0.25,
+        "reassigned_in_turn": 0.25,
+    }
+    assert metrics["slot_pool_exhaustion_share"] == pytest.approx(0.25)
+
+    payload = reporting.summary_to_json(summary)["residency_effectiveness"]
+    assert payload["no_slot_causes"] == metrics["no_slot_causes"]
+    assert payload["no_slot_cause_shares"] == metrics["no_slot_cause_shares"]
+    assert payload["slot_pool_exhaustion_share"] == pytest.approx(0.25)
+
+    report = reporting.build_report(
+        summary,
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+    section = _section(report, baseline.SECTION_HEADING)
+
+    for cause, expected in (
+        ("first_dispatch", "50.0%"),
+        ("pool_exhausted", "25.0%"),
+        ("reassigned_in_turn", "25.0%"),
+    ):
+        row = _row_for(section, cause)
+        assert row is not None, f"no table row renders the {cause!r} cause"
+        assert _has_token(row, expected.rstrip("%")), (
+            f"the {cause!r} row is missing its share {expected!r}: {row!r}"
+        )
+
+
+def test_no_slot_cause_table_names_every_cause_even_on_a_quiet_window(tmp_path):
+    """AC4/AC5: every cause stays named (explicit ``none``) when there are none.
+
+    A window with zero no-slot decisions still renders the by-cause table, one
+    row per closed-vocabulary cause, each with ``none`` rather than a missing
+    row — so a quiet window stays auditable and a cause never disappears.
+    """
+    quiet = aggregation.aggregate([], WINDOW_START, WINDOW_END, _SCHEDULE)
+    metrics = reporting._residency_effectiveness_metrics(quiet)
+    assert metrics["no_slot_causes"] is None
+    assert metrics["no_slot_cause_shares"] is None
+    assert metrics["slot_pool_exhaustion_share"] is None
+
+    payload = reporting.summary_to_json(quiet)["residency_effectiveness"]
+    for key in (
+        "no_slot_causes",
+        "no_slot_cause_shares",
+        "slot_pool_exhaustion_share",
+    ):
+        assert key in payload, f"a quiet window must still report {key!r}"
+        assert payload[key] is None, (
+            f"{key!r} must report none, not a fabricated value: {payload[key]!r}"
+        )
+
+    report = reporting.build_report(
+        quiet,
+        CONFIG,
+        metrics_state=tmp_path / "performance_metrics_state.yaml",
+    )
+    section = _section(report, baseline.SECTION_HEADING)
+    for cause in ("first_dispatch", "pool_exhausted", "reassigned_in_turn"):
+        row = _row_for(section, cause)
+        assert row is not None, f"the quiet window drops the {cause!r} cause row"
+        assert "none" in row, (
+            f"the {cause!r} row must say none on a quiet window: {row!r}"
         )
 
 

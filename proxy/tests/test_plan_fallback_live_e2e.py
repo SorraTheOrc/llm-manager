@@ -347,32 +347,32 @@ def _wait_for_restore_success_increment(before: int, timeout_seconds: float = 12
     return False, current
 
 
-def _is_local_qwen3_response(response: Response, body: dict[str, Any]) -> tuple[bool, str, str]:
+def _is_local_qwen_response(response: Response, body: dict[str, Any]) -> tuple[bool, str, str]:
     provider = _provider_from_response(response)
     model_field = str(body.get("model", "")).strip().lower()
-    looks_local_qwen3 = (
-        provider == "local-qwen3"
-        or ("local" in provider.lower() and "qwen3" in provider.lower())
-        or ("qwen3" in model_field)
+    looks_local_qwen = (
+        provider == "local-qwen"
+        or ("local" in provider.lower() and "qwen" in provider.lower())
+        or ("qwen" in model_field)
     )
-    return looks_local_qwen3, provider, model_field
+    return looks_local_qwen, provider, model_field
 
 
-def _assert_local_qwen3(response: Response, body: dict[str, Any], *, phase: str) -> None:
-    looks_local_qwen3, provider, model_field = _is_local_qwen3_response(response, body)
+def _assert_local_qwen(response: Response, body: dict[str, Any], *, phase: str) -> None:
+    looks_local_qwen, provider, model_field = _is_local_qwen_response(response, body)
 
     _log(
-        f"{phase}: validating local qwen3 provider",
+        f"{phase}: validating local qwen provider",
         payload={"provider": provider, "model_field": model_field},
     )
 
     assert provider, f"{phase}: expected X-Provider header to be present"
-    assert looks_local_qwen3, (
-        f"{phase}: expected local qwen3 response, got provider={provider!r} model={model_field!r}"
+    assert looks_local_qwen, (
+        f"{phase}: expected local qwen response, got provider={provider!r} model={model_field!r}"
     )
 
 
-def _chat_until_local_qwen3(
+def _chat_until_local_qwen(
     *,
     phase: str,
     prompt: str,
@@ -380,7 +380,7 @@ def _chat_until_local_qwen3(
     attempts: int = LOCAL_QWEN3_RETRY_ATTEMPTS,
     delay_seconds: float = LOCAL_QWEN3_RETRY_DELAY_SECONDS,
 ) -> tuple[Response, dict[str, Any], float, str]:
-    """Retry phase request until local qwen3 answers or attempts exhausted."""
+    """Retry phase request until local qwen answers or attempts exhausted."""
     attempts = max(1, int(attempts))
     last_observation: dict[str, Any] = {}
 
@@ -392,7 +392,7 @@ def _chat_until_local_qwen3(
             max_tokens=max_tokens,
         )
 
-        looks_local_qwen3, provider, model_field = _is_local_qwen3_response(response, body)
+        looks_local_qwen, provider, model_field = _is_local_qwen_response(response, body)
         has_content = bool(_extract_response_text(body).strip())
 
         last_observation = {
@@ -403,16 +403,16 @@ def _chat_until_local_qwen3(
             "has_content": has_content,
             "session_id": candidate_session_id,
         }
-        _log(f"{phase}: local-qwen3 retry observation", payload=last_observation)
+        _log(f"{phase}: local-qwen retry observation", payload=last_observation)
 
-        if response.status_code == 200 and has_content and looks_local_qwen3:
+        if response.status_code == 200 and has_content and looks_local_qwen:
             return response, body, elapsed, candidate_session_id
 
         if attempt < attempts:
             time.sleep(max(0.0, float(delay_seconds)))
 
     pytest.fail(
-        f"{phase}: expected local qwen3 response after {attempts} attempts; "
+        f"{phase}: expected local qwen response after {attempts} attempts; "
         f"last_observation={last_observation}"
     )
 
@@ -425,8 +425,8 @@ def _assert_remote_provider(response: Response, *, phase: str) -> str:
     assert not provider.lower().startswith("local-"), (
         f"{phase}: expected remote provider, got local provider {provider!r}"
     )
-    assert "qwen3" not in provider.lower(), (
-        f"{phase}: expected non-qwen3 remote provider, got {provider!r}"
+    assert "qwen" not in provider.lower(), (
+        f"{phase}: expected non-qwen remote provider, got {provider!r}"
     )
     return provider
 
@@ -549,12 +549,12 @@ def _require_precondition(phase_num: int) -> None:
 # Phase 1
 # ---------------------------------------------------------------------------
 
-def test_phase_1_single_query_local_qwen3() -> None:
-    """Phase 1: Single query to plan model, validate qwen3/local provenance."""
+def test_phase_1_single_query_local_qwen() -> None:
+    """Phase 1: Single query to plan model, validate qwen/local provenance."""
     _require_precondition(1)
     _require_local_proxy()
 
-    response, body, _elapsed, session_id = _chat_until_local_qwen3(
+    response, body, _elapsed, session_id = _chat_until_local_qwen(
         phase="phase_1",
         prompt=(
             "You are performing a diagnostics handshake. Reply with exactly: "
@@ -564,7 +564,7 @@ def test_phase_1_single_query_local_qwen3() -> None:
     )
 
     _assert_ok_with_content(response, body, phase="phase_1")
-    _assert_local_qwen3(response, body, phase="phase_1")
+    _assert_local_qwen(response, body, phase="phase_1")
 
     effective_session_id = _session_id_from_response(response, session_id)
     _PHASE_STATE["phase_1_session_id"] = effective_session_id
@@ -584,8 +584,8 @@ def test_phase_1_single_query_local_qwen3() -> None:
 # Phase 2
 # ---------------------------------------------------------------------------
 
-def test_phase_2_followup_uses_kv_cache_and_stays_local_qwen3() -> None:
-    """Phase 2: Follow-up in same session, validate cache use + qwen3/local."""
+def test_phase_2_followup_uses_kv_cache_and_stays_local_qwen() -> None:
+    """Phase 2: Follow-up in same session, validate cache use + qwen/local."""
     _require_precondition(2)
 
     session_id = _PHASE_STATE["phase_1_session_id"]
@@ -604,7 +604,7 @@ def test_phase_2_followup_uses_kv_cache_and_stays_local_qwen3() -> None:
     )
 
     _assert_ok_with_content(response, body, phase="phase_2")
-    _assert_local_qwen3(response, body, phase="phase_2")
+    _assert_local_qwen(response, body, phase="phase_2")
 
     returned_session_id = _session_id_from_response(response, session_id)
     assert returned_session_id == session_id, (
@@ -651,7 +651,7 @@ def test_phase_2_followup_uses_kv_cache_and_stays_local_qwen3() -> None:
 # ---------------------------------------------------------------------------
 
 def test_phase_3_near_simultaneous_queries_first_local_second_remote() -> None:
-    """Phase 3: Near-simultaneous requests; first local qwen3, second remote fallback."""
+    """Phase 3: Near-simultaneous requests; first local qwen, second remote fallback."""
     _require_precondition(3)
 
     primary_session_id = _PHASE_STATE["phase_1_session_id"]
@@ -694,7 +694,7 @@ def test_phase_3_near_simultaneous_queries_first_local_second_remote() -> None:
         secondary_response, secondary_body, _ = secondary_future.result()
 
     _assert_ok_with_content(primary_response, primary_body, phase="phase_3.primary")
-    _assert_local_qwen3(primary_response, primary_body, phase="phase_3.primary")
+    _assert_local_qwen(primary_response, primary_body, phase="phase_3.primary")
 
     _assert_ok_with_content(secondary_response, secondary_body, phase="phase_3.secondary")
     remote_provider = _assert_remote_provider(secondary_response, phase="phase_3.secondary")
@@ -1060,13 +1060,13 @@ def test_phase_7_simultaneous_local_then_remote_fallback() -> None:
         },
     )
 
-    # Local request should succeed (local-qwen3).
+    # Local request should succeed (local-qwen).
     assert local_resp.status_code == 200, (
         f"phase_7.local: expected 200, got {local_resp.status_code} body={local_body}"
     )
     assert _extract_response_text(local_body).strip(), "phase_7.local: empty content"
-    assert _is_local_qwen3_response(local_resp, local_body)[0], (
-        f"phase_7.local: expected local-qwen3, provider={local_provider_seen[0]}"
+    assert _is_local_qwen_response(local_resp, local_body)[0], (
+        f"phase_7.local: expected local-qwen, provider={local_provider_seen[0]}"
     )
 
     # Second (pi-shaped) request must satisfy ONE of:
@@ -1095,8 +1095,8 @@ def test_phase_7_simultaneous_local_then_remote_fallback() -> None:
         f"phase_7.remote: expected non-local remote, got {remote_provider!r}"
     )
     assert _extract_response_text(remote_body).strip(), "phase_7.remote: empty content"
-    assert "qwen3" not in remote_provider.lower(), (
-        f"phase_7.remote: expected non-qwen3 remote, got {remote_provider!r}"
+    assert "qwen" not in remote_provider.lower(), (
+        f"phase_7.remote: expected non-qwen remote, got {remote_provider!r}"
     )
 
     _log("Phase 7 completed", payload={"local_provider": local_provider_seen[0], "remote_provider": remote_provider})

@@ -17,6 +17,8 @@ A proxy server that routes OpenAI-compatible API requests to either a local llam
 - **Session Recordings Index**: The `/admin/sessions` endpoint (web UI session dropdown) is served from an in-memory metadata index instead of re-reading the recordings tree on every call. See [Session recordings](#session-recordings).
 - **Priority-based routing**: every request carries an effective priority (`X-Priority: low|medium|high`, default `medium`; capped to `low` during the configured cheap window, `server.priority_window`, default 01:00–10:00 local). The effective priority selects the model's provider chain — each provider entry declares the priorities it serves as a `priorities` list, and the chain is that model's `providers` list filtered by the priority (LP-0MVGPZWY0001JD1D) — and gates the routing knobs (contention-queue entry, economic-bypass recovery, local-vs-remote preference) — LP-0MVDT94F0003VHUA AC1–AC3. The slot pool is fixed at 2 (`session_slot_pool_size`); no routing-policy change ever restarts the proxy. The fast/cheap mode machinery (overlays, `proxy/.mode`, `mode_schedule.yaml`, `/admin/set-mode`) was removed (AC4).
 - **Session-Based Incremental Ingestion**: Reduce CPU and latency with per-session KV cache reuse
+- **Snapshot sidecar pairing is attributable**: every slot-save path logs `slot_sidecar_written`, `slot_sidecar_write_skipped` or `slot_sidecar_write_failed` (and a cancelled save logs `slot_save cancelled … pairing=no_sidecar`), so an unpaired snapshot has a named cause — see `docs/dev/residency-slot-ownership.md`
+- **Timed-out slot saves reconciled**: when a slot-save HTTP call times out client-side but llama-server wrote a size-stable snapshot, the proxy pairs the routing-ratio sidecar so the snapshot stays seedable and logs the reason when it cannot (`docs/dev/slot-save-timeout-reconciliation.md`)
 - **Live Log Tail + Stats**: `/logs` UI and `/logs/tail` SSE stream for logs/counts/tokens. The logs page has three tabs: **Slots** (default) shows one live log section per slot reported by llama-server (idle slots included, with a live status badge), **All Logs** keeps the unfiltered proxy/llama panes plus the session-recording view, and **Prompt Log** lists the structured prompt-log entries newest-first (see [Prompt Log](#prompt-log-jsonl)). Slot sections are ordered numerically by slot id (0, 1, 2, …) regardless of the `/slots` payload order, and a working slot with no matching log lines yet shows a "no log lines yet" placeholder instead of an empty pane (cleared as soon as the first line streams in). Each slot header badge shows the **full session ID** (untruncated, with the full ID also on hover) — slot session IDs are no longer shortened to 8 characters (LP-0MV6CZGN6003Z5QI).
 - **Host-first Deployment**: systemd service units for llama-server and proxy with host-based startup model
 -- Systemd integration details removed: the repository no longer distributes systemd unit files. Run the proxy manually or manage service units outside this repo. See [Host-first deployment](#host-first-deployment) for example systemd units.
@@ -311,7 +313,7 @@ server:
   llama_router_mode: true
   llama_router_preload:
     - "embeddings"
-    - "gemma4"    # preload the configured default model (gemma4)
+    - "Qwen"    # preload the configured default model (Qwen)
   llama_models_max: 1
   llama_server_port: 8080
   llama_startup_timeout: 300
@@ -328,9 +330,8 @@ server:
   session_guardrail_invalidate_on_repetition: false
   session_require_restore_signal: false
 
-# Default model to load on startup
-# Set the default to `gemma4` in examples and docs; other models (e.g., `gpt120`) remain available.
-default_model: "gemma4"
+# Default model to load on startup; it must name a `models.ini` preset.
+default_model: "Qwen"
 
 # Logging configuration
 logging:
@@ -353,9 +354,8 @@ models:
   session_guardrail_invalidate_on_repetition: false
   session_require_restore_signal: false
 
-# Default model to load on startup
-# Set the default to `gemma4` in examples and docs; other models (e.g., `gpt120`) remain available.
-default_model: "gemma4"
+# Default model to load on startup; it must name a `models.ini` preset.
+default_model: "Qwen"
 
 # Logging configuration
 logging:
@@ -366,14 +366,14 @@ logging:
 
 # Model routing
 models:
-  qwen3:
+  qwen:
     type: "local"
-    llama_model: "qwen3"
+    llama_model: "Qwen"
     force_full_prompt: true  # Disable delta routing for this model
     aliases:
-      - "qwen3"
+      - "qwen"
       - "qwen3-coder"
-      - "qwen3*"          # Wildcard: matches qwen3-32b, qwen3-coder-instruct, etc.
+      - "qwen*"          # Wildcard: matches qwen3-32b, qwen3-coder-instruct, etc.
 
   provider-a:
     type: "remote"
@@ -399,8 +399,8 @@ Aliases support wildcard patterns using fnmatch syntax:
 
 **Example:** With these aliases:
 ```yaml
-qwen3:
-  aliases: ["qwen3", "qwen3-coder"]   # Exact matches
+qwen:
+  aliases: ["qwen", "qwen3-coder"]   # Exact matches
 
 provider-a:
   aliases: ["my-model-*"]            # Wildcards route ALL my-model-* to provider-a
@@ -408,7 +408,7 @@ provider-a:
 
 - Request for `my-model` → Routes to provider-a
 - Request for `my-model-extra` → Routes to provider-a
-- Request for `qwen3-coder` → Routes to local qwen3
+- Request for `qwen3-coder` → Routes to local qwen
 
 ### Friendly Model Aliases
 
@@ -668,7 +668,7 @@ models:
     providers:
       - name: local-llama
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: remote-fallback
         type: remote
         endpoint: https://api.provider-a.com/v1
@@ -677,7 +677,7 @@ models:
       - hybrid*
 ```
 
-In this example, requests first try the local `Qwen3` model. If the local server is unavailable, has no available slots, or returns errors, the request falls back to the remote provider.
+In this example, requests first try the local `Qwen` model. If the local server is unavailable, has no available slots, or returns errors, the request falls back to the remote provider.
 
 #### Per-Entry Context Limits (`max_context_tokens`)
 
@@ -714,9 +714,9 @@ ungated final tier:
 models:
   some-model:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         max_context_tokens: 50000      # extra hard cap on top of the local thresholds
       - name: some-free-tier
         type: remote
@@ -753,9 +753,9 @@ Example — use DeepSeek only outside its peak-pricing windows:
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: deepseek-v4-flash
         type: remote
         endpoint: https://api.deepseek.com
@@ -1073,6 +1073,22 @@ so a request denied solely by the router's prefill-aware guard waits for the
 prefill to finish instead of re-dispatching immediately. Each wait logs
 `contention_queue_wait ... saturation=<generating|prefill|none>` so the two
 saturation kinds are distinguishable in observability.
+- **Lease fairness** (LP-0MVOJ6KAW004EBV0) — one session cannot monopolise
+  the local gate by chaining prefill-lease renewals while others queue.
+  `server.local_dispatch_no_first_byte_hold_seconds` (default
+  `local_prefill_deadline_seconds + local_dispatch_lease_prefill_buffer_seconds`,
+  210 s at shipped 180 + 30; `0` disables) caps the total first-byte-less hold:
+  at the bound `_extend_lease_during_prefill` refuses extension regardless of
+  signal, logs `lease_hold_cap_exceeded`, and releases the record + marker so a
+  queued session is admitted (`lease_released reason=no_first_byte_hold_cap`).
+  `server.local_dispatch_fairness_yield_holdoff_seconds` (default 2 s; `0`
+  disables) makes a session that already delivered a first byte yield at a
+  request boundary when another session is queued: its idle lease is released,
+  the waiter is woken, and the session logs `local_dispatch_yield` and waits
+  out the hold-off before re-acquiring. Producing streams are never killed and
+  retention priority (warm-slot affinity) is preserved. Details:
+  `proxy/docs/routing.md`; AC4 post-deploy measurement procedure:
+  `docs/dev/prefill-recovery-verification.md`.
 - **Idle admission does not preempt a lease** (LP-0MVK35UX20081BIB, measured
   2026-10-22 21:48 → 2026-10-23 21:48): an idle-admitted request is *not*
   granted a foreign session's lease, not even a verified-idle one. The window
@@ -1086,6 +1102,20 @@ saturation kinds are distinguishable in observability.
   the no-progress watchdog, orphan cleanup, session eviction and adaptive
   expiry. Numbers and rationale: `docs/dev/idle-window-measurements.md`;
   design note: `docs/dev/slot-management-design.md` §9.2.
+- **Verified-idle foreign-lease reuse at the routing gate** (LP-0MXB3EO7T0073POF,
+  parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7): the routing **concurrency** gate — not
+  the dispatch-lease gate above — no longer counts a foreign record that holds
+  no streaming dispatch token (`streaming_dispatch_tokens` empty: `active:
+  False`, or finished-but-not-released) as occupancy. The prompt is priced with
+  the shared `prefill_eta.evaluate_admission` guard before any reuse, a
+  generating slot is never a candidate (its in-flight KV is never invalidated),
+  the existing `local_concurrency_limit` fall-through is unchanged, and every
+  verdict adds one `routing_idle_lease_reuse outcome=admitted|refused
+  candidates=<n>` line. **Rollback — one value:**
+  `server.local_idle_lease_reuse_enabled: false` (also `0` / `off` / `no`) makes
+  a foreign idle lease count as occupancy again. Design note:
+  `docs/dev/slot-management-design.md` §13; exercise log:
+  `docs/dev/rollback-keys-exercise-2026-12-07.md`.
 - **Idle admission is priced against prefill feasibility** (LP-0MVRCLPVI0057116):
   the idle override is the *last rung* of the admission ladder, so it consults
   the shared `prefill_eta.evaluate_admission` guard — the flat
@@ -1197,7 +1227,7 @@ system prompt into all requests targeting that model or any of its aliases.
 models:
   assistant-model:
     type: local
-    llama_model: gemma4
+    llama_model: Qwen
     aliases:
       - "assistant"
       - "asst"
@@ -1356,23 +1386,23 @@ its entry appeared under:
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: munitoai
         type: remote
         # …
     priority_routes:
-      low: [local-qwen3]
+      low: [local-qwen]
 
 # After
 models:
   plan:
     providers:
-      - name: local-qwen3
+      - name: local-qwen
         priorities: [low, medium, high]
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
       - name: munitoai
         priorities: [medium, high]
         type: remote
@@ -1617,6 +1647,7 @@ before now, wrapping circularly" rule.
 | `ANTHROPIC_API_KEY` | API key for Anthropic |
 | `PROXY_PORT` | Override proxy web server port (default: 8000 prod, 8001 dev) |
 | `LLAMA_PROXY_PROVIDER_STATE_FILE` | Override the provider-availability state file (default: `proxy/provider-state.json`). Used by tests; `_provider_unavailable_until` and the explicit-duration `_usage_reset_at` quarantine (plus its `usage_reset_window` metadata) are persisted here (guessed quarantines are not) |
+| `LLAMA_PROXY_PREFILL_ETA_STATE_FILE` | Override the prefill-ETA calibration snapshot file (default: `proxy/prefill-eta-state.json`). The rolling calibration windows and reference-prompt history are written here (throttled, atomically) and reloaded at startup so a proxy restart does not drop to the uncalibrated cold prior (LP-0MXRHA4W70039U80) |
 | `LLAMA_PROXY_USAGE_LIMIT_GUESS_CAP_SECONDS` | Cap (seconds) applied to a guessed (period-name-only) usage-limit quarantine; default 24h. Overridden by `server.usage_limit_guess_cap_seconds` |
 | `LLAMA_SERVER_PORT` | Override llama-server backend port (default: 8080 prod, 8081 dev) |
 | `PORT` | Override backend port (alias for LLAMA_SERVER_PORT) |
@@ -1675,39 +1706,44 @@ blocks startup and mixed setups (some keys from the environment, some from
 
 ### Slot configuration
 
-Each operating-mode profile defines its local llama-server slot count
-**once** via `session_slot_pool_size` (the pool size / `--parallel N`), as
-resolved after the base + overlay merge:
+The live profile defines its local llama-server slot count **once** via
+`session_slot_pool_size` (the pool size / `--parallel N`) in
+`proxy/config.yaml`:
 
 | Profile | Slots | Notes |
 |---------|-------|-------|
-| `config.yaml` (default/fallback) | 2 | authoritative base (LP-0MVCBMERY004SHCK) |
-| `config-fast.yaml` | 2 | inherits the base value |
-| `config-cheap.yaml` | 3 | overlay override — convergence to 2 tracked by LP-0MVCGYAI80084PCZ |
+| `config.yaml` (default/fallback) | 4 | authoritative base — raised from 2 by LP-0MXXWGOKK004NA6U at the 655,360-token window |
+| `config-fast.yaml` / `config-cheap.yaml` | — | retired overlays (LP-0MVDT94F0003VHUA); the base value applies |
 
-> **Slot-count equalisation verdict (LP-0MV9UNGEB009XUZ5): N=2 for both modes.**
-> A single slot count of 2 is viable: it keeps the same effective
-> local-eligible WARM context ceiling as the previous 1-slot fast profile
-> (100,000, the economic ceiling) while halving the queue-timeout contention
-> rate versus 1 slot, and avoids the 3-slot physical clamp (83,285). The
-> mode profiles are being converged to 2 (LP-0MVCGYAI80084PCZ) so a fast/cheap
-> switch becomes a proxy-only restart that adopts the running llama-server.
+> **Slot-count change (LP-0MXXWGOKK004NA6U): 2 -> 4 at the 655,360-token
+> window.** The earlier N=2 verdict (LP-0MV9UNGEB009XUZ5 /
+> LP-0MVCGYAI80084PCZ) is superseded: at `session_slot_pool_size: 2`,
+> `local_concurrency_limit` accounted for 61.9 % of fallbacks while demand
+> exceeded 2 concurrent sessions in 11.3 % of minutes (and 4 in only 0.38 %),
+> so four slots leave the total window unchanged (`4 x 163,840 = 655,360`)
+> and keep most concurrency overflow local. The retain/rollback verdict and
+> rollback command (`session_slot_pool_size: 2` plus an attributed restart)
+> are recorded on LP-0MXXWGOKK004NA6U.
 
 There is **no time-based slot schedule** (the previous `slot_schedule`
 mechanism was removed, LP-0MTZRM5HV0007S0V): the slot count changes only
 when the operating mode changes, because a mode switch restarts the proxy
-with the new profile. Each profile also pins its total context
-(`local_model_ctx_size`, 262144 in all three), so the per-slot context is
-always `local_model_ctx_size // session_slot_pool_size`.
+with the new profile. The profile also pins its total context
+(`local_model_ctx_size`, **655,360** since LP-0MXGHV5TT0045D1W — the adopted
+context-ladder window), so the per-slot context is always
+`local_model_ctx_size // session_slot_pool_size` (163,840 at the shipped 4
+slots; routing clamp 159,744).
 
 #### Changing the slot count
 
-Edit the profile's `session_slot_pool_size` and restart the proxy (no hot
-reload). Fast/default and cheap both run 2 slots after the convergence
-(LP-0MVCGYAI80084PCZ). The slot count feeds llama-server's `--parallel`
+Edit `session_slot_pool_size` and restart the proxy (no hot reload). The
+shipped profile runs 4 slots (LP-0MXXWGOKK004NA6U). The slot count feeds
+llama-server's `--parallel`
 (via `LLAMA_PARALLEL`, set by the lifecycle) and the local dispatch lease
 pool — keep `session_slot_pool_size` aligned with what llama-server
-actually runs.### Upstream Timeout Configuration
+actually runs.
+
+### Upstream Timeout Configuration
 
 The proxy uses two separate timeout values for upstream remote connections:
 
@@ -1901,7 +1937,7 @@ The proxy uses a separate idle timeout for **local model** (llama-server) stream
 
 | Config Key | Default | Description |
 |-----------|---------|-------------|
-| `server.stream_idle_timeout_seconds` | `120` | Per-chunk idle timeout for SSE streaming from the local provider. When llama-server stops sending tokens without emitting a `[DONE]` event or closing the connection, the proxy waits this long for the next chunk before synthesising a finish event and ending the stream. Increased from 30s to 120s to accommodate long reasoning pauses in Qwen3 reasoning models. |
+| `server.stream_idle_timeout_seconds` | `120` | Per-chunk idle timeout for SSE streaming from the local provider. When llama-server stops sending tokens without emitting a `[DONE]` event or closing the connection, the proxy waits this long for the next chunk before synthesising a finish event and ending the stream. Increased from 30s to 120s to accommodate long reasoning pauses in Qwen reasoning models. |
 | `server.stream_heartbeat_interval_seconds` | `10` | Interval at which the proxy emits `{"type":"heartbeat"}` keepalive events to the client during local streaming. The idle timeout budget is decremented each heartbeat cycle when no data arrives. |
 
 ### Remote HTTP Client Configuration
@@ -2223,7 +2259,7 @@ Response:
 {
   "status": "healthy",
   "ready": true,
-  "current_model": "qwen3",
+  "current_model": "qwen",
   "llama_server_running": true,
   "backend_signals": {
     "connect_failures": 0,
@@ -2250,7 +2286,7 @@ Response:
   "active_query": false,
   "local_active_query": false,
   "model_switch_in_progress": false,
-  "current_model": "qwen3",
+  "current_model": "qwen",
   "llama_server_running": true,
   "available_slots": 2,
   "total_slots": 4
@@ -2288,6 +2324,8 @@ Response:
 | `prefill_admission_budget_seconds` | `float \| null` | The **admission bound**: the projected wait at or above which `prefill_eta.evaluate_admission` itself refuses (`local_prefill_deadline_seconds`), read from the same helper the guard compares against. It is priority-independent, so it is the bound that governs a caller whose queue-wait comparison is inapplicable; for a queuing caller the tighter of the two numbers is the effective bound. `null` when the bound is disabled/unresolvable — never a fabricated `0` (v11, LP-0MXAH59SM005A8LL). |
 | `budget_priority` | `string \| null` | The priority the published queue-wait budget applies to (`default`); a `high` priority session never queues, so its queue budget is `0` and `prefill_admission_budget_seconds` is what bounds it. `null` when no queue-wait budget is published (v11, LP-0MXAH59SM005A8LL). |
 | `status_schema_version`   | `int`         | Payload schema version (currently `11`; every bump has been additive — `4` carried the abandonment fields in this table, `5` added the `local_route_*` fields, `6`/`7` came with the `available_slots` derivation-from-`slots[]` change that also added `availability_unknown`, `8` redefined `slots_stale` as age-derived against `slots_max_snapshot_age_seconds`, `9` added `slots_field_sources`, `slots_metrics_available` and the ETA freshness markers and made `/props` the geometry authority when `/slots` cannot answer, `10` added the per-host `local_lease_hosts` map, and `11` added `prefill_admission_budget_seconds` beside the queue-wait budget, its `prefill_queue_wait_budget_seconds` alias and the `budget_priority` label, so no field is removed or reinterpreted). |
+
+`slots_max_snapshot_age_seconds` bounds the status surface's presentation only: local admission's residency measurement has its own, much stricter 5.0 s ceiling (`RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS` in `proxy/residency.py`) — both ceilings, why they differ and the refresh-path failure modes are documented in [docs/local-slots-observability.md](../docs/local-slots-observability.md).
 
 **Performance:**
 
@@ -2405,7 +2443,7 @@ seven, so a residual poll is re-checkable from the artifact alone
 ### Child-port discovery (why `/slots` bypasses the router)
 
 The llama-server **router** (port `server.llama_server_port`, usually 8080)
-proxies `GET /slots` to the owning model child (Qwen3 etc. on dynamic ports).
+proxies `GET /slots` to the owning model child (Qwen etc. on dynamic ports).
 When the child is mid-giant-prefill it cancels the proxied connection and the
 router answers **HTTP 500** — a proxy-polling artifact, not a model failure
 (F3 triage / `docs/dev/slots-500-triage.md`). Every proxy-initiated `/slots`
@@ -2418,18 +2456,69 @@ Discovery sources, in order (rotation- and restart-proof,
 LP-0MVP7525P008RXMF):
 
 1. **Live signal (tail of `llama-server.log`)** — the router's per-request
-   line `proxying request to model <model> on port <port>` survives logrotate
-   (baseline: 38,761 lines and zero spawn lines in the 2026-10-26 log).
+   line `proxying request to model <model> on port <port>` (baseline: 38,761
+   lines and zero spawn lines in the 2026-10-26 log).
+   **Router log-format gap (LP-0MXVV1PG80022HYO):** the current llama.cpp
+   router build emits **no `proxying request` lines at all** (2026-12-20 live
+   log: zero such lines), so the startup spawn line below is the surviving
+   live signal — which is what makes the gz-aware rotated-log scan (source 3)
+   load-bearing rather than a nicety: once the spawn line rotates out of the
+   live log it is only reachable through the compressed archive.
 2. **Startup spawn line** — `spawning server instance with name=<model> on
    port <port>` (head of a fresh log; covers the very first polls after a
    restart before any request is proxied).
-3. **Rotated logs** — scanned newest-first when the current log is sparse
-   (NUL-padded after logrotate).
+3. **Rotated logs, gz-aware** — rotated candidates (`llama-server*.log*`)
+   are scanned newest-first when the current log is sparse (NUL-padded after
+   logrotate) or carries no matching signal, **including gzip-compressed
+   archives** (`llama-server.log-*.gz`), read through a bounded gzip-aware
+   head/tail window (`_read_gz_log_window()`: head reads stop at the window
+   size; tail reads keep a rolling buffer capped at 64 MiB of decompressed
+   bytes — never a full decompression on the status path;
+   LP-0MXVV1N0G0076VBL). Because `compress` in the logrotate drop-in gzips
+   rotated files, this is the path that keeps the spawn line discoverable
+   after rotation (see the `compress`/`delaycompress` + `copytruncate`
+   comments in `scripts/llama-proxy-logrotate`).
+
+**Copytruncate empty window (LP-0MXVV1N0G0076VBL).** `copytruncate` copies
+the log and then truncates it to 0 bytes, leaving a window in which the
+current log holds no signal. During that window (current log size 0) only
+finalised, immutable `.gz` archives from the log's own directory are trusted,
+newest first — uncompressed rotated files hold pre-truncation content whose
+spawn lines may belong to dead process generations and must never win
+unvalidated. When no validated signal is found in the window, discovery
+returns `None` and the caller falls back to the router port (the observable
+fallback below) rather than pinning a dead port.
 
 Caching: positives per `(pid, model)` re-verified every `CHILD_PORT_CACHE_TTL`
 (default 300 s); negatives TTL-bounded (`CHILD_PORT_MISS_TTL`, default 30 s)
 so a signal that appears later is picked up instead of being pinned to `None`
 for the life of the pid.
+
+**Validation and invalidation (LP-0MXVV1NUF008AZY3).** Before any candidate
+port (live or rotated/gzip log signal) is written to the positive cache it is
+passed through the bounded `_validate_child_port()` TCP probe (default 50 ms,
+`CHILD_PORT_VALIDATE_TIMEOUT`), so a dead rotated-log port is rejected and
+never cached while status polls cannot stall behind it. The accepted result is
+what the positive cache stores, so the hot `/slots` path pays no per-request
+probe. A `/slots` poll that fails with `connection_error` against the resolved
+child port clears the matching `_child_port_cache` / `_child_port_cache_at`
+entry (`_invalidate_child_port()`), forcing the next
+`_discover_local_child_port()` call to re-run full discovery and validate a
+fresh live/gzip signal; if none is live it returns `None` so callers fall back
+to the router port instead of pinning the dead port.
+
+**Escalation and self-heal (LP-0MXVV1OMS007LDKR).** A bounded tracker counts
+consecutive `/slots` `connection_error` failures over a rolling window
+(default threshold 3 within 60 s). Once sustained it re-invokes
+`_invalidate_child_port()` and logs a throttled `WARNING`
+(`slots_connection_error_sustained`, default once per 300 s) so the
+escalation reaches `proxy.log` instead of being metrics-only. A successful
+`/slots` read clears the streak, completing the self-heal loop:
+invalidate → re-run gz-aware discovery with validation → cache → next poll
+succeeds. The Prometheus rules `LlamaSlotsConnectionErrorSustained` and
+`LlamaSlotsStalePastCeiling` cover the sustained cases the loop cannot heal;
+thresholds and behaviour are documented in
+[docs/local-slots-observability.md](../docs/local-slots-observability.md).
 
 **Fallback (observable, AC3):** when no child port can be discovered the query
 falls back to the router port and the proxy logs (throttled to one per 300 s)
@@ -2514,17 +2603,17 @@ helpers append it unconditionally, so a model-less request is unreachable
    (`source=current_model`).
 3. **Sole non-embed `/models` preset** — when `GET /models` lists exactly one
    non-embedding id, that id is used. Router ids are *presets*, never assumed:
-   `Qwen3`, `Qwen3-32B`, `Qwen2.5-7B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
+   `Qwen`, `Qwen3-32B`, `Qwen/Qwen3-Coder-Next-GGUF:Q5_K_M`, …
    (`source=models_snapshot`).
 4. **Live child-port log signal, canonicalised** — the model named by the
    newest `proxying request to model <model> on port <port>` line is matched
    case-insensitively against the `/models` ids, so the emitted `?model=` is
    the router's own spelling even when the log only names an alias
-   (`Qwen3` → `Qwen3-32B`, ``source=log_signal+models_snapshot``).
+   (`Qwen` → `Qwen3-32B`, ``source=log_signal+models_snapshot``).
 5. **Live child-port log signal verbatim** — that signal is the id the router
    itself reported, so it is resolvable by definition
    (`source=log_signal`).
-6. **`"Qwen3"` as a logged last resort** (`LAST_RESORT_MODEL_ID`) — used only
+6. **`"Qwen"` as a logged last resort** (`LAST_RESORT_MODEL_ID`) — used only
    when nothing above exists; the fallback is never silent, logging
    `slots_model_resolution_last_resort: ...` (throttled) (`source=last_resort`).
 
@@ -2537,7 +2626,7 @@ The `/models` snapshot is fetched once per llama-server pid/model and cached
 with the same TTL as the child-port cache; the sync discovery path never
 blocks on HTTP (`ensure_router_model_ids()` warms the cache on the async
 dispatch path). The resolved **id** and the resolved **port** are independent:
-a preset alias mismatch (`Qwen3-32B` vs the log's `Qwen3`) still resolves the
+a preset alias mismatch (`Qwen3-32B` vs the log's `Qwen`) still resolves the
 child port, so every query targets the discovered child port and never
 traverses the router under load.
 
@@ -2572,7 +2661,7 @@ curl http://localhost:8000/v1/models
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen3",
+    "model": "qwen",
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
@@ -2582,7 +2671,7 @@ curl http://localhost:8000/v1/chat/completions \
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen3",
+    "model": "qwen",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
   }'
@@ -3008,9 +3097,9 @@ Delta routing is only gated on explicit backend restore evidence when `server.se
   [Large-Context Routing](#large-context-routing-cache-aware-bypass)); sessions with
   confirmed cache persistence are **warm** (bypass threshold: 100K tokens). See
   [Large-Context Routing](#large-context-routing-cache-aware-bypass) for details.
-- **Context window limits**: llama-server's KV cache has finite capacity. The Qwen3 model is configured with a **128k (131,072) token context window**. Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
+- **Context window limits**: llama-server's KV cache has finite capacity. The local chat preset is configured with a **655,360-token context window split across 4 slots** — 163,840 tokens per slot, routing clamp 159,744 (the window was raised from 262,144 by LP-0MXGHV50F002J7BU on the measured ladder in [`docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`](../docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md) and split across 4 slots by LP-0MXXWGOKK004NA6U). Very long conversations may exceed this limit. The context window size is set in [`models.ini`](../models.ini) (router mode) and [`proxy/scripts/start-proxy.sh`](proxy/scripts/start-proxy.sh) (single-model mode).
 
-  > **Resource note**: A 128k context window increases RAM usage for llama-server. On GPU with 64 GB+ VRAM, running Qwen3.6-35B-A3B at 128k context is feasible but may require disabling mmap (`--no-mmap`) and using an appropriate quantization (Q5_K_M or lower). For hosts with less memory, consider reducing the context size or switching to a smaller model. The canonical size can be adjusted by changing `ctx-size` in `models.ini` and `CONTEXT` in `start-llama.sh`.
+  > **Resource note**: the live preset serves `Qwen4-35B-A3B` at `UD-Q8_K_XL` (58.0 GiB of weights across two files, the second being the Engram/n-gram table). It requires mmap rather than `--no-mmap` — `load-mode = mmap`, `lazy-mode = on` and `override-tensor = per_layer_token_embd=CPU` keep the ~20.7 GiB Engram table out of VRAM and off the resident set, which is what lets the weights, the 40 GiB prompt cache and the other host tenants coexist on a 124 GB unified-memory host. Do not switch this preset to `--load-mode none`: it would make ~78 GiB resident. Measured load shape, prompt-cache re-derivation (checkpoint size 63.094 MiB, ~1.87 GiB per full-context prompt) and the tokeniser parity corpus are recorded in [`docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md`](../docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md). The canonical size can be adjusted by changing `ctx-size` in `models.ini` and `CONTEXT` in `start-llama.sh`.
 - **Ephemeral sessions**: Sessions are held in memory and are lost when the proxy restarts. Cross-restart persistence is not supported in this version.
 - **Per-model delta disable**: Set `force_full_prompt: true` (or `disable_delta: true`) in a model config to always send full history. Use this for models that force full prompt reprocessing (SWA/hybrid/recurrent cache behavior).
 
@@ -3025,7 +3114,7 @@ import httpx
 response = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "gemma4",
+        "model": "Qwen",
         "messages": [
             {"role": "user", "content": "Hello!"}
         ]
@@ -3040,7 +3129,7 @@ print(f"Session ID: {session_id}")
 response2 = httpx.post(
     "http://localhost:8000/v1/chat/completions",
     json={
-        "model": "gemma4",
+        "model": "Qwen",
         "messages": [
             {"role": "user", "content": "Hello!"},
             {"role": "assistant", "content": "Hi! How can I help?"},
@@ -3061,7 +3150,7 @@ print(f"Delta request: {delta}")  # "true" when only new messages were sent
 # First request - proxy generates a session ID
 SESSION_ID=$(curl -s -D - http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "gemma4", "messages": [{"role": "user", "content": "Hello"}]}' \
+  -d '{"model": "Qwen", "messages": [{"role": "user", "content": "Hello"}]}' \
   | grep -i "^x-session-id:" | tr -d '\r' | cut -d' ' -f2)
 
 echo "Session ID: $SESSION_ID"
@@ -3072,7 +3161,7 @@ curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Session-Id: $SESSION_ID" \
   -d '{
-    "model": "gemma4",
+    "model": "Qwen",
     "messages": [
       {"role": "user", "content": "Hello"},
       {"role": "assistant", "content": "Hi there!"},
@@ -3087,7 +3176,7 @@ A complete Python client example is provided in `examples/session_client.py`:
 
 ```bash
 # Run 3-turn conversation with session reuse
-python examples/session_client.py --model gemma4 --turns 3
+python examples/session_client.py --model Qwen --turns 3
 
 # Run comparison benchmark (with vs without session)
 python examples/session_client.py --compare
@@ -3195,7 +3284,7 @@ switch that disables the whole residency ladder.
 
 ```yaml
 local_large_context_cold_cache_threshold: 38000   # fast mode: 38K (was 30K); 0 = disable cold bypass
-local_large_context_warm_cache_threshold: 120000  # absolute warm upper bound; 0 = disable
+local_large_context_warm_cache_threshold: 300000  # absolute warm upper bound; 0 = disable
 local_large_context_economic_ceiling_ratio: 0.4578  # warm economic ceiling = ratio x model ctx
 ```
 
@@ -3228,9 +3317,10 @@ which does not override it) uses `38000`; `config-cheap.yaml` overrides it to
 `42000` (LP-0MT50SMU1005ZAD6 / LP-0MT50WCCP000DU00, after the initial 60000
 raise breached the cheap queue guardrails and was reverted —
 LP-0MSRM54YO007YG0K AC7).
-Each value stays below its mode's effective warm threshold (fast resolves to
-`min(258048, min(round(0.4578 x 262144), 120000)) = 120000`; cheap resolves to
-`min(83285, 120000) = 83285`) so the (cold, warm] band never collapses
+Each value stays below the effective warm threshold (at the shipped 4-slot
+geometry the physical clamp resolves to `159,744`, so the effective warm
+threshold is `min(159744, min(round(0.4578 x 655360), 300000)) = 159744`;
+1-2 slots resolve to `300000` and 3 slots to `214357`) so the (cold, warm] band never collapses
 (LP-0MSI2M5BT004BCDP). Prompts above the effective warm threshold are never
 routed local (`context_too_large` — physical capacity).
 
@@ -3311,9 +3401,20 @@ slot_sidecar_write_skipped reason=no_trustworthy_count source=eviction pairing=n
 prefix or estimable message text to pair the snapshot with, so no sidecar is
 invented; `source` names the write path — `router` (a response save whose
 `sidecar_cached_tokens()` returned 0) or `eviction` (no request body, so only
-a recorded prefix could pair it; `pairing=no_sidecar_source` marks that case).
+a measured prefix could pair it; `pairing=no_sidecar_source` marks that case).
 The snapshot itself is still saved — only the pairing is skipped — and the
 session's next measured turn writes a paired snapshot that replaces it.
+
+**Sidecar writer full coverage (LP-0MXB3EIRL00627QL).** A divergence correction
+caps the *routing credit* at the tokens a measurement proved reusable (often 0
+after a full re-prefill). The saved snapshot still holds the whole measured
+prompt, so with `local_residency_sidecar_full_coverage_enabled: true` (the
+default) the eviction and router writers pair from the **uncapped** measurement
+(the same measured prompt size and fingerprints kept before the cap) and from
+llama-server's measured `prompt_progress` total when the usage block was not
+extractable. Setting the key to `false` restores the pre-change writer
+coverage exactly (those saves skip with `no_trustworthy_count`); the count is
+always a measurement, never an estimate on the eviction path.
 
 Config keys:
 - `server.session_slot_save_path` — directory for slot snapshot files
@@ -3322,6 +3423,8 @@ Config keys:
 - `server.session_slot_timeout_per_token_seconds` — adaptive add-on per estimated token
 - `server.session_slot_max_timeout_seconds` — cap on the scaled timeout
 - `server.session_slot_skip_when_busy` — load-aware gate (default-on in config)
+- `server.local_residency_sidecar_full_coverage_enabled` — sidecar writer full
+  coverage (default `true`; `false` is the one-value rollback)
 
 The proxy restores the slot before each request and saves it after the response.
 To avoid slot mismatches, keep `session_slot_pool_size` aligned with
@@ -3580,6 +3683,22 @@ is configurable via environment variables:
 - `LLAMA_UNLOAD_LRU_WINDOW_MINUTES` — rolling window duration (default: `5`)
 - `LLAMA_UNLOAD_LRU_THRESHOLD` — events that trigger a warning (default: `3`)
 
+#### Unknown local model names are refused (autoload guard)
+
+In router mode the proxy may forward a request's model name to llama-server,
+which runs with `--models-autoload`. A name that is not a configured local
+model would therefore autoload an arbitrary `models.ini` preset — a single
+stray request naming `Qwen3-Coder-Next` once loaded a second 35B model that
+exhausted RAM and OOM-killed the backend (LP-0MXF2VNIM008ACMI).
+
+The proxy now refuses such a request with `HTTP 400` and logs
+`Refusing local dispatch for unsanctioned local model: requested=… resolved=…
+session=… endpoint=…` (so a bad client/test identifies itself on its next run).
+The allow-list is the set of `llama_model` ids declared under `models:` (local
+providers) plus the summarizer model; it fails open when the config declares no
+`models:` at all. Unused presets should not be kept in `models.ini`, because
+they are what an unsanctioned name would autoload.
+
 If you see eviction warnings, increase `llama_models_max` or reduce the number
 of concurrently used models.
 
@@ -3651,6 +3770,7 @@ Logs are written with time-based rotation:
 | `request_counts.json` | Persisted request counters (endpoint keys) | Updated periodically and on reset |
 | `token_counts.json` | Persisted token counters (endpoint keys + totals) | Updated periodically and on reset |
 | `provider-state.json` | Persisted provider cooldowns and usage-limit account quarantine (with the per-account quota `usage_reset_window`) (beside `proxy/.mode`, **not** in the log directory) | Rewritten atomically on each availability change; expired entries pruned; restored at startup |
+| `prefill-eta-state.json` | Persisted prefill-ETA calibration snapshot: the rolling solitary/contended/cold sample windows and the reference-prompt history (beside `proxy/.mode`, **not** in the log directory) (LP-0MXRHA4W70039U80) | Rewritten atomically (throttled to one write per 30 s) as samples are recorded; restored at startup so a restart keeps `prefill_eta_calibrated`/`deadline_capacity_calibrated` true |
 
 ### Proxy Log Settings
 - **Rotation**: Every 6 hours
@@ -4031,7 +4151,7 @@ bash proxy/scripts/start-qwentts.sh --port 8081
 3. Verify config syntax: `python -c "import yaml; yaml.safe_load(open('config.yaml'))"`
 
 ### Model fails to load
-1. Test start script manually: `/home/rgardler/projects/llm/start-llama.sh qwen3`
+1. Test start script manually: `/home/rgardler/projects/llm/start-llama.sh qwen`
 2. Check llama-server port: `lsof -i :8080`
 3. Increase `llama_startup_timeout` in config
 

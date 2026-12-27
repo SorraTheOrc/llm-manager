@@ -181,19 +181,27 @@ always scored from the best prior guess.
 This blind spot is a named limitation, distinct from
 LP-0MWRQ6LSV009DVP4 — a **measured** resident prefix (``n_past_actual``) that is
 available in the admission path but not yet wired into the ETA. That one is a
-defect and is fixable; cross-session warmth is not observable at admission at
-all, so part of any ETA over-prediction is unobservable prompt-cache warmth
-rather than calibration error. Retuning the calibration cannot recover it — do
-not try.
+defect and is fixable. Cross-session prompt-cache warmth is now observable at
+admission through the bounded warm-prefix index (``proxy/warm_prefix.py``,
+LP-0MWRWBPFV00339XP): a measured reuse from another session raises the ratio
+and the guard line names ``cache_ratio_source=measured_prefix``. The warmth is
+priced when ``local_cross_session_warmth_enabled`` is enabled (default; ``0``
+restores the old predicted-ratio pricing); the measured-cache-abort early
+release stays armed as the over-credit backstop.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import tempfile
+import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger("llama-proxy")
 
@@ -235,6 +243,46 @@ ETA_PRICING_BASIS_PREDICTED = "predicted"
 VALID_ETA_PRICING_BASES = (ETA_PRICING_BASIS_MEASURED, ETA_PRICING_BASIS_PREDICTED)
 DEFAULT_ETA_PRICING_BASIS = ETA_PRICING_BASIS_MEASURED
 ETA_PRICING_BASIS_KEY = "local_eta_pricing_basis"
+
+#: Cached ratio assumed when residency is **unmeasured** for this prompt
+#: (LP-0MWM0CT2J006H0RX). Zero means the whole prompt is priced cold — the
+#: structurally conservative assumption, not a sample-tuned average: a
+#: predicted/credited ratio is not evidence that this prompt's prefix is
+#: resident, and assuming any positive ratio can under-forecast a genuinely
+#: cold prompt by an unbounded factor (group-2: 43 319 tokens priced 99.5 %
+#: warm -> 89.4 s forecast against a 180.1 s stall). This makes the signed
+#: under-forecast error bound explicit: for unmeasured prompts the forecast is
+#: the cold upper bound, so p95(observed - forecast) <= 0 by construction.
+#: Rollback: ``local_eta_pricing_basis: predicted`` restores the pre-change
+#: predicted-ratio pricing byte-for-byte.
+ASSUMED_UNMEASURED_CACHED_RATIO = 0.0
+
+#: Pricing-basis vocabulary stamped on every decision that priced a prompt
+#: (LP-0MXHNW6BQ009JO2B AC2/AC5, threaded through by LP-0MXN97TNG009A1KT AC3).
+#: ``measured`` — a measured resident prefix priced the new tokens;
+#: ``predicted`` — a predicted/caller ratio priced them with no cold
+#: assumption; ``cold_assumed`` — residency was unmeasured, so the whole
+#: prompt was priced as a cold stranger. Never blank, and never ``measured``
+#: without the evidence that produced it.
+PRICING_BASIS_MEASURED = "measured"
+PRICING_BASIS_PREDICTED = "predicted"
+PRICING_BASIS_COLD_ASSUMED = "cold_assumed"
+
+#: Minimum routing-gate cached ratio that counts as **gate-confirmed warm
+#: cache** for pricing reconciliation (LP-0MXUAJRHO005ROMN). Only a gate that
+#: already holds concrete warmth evidence (``cached_ratio >= 0.9``, e.g. the
+#: recorded ``cached_ratio=1.00 new_tokens=4 cache_state=warm`` line) may
+#: override a guard measurement; a weak or absent gate ratio never does.
+GATE_WARM_CACHE_RATIO = 0.9
+#: Minimum token-price disagreement for gate/guard reconciliation: an
+#: identical measured ratio can still differ by one token from the gate's
+#: integer truncation, which is rounding, not an implausibly small prefix.
+GATE_RECONCILE_MIN_TOKEN_GAP = 2
+#: Which estimator governed ``new_tokens`` on a decision
+#: (LP-0MXUAJRHO005ROMN AC3): ``gate`` when gate-confirmed warm evidence was
+#: reconciled over an implausibly small guard measurement, ``guard`` otherwise.
+NEW_TOKENS_SOURCE_GATE = "gate"
+NEW_TOKENS_SOURCE_GUARD = "guard"
 
 # ---------------------------------------------------------------------------
 # Defaults (evidence 2026-10-19/20 window: 254 new tok/s solitary ≈ 3.9 ms per
@@ -491,14 +539,335 @@ _last_prompt_tokens: dict[str, int] = {}
 #: robust source of the published reference (LP-0MVSD5RJW008F1IB AC4).
 _recent_prompt_tokens: dict[str, deque] = {}
 
+# ---------------------------------------------------------------------------
+# Calibration persistence across restarts (LP-0MXRHA4W70039U80 AC1)
+# ---------------------------------------------------------------------------
+
+#: Environment override for the calibration snapshot file, mirroring
+#: ``LLAMA_PROXY_PROVIDER_STATE_FILE`` in ``proxy/provider.py``.
+PREFILL_ETA_STATE_FILE_ENV = "LLAMA_PROXY_PREFILL_ETA_STATE_FILE"
+
+#: Schema version of the persisted calibration snapshot. A foreign version is
+#: ignored (never migrated): a newer proxy writes a newer file, and an older
+#: proxy must not half-read it — it starts from the bounded cold prior instead
+#: (AC2), exactly like a clean start.
+CALIBRATION_STATE_VERSION = 1
+
+#: Minimum wall interval between automatic snapshot writes. The calibration
+#: windows are rolling histories of up to :data:`WINDOW_SAMPLES` samples per
+#: ``(model, bucket)`` accumulated over many hours, so a restart loses at most
+#: the samples recorded inside this interval — a bounded fraction of the
+#: history the admission guard is calibrated from.
+PERSIST_MIN_INTERVAL_SECONDS = 30.0
+
+#: Target calibration snapshot file. ``None`` until the proxy configures it at
+#: startup (:func:`configure_calibration_state`), which disables persistence
+#: so library/test use never writes a stray state file.
+_state_file: Path | None = None
+#: Monotonic time of the last snapshot write (throttling state).
+_last_state_write: float = 0.0
+
+
+def default_calibration_state_file() -> Path:
+    """Default persisted prefill-ETA calibration snapshot path.
+
+    Defaults to ``proxy/prefill-eta-state.json`` (beside
+    ``proxy/provider-state.json`` and ``proxy/grandfathering-state.json``).
+    Override with the ``LLAMA_PROXY_PREFILL_ETA_STATE_FILE`` environment
+    variable.
+    """
+    override = os.environ.get(PREFILL_ETA_STATE_FILE_ENV)
+    if override:
+        return Path(override)
+    return Path(__file__).parent.parent / "prefill-eta-state.json"
+
+
+def configure_calibration_state(path: str | Path | None) -> Path | None:
+    """Set (or clear, with ``None``) the calibration snapshot target.
+
+    The proxy calls this at startup with :func:`default_calibration_state_file`
+    before :func:`load_calibration_state`; ``None`` disables persistence
+    entirely (the library/test default, so a test that never configures a
+    snapshot writes nothing). Returns the effective path.
+    """
+    global _state_file
+    if path is None:
+        _state_file = None
+        return None
+    target = Path(path)
+    _state_file = target
+    return target
+
+
+def _serialise_windows(
+    windows: dict[tuple[str, int], deque],
+) -> dict[str, dict[str, list[list[float]]]]:
+    """``{model: {bucket: [[coded, new, ms], ...]}}`` for *windows*."""
+    serialised: dict[str, dict[str, list[list[float]]]] = {}
+    for (model, bucket), samples in windows.items():
+        entries = [[int(coded), int(new), float(ms)] for coded, new, ms in samples]
+        serialised.setdefault(model, {})[str(bucket)] = entries
+    return serialised
+
+
+def save_calibration_state(
+    path: str | Path | None = None, *, force: bool = False
+) -> bool:
+    """Persist the calibration windows to *path* (atomic, throttled).
+
+    Serialises the three rolling windows (``_samples``, ``_contended_samples``,
+    ``_cold_samples``) plus the reference-prompt history (``_last_prompt_tokens``
+    / ``_recent_prompt_tokens``, so the published reference survives a restart
+    too) to a versioned JSON document, written via a temp file in the target
+    directory plus ``os.replace`` so a concurrent reader never observes a
+    partial file. The default target is the value configured by
+    :func:`configure_calibration_state` (the startup path); until one is set
+    this is a no-op returning ``False``.
+
+    Writes are throttled to one per :data:`PERSIST_MIN_INTERVAL_SECONDS` unless
+    *force* is set (tests and shutdown-style snapshots use ``force``). A
+    snapshot only ever makes a restart strictly *more* calibrated than a fresh
+    process, so the small throttled write on the dispatch path is by design
+    (mirroring the provider-state cold-path write).
+
+    Returns ``True`` when a snapshot was written.
+
+    Raises:
+        OSError/ValueError: on a failed write — callers persist best-effort
+            via :func:`persist_calibration_state_best_effort` and never let
+            the error reach the routing/dispatch path.
+    """
+    global _last_state_write
+    target = Path(path) if path is not None else _state_file
+    if target is None:
+        return False
+    now = time.monotonic()
+    if not force and now - _last_state_write < PERSIST_MIN_INTERVAL_SECONDS:
+        return False
+    payload = {
+        "version": CALIBRATION_STATE_VERSION,
+        "saved_at": time.time(),
+        "samples": _serialise_windows(_samples),
+        "contended_samples": _serialise_windows(_contended_samples),
+        "cold_samples": _serialise_windows(_cold_samples),
+        "last_prompt_tokens": {m: int(t) for m, t in _last_prompt_tokens.items()},
+        "recent_prompt_tokens": {
+            m: [int(t) for t in history]
+            for m, history in _recent_prompt_tokens.items()
+        },
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=target.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _last_state_write = now
+    logger.debug("prefill-eta-state: wrote calibration snapshot to %s", target)
+    return True
+
+
+def _parse_sample_entries(raw: object) -> list[tuple[int, int, float]]:
+    """Coerce persisted ``[coded, new, ms]`` lists, dropping bad entries.
+
+    A malformed entry is skipped while valid siblings survive, so one corrupt
+    row never discards a whole window.
+    """
+    if not isinstance(raw, list):
+        return []
+    entries: list[tuple[int, int, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        coded, new, ms = item
+        if isinstance(coded, bool) or isinstance(new, bool):
+            continue
+        if not isinstance(coded, (int, float)) or not isinstance(new, (int, float)):
+            continue
+        try:
+            ms_float = float(ms)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ms_float) or ms_float <= 0.0:
+            continue
+        c = int(coded)
+        n = int(new)
+        if c < 0 or n < 0:
+            continue
+        entries.append((c, n, ms_float))
+    return entries
+
+
+def _restore_windows(
+    raw: object, windows: dict[tuple[str, int], deque]
+) -> int:
+    """Install validated ``(model, bucket)`` windows from *raw*; count restored."""
+    if not isinstance(raw, dict):
+        return 0
+    restored = 0
+    for model, buckets in raw.items():
+        if not isinstance(model, str) or not isinstance(buckets, dict):
+            continue
+        for bucket_str, samples in buckets.items():
+            try:
+                bucket = int(bucket_str)
+            except (TypeError, ValueError):
+                continue
+            entries = _parse_sample_entries(samples)[:WINDOW_SAMPLES]
+            if not entries:
+                continue
+            windows[(model, bucket)] = deque(entries, maxlen=WINDOW_SAMPLES)
+            restored += 1
+    return restored
+
+
+def _restore_reference_history(raw: dict) -> None:
+    """Restore ``_last_prompt_tokens`` / ``_recent_prompt_tokens`` from *raw*."""
+    _last_prompt_tokens.clear()
+    raw_last = raw.get("last_prompt_tokens")
+    if isinstance(raw_last, dict):
+        for model, tokens in raw_last.items():
+            if not isinstance(model, str) or isinstance(tokens, bool):
+                continue
+            if not isinstance(tokens, (int, float)):
+                continue
+            value = int(tokens)
+            if value > 0:
+                _last_prompt_tokens[model] = value
+    _recent_prompt_tokens.clear()
+    raw_recent = raw.get("recent_prompt_tokens")
+    if isinstance(raw_recent, dict):
+        for model, history in raw_recent.items():
+            if not isinstance(model, str) or not isinstance(history, list):
+                continue
+            values: list[int] = []
+            for tokens in history:
+                if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+                    continue
+                value = int(tokens)
+                if value > 0:
+                    values.append(value)
+            values = values[-REFERENCE_HISTORY_SAMPLES:]
+            if values:
+                _recent_prompt_tokens[model] = deque(
+                    values, maxlen=REFERENCE_HISTORY_SAMPLES
+                )
+
+
+def load_calibration_state(path: str | Path | None = None) -> tuple[int, int]:
+    """Restore calibration windows and reference history from disk.
+
+    Reads the snapshot written by :func:`save_calibration_state` and **replaces**
+    (never merges) the module-level windows, so a reload is deterministic and a
+    stale in-memory window cannot survive it. Sample triples are validated and
+    truncated to :data:`WINDOW_SAMPLES`; the reference history is truncated to
+    :data:`REFERENCE_HISTORY_SAMPLES`.
+
+    Corruption tolerance (mirrors ``load_provider_state``): a missing,
+    unreadable, malformed, non-object or foreign-version file logs a message
+    and restores nothing — calibration then starts from the bounded cold prior
+    (AC2), never from guessed coefficients. This function never raises.
+
+    Returns ``(restored_mixed, restored_cold)`` — the number of
+    ``(model, bucket)`` windows restored into ``_samples`` +
+    ``_contended_samples``, and into ``_cold_samples``.
+    """
+    target = Path(path) if path is not None else _state_file
+    if target is None:
+        return (0, 0)
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        logger.info(
+            "prefill-eta-state: no calibration snapshot at %s; starting from "
+            "the fresh-process cold prior",
+            target,
+        )
+        return (0, 0)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "prefill-eta-state: ignoring unreadable snapshot %s: %s",
+            target,
+            exc,
+        )
+        return (0, 0)
+    if not isinstance(raw, dict):
+        logger.warning(
+            "prefill-eta-state: ignoring malformed snapshot %s (top-level "
+            "payload is not an object)",
+            target,
+        )
+        return (0, 0)
+    if raw.get("version") != CALIBRATION_STATE_VERSION:
+        logger.warning(
+            "prefill-eta-state: ignoring snapshot %s with version %r "
+            "(expected %d) — foreign file, starting from the fresh-process "
+            "cold prior",
+            target,
+            raw.get("version"),
+            CALIBRATION_STATE_VERSION,
+        )
+        return (0, 0)
+    samples: dict[tuple[str, int], deque] = {}
+    contended: dict[tuple[str, int], deque] = {}
+    cold: dict[tuple[str, int], deque] = {}
+    restored_mixed = _restore_windows(raw.get("samples"), samples)
+    restored_mixed += _restore_windows(raw.get("contended_samples"), contended)
+    restored_cold = _restore_windows(raw.get("cold_samples"), cold)
+    _samples.clear()
+    _samples.update(samples)
+    _contended_samples.clear()
+    _contended_samples.update(contended)
+    _cold_samples.clear()
+    _cold_samples.update(cold)
+    _restore_reference_history(raw)
+    logger.info(
+        "prefill-eta-state: restored %d mixed and %d cold calibration windows "
+        "from %s",
+        restored_mixed,
+        restored_cold,
+        target,
+    )
+    return (restored_mixed, restored_cold)
+
+
+def persist_calibration_state_best_effort(*, force: bool = False) -> bool:
+    """Persist the calibration snapshot, swallowing (but logging) failures.
+
+    Called from the sample recorders on the dispatch path. A failed persist
+    only means the process's calibration is lost on the next restart — no
+    worse than the pre-persistence behaviour — so it must never raise into the
+    stream.
+    """
+    try:
+        return save_calibration_state(force=force)
+    except Exception:
+        logger.warning(
+            "prefill-eta-state: failed to persist calibration snapshot",
+            exc_info=True,
+        )
+        return False
+
 
 def reset() -> None:
     """Clear all calibration state (test helper / config reload)."""
+    global _last_state_write
     _samples.clear()
     _contended_samples.clear()
     _cold_samples.clear()
     _last_prompt_tokens.clear()
     _recent_prompt_tokens.clear()
+    # A reset process is a fresh process: the next automatic snapshot must
+    # not be throttled by a pre-reset write.
+    _last_state_write = 0.0
 
 
 def bucket_for(prompt_tokens: int) -> int:
@@ -977,6 +1346,10 @@ def record_dispatch_sample(
         history.append(tokens)
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_dispatch_sample failed", exc_info=True)
+    # The rolling window changed: keep the snapshot current (throttled, so a
+    # dispatch flood cannot hammer the disk; a restart loses at most the recent
+    # window's tail). Best-effort — a failed write never reaches the stream.
+    persist_calibration_state_best_effort()
 
 
 def record_cold_measured_sample(
@@ -1048,6 +1421,8 @@ def record_cold_measured_sample(
         history.append(tokens)
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_cold_measured_sample failed", exc_info=True)
+    # The cold window changed: keep the snapshot current (throttled, best-effort).
+    persist_calibration_state_best_effort()
 
 
 def record_abandoned_prefill_sample(
@@ -1142,6 +1517,8 @@ def record_abandoned_prefill_sample(
             history = deque(maxlen=REFERENCE_HISTORY_SAMPLES)
             _recent_prompt_tokens[model_key] = history
         history.append(total)
+        # A cold sample entered the window: keep the snapshot current.
+        persist_calibration_state_best_effort()
         return True
     except Exception:  # pragma: no cover - defensive
         logger.debug("record_abandoned_prefill_sample failed", exc_info=True)
@@ -1601,6 +1978,37 @@ def _contended_count(
     return len(contended_window) if contended_window else 0
 
 
+def _cold_donor_bucket(
+    model_key: str, bucket: int, min_samples: int
+) -> int | None:
+    """The most conservative calibrated cold bucket to borrow a rate from.
+
+    LP-0MXNUGADE008126B. Cold samples only accumulate for genuinely-cold LARGE
+    prefills (``processed_tokens >= COLD_MIN_PROCESSED_TOKENS``, 32 000), so the
+    small prompt buckets can never contain them — measured 2026-12-15,
+    ``deadline_capacity_tokens=unknown`` on **every** free-pool guard line while
+    every busy-pool line showed 46 153. A free-pool request is by definition one
+    that got through, so its ``new_tokens`` is small: the rule was evaluated in a
+    bucket that cannot hold its own input.
+
+    Borrowing the **largest** calibrated bucket's cold window is conservative by
+    construction: per-token prefill cost grows with context length, so the
+    long-context rate over-estimates a short prompt's cost and therefore
+    under-states the capacity it affords.
+    """
+    if min_samples <= 0:
+        return None
+    best: int | None = None
+    for (model_name, candidate_bucket), samples in _cold_samples.items():
+        if model_name != model_key or candidate_bucket == bucket:
+            continue
+        if not samples or len(samples) < min_samples:
+            continue
+        if best is None or candidate_bucket > best:
+            best = candidate_bucket
+    return best
+
+
 def _cold_coefficients_for(
     model: str | None, prompt_tokens: int, config: dict | None
 ) -> Coefficients:
@@ -1612,12 +2020,22 @@ def _cold_coefficients_for(
     single rate basis for the deadline token capacity
     (LP-0MW957RB3000ER79), so the capacity can never drift from the ordinary
     cold priced ETA.
+
+    When the prompt's own bucket has no calibrated cold window — which is true of
+    every small prompt, because cold samples only exist for >= 32 000-token cold
+    prefills (LP-0MXNUGADE008126B) — the **most conservative calibrated** bucket
+    is borrowed so the deadline capacity is known rather than ``unknown`` and the
+    free-pool deadline price can finally apply.
     """
     guard_cfg = resolve_config(config)
     model_key = str(model or "").strip()
     bucket = bucket_for(prompt_tokens)
     cold_window = _cold_samples.get((model_key, bucket))
     cold = list(cold_window) if cold_window else []
+    if len(cold) < guard_cfg.min_samples:
+        donor = _cold_donor_bucket(model_key, bucket, guard_cfg.min_samples)
+        if donor is not None:
+            cold = list(_cold_samples.get((model_key, donor)) or [])
     return _fit_coefficients_from_samples(
         cold,
         guard_cfg,
@@ -1754,6 +2172,10 @@ class ProjectedWait:
     #: ``eta * busy_slots`` floor alone governs. Reported so a refusal can be
     #: attributed to measured blocker evidence rather than inferred.
     measured_occupancy_seconds: float = 0.0
+    #: Whether the measured occupant term skipped at least one verified-idle
+    #: foreign lease (LP-0MXMI4TYQ002JJSC). Reported so a reduced occupancy is
+    #: never mistaken for a faster model / calibration change.
+    occupant_verified_idle: bool = False
 
 
 def projected_wait_seconds(
@@ -1764,6 +2186,7 @@ def projected_wait_seconds(
     config: dict | None = None,
     occupant_prefill_seconds: float | None = None,
     contended: bool | None = None,
+    occupant_verified_idle: bool = False,
 ) -> ProjectedWait:
     """Projected pre-gate wait for a newcomer behind *busy_slots* occupants.
 
@@ -1790,6 +2213,10 @@ def projected_wait_seconds(
     ``None``/unparseable values leave the floor verdict byte-for-byte
     unchanged, so every caller that does not probe the live records keeps
     today's behaviour.
+
+    *occupant_verified_idle* (LP-0MXMI4TYQ002JJSC) records that the measured
+    occupant term skipped at least one verified-idle foreign lease; it only
+    annotates the projection/log so a reduced occupancy is attributable.
 
     *contended* (LP-0MVS9Y76R004B5M8) selects the co-residency calibration
     window: when True the newcomer's own prefill is priced from the contended
@@ -1829,6 +2256,7 @@ def projected_wait_seconds(
         busy_slots=busy,
         coefficients=coeffs,
         measured_occupancy_seconds=measured_occupancy,
+        occupant_verified_idle=bool(occupant_verified_idle),
     )
 
 
@@ -1871,8 +2299,22 @@ class AdmissionDecision:
     #: New (uncached, to-be-prefilled) tokens priced by this decision
     #: (LP-0MVN4LBZ500281Z7).
     new_tokens: int = 0
+    #: The current context size (prompt estimate) this decision priced — the
+    #: ``estimated_tokens`` the routing probe handed the guard, so the decision
+    #: log line and the per-request outcome/fallback lines can name it beside
+    #: ``new_tokens`` / ``budget_tokens``.
+    estimated_tokens: int = 0
     #: Configured cold-prefill budget in new tokens (0 = cap disabled).
     budget_tokens: int = 0
+    #: The *configured* ``local_cold_prefill_budget_tokens`` this decision was
+    #: evaluated against (LP-0MXHNW6BQ009JO2B AC2, stamped by
+    #: LP-0MXN97TNG009A1KT AC3). Distinct from ``budget_tokens``, which may be
+    #: raised by the free-pool deadline price.
+    cold_budget_tokens: int = 0
+    #: Which basis priced the prompt (LP-0MXHNW6BQ009JO2B AC2/AC5):
+    #: ``measured`` | ``predicted`` | ``cold_assumed`` — see the
+    #: ``PRICING_BASIS_*`` vocabulary. Never blank.
+    pricing_basis: str = ""
     #: ``budget_safety_fraction * prefill_deadline_seconds`` — the ETA a
     #: budgeted prompt must fit inside (0 = bound disabled).
     deadline_budget_seconds: float = 0.0
@@ -1916,18 +2358,49 @@ class AdmissionDecision:
     #: inferred from the aggregate occupancy term. ``None`` only when no
     #: projection was costed at all (``policy_off`` / cold-prefill refusal).
     occupant_hold_seconds: float | None = None
+    #: True when the occupancy projection skipped at least one verified-idle
+    #: foreign lease (LP-0MXMI4TYQ002JJSC) — the pricing line reports it so a
+    #: reduced occupancy is never mistaken for a faster model.
+    occupant_verified_idle: bool = False
     #: Basis the ``new_tokens`` price was derived from (LP-0MWRQ6LSV009DVP4
     #: AC1): ``measured`` when a measured resident prefix priced the request,
     #: ``predicted`` when the predicted ratio did (or the ``predicted``
     #: rollback is configured). Additive — every pre-change line reports
     #: ``predicted``, which is exactly what those decisions used.
     eta_pricing_basis: str = ETA_PRICING_BASIS_PREDICTED
+    #: True when a free prefill gate priced this request up to the
+    #: deadline-derived capacity instead of the flat cold cap
+    #: (LP-0MXMI4WQ7006KYS4 AC4: which bound was used is on the decision).
+    free_pool_deadline_price: bool = False
+    #: Why the effective cold-prefill token cap is what it is
+    #: (LP-0MXUAJS6G005RHW3 AC2): ``BUDGET_CAP_REASON_*`` — the raised free-pool
+    #: deadline price when it fired, otherwise the guard that kept the flat
+    #: cap (``free_pool_price_disabled``, ``interactive_priority``,
+    #: ``prefill_gate_busy``, ``capacity_unresolved``,
+    #: ``capacity_not_above_flat_cap``, ``cap_disabled`` or ``policy_off``).
+    #: Never blank on a guard-decided request, so the line always says why a
+    #: refusal compared 25 000 instead of the deadline capacity.
+    budget_cap_reason: str = ""
     #: The cache ratio this decision actually priced ``new_tokens`` with
     #: (LP-0MWRQ6LSV009DVP4 AC2): the measured reuse ratio when
     #: ``eta_pricing_basis == measured``, else the predicted ratio. The stamp
     #: reads this so the dispatch record's ``cached_ratio`` / ``new_tokens``
     #: match the price ``prefill_eta_accuracy`` scores.
     eta_pricing_ratio: float | None = None
+    #: Routing-gate warmth evidence handed to the guard
+    #: (LP-0MXUAJRHO005ROMN): the gate's cached ratio and new-token price.
+    #: ``None`` when the caller supplied no gate evidence. Both estimators
+    #: stay on the decision so the log can show the disagreement and which
+    #: source governed.
+    gate_cached_ratio: float | None = None
+    gate_new_tokens: int | None = None
+    #: The guard's own price before any gate reconciliation — equals
+    #: ``new_tokens`` whenever the guard governed. Logged so the gate/guard
+    #: disagreement is auditable from the decision line alone.
+    guard_new_tokens: int = 0
+    #: ``gate`` | ``guard`` — which estimator's ``new_tokens`` governed this
+    #: decision (LP-0MXUAJRHO005ROMN AC3).
+    new_tokens_source: str = ""
     #: Per-request fixed prefill overhead (milliseconds) the own-prefill price
     #: included (LP-0MWLZGHN50003SKC). ``0.0`` on the legacy two-coefficient
     #: fallback and on inert decisions that never costed the prompt, so a
@@ -2026,6 +2499,53 @@ def admission_budget_seconds(config: dict | None) -> float:
         return 0.0
 
 
+#: Rollback key for the free-pool deadline price (LP-0MXMI4WQ7006KYS4). Default
+#: **off** in code so the legacy flat cap is byte-identical unless a deployment
+#: opts in; the shipped ``proxy/config.yaml`` sets it true.
+FREE_POOL_DEADLINE_PRICE_KEY = "local_free_pool_deadline_price"
+
+#: Why the effective cold-prefill token cap was (or was not) raised to the
+#: deadline-derived capacity (LP-0MXUAJS6G005RHW3 AC2). Logged verbatim as
+#: ``budget_cap_reason=`` on every ``local_admission_guard`` decision line so a
+#: refusal comparing the flat 25 000 cap is attributable without guessing.
+BUDGET_CAP_REASON_RAISED = "free_pool_deadline_price"
+BUDGET_CAP_REASON_PRICE_DISABLED = "free_pool_price_disabled"
+BUDGET_CAP_REASON_INTERACTIVE = "interactive_priority"
+BUDGET_CAP_REASON_GATE_BUSY = "prefill_gate_busy"
+BUDGET_CAP_REASON_CAPACITY_UNRESOLVED = "capacity_unresolved"
+BUDGET_CAP_REASON_CAPACITY_NOT_ABOVE = "capacity_not_above_flat_cap"
+BUDGET_CAP_REASON_CAP_DISABLED = "cap_disabled"
+BUDGET_CAP_REASON_POLICY_OFF = "policy_off"
+
+
+def _free_pool_deadline_price_enabled(config: dict | None) -> bool:
+    """Whether a free prefill gate may price up to the deadline capacity."""
+    try:
+        server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+        if isinstance(server_cfg, dict) and FREE_POOL_DEADLINE_PRICE_KEY in server_cfg:
+            return bool(server_cfg[FREE_POOL_DEADLINE_PRICE_KEY])
+        if isinstance(config, dict) and FREE_POOL_DEADLINE_PRICE_KEY in config:
+            return bool(config[FREE_POOL_DEADLINE_PRICE_KEY])
+    except Exception:  # pragma: no cover - defensive
+        return False
+    return False
+
+
+def _is_interactive_priority(priority: str | None) -> bool:
+    """True for the priority class that must keep the flat cold cap.
+
+    ``high`` never queues and is the latency-sensitive class the flat cap exists
+    to protect, so raising its ceiling would buy local share with exactly the
+    interactive wait the cap was sized to avoid.
+    """
+    try:
+        from proxy.priority import PRIORITY_HIGH, parse_priority
+
+        return parse_priority(priority) == PRIORITY_HIGH
+    except Exception:
+        return str(priority or "").strip().lower() == "high"
+
+
 def evaluate_admission(
     config: dict | None,
     model: str | None,
@@ -2036,10 +2556,14 @@ def evaluate_admission(
     busy_slots: int = 0,
     in_flight_prefills: int | None = None,
     occupant_prefill_seconds: float | None = None,
+    occupant_verified_idle: bool = False,
     contended: bool | None = None,
     capacity_admitted: bool = False,
     residency_measured: bool | None = None,
     measured_n_past: int | None = None,
+    gate_cached_ratio: float | None = None,
+    gate_new_tokens: int | None = None,
+    free_slot: bool = False,
 ) -> AdmissionDecision:
     """Decide whether a local dispatch can finish inside the wait budget.
 
@@ -2131,10 +2655,35 @@ def evaluate_admission(
     ``server.local_eta_pricing_basis`` is ``measured`` (the default) and it is
     not ``None``, ``new_tokens`` is priced from
     ``min(measured_n_past, prompt_tokens)`` — the real prefill work — instead
-    of the predicted ratio; the decision reports the basis
+    of the predicted ratio; when it is ``None`` and the caller marked the
+    residency unmeasured (``residency_measured is False``), the prompt is
+    priced at the conservative assumed ratio (whole prompt cold, the explicit
+    under-forecast bound) rather than the assumed-warm prediction
+    (LP-0MWM0CT2J006H0RX). The decision reports the basis
     (``eta_pricing_basis``) and the priced ratio (``eta_pricing_ratio``) so the
     stamped dispatch evidence and ``prefill_eta_accuracy`` score the enforced
-    figure. ``predicted`` ignores it entirely (the byte-for-byte rollback).
+    figure. ``predicted`` ignores both entirely (the byte-for-byte rollback).
+
+    *gate_cached_ratio* / *gate_new_tokens* are the routing gate's
+    confirmation for this same prompt (LP-0MXUAJRHO005ROMN): when the guard
+    resolved a measured prefix but its price is implausibly small against
+    gate-confirmed warm cache (gate ratio >= :data:`GATE_WARM_CACHE_RATIO`)
+    and charges more new tokens than the gate, the gate's price governs
+    instead. Reconciliation applies ONLY when the guard actually resolved a
+    measured resident prefix — an unmeasured prompt keeps the documentary
+    cold pricing (LP-0MWM0CT2J006H0RX), and the ``predicted`` rollback
+    disables it byte-for-byte. The decision reports both estimators'
+    ``new_tokens`` and which source governed.
+
+    *free_slot* (LP-0MXBETZGJ004QT8G) marks the direct (free-slot) dispatch
+    path: the caller found a free local slot and will dispatch immediately
+    rather than queue for a slot. With the free-gate deadline-bound rung on
+    (``local_admission_guard_free_gate_deadline_budget``), that path is bounded
+    by the deadline-relative safety budget even when one in-flight prefill
+    occupies the serialised prefill gate (``gate_occupancy == 1``) — the
+    request waits only behind that occupant, not in the queue. The queue-entry
+    path (``free_slot=False``) and a legacy caller that did not observe the
+    gate keep the queue-wait bound unchanged.
     """
     guard_cfg = resolve_config(config)
     # Deadline token capacity (LP-0MW957RB3000ER79). Initialised inert and
@@ -2159,10 +2708,16 @@ def evaluate_admission(
     # prefix is supplied (the guard resolved it from the cached residency view)
     # and the configured basis is ``measured`` (default), price ``new_tokens``
     # from ``min(n_past_actual, estimated_tokens)`` instead of the predicted
-    # ratio. ``session_slot`` (``n_past_actual is None``) and every
-    # unmeasured/absent/stale view pass ``None`` and keep the predicted price.
-    # ``predicted`` (the rollback) ignores the measurement entirely, so the
-    # pre-change numbering is byte-for-byte.
+    # ratio. When residency is explicitly UNMEASURED for this prompt
+    # (``residency_measured is False`` and no measured prefix was resolved),
+    # price it at the conservative assumed ratio — the whole prompt cold
+    # (LP-0MWM0CT2J006H0RX) — instead of trusting an assumed-warm prediction: a
+    # predicted/credited ratio is not evidence (group-2's 43 319-token prompt
+    # was priced 99.5 % warm from a prior-turn ratio and stalled the full
+    # deadline). ``residency_measured is None`` is the legacy no-signal path and
+    # keeps the predicted ratio; ``predicted`` (the rollback) ignores the
+    # measurement and the conservative assumption entirely, so the pre-change
+    # numbering is byte-for-byte.
     priced_ratio = ratio
     eta_basis = ETA_PRICING_BASIS_PREDICTED
     priced_new_tokens: int | None = None
@@ -2180,6 +2735,8 @@ def evaluate_admission(
             priced_ratio = min(1.0, max(0.0, reusable / float(estimated)))
             priced_new_tokens = max(0, estimated - reusable)
             eta_basis = ETA_PRICING_BASIS_MEASURED
+        elif residency_measured is False:
+            priced_ratio = ASSUMED_UNMEASURED_CACHED_RATIO
     if priced_new_tokens is not None:
         new_tokens = priced_new_tokens
     else:
@@ -2189,16 +2746,69 @@ def evaluate_admission(
             )
         except (TypeError, ValueError):
             new_tokens = 0
+    try:
+        prompt_token_count = max(0, int(prompt_tokens or 0))
+    except (TypeError, ValueError):
+        prompt_token_count = 0
+    # Gate/guard pricing reconciliation (LP-0MXUAJRHO005ROMN): a gate that has
+    # proven this prompt warm (cached_ratio >= 0.9) must not be disagreed with
+    # by a guard measurement that is implausibly small (e.g. the recorded
+    # 2026-12-18 case: gate new_tokens=4, guard measured prefix=4 tokens out
+    # of 34 219 => guard new_tokens=34 215 refused against the 25 000 cap).
+    # The guard's own residency signal still has to exist: an unmeasured
+    # prompt keeps cold pricing (LP-0MWM0CT2J006H0RX), and the predicted
+    # rollback ignores the measured basis entirely (byte-for-byte).
+    guard_new_tokens = new_tokens
+    gate_ratio_value: float | None = None
+    gate_new_value: int | None = None
+    new_tokens_source = NEW_TOKENS_SOURCE_GUARD
+    if gate_cached_ratio is not None:
+        try:
+            raw_gate_ratio = float(gate_cached_ratio)
+        except (TypeError, ValueError):
+            raw_gate_ratio = float("nan")
+        if math.isfinite(raw_gate_ratio):
+            gate_ratio_value = min(1.0, max(0.0, raw_gate_ratio))
+            if gate_new_tokens is not None:
+                try:
+                    gate_new_value = max(
+                        0, min(prompt_token_count, int(gate_new_tokens))
+                    )
+                except (TypeError, ValueError):
+                    gate_new_value = None
+            if gate_new_value is None:
+                gate_new_value = max(
+                    0, int(prompt_token_count * (1.0 - gate_ratio_value))
+                )
+    if (
+        eta_basis == ETA_PRICING_BASIS_MEASURED
+        and measured_n_past is not None
+        and gate_ratio_value is not None
+        and gate_ratio_value >= GATE_WARM_CACHE_RATIO
+        and gate_new_value is not None
+        and new_tokens > gate_new_value + GATE_RECONCILE_MIN_TOKEN_GAP
+    ):
+        priced_ratio = gate_ratio_value
+        new_tokens = gate_new_value
+        new_tokens_source = NEW_TOKENS_SOURCE_GATE
+    # Pricing basis (LP-0MXHNW6BQ009JO2B AC2/AC5): derived from the existing
+    # ``eta_pricing_basis`` / ``capacity_basis`` machinery — no second pricing
+    # model. A measured prefix prices it; otherwise a residency the caller
+    # marked unmeasured (``capacity_basis == cold``) is a cold assumption, and
+    # every other predicted-ratio price reports ``predicted``.
+    if eta_basis == ETA_PRICING_BASIS_MEASURED:
+        pricing_basis = PRICING_BASIS_MEASURED
+    elif capacity_basis == "cold":
+        pricing_basis = PRICING_BASIS_COLD_ASSUMED
+    else:
+        pricing_basis = PRICING_BASIS_PREDICTED
+    cold_budget_tokens = int(guard_cfg.cold_prefill_budget_tokens)
     # The coded term the price is built from (LP-0MWLZGI7B0097D15): the exact
     # ``prompt_tokens * priced_ratio`` that :func:`estimate_prefill_seconds`
     # multiplies by ``coded_ms_per_token``, so the two per-token terms and the
     # intercept reconstruct ``eta_prefill_s`` from the decision and the log
     # line alone. Reported only where the prompt was actually costed (see the
     # ``AdmissionDecision`` field docs).
-    try:
-        prompt_token_count = max(0, int(prompt_tokens or 0))
-    except (TypeError, ValueError):
-        prompt_token_count = 0
     coded_tokens = prompt_token_count * priced_ratio
 
     try:
@@ -2216,6 +2826,15 @@ def evaluate_admission(
     gate_occupancy = (
         occupancy if in_flight_prefills is None else min(occupancy, in_flight)
     )
+
+    # The effective cold-prefill budget (LP-0MXMI4WQ7006KYS4 / LP-0MXNUGADE008126B).
+    # Declared before the closures so the inert decisions report the budget that
+    # was actually compared — an inert line used to show the flat cap even when a
+    # free-pool deadline price had raised it (and the rule was invisible in the
+    # log).
+    budget_cap_tokens: int | None = None
+    free_pool_deadline_price = False
+    budget_cap_reason = BUDGET_CAP_REASON_POLICY_OFF
 
     def _inert(reason: str, eta: float | None = None, budget: float | None = None,
                coeffs: Coefficients | None = None,
@@ -2245,7 +2864,16 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            estimated_tokens=prompt_token_count,
+            budget_tokens=(
+                budget_cap_tokens
+                if budget_cap_tokens is not None
+                else guard_cfg.cold_prefill_budget_tokens
+            ),
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
+            free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             rate_bucket=adjudicated.rate_bucket if adjudicated else "solitary",
             contended_samples=(
@@ -2255,8 +2883,17 @@ def evaluate_admission(
             occupant_hold_seconds=(
                 projected.measured_occupancy_seconds if projected else None
             ),
+            occupant_verified_idle=(
+                projected.occupant_verified_idle
+                if projected
+                else bool(occupant_verified_idle)
+            ),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
             base_prefill_ms=(
                 adjudicated.base_prefill_ms if adjudicated else 0.0
             ),
@@ -2301,10 +2938,23 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            estimated_tokens=prompt_token_count,
+            budget_tokens=(
+                budget_cap_tokens
+                if budget_cap_tokens is not None
+                else guard_cfg.cold_prefill_budget_tokens
+            ),
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
+            free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
             deadline_capacity_tokens=capacity.tokens,
             deadline_capacity_calibrated=capacity.calibrated,
             cold_ms_per_token=capacity.cold_ms_per_token,
@@ -2319,9 +2969,82 @@ def evaluate_admission(
     # be skipped — not by an uncalibrated bucket, not by a zero wait budget
     # (``high`` priority), not by the idle/economic bypass. It prices GPU
     # compute, not queue patience, so it is calibration-independent.
+    #
+    # Free-pool deadline price (LP-0MXMI4WQ7006KYS4 AC1/AC2/AC4): the flat cap is
+    # ~1.8x tighter than the deadline it protects (25 000 tokens vs 46 153 from
+    # 171 s at the logged cold rate), and measured 2026-12-14 every remaining
+    # lost-local promotion was `too_large` while 68 % of size refusals happened
+    # with `busy_slots=0` — a prefill started there blocks nothing. When the
+    # PREFILL gate is FREE and the caller is NON-INTERACTIVE, the deadline-derived
+    # price is the honest bound: it is what the deadline actually affords.
+    #
+    # The gate test keys on the prefill gate (``in_flight_prefills`` and
+    # ``gate_occupancy``), NOT on ``busy_slots`` (LP-0MXUAJS6G005RHW3): a slot
+    # running a decode is busy but not prefilling — prefills are serialised and
+    # decoding is not — so it blocks no prefill gate. Requiring ``busy_slots=0``
+    # made the rung dead on every line with a decoder neighbour: production
+    # 2026-12-19 showed alternating lines on one session, `busy_slots=0` raising
+    # the cap to 46 153 and `busy_slots=1 in_flight_prefills=0 gate_occupancy=0`
+    # falling back to 25 000 and refusing 30 869-token prompts. A legacy caller
+    # that does not report ``in_flight_prefills`` keeps the old occupancy rule
+    # because ``gate_occupancy`` then equals ``busy_slots``.
+    #
+    # Three guards keep it from becoming a general cap raise:
+    #  * only a free prefill gate (`in_flight` and `gate_occupancy` zero) — a
+    #    genuinely prefill-busy request keeps the flat cap, so nothing is queued
+    #    behind a bigger prefill;
+    #  * only a non-interactive priority — ``high`` keeps the flat cap whatever
+    #    the pool state;
+    #  * the derived number is what is used, never a constant; it comes from
+    #    the cold window when calibrated, otherwise from the same default rate
+    #    the guard prices cold prompts with (LP-0MXOF6MMF003ZGCB).
+    # ``local_free_pool_deadline_price: false`` restores the flat cap everywhere.
+    #
+    # The deadline capacity is resolved once on every guard-decided request
+    # (LP-0MXUAJS6G005RHW3 AC1/AC2), even when the cap is NOT raised, so the
+    # decision line carries the number the flat cap was compared with and
+    # ``budget_cap_reason`` names the guard that kept it flat. Before this the
+    # refusal line reported `deadline_capacity_tokens=unknown budget_tokens=25000`
+    # whenever the raise did not fire, which read as "capacity unresolvable"
+    # whatever the real reason was.
+    budget_cap_tokens = guard_cfg.cold_prefill_budget_tokens
+    _capacity = deadline_capacity(model, prompt_tokens, config)
+    capacity = _capacity
+    if budget_cap_tokens <= 0:
+        budget_cap_reason = BUDGET_CAP_REASON_CAP_DISABLED
+    elif not _free_pool_deadline_price_enabled(config):
+        budget_cap_reason = BUDGET_CAP_REASON_PRICE_DISABLED
+    elif _is_interactive_priority(priority):
+        budget_cap_reason = BUDGET_CAP_REASON_INTERACTIVE
+    elif in_flight != 0 or gate_occupancy != 0:
+        budget_cap_reason = BUDGET_CAP_REASON_GATE_BUSY
+    elif not _capacity.tokens:
+        budget_cap_reason = BUDGET_CAP_REASON_CAPACITY_UNRESOLVED
+    # LP-0MXOF6MMF003ZGCB: an UNCALIBRATED capacity is used here too. The
+    # cold window has never reached min_samples in this workload (max 3
+    # samples in the whole log history vs 5), so requiring calibration made
+    # this rule permanently dead. The rate an uncalibrated capacity uses is
+    # the default 3.9 ms/token — the same rate the guard already prices
+    # cold prompts with (`cold_ms_per_token=3.9000` on every cold line) — so
+    # this is the rate-consistent deadline price, not a guess. AC5 still
+    # holds in the other direction: `capacity_exceeded` requires
+    # `capacity.calibrated`, so an uncalibrated capacity can never *refuse*
+    # — it may only raise this cap, and only on a free, non-interactive gate.
+    elif int(_capacity.tokens) > budget_cap_tokens:
+        budget_cap_tokens = int(_capacity.tokens)
+        free_pool_deadline_price = True
+        budget_cap_reason = BUDGET_CAP_REASON_RAISED
+        # Keep the decision's capacity fields consistent with the cap
+        # it just used (LP-0MXON3884004OD66): `deadline_capacity_tokens`
+        # is otherwise filled by a later, separate computation that is
+        # skipped on this path, so the line said `budget_tokens=46153`
+        # beside `deadline_capacity_tokens=unknown`.
+        capacity = _capacity
+    else:
+        budget_cap_reason = BUDGET_CAP_REASON_CAPACITY_NOT_ABOVE
     if (
-        guard_cfg.cold_prefill_budget_tokens > 0
-        and new_tokens > guard_cfg.cold_prefill_budget_tokens
+        budget_cap_tokens > 0
+        and new_tokens > budget_cap_tokens
         and not capacity_admitted
     ):
         return AdmissionDecision(
@@ -2339,10 +3062,26 @@ def evaluate_admission(
             gate_occupancy=gate_occupancy,
             prefill_deadline_seconds=guard_cfg.prefill_deadline_seconds,
             new_tokens=new_tokens,
-            budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+            estimated_tokens=prompt_token_count,
+            budget_tokens=budget_cap_tokens,
+            cold_budget_tokens=cold_budget_tokens,
+            pricing_basis=pricing_basis,
+            # The capacity in scope — including the one the free-pool price just
+            # used (LP-0MXOQYD96006WUYL): without it half the lines that prove
+            # the rule fired reported `deadline_capacity_tokens=unknown`.
+            deadline_capacity_tokens=capacity.tokens,
+            deadline_capacity_calibrated=capacity.calibrated,
+            cold_ms_per_token=capacity.cold_ms_per_token,
             deadline_budget_seconds=_deadline_budget_seconds(guard_cfg),
             eta_pricing_basis=eta_basis,
             eta_pricing_ratio=priced_ratio,
+            gate_cached_ratio=gate_ratio_value,
+            gate_new_tokens=gate_new_value,
+            guard_new_tokens=guard_new_tokens,
+            new_tokens_source=new_tokens_source,
+            capacity_basis=capacity_basis,
+            free_pool_deadline_price=free_pool_deadline_price,
+            budget_cap_reason=budget_cap_reason,
         )
     # Deadline token capacity (LP-0MW957RB3000ER79). The bound is expressed in
     # cold tokens (``local_prefill_deadline_seconds * 1000 / cold_ms_per_token``)
@@ -2357,7 +3096,6 @@ def evaluate_admission(
     # so reporting the deadline is the truthful attribution.
     capacity_exceeded = False
     if residency_measured is not None:
-        capacity = deadline_capacity(model, prompt_tokens, config)
         try:
             whole_tokens = max(0, int(prompt_tokens or 0))
         except (TypeError, ValueError):
@@ -2394,14 +3132,31 @@ def evaluate_admission(
         if guard_cfg.free_gate_deadline_budget
         else occupancy
     )
+    # Gate-consistency reconciliation (LP-0MXRHA5NO0051675): the measured
+    # occupant term is the remaining service of the in-flight PREFILLS. Under
+    # the free-gate rung the symmetric occupancy is already priced against the
+    # observed prefill gate (``gate_occupancy``), and a never-queue class
+    # (``high``: no queue budget) with an explicitly observed FREE gate
+    # (``in_flight_prefills == 0``) has no prefill ahead of it — a stale or
+    # marker-less foreign record must not price the free slot out of a
+    # dispatch probe the gate observation says can start now.
+    measured_occupancy_seconds = occupant_prefill_seconds
+    if (
+        not has_queue_budget
+        and guard_cfg.free_gate_deadline_budget
+        and in_flight_prefills is not None
+        and gate_occupancy == 0
+    ):
+        measured_occupancy_seconds = 0.0
     projected = projected_wait_seconds(
         model,
         prompt_tokens,
         priced_ratio,
         wait_occupancy,
         config,
-        occupant_prefill_seconds=occupant_prefill_seconds,
+        occupant_prefill_seconds=measured_occupancy_seconds,
         contended=_contended,
+        occupant_verified_idle=occupant_verified_idle,
     )
     coeffs = projected.coefficients
     eta = projected.own_prefill_seconds
@@ -2423,9 +3178,26 @@ def evaluate_admission(
     # cancels (see ``docs/routing.md`` for the 20-admitted / 6-doomed replay
     # evidence).
     bound = budget
+    # Free-gate deadline-bound rung (LP-0MVXWQQ20002HAX4): a request that never
+    # queues is bounded by its own prefill against the deadline-relative
+    # safety budget instead of the queue-wait budget. LP-0MXBETZGJ004QT8G: the
+    # direct (free-slot) dispatch path also ``never queues`` for a slot when
+    # one in-flight prefill occupies the serialised prefill gate
+    # (``gate_occupancy == 1``) — the 429 -> 766 rise's refusals all carried
+    # that shape and were refused by the queue bound with the safety budget
+    # unused. The explicit direct-path marker and an observed gate
+    # (``in_flight_prefills is not None``) scope the widening; the queue-entry
+    # path and legacy callers keep the queue bound.
     if (
         guard_cfg.free_gate_deadline_budget
-        and gate_occupancy == 0
+        and (
+            gate_occupancy == 0
+            or (
+                free_slot
+                and in_flight_prefills is not None
+                and gate_occupancy == 1
+            )
+        )
         and deadline_budget > 0.0
     ):
         bound = max(bound, deadline_budget)
@@ -2478,6 +3250,28 @@ def evaluate_admission(
     ):
         reason = REASON_DEADLINE_CAPACITY
         admit = guard_cfg.policy == POLICY_OBSERVE
+    # Never-queue temporal deferral (LP-0MXRHA5NO0051675): ``high`` has no
+    # queue-wait budget, so its historical ``budget_seconds`` is 0.0. When the
+    # request's OWN prefill fits the deadline and its deadline-relative safety
+    # budget but the projected wait (own prefill + the occupied gate ahead of
+    # it) breaks the enforced bound, the refusal is a temporary WAIT rather
+    # than a property of the prompt: report the waitable temporal reason with
+    # the enforced bound as the budget, so a caller derives a real bounded
+    # retry timer from the overshoot instead of seeing
+    # ``prefill_eta_exceeds_deadline`` with ``budget_s=0.0`` (2026-12-17 02:35
+    # dispatch-probe refusals). A prompt whose OWN prefill breaks the bound
+    # keeps the existing deadline/safety reason — waiting cannot heal it.
+    if (
+        not has_queue_budget
+        and reason
+        in ("prefill_eta_exceeds_deadline", "prefill_eta_exceeds_safety_budget")
+        and (deadline <= 0.0 or eta < deadline)
+        and (deadline_budget <= 0.0 or eta <= deadline_budget)
+    ):
+        reason = "eta_exceeds_budget"
+        positive_bounds = [b for b in (deadline, deadline_budget) if b > 0.0]
+        if positive_bounds:
+            budget = min(positive_bounds)
     return AdmissionDecision(
         admit=admit,
         reason=reason,
@@ -2494,14 +3288,24 @@ def evaluate_admission(
         gate_occupancy=gate_occupancy,
         prefill_deadline_seconds=deadline,
         new_tokens=new_tokens,
-        budget_tokens=guard_cfg.cold_prefill_budget_tokens,
+        estimated_tokens=prompt_token_count,
+        budget_tokens=budget_cap_tokens,
+        cold_budget_tokens=cold_budget_tokens,
+        pricing_basis=pricing_basis,
+        free_pool_deadline_price=free_pool_deadline_price,
+        budget_cap_reason=budget_cap_reason,
         deadline_budget_seconds=deadline_budget,
         rate_bucket=coeffs.rate_bucket,
         contended_samples=coeffs.contended_samples,
         cold_samples=coeffs.cold_samples,
         occupant_hold_seconds=projected.measured_occupancy_seconds,
+        occupant_verified_idle=projected.occupant_verified_idle,
         eta_pricing_basis=eta_basis,
         eta_pricing_ratio=priced_ratio,
+        gate_cached_ratio=gate_ratio_value,
+        gate_new_tokens=gate_new_value,
+        guard_new_tokens=guard_new_tokens,
+        new_tokens_source=new_tokens_source,
         base_prefill_ms=coeffs.base_prefill_ms,
         coded_tokens=coded_tokens,
         coded_ms_per_token=coeffs.coded_ms_per_token,
@@ -2848,6 +3652,9 @@ def record_guard_decision(
     priority: str | None = None,
     reason_label: str | None = None,
     free_slot: bool = False,
+    occupant_service_seconds: float | None = None,
+    occupant_lease_seconds: float | None = None,
+    ratio_source: str | None = None,
 ) -> None:
     """Emit the ``local_admission_guard`` log line for *decision*.
 
@@ -2866,6 +3673,14 @@ def record_guard_decision(
     prefills, then the verdict — so a refusal (or a surprising admit) is
     diagnosable from the log alone. ``eta_prefill_s`` keeps its historical
     meaning (the own-prefill term) so existing parsers keep working.
+
+    LP-0MWL0LX3B004U3OR AC4: ``occupant_service_s`` (the measured remaining
+    prefill service) and ``occupant_lease_s`` (the raw adaptive lease hold) are
+    logged alongside ``occupant_hold_s`` (the priced term), so an over-priced
+    occupancy refusal is provable from one log line — a service of seconds
+    against a lease of minutes with a small priced term shows the cap worked.
+    Callers that do not supply the split log ``0.0`` for both, exactly as
+    before.
 
     *reason_label* overrides the logged reason so the direct (free-slot)
     dispatch guard (LP-0MVIQ0F8T002FS42) is distinguishable from the
@@ -2939,9 +3754,11 @@ def record_guard_decision(
     logger.info(
         "local_admission_guard decision=%s reason=%s%s enforced=%s "
         "eta_prefill_s=%.1f eta_occupancy_s=%.1f occupant_hold_s=%.1f "
+        "occupant_service_s=%.1f occupant_lease_s=%.1f "
+        "occupant_verified_idle=%s "
         "projected_wait_s=%.1f "
         "budget_s=%.1f bound_s=%.1f deadline_s=%.1f deadline_budget_s=%.1f "
-        "new_tokens=%d budget_tokens=%d "
+        "new_tokens=%d estimated_tokens=%d budget_tokens=%d "
         "deadline_capacity_tokens=%s capacity_basis=%s cold_ms_per_token=%s "
         "capacity_priced_tokens=%d "
         "rate_bucket=%s contended_samples=%d cold_samples=%d "
@@ -2949,7 +3766,11 @@ def record_guard_decision(
         "free_slot=%s priority=%s policy=%s model=%s samples=%d provider=%s "
         "session=%s eta_pricing_basis=%s eta_pricing_ratio=%s "
         "coded_tokens=%.1f coded_ms_per_token=%.4f "
-        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f",
+        "prefill_ms_per_token=%.4f base_prefill_ms=%.4f "
+        "free_pool_deadline_price=%s budget_cap_reason=%s "
+        "deadline_capacity_calibrated=%s "
+        "gate_cached_ratio=%s gate_new_tokens=%s guard_new_tokens=%d "
+        "new_tokens_source=%s cache_ratio_source=%s",
         verdict,
         reason_logged,
         reason_suffix,
@@ -2959,6 +3780,11 @@ def record_guard_decision(
         # Measured blocker evidence (LP-0MVV29YDQ00437N6): 0.0 on the fail-open
         # path, so "the occupant owed nothing" is never implied by a zero.
         float(decision.occupant_hold_seconds or 0.0),
+        # Priced components (LP-0MWL0LX3B004U3OR AC4): measured service vs raw
+        # lease hold, so an over-priced occupancy verdict is attributable.
+        float(occupant_service_seconds or 0.0),
+        float(occupant_lease_seconds or 0.0),
+        "true" if decision.occupant_verified_idle else "false",
         float(projected),
         float(decision.budget_seconds or 0.0),
         float(
@@ -2969,6 +3795,7 @@ def record_guard_decision(
         float(decision.prefill_deadline_seconds or 0.0),
         float(decision.deadline_budget_seconds or 0.0),
         int(decision.new_tokens or 0),
+        int(decision.estimated_tokens or 0),
         int(decision.budget_tokens or 0),
         (
             str(decision.deadline_capacity_tokens)
@@ -3011,4 +3838,29 @@ def record_guard_decision(
         float(decision.coded_ms_per_token or 0.0),
         float(decision.prefill_ms_per_token or 0.0),
         float(decision.base_prefill_ms or 0.0),
+        # Which cap the guard actually used and why (LP-0MXUAJS6G005RHW3 AC2):
+        # additive, after every pre-existing field. `budget_cap_reason` names
+        # the guard that raised the flat cap to the deadline capacity or kept
+        # it flat; `deadline_capacity_calibrated` says whether that capacity
+        # came from a calibrated cold window or the default cold rate.
+        "true" if decision.free_pool_deadline_price else "false",
+        decision.budget_cap_reason or "unknown",
+        "true" if decision.deadline_capacity_calibrated else "false",
+        # Gate/guard reconciliation evidence (LP-0MXUAJRHO005ROMN AC3):
+        # additive, after every pre-existing field. ``gate_new_tokens`` and
+        # ``guard_new_tokens`` show both estimators; ``new_tokens_source``
+        # names which one governed ``new_tokens`` on the same line.
+        (
+            f"{float(decision.gate_cached_ratio):.4f}"
+            if decision.gate_cached_ratio is not None
+            else "unknown"
+        ),
+        (
+            str(decision.gate_new_tokens)
+            if decision.gate_new_tokens is not None
+            else "unknown"
+        ),
+        int(decision.guard_new_tokens or 0),
+        decision.new_tokens_source or NEW_TOKENS_SOURCE_GUARD,
+        ratio_source or "unspecified",
     )

@@ -7,11 +7,19 @@
 # Also removes the llama.cpp GGUF cache file that duplicates an
 # HF-cached version.
 #
+# ROLLBACK RETENTION (LP-0MXFC28I70071WZQ): a repo that a preset no longer
+# names can still be needed as the documented rollback artefact. Any repo
+# listed in the optional retain file (one `org/name[:QUANT]` per line, `#`
+# comments allowed) is kept as well — same repo-level granularity as a preset.
+# Default path: `models.retain` next to models.ini.
+#
 # Supports --dry-run and --json flags. Designed for cron (logs to
 # stdout for mail capture). Idempotent.
 #
 # Configuration (all environment variables):
 #   MODELS_INI        Path to models.ini   (default: ./models.ini)
+#   MODELS_RETAIN     Path to the retain file
+#                     (default: <models.ini dir>/models.retain)
 #   HF_HUB_CACHE      HF cache directory   (default: ~/.cache/huggingface/hub)
 #   LLAMA_CPP_CACHE   llama.cpp cache dir  (default: ~/.cache/llama.cpp)
 #
@@ -34,6 +42,7 @@ done
 
 # ---------- defaults ----------
 MODELS_INI="${MODELS_INI:-./models.ini}"
+MODELS_RETAIN="${MODELS_RETAIN:-$(dirname "$MODELS_INI")/models.retain}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-${HOME}/.cache/huggingface/hub}"
 LLAMA_CPP_CACHE="${LLAMA_CPP_CACHE:-${HOME}/.cache/llama.cpp}"
 
@@ -110,7 +119,32 @@ parse_models_ini() {
         return 1
     fi
 
+    parse_retain_file
+
     log_info "Found ${#KEPT_MODELS[@]} configured model(s): ${KEPT_MODELS[*]}"
+    return 0
+}
+
+# ---------- parse the rollback retain file (optional) ----------
+# Appends repos that must survive even though no preset names them, so a
+# documented preset rollback keeps its GGUF in the cache.
+parse_retain_file() {
+    [ -f "$MODELS_RETAIN" ] || return 0
+
+    local added=0
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        # Accept `org/name` or `org/name:QUANT`; the keep rule is repo-level.
+        local repo_name cache_name
+        repo_name="$(echo "$line" | sed 's/:.*$//')"
+        cache_name="$(echo "$repo_name" | sed 's|/|--|g')"
+        KEPT_MODELS+=("$cache_name")
+        added=$((added + 1))
+    done < "$MODELS_RETAIN"
+
+    [ "$added" -gt 0 ] && log_info "Retained ${added} rollback repo(s) from $MODELS_RETAIN"
     return 0
 }
 

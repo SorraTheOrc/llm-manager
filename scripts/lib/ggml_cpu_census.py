@@ -48,8 +48,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 #: Quant dot-product kernels whose codegen decides "does this build use the
-#: hand-written arch paths?". Q4_K/Q6_K are the presets actually in play on
-#: this host (``Qwen3-MTP`` Q4_K_S, ``Qwen2.5-7B`` Q4_K_M); Q4_0 covers the
+#: hand-written arch paths?". Q4_K/Q6_K are the K-quant kernels this host has
+#: served in the past (the Q4_K presets were removed by
+#: LP-0MXFC29HM0015GO8, leaving the Q5_K_M chat preset); Q4_0 covers the
 #: repack source type.
 HOT_KERNELS: tuple[str, ...] = (
     "ggml_vec_dot_q4_K_q8_K",

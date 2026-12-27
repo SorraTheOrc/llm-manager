@@ -42,6 +42,13 @@ set -eo pipefail
 MAX_AGE_DAYS=7
 MAX_SIZE_GB=20
 MIN_AGE_DAYS=1
+#: Minimum age (minutes) a snapshot is protected for under SIZE pressure
+#: (LP-0MXNUG9KZ004HSJ7). --min-age-days cannot bound the cache within a day:
+#: measured 2026-12-14, **141 GiB in 160 files all younger than one day**, so the
+#: 20 GB cap was unreachable for 24 h at a time. Under size pressure only a short
+#: in-flight guard applies; the day-long protection still governs the age and
+#: orphan rules.
+PROTECT_MINUTES=10
 SLOT_CACHE_DIR=""
 DRY_RUN=0
 
@@ -55,12 +62,14 @@ while [[ $# -gt 0 ]]; do
       MAX_SIZE_GB="$2"; shift 2 ;;
     --min-age-days)
       MIN_AGE_DAYS="$2"; shift 2 ;;
+    --protect-minutes)
+      PROTECT_MINUTES="$2"; shift 2 ;;
     --path)
       SLOT_CACHE_DIR="$2"; shift 2 ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--max-age-days N] [--max-size-gb N] [--min-age-days N] [--path DIR] [--dry-run]"
+      echo "Usage: $0 [--max-age-days N] [--max-size-gb N] [--min-age-days N] [--protect-minutes N] [--path DIR] [--dry-run]"
       exit 0 ;;
     *)
       echo "Unknown option: $1" >&2; exit 2 ;;
@@ -115,6 +124,7 @@ fi
 now_epoch=$(date +%s)
 max_age_seconds=$((MAX_AGE_DAYS * 86400))
 min_age_seconds=$((MIN_AGE_DAYS * 86400))
+protect_seconds=$((PROTECT_MINUTES * 60))
 max_size_bytes=$((MAX_SIZE_GB * 1073741824))
 
 # Delete a snapshot and its sidecar as one unit: a sidecar must never outlive
@@ -178,13 +188,16 @@ done
 #    than min-age-days to protect active sessions)
 if [[ $remaining_bytes -gt $max_size_bytes ]]; then
   over_bytes=$((remaining_bytes - max_size_bytes))
-  echo "Cache exceeds --max-size-gb $MAX_SIZE_GB by $((over_bytes / 1073741824)) GB; pruning oldest files (keeping files newer than $MIN_AGE_DAYS day(s))"
+  echo "Cache exceeds --max-size-gb $MAX_SIZE_GB by $((over_bytes / 1073741824)) GB; pruning oldest files (keeping files newer than $((PROTECT_MINUTES)) minute(s) so an in-flight save is never swept)"
   for e in "${keep_list[@]}"; do
     [[ $remaining_bytes -le $max_size_bytes ]] && break
     IFS='|' read -r mtime size f <<< "$e"
     unset IFS
     age_seconds=$((now_epoch - mtime))
-    if [[ $age_seconds -lt $min_age_seconds ]]; then
+    # Size pressure protects only the in-flight window (LP-0MXNUG9KZ004HSJ7):
+    # a day-long protection made the cap unreachable while 141 GiB of ONE DAY's
+    # snapshots accumulated.
+    if [[ $age_seconds -lt $protect_seconds ]]; then
       continue
     fi
     if [[ $DRY_RUN -eq 1 ]]; then

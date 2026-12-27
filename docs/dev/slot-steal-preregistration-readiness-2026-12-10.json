@@ -1,0 +1,52 @@
+{
+  "purpose": "Prometheus readiness evidence for the single-slot 24 h steal/reuse measurement window (LP-0MXBDST6A008FJ1I).",
+  "checked_at_utc": "2026-12-10T21:44:01Z",
+  "prometheus": {
+    "url": "http://127.0.0.1:9090",
+    "ready_endpoint": "Prometheus Server is Ready.",
+    "version": "3.15.1",
+    "revision": "bae3eced0a5369e050e83ea73bc381d7c4b1a719",
+    "scrape_interval": "15s",
+    "scrape_interval_source": "monitoring/prometheus.yml global.scrape_interval: 15s (llama-proxy job inherits it); /api/v1/targets activeTargets[llama-proxy].scrapeInterval: 15s",
+    "target_job": "llama-proxy",
+    "target_scrape_url": "http://localhost:8000/metrics",
+    "target_health": "up",
+    "retention": "90d",
+    "retention_source": "/api/v1/status/flags storage.tsdb.retention.time = 90d",
+    "scrape_adjust_timestamps": true
+  },
+  "series_present": {
+    "llama_prefix_cache_reuse_total": [
+      {"__name__": "llama_prefix_cache_reuse_total", "instance": "localhost:8000", "job": "llama-proxy", "outcome": "reused", "value_at_check": 368},
+      {"__name__": "llama_prefix_cache_reuse_total", "instance": "localhost:8000", "job": "llama-proxy", "outcome": "cold", "value_at_check": 8}
+    ],
+    "llama_slot_steal_total": [
+      {"__name__": "llama_slot_steal_total", "instance": "localhost:8000", "job": "llama-proxy", "reason": "slot_assignment_freed", "value_at_check": 2},
+      {"__name__": "llama_slot_steal_total", "instance": "localhost:8000", "job": "llama-proxy", "reason": "tenancy_lease_expired", "value_at_check": 11},
+      {"__name__": "llama_slot_steal_total", "instance": "localhost:8000", "job": "llama-proxy", "reason": "lease_evicted", "value_at_check": 1}
+    ]
+  },
+  "up_series": {
+    "expression": "up{job=\"llama-proxy\"}",
+    "instant_value": 1,
+    "trailing_24h_query": "up{job=\"llama-proxy\"}[24h] at 15 s step, 2026-12-09T21:49Z -> 2026-12-10T21:49Z",
+    "samples": 5761,
+    "zero_samples": 598,
+    "down_runs": 11,
+    "gap_analysis": "No gaps larger than one scrape interval; the 598 zero samples are contiguous runs caused by 11 proxy restarts, not a scrape-configuration gap."
+  },
+  "pre_registered_queries": {
+    "reuse_share": {
+      "expression": "sum(increase(llama_prefix_cache_reuse_total{outcome=\"reused\"}[24h])) / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)",
+      "value": 0.9721659582113646
+    },
+    "steals_per_100_local_turns": {
+      "expression": "100 * sum(increase(llama_slot_steal_total[24h])) / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)",
+      "value": 21.609459086888158
+    }
+  },
+  "caveats": [
+    "The counters reset when the proxy restarts; absolute values at check time are much lower than the 24 h increase because 11 proxy restarts occurred inside the trailing 24 h.",
+    "A restart-free window is required for a clean increase; the deploy item must record every restart inside the pre-registered window."
+  ]
+}

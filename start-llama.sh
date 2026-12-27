@@ -139,6 +139,26 @@ get_hf_repo() {
 }
 
 ##
+# Helper: the memory-map flag for the resolved llama-server binary.
+#
+# Qwen4 must be memory-mapped: at UD-Q8_K_XL the weights are 58 GiB and only
+# the mapped, lazy Engram path keeps the resident set inside the host budget
+# (LP-0MXFC28I70071WZQ). llama.cpp master (2026-12) replaced the boolean
+# `--mmap/--no-mmap` pair with `-lm/--load-mode {auto,none,mmap,mlock,mmap+mlock,
+# dio}`; a pre-rename engine (the b8781 rollback target) keeps `--mmap`. Both
+# spellings below ENABLE mmap, so a rollback launch is still valid.
+# Usage: mmap_switch <llama-server-binary>
+##
+mmap_switch() {
+  local bin="$1"
+  if "$bin" --help 2>&1 | grep -q -- '--load-mode'; then
+    printf '%s' '--load-mode mmap'
+  else
+    printf '%s' '--mmap'
+  fi
+}
+
+##
 # Configure the server
 ##
 : "${PORT:=8080}"
@@ -157,9 +177,9 @@ if [[ "$router_mode" -eq 1 ]]; then
   # merge — server-models.cpp) — ballooning the embed model's KV cache.
   # Instead, patch only the local model's ctx-size in a temp copy of the
   # preset and point --models-preset at it. The proxy lifecycle exports
-  # LLAMA_CTX_SIZE (+ LLAMA_CTX_MODEL, default Qwen3) at slot transitions.
+  # LLAMA_CTX_SIZE (+ LLAMA_CTX_MODEL, default Qwen) at slot transitions.
   if [[ -n "${LLAMA_CTX_SIZE:-}" ]]; then
-    CTX_MODEL="${LLAMA_CTX_MODEL:-Qwen3}"
+    CTX_MODEL="${LLAMA_CTX_MODEL:-Qwen}"
     # Remove stale preset variants from previous runs (single-instance
     # deployment; the running llama-server holds the file open while active).
     rm -f "${TMPDIR:-/tmp}"/llama-models-ctx.*.ini 2>/dev/null || true
@@ -225,6 +245,10 @@ if [[ "$router_mode" -eq 1 ]]; then
 
   echo "Using llama-server binary: $LLAMA_BIN"
 
+  # Memory-map the weights (Qwen4 needs mmap + lazy Engram; see mmap_switch).
+  MMAP_MODE="$(mmap_switch "$LLAMA_BIN")"
+  echo "Mmap flag: $MMAP_MODE"
+
   # Read GPU offload level from models.ini [global] ngl.
   # Supports LLAMA_NGL env var override for CPU-only rollback (LLAMA_NGL=0).
   # Falls back to ngl=0 (CPU-only) when models.ini is absent or lacks [global] ngl.
@@ -242,7 +266,7 @@ if [[ "$router_mode" -eq 1 ]]; then
   # Prompt-processing micro-batch. LP-0MVIQ0FSX006HQOS tried 2048 and REVERTED
   # it: the >=1.3x p90 gate failed on the 20k+ batches that drive the local
   # tail (1.04x; the 1.62x win was confined to ~18k tokens). Keep this aligned
-  # with models.ini [Qwen3] ubatch-size; see docs/dev/ubatch-ab-2026-10-22.md.
+  # with models.ini [Qwen] ubatch-size; see docs/dev/ubatch-ab-2026-10-22.md.
   : "${LLAMA_UBATCH_SIZE:=1024}"
   LLAMA_CMD=(
     "$LLAMA_BIN"
@@ -251,7 +275,7 @@ if [[ "$router_mode" -eq 1 ]]; then
     --models-autoload
     --parallel "$LLAMA_PARALLEL"
     --host 0.0.0.0
-    --no-mmap
+    $MMAP_MODE
     -ngl "$GLOBAL_NGL"
     --threads "${LLAMA_THREADS:-8}"
     --port $PORT
@@ -276,42 +300,26 @@ fi
 # Configure the model defaults
 ##
 case "$model" in
-  gpt120)
-    # See https://github.com/ggml-org/llama.cpp/discussions/15396
-    REPOID=Unsloth
-    MODEL=gpt-oss-120b-GGUF
-    QUANTIZATION=Q5_K_M
-    CONTEXT=131072
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    # TODO --cache-type-k try q4_0, q8_0 and f16 (default)
-    # TODO --cache-type-v try q4_0, q8_0 and f16 (default)
-
-    #CHAT_TEMPLATE_FILE="~/projects/llama/templates/gpt-oss-120b-opencode.mustache"
-    CHAT_TEMPLATE_KWARGS='{"reasoning_effort": "high"}'
-    #REASONING_FORMAT=none
-
-    TEMP=1.0
-    TOP_P=1.0
-    TOP_K=0
-    MIN_P=0
-
-    #EXTRA_CMD_SWITCHES="--jinja --no-context-shift --flash-attn off --reasoning-format=llama3"
-    # For large GPT-oss models we recommend disabling mmap if you have
-    # sufficient RAM. When tensor overrides place some tensors on CPU,
-    # using mmap can cause additional page-fault overhead. `--no-mmap`
-    # forces weights to be loaded into memory which often improves throughput.
-    EXTRA_CMD_SWITCHES="--gpt-oss-120b-default --no-mmap"
-    ;;
-  qwen3)
+  qwen)
+    # Qwen4-35B-A3B at UD-Q8_K_XL (LP-0MXFC28I70071WZQ), served under the
+    # version-free `qwen` case for the `[Qwen]` preset (LP-0MXFC2AGX003PAQV).
     REPOID=unsloth
-    MODEL=unsloth/Qwen3.6-35B-A3B-GGUF
-    QUANTIZATION=Q8_0
-    CONTEXT=131072 # 128k context window (canonical size; max supported is 262144)
+    # MODEL is the repo id *without* the org: the launcher builds
+    # `-hf "$REPOID/$MODEL:$QUANTIZATION"`, so repeating the org here produced
+    # `unsloth/unsloth/...` (an unresolvable repo id) in single-model mode.
+    MODEL=Qwen4-35B-A3B-GGUF
+    QUANTIZATION=UD-Q8_K_XL
+    # Last-resort fallback only: the live window comes from models.ini
+    # [Qwen] ctx-size (655,360 since LP-0MXGHV50F002J7BU) and this value is
+    # used only when the preset has no ctx-size for the model. It stays at the
+    # previous, conservative 262,144 rather than tracking the preset:
+    # a preset with a missing ctx-size is a broken preset, and serving the
+    # smaller window is the safe failure, not the 2.5x one.
+    CONTEXT=262144
     BATCH_SIZE=8192
     # Prompt-processing micro-batch: 2048 was tried and REVERTED by
     # LP-0MVIQ0FSX006HQOS (>=1.3x p90 gate failed on 20k+ batches). Keep in
-    # step with models.ini [Qwen3] ubatch-size. See
+    # step with models.ini [Qwen] ubatch-size. See
     # docs/dev/ubatch-ab-2026-10-22.md.
     UBATCH_SIZE=1024
     CHAT_TEMPLATE_KWARGS=""
@@ -324,33 +332,15 @@ case "$model" in
 
     # --swa-full removed (LP-0MUPPAC7R0053J8L AC8): no-op on this hybrid
     # (attention+recurrent) arch; n_swa = 0, memory path is llama_memory_hybrid.
-    EXTRA_CMD_SWITCHES="--presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja"
+    #
+    # Qwen4 load shape (single-model mode; the router applies the same three
+    # keys per preset from models.ini): the Engram (per-layer-embedding) table
+    # is the model's second file and stays in host memory, read from SSD on
+    # demand rather than faulted in or offloaded to VRAM. Without these flags
+    # the ~20 GiB table joins the resident set and the 58 GiB of weights no
+    # longer fit beside the prompt cache (LP-0MXFC28I70071WZQ).
+    EXTRA_CMD_SWITCHES="--presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja --lazy-mode on -ot per_layer_token_embd=CPU"
     # recommended switched not included: -sm rows --no-context-shift -fa on -sm rows
-    ;;
-  qwen3-mtp)
-    # MTP (Multi-Token Prediction) evaluation variant of Qwen3.6-35B-A3B
-    # (LP-0MSNI1B68001VE6C). The MTP-converted GGUF carries the model's
-    # built-in prediction heads; --spec-type draft-mtp / --spec-draft-n-max 2
-    # enable speculative drafting via those heads (llama.cpp PR #22673).
-    # Requires an MTP-capable llama-server build (>= post-2026-05-16 master;
-    # build b8782/e97492369 does NOT support draft-mtp).
-    # MTP currently requires single-slot mode: leave LLAMA_PARALLEL=1 (-np 1).
-    REPOID=unsloth
-    MODEL=unsloth/Qwen3.6-35B-A3B-MTP-GGUF
-    QUANTIZATION=Q4_K_S
-    CONTEXT=262144 # matches [Qwen3] and models.ini [Qwen3-MTP] (fair A/B, LP-0MSY0SDAS0031Y7F / LP-0MSYLL3LY004CANG)
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    CHAT_TEMPLATE_KWARGS=""
-    REASONING_FORMAT=deepseek
-
-    TEMP=0.6
-    TOP_P=0.95
-    TOP_K=20
-    MIN_P=0
-
-    # --swa-full removed (LP-0MUPPAC7R0053J8L AC8): no-op on this hybrid arch.
-    EXTRA_CMD_SWITCHES="--spec-type draft-mtp --spec-draft-n-max 2 --presence-penalty 0.0 --min-p 0.0 --flash-attn on --no-mmproj --jinja"
     ;;
   mxbai-embed)
     REPOID=magicunicorn
@@ -369,25 +359,8 @@ case "$model" in
 
     EXTRA_CMD_SWITCHES=""
     ;;
-  gemma4)
-    REPOID=ggml-org
-    MODEL=gemma-4-31B-it-GGUF
-    QUANTIZATION=Q8_0
-    CONTEXT=262144
-    BATCH_SIZE=8192
-    UBATCH_SIZE=1024
-    CHAT_TEMPLATE_KWARGS=""
-    REASONING_FORMAT=none
-
-    TEMP=1.0
-    TOP_P=0.95
-    TOP_K=64
-    MIN_P=0
-
-    EXTRA_CMD_SWITCHES="--jinja"
-    ;;
   *)
-    echo "Unrecognized model ('$model'). \nSupported models: GPT120, Qwen3, Qwen3-MTP, Qwen2.5, MXBAI-Embed, gemma4, Router"
+    echo "Unrecognized model ('$model'). \nSupported models: Qwen, MXBAI-Embed, Router"
     exit 1
     ;;
 esac
@@ -494,6 +467,10 @@ fi
 
 echo "Using llama-server binary: $LLAMA_BIN"
 
+# Memory-map the weights (Qwen4 needs mmap + lazy Engram; see mmap_switch).
+MMAP_MODE="$(mmap_switch "$LLAMA_BIN")"
+echo "Mmap flag: $MMAP_MODE"
+
   # Default parallelism. Can be overridden via LLAMA_PARALLEL env var (set
   # by the proxy lifecycle from server.session_slot_pool_size in config.yaml).
   # Keeping these values aligned is critical: mismatch causes slot exhaustion
@@ -510,7 +487,7 @@ echo "Using llama-server binary: $LLAMA_BIN"
     --ubatch-size ${UBATCH_SIZE:-$BATCH_SIZE}
     -np "$LLAMA_PARALLEL"
     -ngl "${GLOBAL_NGL:-0}"
-    --no-mmap
+    $MMAP_MODE
     --parallel "$LLAMA_PARALLEL"
     $EXTRA_CMD_SWITCHES
     --embeddings

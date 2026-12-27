@@ -402,3 +402,50 @@ class TestRoutingHopCount:
         note_routing_hop("s1", "opencode-go-3")
         assert note_routing_hop("s2", "local-qwen3") == 0
         assert note_routing_hop("s1", "opencode-go-3") == 1
+
+
+@pytest.mark.asyncio
+async def test_aged_newcomer_is_not_starved_by_later_returning_sessions():
+    """AC4 (LP-0MXNUGC3H006THEC): retention priority is bounded in time.
+
+    A newcomer that has waited past ``promote_after_seconds`` is moved ahead of
+    the retained class at the next arrival, so a steady stream of returning
+    sessions cannot starve a neighbour that has no cache history.
+    """
+    now = 1_000.0
+    aged = (now - 100.0, asyncio.Event(), "session-newcomer", False, None)
+    contention_queue._enqueue(
+        aged, retained=False, eta_ordering=True, promote_after_seconds=15.0
+    )
+    returning = (now, asyncio.Event(), "session-returner", True, None)
+    contention_queue._enqueue(
+        returning, retained=True, eta_ordering=True, promote_after_seconds=15.0
+    )
+
+    assert [waiter[2] for waiter in contention_queue._waiters] == [
+        "session-newcomer",
+        "session-returner",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_promotion_disabled_keeps_retained_priority():
+    """Rollback: with promotion off a retained session still queues ahead."""
+    now = 1_000.0
+    contention_queue._enqueue(
+        (now - 100.0, asyncio.Event(), "session-newcomer", False, None),
+        retained=False,
+        eta_ordering=True,
+        promote_after_seconds=0.0,
+    )
+    contention_queue._enqueue(
+        (now, asyncio.Event(), "session-returner", True, None),
+        retained=True,
+        eta_ordering=True,
+        promote_after_seconds=0.0,
+    )
+
+    assert [waiter[2] for waiter in contention_queue._waiters] == [
+        "session-returner",
+        "session-newcomer",
+    ]

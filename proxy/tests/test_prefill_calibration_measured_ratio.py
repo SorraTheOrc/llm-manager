@@ -473,6 +473,8 @@ async def test_router_records_the_basis_on_the_dispatch_line():
     assert dispatch, "expected the dispatch_first_byte_ms line"
     assert "window_ratio_basis=measured" in dispatch[-1]
     assert "window_cached_ratio=" in dispatch[-1]
+    # A measurement is an evidence marker on the same line (LP-0MXHNAWEG000Y9OE).
+    assert "cache_ratio_basis=measured" in dispatch[-1]
 
 
 @pytest.mark.asyncio

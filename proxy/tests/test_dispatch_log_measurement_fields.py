@@ -187,6 +187,45 @@ async def test_dispatch_line_carries_priority_and_prompt_size(caplog):
     assert " model=" in line
 
 
+@pytest.mark.asyncio
+async def test_dispatch_line_carries_the_cache_ratio_provenance(caplog):
+    """An unseeded, unmeasured dispatch is stamped ``unknown``/``unavailable``.
+
+    LP-0MXHNAWEG000Y9OE (parent AC1): the cache fields now say whether they are
+    evidence. A dispatch whose routing ratio was never seeded carries no
+    measurement, so its line must read ``cache_state=unknown`` — never
+    ``cold`` — with ``cache_ratio_basis=unavailable``, while every pre-existing
+    field keeps its name and position (byte-compatible for existing regexes).
+    """
+    import logging
+
+    import proxy.provider as provider_mod
+
+    from proxy import prefill_eta
+
+    provider_mod._last_cached_ratio.clear()
+    provider_mod._cached_ratio_source.clear()
+    prefill_eta.reset()
+
+    caplog.set_level(logging.INFO)
+    await _drive_local_stream()
+    line = next(
+        record.getMessage()
+        for record in caplog.records
+        if "dispatch_first_byte_ms=" in record.getMessage()
+    )
+    assert re.search(
+        r" cache_state=unknown cached_ratio=0\.000 queue_wait_ms=", line
+    ), line
+    assert re.search(
+        r"window_cached_ratio=0\.0000 window_ratio_basis=predicted "
+        r"cache_ratio_basis=unavailable",
+        line,
+    ), line
+    # The priced ratio is untouched (parent AC4): only a marker was added.
+    assert " cached_ratio=0.000 " in line
+
+
 #: Per-turn correlation id contract (LP-0MVMBM467005BT4A): 8 lowercase hex.
 _TURN_RE = re.compile(r"\bturn=([0-9a-f]{8})\b")
 

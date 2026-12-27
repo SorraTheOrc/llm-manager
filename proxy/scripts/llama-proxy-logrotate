@@ -33,6 +33,17 @@
 # llama-server.log is rotated in-process by proxy/lifecycle.py
 # (rotate_llama_logs, keep=15). This entry is a safety net: rotate daily,
 # keep 15 copies, compress. copytruncate keeps llama-server's open fd valid.
+#
+# Discovery interaction (LP-0MXVV1PG80022HYO): copytruncate copies the log
+# and then truncates it, so the live log is briefly empty — during that
+# empty window child-port discovery (proxy/proxy/router_helpers.py) trusts
+# only finalised .gz archives, never uncompressed rotated files, whose spawn
+# lines may belong to dead process generations. delaycompress leaves the most
+# recent rotated copy uncompressed for one cycle while compress gzips older
+# ones, so once a rotated file is compressed its `spawning server instance`
+# line is reachable only through the gz-aware rotated-log scan — the current
+# router build emits no `proxying request` lines, so the spawn line is the
+# surviving signal. See proxy/README.md, "Child-port discovery".
 /var/log/llama-proxy/llama-server.log {
     daily
     rotate 15

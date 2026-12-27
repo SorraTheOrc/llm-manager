@@ -255,6 +255,8 @@ def _residency_view_for(attempt: SlotAttempt):
             slot_id=attempt["slot"],
             owner_session=owner,
             context_tokens=attempt["n_past"],
+            # LP-0MXUAJQS60060IO4: the log's n_past is the resident prefix.
+            cached_prefix_tokens=attempt["n_past"],
             is_processing=False,
         ),
     )

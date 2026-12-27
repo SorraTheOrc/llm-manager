@@ -551,6 +551,88 @@ async def test_orphaned_marker_reclaimed_within_one_cleanup_tick(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_reclaimed_orphan_wakes_a_queued_waiter(monkeypatch):
+    """LP-0MWM8BQ5H008N3WF AC2: reclaiming an orphan wakes the contention queue.
+
+    A waiter blocked on the prefill gate re-evaluates ``slot_free_check`` only
+    when it is woken, so a reclaim that logs and returns without waking leaves
+    the waiter to lose the rest of its queue budget and fall back remote even
+    though the gate is open after the sweep. One real cleanup tick must drop
+    the orphan *and* release the waiter, which is then admitted locally.
+    """
+    monkeypatch.setattr(helpers, "time", _FrozenClock())
+    # Queue the waiter behind a *genuine* prefill, then leak the dispatch
+    # record with the marker left behind (the orphan shape the sweep reclaims).
+    srv = _make_srv(
+        records={INCIDENT_LEAKED_SESSION: _live_record()},
+        markers={INCIDENT_LEAKED_SESSION: True},
+    )
+    for attr in (
+        "config",
+        "local_dispatch_records",
+        "local_dispatch_records_lock",
+        "local_prefill_in_flight",
+        "local_prefill_in_flight_lock",
+        "local_active_queries",
+        "local_active_queries_lock",
+        "local_generating_queries",
+        "local_generating_queries_lock",
+        "local_generating_sessions",
+    ):
+        monkeypatch.setattr(server_module, attr, getattr(srv, attr))
+    waiter_wakes = []
+    real_wake = contention_queue.wake
+
+    async def _traced_wake(count: int = 1) -> None:
+        waiter_wakes.append(count)
+        await real_wake(count)
+
+    def _slot_free() -> bool:
+        """The shipped wake predicate: a live prefill blocks, an orphan does not."""
+        return provider._local_slot_free(SERVER_CONFIG, 2) is True
+
+    with (
+        patch.object(contention_queue, "wake", _traced_wake),
+        patch.object(
+            provider, "_get_local_concurrency_info", lambda *_a, **_k: (0, 2)
+        ),
+    ):
+        waiter = asyncio.create_task(
+            contention_queue.wait_for_local_slot(
+                max_wait_seconds=5.0,
+                max_depth=4,
+                slot_free_check=_slot_free,
+                session_id=INCIDENT_NEWCOMER_SESSION,
+            )
+        )
+        # Let the waiter enqueue against the genuine prefill (saturated).
+        await asyncio.sleep(0.02)
+        assert contention_queue.queue_depth() == 1, (
+            "the genuine prefill must keep the waiter queued before the leak"
+        )
+
+        # The leak: the dispatch record is gone, the marker survives.
+        srv.local_dispatch_records.clear()
+        srv.local_active_queries = 0
+
+        await _run_one_cleanup_tick(srv)
+
+        elapsed = await asyncio.wait_for(waiter, timeout=5.0)
+
+    assert INCIDENT_LEAKED_SESSION not in srv.local_prefill_in_flight, (
+        f"markers={srv.local_prefill_in_flight!r}"
+    )
+    assert waiter_wakes == [1], (
+        "one reclaimed marker must wake exactly one queued waiter; "
+        f"wake counts={waiter_wakes!r}"
+    )
+    assert elapsed is not None, (
+        "the woken waiter must see the gate open after the reclaim and "
+        "dispatch local rather than falling back"
+    )
+
+
+@pytest.mark.asyncio
 async def test_reconciliation_keeps_a_live_backed_marker(monkeypatch):
     """AC6 conservative guard: a marker backed by an ``active`` record survives.
 

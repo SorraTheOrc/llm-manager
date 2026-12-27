@@ -2140,3 +2140,304 @@ class TestDeficitAbortMarkerRelease:
         freed = _annotate([_raw_slot(1, is_processing=False)])[0]
         assert freed["abandoned"] is False
         assert _abandoned_slot_endpoint_wide(now=clock.now) is None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LP-0MXAZW503008YHN2 — starved vs genuine abandonment class on the entry
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+class TestAbandonmentClassification:
+    """The registry entry carries the eviction's progress evidence.
+
+    ``starved`` means **no measured numeric progress and no resolved backend
+    task id** — the dispatch never started upstream, so nothing is draining.
+    Any single piece of evidence (``last_progress > 0`` or a task id) makes the
+    abandonment ``genuine``: work started and may still be draining, so the
+    session deferral must stay exactly as today. Evidence-absent paths (no
+    record at hand) default to ``genuine``, the conservative side.
+    """
+
+    def _identity(self, slot_id: int = 1, observed: int | None = 1):
+        from proxy.router_helpers import AbandonedSlotIdentity
+
+        return AbandonedSlotIdentity(
+            slot_id=slot_id, source="assignment", observed_slot_id=observed
+        )
+
+    @pytest.mark.parametrize(
+        ("progress", "task_id", "expected_starved"),
+        [
+            (2461, None, False),  # progress only → work started
+            (0, 4242, False),  # task id only → work started
+            (0, None, True),  # neither → never started (the incident shape)
+            (2461, 4242, False),  # both → genuine
+        ],
+    )
+    def test_predicate_classification_matrix(self, progress, task_id, expected_starved):
+        from proxy.router_helpers import _abandonment_is_starved
+
+        record = {"last_progress": progress, "llama_task_id": task_id}
+        assert _abandonment_is_starved(record, task_id) is expected_starved
+
+    def test_predicate_falls_back_to_the_records_resolved_task_id(self):
+        """The resolved id normally lives on the record (stamped at admission,
+        re-resolved at release), so the predicate reads it when the caller
+        passes none — and an explicit id always wins over the record."""
+        from proxy.router_helpers import _abandonment_is_starved
+
+        assert _abandonment_is_starved({"last_progress": 0, "llama_task_id": 99}) is False
+        assert (
+            _abandonment_is_starved(
+                {"last_progress": 0, "llama_task_id": None}, 99
+            )
+            is False
+        )
+
+    @pytest.mark.parametrize(
+        ("progress", "task_id", "expected_class", "expected_progress"),
+        [
+            (2461, None, "genuine", True),
+            (0, 4242, "genuine", False),
+            (0, None, "starved", False),
+            (2461, 4242, "genuine", True),
+        ],
+    )
+    def test_identity_recording_derives_the_class(
+        self, clock, progress, task_id, expected_class, expected_progress
+    ):
+        """The class is derived at the recording site from the dispatch
+        record — never guessed from the reason string."""
+        from proxy.router_helpers import (
+            _abandoned_slot_for,
+            _record_abandoned_identity,
+        )
+
+        entry = _record_abandoned_identity(
+            _server_stub(),
+            self._identity(),
+            session_id="sess-victim",
+            reason="no_progress_watchdog",
+            record={"last_progress": progress, "llama_task_id": task_id},
+        )
+
+        assert entry["class"] == expected_class
+        assert entry["progress_observed"] is expected_progress
+        assert _abandoned_slot_for(1, now=clock.now) is entry
+
+    def test_the_reason_string_alone_never_decides_the_class(self, clock):
+        """Same watchdog reason, opposite evidence: the class follows the
+        record, so a reason-based guess cannot pass this pair."""
+        from proxy.router_helpers import (
+            _record_abandoned_identity,
+            _reset_abandoned_slots,
+        )
+
+        for progress, task_id, expected in (
+            (0, None, "starved"),
+            (0, 77, "genuine"),
+        ):
+            _reset_abandoned_slots()
+            entry = _record_abandoned_identity(
+                _server_stub(),
+                self._identity(),
+                session_id="sess-victim",
+                reason="no_progress_watchdog",
+                record={"last_progress": progress, "llama_task_id": task_id},
+            )
+            assert entry["class"] == expected
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            None,
+            {},
+            {"active": True, "first_byte_seen": False},
+        ],
+        ids=["no-record", "empty-record", "unguarded-record"],
+    )
+    def test_evidence_absent_defaults_to_genuine(self, clock, record):
+        """The conservative default: a path without guarded-path evidence
+        (the orphan sweep, an endpoint-wide record, a record created outside
+        the guarded routing path) keeps deferring exactly as today."""
+        from proxy.router_helpers import (
+            _abandoned_slot_endpoint_wide,
+            _record_abandoned_identity,
+        )
+
+        entry = _record_abandoned_identity(
+            _server_stub(),
+            self._identity(slot_id=None, observed=None),
+            session_id="sess-orphan",
+            reason="orphan_cleanup",
+            record=record,
+        )
+
+        assert entry["class"] == "genuine"
+        assert entry["progress_observed"] is False
+        assert _abandoned_slot_endpoint_wide(now=clock.now) is entry
+
+    def test_mismatch_records_both_entries_with_the_same_class(self, clock):
+        """Every entry ``_record_abandoned_identity`` writes carries the
+        classification — the exact entry and the endpoint-wide fallback."""
+        from proxy.router_helpers import (
+            _abandoned_slot_endpoint_wide,
+            _abandoned_slot_for,
+            _record_abandoned_identity,
+        )
+
+        _record_abandoned_identity(
+            _server_stub(),
+            self._identity(slot_id=7, observed=1),
+            session_id="sess-drift",
+            reason="prefill_deadline",
+            record={"last_progress": 0, "llama_task_id": None},
+        )
+
+        exact = _abandoned_slot_for(7, now=clock.now)
+        wide = _abandoned_slot_endpoint_wide(now=clock.now)
+        assert exact is not None and wide is not None
+        for entry in (exact, wide):
+            assert entry["class"] == "starved"
+            assert entry["progress_observed"] is False
+
+    def test_rerecording_keeps_the_strongest_class_and_refreshes_the_window(
+        self, clock
+    ):
+        """A slot abandoned twice, once with observed progress, stays
+        ``genuine``; the window still refreshes exactly as today."""
+        from proxy.router_helpers import _abandoned_slot_for, _record_abandoned_slot
+
+        _record_abandoned_slot(
+            0,
+            session_id="sess-a",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=True,
+            abandonment_class="genuine",
+        )
+        clock.advance(5.0)
+        entry = _record_abandoned_slot(
+            0,
+            session_id="sess-b",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=False,
+            abandonment_class="starved",
+        )
+
+        assert entry["class"] == "genuine"
+        assert entry["progress_observed"] is True
+        assert entry["abandoned_at"] == clock.now
+        assert entry["session_id"] == "sess-b"
+        assert entry["reason"] == "no_progress_watchdog"
+        assert _abandoned_slot_for(0, now=clock.now) is entry
+
+    def test_rerecording_upgrades_a_starved_entry_to_genuine(self, clock):
+        """The strongest class wins in both directions."""
+        from proxy.router_helpers import _record_abandoned_slot
+
+        _record_abandoned_slot(
+            0,
+            session_id="sess-a",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=False,
+            abandonment_class="starved",
+        )
+        entry = _record_abandoned_slot(
+            0,
+            session_id="sess-b",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=True,
+            abandonment_class="genuine",
+        )
+
+        assert entry["class"] == "genuine"
+        assert entry["progress_observed"] is True
+
+    def test_rerecord_without_evidence_cannot_downgrade_a_genuine_entry(self, clock):
+        """A later starved-shaped event must not disarm a live genuine
+        deferral (the AC's "a slot abandoned twice stays genuine")."""
+        from proxy.router_helpers import _record_abandoned_slot
+
+        _record_abandoned_slot(
+            0,
+            session_id="sess-a",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=False,
+            abandonment_class="genuine",  # task id only: started, no progress
+        )
+        entry = _record_abandoned_slot(
+            0,
+            session_id="sess-b",
+            reason="no_progress_watchdog",
+            now=clock.now,
+            progress_observed=False,
+            abandonment_class="starved",
+        )
+
+        assert entry["class"] == "genuine"
+        assert entry["progress_observed"] is False
+
+    def test_default_arguments_keep_todays_conservative_class(self, clock):
+        """Backward compatibility: a caller that does not own the decision
+        (test fixtures, legacy paths) records the conservative ``genuine``."""
+        from proxy.router_helpers import _record_abandoned_slot
+
+        entry = _record_abandoned_slot(
+            0, session_id="sess-a", reason="prefill_deadline", now=clock.now
+        )
+        assert entry["class"] == "genuine"
+        assert entry["progress_observed"] is False
+
+    def test_watchdog_records_the_class_from_the_released_record(
+        self, clock, monkeypatch
+    ):
+        """End-to-end: the production watchdog sweep threads the released
+        dispatch record into the registry, so a zero-progress victim records
+        ``starved`` and a progressing one records ``genuine``."""
+        from proxy import observability
+        from proxy import router_helpers as helpers
+
+        monkeypatch.setattr(
+            observability, "_last_slot_details_cache", {}, raising=False
+        )
+
+        for slot_id, (progress, task_id, expected) in enumerate(
+            (
+                (0, None, "starved"),
+                (2461, 4242, "genuine"),
+            )
+        ):
+            helpers._reset_abandoned_slots()
+            session_id = f"sess-{expected}"
+            srv = _server_stub(
+                records={
+                    session_id: {
+                        "backend": "local",
+                        "started_at": 0.0,
+                        "last_progress_ts": 0.0,
+                        "last_progress": progress,
+                        "active": True,
+                        "first_byte_seen": False,
+                        "expires_at": 600.0,
+                        "model_name": "Qwen3",
+                        "endpoint": None,
+                        "slot_id": slot_id,
+                        "llama_task_id": task_id,
+                        "llama_task_id_reason": (
+                            None if task_id is not None else "task_id_not_started"
+                        ),
+                    }
+                }
+            )
+            clock.advance(181.0)
+            asyncio.run(helpers._cleanup_stale_local_dispatch(srv))
+
+            entry = helpers._abandoned_slot_for(slot_id, now=clock.now)
+            assert entry is not None, "the abandonment must still be recorded"
+            assert entry["class"] == expected
+            assert entry["progress_observed"] is (progress > 0)

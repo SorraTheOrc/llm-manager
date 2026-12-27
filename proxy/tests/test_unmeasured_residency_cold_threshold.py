@@ -118,6 +118,9 @@ def _slot(slot_id: int, context_tokens: int | None, *, processing: bool = True) 
         "is_processing": processing,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
 
 

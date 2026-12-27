@@ -889,7 +889,7 @@ async def get_llama_local_status(request: Request):
     client IP resolves via X-Forwarded-For / X-Real-IP headers when present
     (reverse-proxy safe), falling back to the direct connection address.
     """
-    import os  # noqa: local import for config access
+    import os  # Local import for config access
 
     _start = time.monotonic()
 
@@ -1031,7 +1031,7 @@ async def get_llama_local_status(request: Request):
                 # router serializes /slots?model=... behind the busy child —
                 # 5-7s vs 0.17s direct — and converts a cancelled proxied poll
                 # into an HTTP 500). LP-0MTP1FQXH004JYEF: pass current_model so
-                # the lookup filters to the Qwen3 child, not the first spawn
+                # the lookup filters to the Qwen child, not the first spawn
                 # line (mxbai-embed).
                 # LP-0MVWBXEAI008YZ7B AC3: when the resolver reports a skip
                 # ((None, None)) the model is definitively not loaded — /slots
@@ -1902,6 +1902,16 @@ async def get_llama_local_status(request: Request):
             # The resolver's own failure (child port undiscovered, model id
             # unusable) is more specific than a generic transport error.
             slots_stale_reason = slots_resolver_reason
+    # Publish the age-derived ``slots_stale`` flag as a gauge so an alert can
+    # fire when the surface stays stale past the freshness ceiling
+    # (LP-0MXVV1OMS007LDKR AC1). Best-effort: a metrics fault must not break
+    # the status endpoint.
+    try:
+        from proxy.metrics import record_slots_stale
+
+        record_slots_stale(bool(slots_stale))
+    except Exception:
+        pass
     # Publish the resolved reason into the shared recorder so ``/health``
     # reports exactly what this endpoint reports (LP-0MW1VVMI1005XU0J AC3:
     # one evaluation, one answer). A healthy poll clears it.
@@ -2311,6 +2321,12 @@ async def reserve_local_slot(request: Request):
     ``reason=min_free_slots_unmet`` (waiting can help). Combined with
     ``dry_run: true`` this is the pre-dispatch admission probe — no ticket is
     claimed.
+
+    The probe resolves the same residency facts the in-loop admission guard
+    prices from (``_resolve_eta_residency`` with the request's ``messages`` and
+    the routing ratio) and passes them to ``admission_reserve.reserve``
+    (LP-0MXN97TNG009A1KT AC2), so a probe cannot turn a warm prompt away that
+    the guard would admit. Fail-open: absent facts keep the live-only rule.
     """
     from proxy import admission_reserve
     from proxy import provider as provider_mod
@@ -2349,6 +2365,51 @@ async def reserve_local_slot(request: Request):
         busy_slots, in_flight_prefills = 0, 0
         occupant_prefill_seconds = 0.0
 
+    # Residency facts (LP-0MXN97TNG009A1KT AC2): resolve the same evidence the
+    # in-loop admission guard prices from — ``_resolve_eta_residency`` with the
+    # request's messages and the routing ratio — so a pre-dispatch probe cannot
+    # turn a warm prompt away that the guard would admit. Fail-open: any error
+    # leaves the facts absent and keeps today's live-only pricing rule.
+    session_id = body.get("session_id") or None
+    try:
+        estimated_tokens = int(body.get("estimated_tokens") or 0)
+    except (TypeError, ValueError):
+        estimated_tokens = 0
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        messages = None
+    measured_n_past = None
+    residency_measured = None
+    routing_ratio = 0.0
+    try:
+        model_name = cm or ""
+        routing_ratio = provider_mod.expected_cached_ratio(
+            model_name,
+            session_id,
+            estimated_tokens,
+            messages,
+            server_config=server_cfg,
+        )
+        measured_n_past, _eta_facts = provider_mod._resolve_eta_residency(
+            model_name,
+            session_id,
+            estimated_tokens,
+            server_config=server_cfg,
+            messages=messages,
+            routing_cached_ratio=routing_ratio,
+        )
+        # Only a resident prefix resolved for this prompt is measured
+        # evidence (LP-0MWM0CT2J006H0RX); a prior-turn ratio alone is a
+        # prediction and the guard prices the prompt conservatively.
+        residency_measured = measured_n_past is not None
+    except Exception:
+        measured_n_past, residency_measured = None, None
+
+    # Pending-ticket idempotency (LP-0MXRHA6FE004T3X6): identify the calling
+    # host so a retry of the same reserve request reuses its outstanding
+    # ticket instead of minting another (the body's session_id still wins).
+    client = getattr(request, "client", None)
+    client_key = getattr(client, "host", None) or None
     status, payload = admission_reserve.reserve(
         body,
         config,
@@ -2360,6 +2421,14 @@ async def reserve_local_slot(request: Request):
         # probe can report free slots and apply its minimum floor
         # (LP-0MXAH58K7007QJD6). ``current_concurrency`` is ``(active, max)``.
         total_slots=current_concurrency[1],
+        measured_n_past=measured_n_past,
+        residency_measured=residency_measured,
+        client_key=client_key,
+        # The gate ratio/new-token price this probe resolved above
+        # (LP-0MXUAJRHO005ROMN): forwarded so the probe reconciles exactly as
+        # the in-loop admission guard does.
+        gate_cached_ratio=routing_ratio,
+        gate_new_tokens=int(estimated_tokens * (1 - float(routing_ratio or 0.0))),
     )
     headers: dict[str, str] = {
         "Cache-Control": "no-store",
@@ -2712,6 +2781,13 @@ async def health_check():
             "snapshot_age_seconds": None,
             "max_snapshot_age_seconds": None,
         }
+
+    try:
+        from proxy.metrics import record_slots_stale
+
+        record_slots_stale(bool(slots_surface["slots_stale"]))
+    except Exception:
+        pass
 
     return {
         "status": "healthy" if ready else "degraded",

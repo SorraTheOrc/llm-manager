@@ -53,13 +53,13 @@ LOADED_PAYLOAD = {
     ],
 }
 
-#: Production-shaped /models payload: gpt120 is *definitively* unloaded — the
+#: Production-shaped /models payload: Qwen3-Coder is *definitively* unloaded — the
 #: router reports it, so every proxy /slots poll for it must be skipped
 #: (LP-0MVWBXEAI008YZ7B AC1).
 UNLOADED_PAYLOAD = {
     "object": "list",
     "data": [
-        {"id": "gpt120", "status": {"value": "unloaded"}},
+        {"id": "Qwen3-Coder", "status": {"value": "unloaded"}},
     ],
 }
 
@@ -434,18 +434,18 @@ class TestUnloadedModelSkipSignal:
     ):
         """AC1: no router request, no fallback counter, no warning.
 
-        A ``/slots`` poll for ``gpt120`` (the router /models snapshot reports
+        A ``/slots`` poll for ``Qwen3-Coder`` (the router /models snapshot reports
         it as unloaded) resolves to the ``(None, None)`` skip sentinel, so
         ``poll_slots_for_model`` returns before building any request.
         """
         requests: list[str] = []
         srv = _make_srv(tmp_path, payload=UNLOADED_PAYLOAD, requests=requests)
         await rh.ensure_router_model_ids(srv)
-        assert rh.is_model_known_unloaded(srv, "gpt120") is True
+        assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is True
 
         before_fb = _fallback_counter("no_child_port_router_mode")
         before_skip = _skip_counter("model_not_loaded")
-        await _run_poll(monkeypatch, srv, "gpt120")
+        await _run_poll(monkeypatch, srv, "Qwen3-Coder")
 
         # The genuine fallback signal is untouched (AC1).
         assert _fallback_counter("no_child_port_router_mode") == before_fb
@@ -471,13 +471,13 @@ class TestUnloadedModelSkipSignal:
         await rh.ensure_router_model_ids(srv)
 
         before = _skip_counter("model_not_loaded")
-        rh._resolve_local_slots_target(srv, model="gpt120", router_port=ROUTER_PORT)
-        rh._resolve_local_slots_target(srv, model="gpt120", router_port=ROUTER_PORT)
+        rh._resolve_local_slots_target(srv, model="Qwen3-Coder", router_port=ROUTER_PORT)
+        rh._resolve_local_slots_target(srv, model="Qwen3-Coder", router_port=ROUTER_PORT)
 
         assert _skip_counter("model_not_loaded") == before + 2
         debugs = [m for m in srv.debug_msgs if "slots_child_port_skipped" in m]
         assert len(debugs) == 1, "repetitive skips stay throttled"
-        assert "gpt120" in debugs[0]
+        assert "Qwen3-Coder" in debugs[0]
 
     @pytest.mark.asyncio
     async def test_loaded_model_is_never_skipped(self, tmp_path, monkeypatch):
@@ -527,7 +527,7 @@ class TestAdmissionUnchanged:
 
         srv = _make_srv(tmp_path, payload=UNLOADED_PAYLOAD)
         await rh.ensure_router_model_ids(srv)
-        assert rh.is_model_known_unloaded(srv, "gpt120") is True
+        assert rh.is_model_known_unloaded(srv, "Qwen3-Coder") is True
         monkeypatch.setattr(
             rh, "httpx",
             SimpleNamespace(
@@ -542,7 +542,7 @@ class TestAdmissionUnchanged:
             {"llama_server_port": ROUTER_PORT,
              "session_slot_availability_timeout_seconds": 1.0},
             ROUTER_PORT,
-            "gpt120", "gpt120",
+            "Qwen3-Coder", "Qwen3-Coder",
             "v1/chat/completions",
         )
 
@@ -584,7 +584,7 @@ class TestStatusCapacityTruth:
                 server, "query_llama_status",
                 AsyncMock(return_value={"llama_server_running": True}),
             )
-            server.current_model = "gpt120"
+            server.current_model = "Qwen3-Coder"
             server.llama_process = MagicMock(poll=lambda: None)
             server._http_client = None
             server.config = {
@@ -599,8 +599,8 @@ class TestStatusCapacityTruth:
 
             m.setattr(server, "router_list_models", _list_models)
             await rh.ensure_router_model_ids(server)
-            assert rh.is_model_known_unloaded(server, "gpt120") is True, (
-                "fixture: gpt120 must be definitively unloaded for the /status skip"
+            assert rh.is_model_known_unloaded(server, "Qwen3-Coder") is True, (
+                "fixture: Qwen3-Coder must be definitively unloaded for the /status skip"
             )
 
             m.setattr("proxy.observability._query_slots", fake_query_slots)

@@ -186,12 +186,21 @@ def _select_current_model_from_preload(resolved: list[str]) -> str | None:
     return non_embed[0] if non_embed else resolved[0] if resolved else None
 
 
-async def _release_lease_on_session_eviction(session_id: str) -> None:
+async def _release_lease_on_session_eviction(
+    session_id: str, invalidation_reason: str | None = None
+) -> None:
     """Callback invoked when a session is evicted from the session manager.
 
     Releases the local dispatch lease for the evicted session so that
     other sessions can acquire the local backend immediately, rather
     than waiting for the lease timeout (LP-0MRHV4UYE0013F6P).
+
+    *invalidation_reason* is the invalidation class (``history_mismatch`` ...)
+    when the eviction follows an explicit invalidation. It and the per-request
+    turn id are appended to the ``lease_released reason=session_evicted`` line
+    as additive fields so a same-turn eviction is diagnosable without a
+    rebuild (LP-0MXKM6FHG003LJK1 AC3); with neither present the line is
+    byte-identical to the pre-change grammar.
     """
     try:
         import proxy.server as _srv
@@ -254,6 +263,10 @@ async def _release_lease_on_session_eviction(session_id: str) -> None:
                         record=_record,
                     ),
                     record_endpoint,
+                    # The released record still carries the eviction's
+                    # progress evidence, so the registry entry can describe
+                    # why it is deferrable (LP-0MXAZW503008YHN2).
+                    _record,
                 )
             )
         # ``_release_local_dispatch`` holds no upstream handle (it pops the
@@ -291,17 +304,30 @@ async def _release_lease_on_session_eviction(session_id: str) -> None:
         # annotated "busy, not ours" instead of reading as live work.
         for stream_cm in upstream_streams:
             _spawn_detached_release(_close_stream_cm(stream_cm))
-        for identity, record_endpoint in abandoned_slots:
+        for identity, record_endpoint, record in abandoned_slots:
             _record_abandoned_identity(
                 _srv,
                 identity,
                 session_id=session_id,
                 endpoint=record_endpoint,
                 reason="session_evicted",
+                record=record,
             )
+        try:
+            from proxy.turn_id import turn_field
+
+            _turn_field = turn_field()
+        except Exception:
+            _turn_field = ""
         logger.info(
-            "lease_released session=%s reason=session_evicted",
+            "lease_released session=%s reason=session_evicted%s%s",
             session_id if session_id else "unknown",
+            (
+                f" mismatch_class={invalidation_reason}"
+                if invalidation_reason
+                else ""
+            ),
+            _turn_field,
         )
         # LP-0MVYWLHNI000AQ7X AC1: release attribution for the self-healing
         # clamp (the evicted session's request never runs its own cleanup).
@@ -381,12 +407,25 @@ async def _dispatch_cleanup_loop() -> None:
             # needing a restart or a hand-issued lease release. The pass runs
             # after the stale-record cleanup, holds no ``await`` and logs one
             # line per reclaimed marker; a healthy tick logs nothing.
-            for reclaimed_session in _reclaim_orphaned_prefill_markers(_srv):
+            reclaimed_markers = _reclaim_orphaned_prefill_markers(_srv)
+            for reclaimed_session in reclaimed_markers:
                 try:
                     logger.info(
                         "prefill_marker_reclaimed session=%s reason=orphaned",
                         reclaimed_session,
                     )
+                except Exception:
+                    pass
+            # LP-0MWM8BQ5H008N3WF AC2: reclaiming a marker frees a prefill slot
+            # in the wake predicate, so wake queued waiters to re-evaluate the
+            # gate instead of losing the rest of their queue budget. The wake
+            # is issued here, in the async caller, preserving the own-await-free
+            # sweep.
+            if reclaimed_markers:
+                try:
+                    from proxy.contention_queue import wake
+
+                    await wake(len(reclaimed_markers))
                 except Exception:
                     pass
             await _recover_stuck_local_active_queries(_srv)
@@ -1003,7 +1042,7 @@ def _startup_launch_default_model_loader() -> asyncio.Task:
     """
     loop = asyncio.get_running_loop()
 
-    default_model = config.get("default_model", "gemma4")
+    default_model = config.get("default_model", "Qwen")
     router_mode = config.get("server", {}).get("llama_router_mode", False)
     router_preload = config.get("server", {}).get("llama_router_preload", [])
     router_preload_list = list(router_preload) if isinstance(router_preload, list) else []
@@ -1176,12 +1215,46 @@ def _startup_restore_provider_state() -> tuple[int, int]:
         return (0, 0)
 
 
+def _startup_restore_prefill_eta_calibration() -> tuple[int, int]:
+    """Restore persisted prefill-ETA calibration windows (LP-0MXRHA4W70039U80 AC1).
+
+    Configures the module's snapshot target (or leaves persistence disabled
+    when the env override resolves an unusable path) and reloads the sample
+    windows so a restart keeps the admission guard calibrated — the 2026-12-17
+    00:53 restart wiped the windows and repriced every dispatch probe with the
+    cold prior. Best-effort: the loader is corruption-tolerant and never
+    raises, and this wrapper additionally swallows any unexpected error so a
+    bad state file can never block proxy startup.
+
+    Returns:
+        ``(restored_mixed, restored_cold)`` window counts; ``(0, 0)`` when the
+        restore fails or no snapshot exists.
+    """
+    try:
+        from proxy.prefill_eta import (
+            configure_calibration_state,
+            default_calibration_state_file,
+            load_calibration_state,
+        )
+
+        configure_calibration_state(default_calibration_state_file())
+        return load_calibration_state()
+    except Exception:
+        logger.warning(
+            "Failed to restore prefill-ETA calibration; starting from the "
+            "fresh-process cold prior",
+            exc_info=True,
+        )
+        return (0, 0)
+
+
 def _startup_launch_persistence_tasks():
     """Load persisted counts and spawn background persist/broadcast loops."""
     global counts_persist_task, tokens_persist_task, periodic_broadcast_task
     load_counts()
     load_token_counts()
     _startup_restore_provider_state()
+    _startup_restore_prefill_eta_calibration()
     try:
         loop = asyncio.get_running_loop()
         if counts_persist_task is None:

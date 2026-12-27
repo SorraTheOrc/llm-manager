@@ -1635,8 +1635,11 @@ async def test_every_row_logs_exactly_one_outcome_line(
         f"{row.exit_description}: the outcome must come from the closed "
         f"vocabulary, got {fields.get('outcome')!r}"
     )
+    # A promotion names its reason too (LP-0MXMHWQ77004W6LY): a too-large
+    # promotion reports ``too_large``, and only a promotion the request never
+    # recorded a reason for would report ``none``.
     expected_reason = (
-        "none"
+        admission_reserve.LOCAL_FALLBACK_TOO_LARGE
         if fields["outcome"] == provider.LOCAL_ROUTING_OUTCOME_PROMOTED
         else row.token
     )

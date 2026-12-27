@@ -52,7 +52,7 @@ from __future__ import annotations
 import logging
 import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from proxy.prefill_eta import (
@@ -61,6 +61,7 @@ from proxy.prefill_eta import (
     _server_config,
     evaluate_admission,
     suggested_retry_after_seconds,
+    wait_budget_seconds,
 )
 
 logger = logging.getLogger("llama-proxy")
@@ -81,13 +82,23 @@ REASON_SLOT_FLOOR = "min_free_slots_unmet"
 DEFAULT_RESERVE_TTL_SECONDS = 10
 MAX_RESERVE_TTL_SECONDS = 60
 
+#: Sliding window (seconds) during which repeated ``reserve`` calls for the
+#: SAME caller and request signature reuse one pending (unused) ticket instead
+#: of minting a new one (LP-0MXRHA6FE004T3X6). The window is refreshed by every
+#: repeat, so a per-tick retry storm collapses onto a single pending ticket
+#: while it is unconsumed, yet a caller that goes away leaves the ticket to
+#: expire normally and the key lapses after this window.
+PENDING_REUSE_WINDOW_SECONDS = 600
+
 #: Canonical ``X-Local-Preference`` values (AC2 of the work item).
 #:
 #: ``local-preferred`` is the **canonical pin-local value**: the client asks
 #: that its request never be moved to a remote provider while local can serve
 #: it (the deferral/timing semantics live outside this vocabulary module).
-#: ``remote-ok`` is the **default**: it keeps the local route and never waits
-#: for it, so it is reached by an absent header and by any unknown value.
+#: ``remote-ok`` is the **default**: it keeps the local route and normally does
+#: not wait for it (a warm-cache request may wait up to
+#: ``remote_ok_warm_queue_max_wait_seconds``, LP-0MXW0AKJB000VA4E), so it is
+#: reached by an absent header and by any unknown value.
 #: ``prefer-local`` is retired (a ``400`` before routing,
 #: LP-0MVUH9PUU005HVS4) and survives only as a
 #: :data:`RETIRED_PREFERENCES` entry.
@@ -96,7 +107,8 @@ MAX_RESERVE_TTL_SECONDS = 60
 #: *"local allowed, remote acceptable"* — the local entry stays in the chain
 #: and is attempted exactly as a headerless request attempts it, and a request
 #: that cannot be served locally *right now* steps straight to the next
-#: provider without queueing. It does **not** mean "remote only"; no
+#: provider without queueing (except a measured warm-cache request, which waits
+#: for bounded local capacity first). It does **not** mean "remote only"; no
 #: preference strips the local route from a chain any more (only a
 #: ``CAPACITY_TOO_LARGE`` verdict does).
 PREF_LOCAL_PREFERRED = "local-preferred"
@@ -242,6 +254,15 @@ LOCAL_DISPATCH_REASON_ATTR = "local_dispatch_reason"
 #: which means the prompt could never fit local.
 LOCAL_FALLBACK_DEFERRAL_EXHAUSTED = "deferral_refusals_exhausted"
 
+#: Reason token of a ``too_large`` promotion (LP-0MXMHWQ77004W6LY): the prompt
+#: cannot fit the local route, so the request is served remotely. The promotion
+#: stamp at ``provider.py`` used to set the outcome without recording any reason,
+#: so the per-request outcome line read ``outcome=promoted reason=none`` and the
+#: largest lost-local class was unattributable — measured 2026-12-14: 27-72
+#: promoted-with-no-reason events per half hour, the biggest bucket in the
+#: remote-routing breakdown.
+LOCAL_FALLBACK_TOO_LARGE = "too_large"
+
 LOCAL_FALLBACK_REASON_TOKENS: frozenset[str] = frozenset(
     {
         # Chain resolution (``_resolve_provider_with_exclusions``).
@@ -275,6 +296,11 @@ LOCAL_FALLBACK_REASON_TOKENS: frozenset[str] = frozenset(
         # from the ``too_large`` promotion, so client, header and log can all
         # tell "we stopped waiting for you" from "your prompt cannot fit".
         LOCAL_FALLBACK_DEFERRAL_EXHAUSTED,
+        # Prompt-too-large promotion (LP-0MXMHWQ77004W6LY): the prompt can never
+        # fit local, so the request is promoted rather than deferred. Distinct
+        # from the deferral token so the log tells "stop waiting" from "cannot
+        # fit".
+        LOCAL_FALLBACK_TOO_LARGE,
     }
 )
 
@@ -570,6 +596,13 @@ class Reservation:
     session_id: str | None
     created_at: float = field(default_factory=time.monotonic)
     ttl_seconds: float = DEFAULT_RESERVE_TTL_SECONDS
+    #: Caller + request-signature key for pending-ticket idempotency; ``None``
+    #: for callers without an identity (direct/test calls keep today's
+    #: mint-per-call behaviour).
+    idempotency_key: str | None = None
+    #: Last time this ticket was returned to (or minted for) its caller; the
+    #: sliding reuse window is measured from here.
+    last_requested_at: float = field(default_factory=time.monotonic)
 
     @property
     def expires_at(self) -> float:
@@ -583,6 +616,11 @@ class Reservation:
 _reservations: dict[str, Reservation] = {}
 #: ``session_id -> ticket_id`` of that session's most recent claimed ticket.
 _session_reservation: dict[str, str] = {}
+#: Pending-ticket idempotency (LP-0MXRHA6FE004T3X6): the last reservation for
+#: a caller + request-signature key, kept after expiry so a slow retry can
+#: revive the SAME ticket until the sliding reuse window lapses.
+_pending_by_key: dict[str, str] = {}
+_pending_tickets: dict[str, Reservation] = {}
 #: Observed-but-unused tickets (AC monitoring: "reserved-but-unused").
 _issued = 0
 _used = 0
@@ -595,6 +633,8 @@ def reset() -> None:
     global _issued, _used, _cancelled, _expired
     _reservations.clear()
     _session_reservation.clear()
+    _pending_by_key.clear()
+    _pending_tickets.clear()
     _issued = _used = _cancelled = _expired = 0
 
 
@@ -609,8 +649,30 @@ def stats() -> dict[str, int]:
     }
 
 
+def _drop_pending(ticket_id: str) -> None:
+    """Forget the pending-idempotency record for *ticket_id*."""
+    reservation = _pending_tickets.pop(ticket_id, None)
+    if reservation is not None and reservation.idempotency_key is not None:
+        if _pending_by_key.get(reservation.idempotency_key) == ticket_id:
+            del _pending_by_key[reservation.idempotency_key]
+
+
+def _prune_pending(now: float) -> None:
+    """Drop stale pending records whose ticket is no longer active."""
+    for ticket_id, reservation in list(_pending_tickets.items()):
+        if ticket_id in _reservations:
+            continue
+        if now - reservation.last_requested_at > PENDING_REUSE_WINDOW_SECONDS:
+            _drop_pending(ticket_id)
+
+
 def _prune_expired(now: float | None = None) -> None:
-    """Drop expired tickets (and their session pointers)."""
+    """Drop expired tickets (and their session pointers).
+
+    The pending-idempotency record is kept (until the sliding reuse window
+    lapses) so a repeated reserve call can revive the SAME ticket instead of
+    minting another one (LP-0MXRHA6FE004T3X6).
+    """
     global _expired
     now = time.monotonic() if now is None else now
     for ticket_id, reservation in list(_reservations.items()):
@@ -620,11 +682,46 @@ def _prune_expired(now: float | None = None) -> None:
             sid = reservation.session_id
             if sid and _session_reservation.get(sid) == ticket_id:
                 del _session_reservation[sid]
+    _prune_pending(now)
 
 
 def _new_ticket_id() -> str:
     """Unpredictable ticket ID (security constraint: never guessable)."""
     return secrets.token_hex(24)
+
+
+def _reservation_idempotency_key(
+    *,
+    session_id: str | None,
+    client_key: str | None,
+    model: str | None,
+    priority: str | None,
+    estimated_tokens: int,
+    kind: str | None,
+    min_free_slots: int,
+) -> str | None:
+    """Identify a caller's pending reservation request.
+
+    A session id is the strongest identity. Otherwise the caller host plus the
+    request signature (model / priority / token estimate / dispatch class) is
+    used, so a dispatcher retrying the SAME candidate collapses onto one
+    pending ticket while a different candidate or host still gets its own.
+    Callers with no identity (direct unit calls) keep mint-per-call behaviour.
+    """
+    if session_id:
+        return f"session:{session_id}"
+    if not client_key:
+        return None
+    return "|".join(
+        (
+            f"client:{client_key}",
+            f"model:{model or ''}",
+            f"priority:{priority or ''}",
+            f"tokens:{estimated_tokens}",
+            f"kind:{kind or ''}",
+            f"min_free_slots:{min_free_slots}",
+        )
+    )
 
 
 def _normalise_kind(raw: Any) -> str | None:
@@ -726,6 +823,11 @@ def reserve(
     in_flight_prefills: int = 0,
     occupant_prefill_seconds: float | None = None,
     total_slots: int = 0,
+    measured_n_past: int | None = None,
+    residency_measured: bool | None = None,
+    client_key: str | None = None,
+    gate_cached_ratio: float | None = None,
+    gate_new_tokens: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate and (unless refused / dry-run) claim a reservation ticket.
 
@@ -748,6 +850,20 @@ def reserve(
     and no ticket is claimed.
 
     Returns ``(status_code, payload)``.
+
+    *measured_n_past* and *residency_measured* (LP-0MXN97TNG009A1KT AC1) are
+    the residency facts the caller resolved the same way the in-loop admission
+    guard does (``provider._resolve_eta_residency`` with the request's messages
+    and the routing ratio). They are forwarded verbatim to
+    ``evaluate_admission`` so a warm prompt the guard would admit is not priced
+    cold by the probe. Absent them (``None``), the pre-existing rule is kept
+    byte-for-byte: only a live reading counts as measured, and the whole prompt
+    is priced cold otherwise.
+
+    *client_key* identifies the calling host for pending-ticket idempotency
+    (LP-0MXRHA6FE004T3X6): a repeated request for the SAME caller and request
+    signature returns the outstanding unused ticket (``reused: true``) while
+    that ticket is pending, refreshing its TTL instead of minting another.
     """
     _prune_expired()
     if not isinstance(body, dict):
@@ -825,9 +941,23 @@ def reserve(
         # Deadline token capacity (LP-0MW957RB3000ER79 AC3): a live residency
         # view (``source == "live"``) measured a reusable prefix, so the
         # measured new tokens are priced; a caller-supplied/predicted ratio is
-        # not evidence and is priced as a cold whole prompt.
-        residency_measured=(cached_ratio_source == "live"),
+        # not evidence and is priced as a cold whole prompt. An explicit
+        # residency view from the caller (LP-0MXN97TNG009A1KT AC1) wins — it is
+        # the same fact set the in-loop guard resolves — and absent it today's
+        # live-only rule is unchanged.
+        residency_measured=(
+            residency_measured
+            if residency_measured is not None
+            else (cached_ratio_source == "live")
+        ),
+        measured_n_past=measured_n_past,
+        # Gate warmth evidence handed off by the probe caller
+        # (LP-0MXUAJRHO005ROMN): reconciles a gate-confirmed warm prompt
+        # against an implausibly small residency measurement.
+        gate_cached_ratio=gate_cached_ratio,
+        gate_new_tokens=gate_new_tokens,
     )
+    pricing_fields = _pricing_fields(decision)
 
     projected = (
         decision.projected_wait_seconds
@@ -847,18 +977,33 @@ def reserve(
     )
 
     if not decision.admit:
+        # The retry hint is the real overshoot over the enforced bound. A
+        # never-queue class (``high``) now reports the enforced bound as its
+        # budget on a temporal deferral (LP-0MXRHA5NO0051675), so its hint is
+        # derived from the projected wait; every queueing priority keeps the
+        # historical eta-minus-queue-budget formula byte-for-byte.
+        hint_wait = decision.eta_prefill_seconds
+        if (
+            float(decision.budget_seconds or 0.0) > 0.0
+            and wait_budget_seconds(config, priority) <= 0.0
+        ):
+            hint_wait = projected
         retry_after = suggested_retry_after_seconds(
-            decision.eta_prefill_seconds, decision.budget_seconds
+            hint_wait, decision.budget_seconds
         )
         logger.info(
             "local_admission_reserve admit=false reason=%s projected_wait_s=%.1f "
-            "budget_s=%.1f retry_after_s=%d busy_slots=%d session=%s",
+            "budget_s=%.1f retry_after_s=%d busy_slots=%d session=%s "
+            "pricing_basis=%s new_tokens=%d cold_budget_tokens=%d",
             decision.reason,
             projected,
             float(decision.budget_seconds or 0.0),
             retry_after,
             decision.busy_slots,
             session_id or "unknown",
+            pricing_fields["pricing_basis"],
+            pricing_fields["new_tokens"],
+            pricing_fields["cold_budget_tokens"],
         )
         return 429, {
             "admit": False,
@@ -868,6 +1013,7 @@ def reserve(
             "retry_after_s": retry_after,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
 
@@ -887,13 +1033,17 @@ def reserve(
         )
         logger.info(
             "local_admission_reserve admit=false reason=%s kind=%s "
-            "free_slots=%d min_free_slots=%d busy_slots=%d session=%s",
+            "free_slots=%d min_free_slots=%d busy_slots=%d session=%s "
+            "pricing_basis=%s new_tokens=%d cold_budget_tokens=%d",
             REASON_SLOT_FLOOR,
             kind_applied or "none",
             free_slots,
             min_free_slots_applied,
             decision.busy_slots,
             session_id or "unknown",
+            pricing_fields["pricing_basis"],
+            pricing_fields["new_tokens"],
+            pricing_fields["cold_budget_tokens"],
         )
         return 429, {
             "admit": False,
@@ -903,6 +1053,7 @@ def reserve(
             "retry_after_s": retry_after,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
 
@@ -920,8 +1071,70 @@ def reserve(
             "busy_slots": decision.busy_slots,
             "cached_ratio": round(cached_ratio, 4),
             "cached_ratio_source": cached_ratio_source,
+            **pricing_fields,
             **class_fields,
         }
+
+    global _issued, _expired
+    idempotency_key = _reservation_idempotency_key(
+        session_id=session_id,
+        client_key=client_key,
+        model=model,
+        priority=priority,
+        estimated_tokens=estimated_tokens,
+        kind=kind_applied,
+        min_free_slots=min_free_slots_applied,
+    )
+    now = time.monotonic()
+    if idempotency_key is not None:
+        pending_id = _pending_by_key.get(idempotency_key)
+        pending = _pending_tickets.get(pending_id) if pending_id else None
+        if pending is not None and (
+            now - pending.last_requested_at <= PENDING_REUSE_WINDOW_SECONDS
+        ):
+            was_active = pending.ticket_id in _reservations
+            refreshed = replace(
+                pending,
+                estimated_tokens=estimated_tokens,
+                cached_ratio=cached_ratio,
+                priority=priority,
+                provider=model,
+                session_id=session_id,
+                created_at=now,
+                ttl_seconds=float(ttl),
+                last_requested_at=now,
+            )
+            _reservations[refreshed.ticket_id] = refreshed
+            _pending_tickets[refreshed.ticket_id] = refreshed
+            if session_id:
+                _session_reservation[session_id] = refreshed.ticket_id
+            if not was_active and _expired > 0:
+                # The pending ticket had expired and been counted; reviving it
+                # under the same id means it is no longer an expired ticket.
+                _expired -= 1
+            logger.info(
+                "local_admission_reserve reused=true ticket=%s projected_wait_s=%.1f "
+                "ttl_s=%d tokens=%d busy_slots=%d session=%s",
+                refreshed.ticket_id,
+                projected,
+                ttl,
+                estimated_tokens,
+                decision.busy_slots,
+                session_id or "unknown",
+            )
+            return 200, {
+                "admit": True,
+                "reservation_id": refreshed.ticket_id,
+                "reused": True,
+                "projected_wait_s": round(projected, 1),
+                "ttl_s": ttl,
+                "cached_ratio": round(cached_ratio, 4),
+                "cached_ratio_source": cached_ratio_source,
+                **pricing_fields,
+                **class_fields,
+            }
+        if pending is not None:
+            _drop_pending(pending.ticket_id)
 
     ticket_id = _new_ticket_id()
     reservation = Reservation(
@@ -931,12 +1144,17 @@ def reserve(
         priority=priority,
         provider=model,
         session_id=session_id,
+        created_at=now,
         ttl_seconds=float(ttl),
+        idempotency_key=idempotency_key,
+        last_requested_at=now,
     )
     _reservations[ticket_id] = reservation
+    if idempotency_key is not None:
+        _pending_by_key[idempotency_key] = ticket_id
+        _pending_tickets[ticket_id] = reservation
     if session_id:
         _session_reservation[session_id] = ticket_id
-    global _issued
     _issued += 1
     logger.info(
         "local_admission_reserve admit=true ticket=%s projected_wait_s=%.1f "
@@ -955,7 +1173,28 @@ def reserve(
         "ttl_s": ttl,
         "cached_ratio": round(cached_ratio, 4),
         "cached_ratio_source": cached_ratio_source,
+        **pricing_fields,
         **class_fields,
+    }
+
+
+def _pricing_fields(decision: AdmissionDecision) -> dict[str, Any]:
+    """The pricing basis a reserve verdict reports (LP-0MXN97TNG009A1KT AC3).
+
+    Additive on every reserve line and payload so one grep of ``proxy.log``
+    tells whether a refusal compared a measured price or a cold assumption,
+    how many new tokens that price was, and against which configured cold
+    budget. Derived from the decision (``prefill_eta`` owns the vocabulary) —
+    never blank.
+    """
+    return {
+        "pricing_basis": (
+            getattr(decision, "pricing_basis", None) or "predicted"
+        ),
+        "new_tokens": int(getattr(decision, "new_tokens", 0) or 0),
+        "cold_budget_tokens": int(
+            getattr(decision, "cold_budget_tokens", 0) or 0
+        ),
     }
 
 
@@ -969,8 +1208,13 @@ def _resolve_cached_ratio(
     else ``"body"`` (the caller's own ``cached_ratio``) or ``"none"`` when
     the body carried no ratio at all.
 
+    The measurement is the slot's **cached prefix** (``cached_prefix_tokens``:
+    ``n_prompt_tokens_cache``, else ``n_past``), never
+    ``n_prompt_tokens_processed`` — newly prefilled tokens are not reusable
+    (LP-0MXUAJQS60060IO4).
+
     Fail-open by construction: an unknown/stale view, a session that owns no
-    slot, or a slot that did not report ``context_tokens`` all leave the
+    slot, or a slot that did not report a cached-prefix field all leave the
     caller's ratio in place (LP-0MVN1IQTF0037WTG AC1 fallback ladder).
     """
     if not session_id or estimated_tokens <= 0:
@@ -981,12 +1225,12 @@ def _resolve_cached_ratio(
         view = get_residency_view()
         if not view.known:
             return body_ratio, ("body" if body_ratio > 0.0 else "none")
-        context_tokens = view.context_tokens_for_session(session_id)
+        cached_prefix = view.cached_prefix_tokens_for_session(session_id)
     except Exception:
         return body_ratio, ("body" if body_ratio > 0.0 else "none")
-    if context_tokens is None:
+    if cached_prefix is None:
         return body_ratio, ("body" if body_ratio > 0.0 else "none")
-    reusable = min(int(context_tokens), int(estimated_tokens))
+    reusable = min(int(cached_prefix), int(estimated_tokens))
     return min(1.0, max(0.0, reusable / float(estimated_tokens))), "live"
 
 
@@ -1024,14 +1268,17 @@ def claim(ticket_id: str | None) -> Reservation | None:
     _prune_expired()
     reservation = _reservations.pop(ticket_id, None)
     if reservation is None:
+        _drop_pending(ticket_id)
         return None
     if reservation.is_expired():
         _expired += 1
+        _drop_pending(ticket_id)
         return None
     _used += 1
     sid = reservation.session_id
     if sid and _session_reservation.get(sid) == ticket_id:
         del _session_reservation[sid]
+    _drop_pending(ticket_id)
     return reservation
 
 
@@ -1041,6 +1288,7 @@ def cancel(ticket_id: str) -> tuple[int, dict[str, Any]]:
     _prune_expired()
     reservation = _reservations.pop(ticket_id, None)
     if reservation is None:
+        _drop_pending(ticket_id)
         return 404, {
             "error": "reservation_not_found",
             "reservation_id": ticket_id,
@@ -1050,6 +1298,7 @@ def cancel(ticket_id: str) -> tuple[int, dict[str, Any]]:
     sid = reservation.session_id
     if sid and _session_reservation.get(sid) == ticket_id:
         del _session_reservation[sid]
+    _drop_pending(ticket_id)
     logger.info(
         "local_admission_reserve cancelled ticket=%s session=%s",
         ticket_id,

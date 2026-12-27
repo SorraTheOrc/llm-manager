@@ -57,7 +57,7 @@ Environment=PORT=8080
 # Slot geometry (LP-0MW3PLK5M002YPOA): a unit-owned backend is spawned
 # OUTSIDE the proxy, so the proxy cannot export LLAMA_PARALLEL at spawn time
 # as it does for an inline backend. It MUST be set here to match
-# server.session_slot_pool_size (2 in the shipped proxy/config.yaml); a
+# server.session_slot_pool_size (4 in the shipped proxy/config.yaml); a
 # mismatch causes slot exhaustion / restore failures. Keep the two in step
 # and restart the unit after changing either.
 Environment=LLAMA_PARALLEL=2

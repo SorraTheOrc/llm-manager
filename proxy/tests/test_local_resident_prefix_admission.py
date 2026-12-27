@@ -153,6 +153,9 @@ def _slot(slot_id: int, context_tokens: int | None, *, processing: bool = True) 
         "is_processing": processing,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
 
 
@@ -266,6 +269,89 @@ def test_one_token_below_boundary_rejects(monkeypatch):
 
     assert skip is True
     assert reason == SKIP_RESIDENT_PREFIX
+
+
+# ---------------------------------------------------------------------------
+# AC1 (LP-0MXRHC70A0063RQW) — shipped 0.45 boundary and rung-4 interaction
+# ---------------------------------------------------------------------------
+
+def _shipped_min_ratio() -> float:
+    """Resolve ``local_resident_prefix_min_ratio`` from the shipped config."""
+    with open(CONFIG_PATH) as handle:
+        config = yaml.safe_load(handle) or {}
+    return provider._effective_resident_prefix_min_ratio(config)
+
+
+def test_shipped_min_ratio_is_0_45():
+    """The shipped config pins the tuned threshold, not just a code default."""
+    assert _shipped_min_ratio() == pytest.approx(0.45)
+
+
+def test_shipped_ratio_in_0_45_to_0_50_within_cold_cap_admits_rung_2(monkeypatch):
+    """A 0.45-0.50 ratio whose live new_tokens fit 38 000 is admitted locally."""
+    view = _view(
+        slots=[_slot(0, 27_000)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 27 000 / 60 000 = 0.45 exactly; new_tokens = 33 000 <= 38 000 cold cap.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=60_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert (skip, reason) == (False, None)
+
+
+def test_shipped_ratio_below_0_45_still_refused_resident_prefix_insufficient(
+    monkeypatch,
+):
+    """A 0.4499 ratio is refused at rung 2 even though it fits the cold cap."""
+    view = _view(
+        slots=[_slot(0, 26_999)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 26 999 / 60 000 < 0.45; new_tokens = 33 001 <= 38 000, so the refusal is
+    # the residency rung, not the rung-4 cold cap.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=60_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert skip is True
+    assert reason == SKIP_RESIDENT_PREFIX
+
+
+def test_shipped_ratio_above_0_45_over_cold_cap_still_takes_rung_4_refusal(
+    monkeypatch,
+):
+    """Passing the 0.45 ratio does not bypass the 38 000 rung-4 cold cap."""
+    view = _view(
+        slots=[_slot(0, 46_000)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+
+    # 46 000 / 100 000 = 0.46 >= 0.45, but new_tokens = 54 000 > 38 000.
+    skip, reason = _gate(
+        view=view,
+        estimated_tokens=100_000,
+        min_ratio=_shipped_min_ratio(),
+        cold_threshold=38_000,
+        monkeypatch=monkeypatch,
+    )
+
+    assert skip is True
+    assert reason == "large_context_bypass"
 
 
 def test_zero_min_ratio_disables_gate(monkeypatch):
@@ -1481,14 +1567,15 @@ def test_bound_is_saturated_exactly_at_the_pool_size():
 
     now = 1000.0
     srv = _SrvStub()
-    for name in ("sess-a", "sess-b"):
+    residents = [f"sess-{i}" for i in range(bound)]
+    for name in residents:
         srv.record(name, now=now)
 
     newcomer = router_helpers.evaluate_session_tenancy(
-        srv, "sess-c", tenants=bound, idle_seconds=180.0, now=now
+        srv, "sess-newcomer", tenants=bound, idle_seconds=180.0, now=now
     )
     reentry = router_helpers.evaluate_session_tenancy(
-        srv, "sess-a", tenants=bound, idle_seconds=180.0, now=now
+        srv, residents[0], tenants=bound, idle_seconds=180.0, now=now
     )
 
     assert newcomer.admitted is False
@@ -4721,6 +4808,16 @@ def test_overhead_budget_verdict_uses_the_measured_p95():
 #: move. The last three are the additive suffix this group appended, in the
 #: order the docs state: ``admission_overhead_ms=`` (F5),
 #: ``slot_candidate=`` (F6) and ``new_tokens=`` (this slice, appended last).
+#: Slot-affinity attribution field (LP-0MXHNBJYD008YTRO AC4): appended last
+#: on every decision line, so the dispatch's pin is countable per window.
+SLOT_PIN_FIELD = "id_slot_pinned"
+
+#: Decision-time residency provenance (LP-0MXBECMTA006JU7R): the two final
+#: additive suffix fields, appended after every pre-existing key (and after
+#: the warmth tail) on every decision line.
+SNAPSHOT_AGE_FIELD = "residency_snapshot_age_s"
+REFRESH_OUTCOME_FIELD = "residency_refresh_outcome"
+
 DECISION_LINE_KEYS = (
     "provider",
     "model",
@@ -4740,6 +4837,15 @@ DECISION_LINE_KEYS = (
     "admission_overhead_ms",
     "slot_candidate",
     "new_tokens",
+    SLOT_PIN_FIELD,
+    # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis, appended after
+    # the deployed tail like every other additive field.
+    "dispatch_estimated_tokens",
+    "pricing_basis",
+    # LP-0MXBECMTA006JU7R: decision-time snapshot age + refresh outcome,
+    # appended after every existing suffix key.
+    SNAPSHOT_AGE_FIELD,
+    REFRESH_OUTCOME_FIELD,
 )
 
 
@@ -4851,10 +4957,28 @@ def test_decision_line_grammar_is_pinned_for_admit_and_refuse(
     refused = _decision_keys(_decision_line(caplog))
 
     assert admitted == list(DECISION_LINE_KEYS)
-    assert refused == list(DECISION_LINE_KEYS)
-    # The priced count is the appended tail, after every pre-existing key.
-    assert admitted[-1] == "new_tokens" == refused[-1]
-    assert admitted[-2] == "slot_candidate" == refused[-2]
+    # A refusal appends exactly the attribution tail (LP-0MXB3EN05005IIVL),
+    # with the slot-affinity field still last (LP-0MXHNBJYD008YTRO AC4).
+    assert refused == DECISION_LINE_KEYS_REFUSAL
+    # The priced count stays the deployed tail of the base grammar; the
+    # refusal appends ``residency_cause=`` after it, and the pricing basis is
+    # appended after the slot-affinity field on every line
+    # (LP-0MXI6I6WP007C1XD AC2). The two provenance fields are appended last
+    # (LP-0MXBECMTA006JU7R).
+    assert admitted[-3] == "pricing_basis"
+    assert admitted[-4] == "dispatch_estimated_tokens"
+    assert admitted[-5] == SLOT_PIN_FIELD
+    assert admitted[-6] == "new_tokens"
+    assert admitted[-7] == "slot_candidate"
+    assert admitted[-2] == SNAPSHOT_AGE_FIELD
+    assert admitted[-1] == REFRESH_OUTCOME_FIELD
+    assert refused[-7] == "new_tokens"
+    assert refused[-6] == RESIDENCY_CAUSE_FIELD
+    assert refused[-5] == SLOT_PIN_FIELD
+    assert refused[-4] == "dispatch_estimated_tokens"
+    assert refused[-3] == "pricing_basis"
+    assert refused[-2] == SNAPSHOT_AGE_FIELD
+    assert refused[-1] == REFRESH_OUTCOME_FIELD
 
 
 def test_decision_line_reports_no_price_when_no_rung_priced(caplog, monkeypatch):
@@ -4905,3 +5029,451 @@ def test_predicted_path_logs_the_predicted_price(caplog, monkeypatch):
     line = _decision_line(caplog)
     assert f"decision={provider.DECISION_SKIP_PREDICTED}" in line
     assert _new_tokens_field(line) == "44000"
+
+
+# ---------------------------------------------------------------------------
+# Refusal attribution — the foreign-lease vs genuinely-non-resident split
+# (test-first slice LP-0MXB3EMDZ0044WI3; implementation LP-0MXB3EN05005IIVL)
+#
+# `resident_prefix_insufficient` is the largest convertible refusal class in the
+# 48 h window (5,916 decisions, 14.3 % of routing decisions). 5,881 of those
+# carry `measurement=unavailable` with a *foreign* `slot_owner_session` — the
+# candidate slot was held by another session, not genuinely cold — but telling
+# the two apart today needs a join (compare `slot_owner_session` against
+# `session=` and infer). This slice pins the additive, enumerated token that
+# makes the split readable from the one line, before the implementation child
+# changes the emission site.
+#
+# Contract pinned here (implementation child LP-0MXB3EN05005IIVL):
+#   * a single additive field `residency_cause=` appended **after**
+#     `new_tokens=` (the last deployed key), value from
+#     `RESIDENCY_CAUSE_VOCABULARY`;
+#   * `foreign_lease` — the session owns no slot and the pool's occupant is a
+#     different session (`slot_owner_session` names it);
+#   * `not_resident` — the session owns no slot and no foreign owner is known
+#     (a genuinely non-resident / measured-zero denial);
+#   * every pre-existing key keeps its relative order and value (additive
+#     only), and `local_concurrency_limit` is not renamed or overloaded.
+#
+# The pending pins were `xfail(strict=True)` naming the owning implementation
+# item, exactly like the F1 scenario pins above: the tree stayed green for the
+# dev-push gate while the behaviour was pinned before any production code
+# changed. LP-0MXB3EN05005IIVL shipped the field, so the markers are deleted
+# and the two pins moved into `IMPLEMENTED_ATTRIBUTION_PINS`; the audit keeps
+# the attribution grammar pinned (a refusal line is the deployed grammar plus
+# the one appended `residency_cause=` tail).
+# ---------------------------------------------------------------------------
+
+#: Owning implementation item for the attribution pins.
+ATTRIBUTION_IMPL = "LP-0MXB3EN05005IIVL"
+
+#: The additive field name and its closed vocabulary (see section comment).
+RESIDENCY_CAUSE_FIELD = "residency_cause"
+RESIDENCY_CAUSE_FOREIGN_LEASE = "foreign_lease"
+RESIDENCY_CAUSE_NOT_RESIDENT = "not_resident"
+RESIDENCY_CAUSE_MEASURED_ZERO = "measured_zero"
+RESIDENCY_CAUSE_VOCABULARY = (
+    RESIDENCY_CAUSE_FOREIGN_LEASE,
+    RESIDENCY_CAUSE_NOT_RESIDENT,
+    RESIDENCY_CAUSE_MEASURED_ZERO,
+)
+
+#: A `resident_prefix_insufficient` line is the deployed decision grammar plus
+#: exactly one appended key (the refusal cause), then the slot-affinity field,
+#: which is last on every line — pinned here so the tail stays fixed.
+DECISION_LINE_KEYS_REFUSAL = (
+    # Drop the five appended fields (pin + the two pricing fields + the two
+    # provenance fields), then re-append the refusal tail in emission order
+    # (LP-0MXI6I6WP007C1XD AC2 moved the pricing fields last;
+    # LP-0MXBECMTA006JU7R appended the provenance fields after them).
+    list(DECISION_LINE_KEYS)[:-5]
+    + [RESIDENCY_CAUSE_FIELD, SLOT_PIN_FIELD,
+       "dispatch_estimated_tokens", "pricing_basis",
+       SNAPSHOT_AGE_FIELD, REFRESH_OUTCOME_FIELD]
+)
+
+#: Pending `test_resident_prefix_*` pins -> owning item(s). Empty since
+#: LP-0MXB3EN05005IIVL shipped: a future pending pin must be added here with
+#: its owner and `xfail(strict=True)`.
+#: `test_residency_attribution_pins_are_owned_and_strict` audits both maps, so
+#: a pin cannot be dropped, softened or left un-owned (mirrors
+#: `SCENARIO_OWNERS` / `IMPLEMENTED_SCENARIOS`).
+ATTRIBUTION_PINS: dict[str, tuple[str, ...]] = {}
+
+#: Shipped attribution pins -> the item(s) that made them green. These carry
+#: **no** xfail marker; the audit asserts that, so a shipped pin cannot rot.
+IMPLEMENTED_ATTRIBUTION_PINS: dict[str, tuple[str, ...]] = {
+    "test_resident_prefix_foreign_lease_names_the_cause": (ATTRIBUTION_IMPL,),
+    "test_resident_prefix_non_resident_names_the_cause": (ATTRIBUTION_IMPL,),
+    "test_resident_prefix_measured_zero_names_the_cause": (ATTRIBUTION_IMPL,),
+}
+
+#: The 48 h window shape the attribution exists to make recoverable: 5,916
+#: `resident_prefix_insufficient` decisions, 5,881 of them foreign-lease.
+FOREIGN_LEASE_FIXTURE_TOTAL = 5_916
+FOREIGN_LEASE_FIXTURE_FOREIGN = 5_881
+
+
+def _residency_cause_field(line: str) -> str | None:
+    """The additive ``residency_cause=`` token on *line*, or ``None``."""
+    match = re.search(rf"\b{RESIDENCY_CAUSE_FIELD}=(\S+)", line)
+    return match.group(1) if match else None
+
+
+def test_resident_prefix_foreign_lease_names_the_cause(caplog, monkeypatch):
+    """AC1 — a foreign-leased candidate names the cause and the owner.
+
+    ``sess-a`` owns no slot while slot 0 holds ``sess-other``'s prefix, so the
+    5,881-of-5,916 shape must be readable from the line alone: the foreign
+    ``slot_owner_session`` is already reported, and the additive
+    ``residency_cause=foreign_lease`` token states the cause without inference.
+    """
+    import logging
+
+    view = _view(
+        slots=[_slot(0, EST_TOKENS)],
+        owners={("", 0): "sess-other"},
+        monkeypatch=monkeypatch,
+    )
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        skip, reason = _gate(
+            session_id="sess-a",
+            view=view,
+            predicted_ratio=0.99,
+            monkeypatch=monkeypatch,
+        )
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    line = _decision_line(caplog)
+    assert "slot_owner_session=sess-other" in line
+    assert _residency_cause_field(line) == RESIDENCY_CAUSE_FOREIGN_LEASE
+
+
+def test_resident_prefix_non_resident_names_the_cause(caplog, monkeypatch):
+    """AC2 — a genuinely non-resident denial is separable from a foreign lease.
+
+    Slot 0 is fresh but owned by nobody, so the refusal is a measured zero with
+    no foreign owner. The line must say ``residency_cause=not_resident`` and
+    ``slot_owner_session=none``, which differs from the foreign-lease line on
+    both fields — the two are distinguishable without a join.
+    """
+    import logging
+
+    view = _view(slots=[_slot(0, EST_TOKENS)], owners={}, monkeypatch=monkeypatch)
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        skip, reason = _gate(
+            session_id="sess-a",
+            view=view,
+            predicted_ratio=0.99,
+            monkeypatch=monkeypatch,
+        )
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    line = _decision_line(caplog)
+    assert "slot_owner_session=none" in line
+    assert f"measurement={MEASUREMENT_NO_SLOT}" in line
+    assert _residency_cause_field(line) == RESIDENCY_CAUSE_NOT_RESIDENT
+
+
+def test_resident_prefix_measured_zero_names_the_cause(caplog, monkeypatch):
+    """AC1 — a measured insufficiency is not a foreign lease or a cold pool.
+
+    ``sess-a`` owns slot 0 but only 738 of a 49,103-token prompt is measured
+    resident (``n_past=738``, the 2026-10-24 fixture), so the refusal is the
+    session's own measured shortfall. The line must name
+    ``residency_cause=measured_zero`` with its own ``slot_owner_session=sess-a``,
+    which is distinguishable from both the foreign-lease and the non-resident
+    refusal without a join.
+    """
+    import logging
+
+    view = _view(
+        slots=[_slot(0, N_PAST_COLD)],
+        owners={("", 0): "sess-a"},
+        monkeypatch=monkeypatch,
+    )
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        skip, reason = _gate(
+            session_id="sess-a",
+            view=view,
+            predicted_ratio=0.99,
+            monkeypatch=monkeypatch,
+        )
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    line = _decision_line(caplog)
+    assert "slot_owner_session=sess-a" in line
+    assert f"measurement={MEASUREMENT_MEASURED}" in line
+    assert _residency_cause_field(line) == RESIDENCY_CAUSE_MEASURED_ZERO
+
+
+def test_residency_cause_vocabulary_is_closed():
+    """AC2 — the attribution vocabulary is enumerated and checked by test.
+
+    The provider's ``RESIDENCY_CAUSE_VOCABULARY`` is exactly the three
+    documented causes, and an unrecognised value is normalised (never logged as
+    free text), mirroring the ``measurement=`` closed vocabulary.
+    """
+    assert provider.RESIDENCY_CAUSE_VOCABULARY == RESIDENCY_CAUSE_VOCABULARY
+    assert provider._closed_residency_cause("unavailable:bogus") == (
+        RESIDENCY_CAUSE_NOT_RESIDENT
+    )
+    assert provider._closed_residency_cause(None) is None
+    docs = (
+        Path(__file__).resolve().parents[1] / "docs/routing.md"
+    ).read_text(encoding="utf-8")
+    for value in RESIDENCY_CAUSE_VOCABULARY:
+        assert f"`{value}`" in docs, (
+            f"residency cause {value!r} is not documented in routing.md"
+        )
+
+
+def test_measurement_unavailable_causes_are_enumerated_and_documented():
+    """AC3 — the ``measurement=unavailable`` causes are a closed, documented set.
+
+    Every cause the ladder can emit is a member of
+    ``provider.MEASUREMENT_VOCABULARY`` and is listed in the refusal vocabulary
+    in ``proxy/docs/routing.md``; a new reason must be added in both places (and
+    to the parser vocabulary) rather than appearing as free text.
+    """
+    documented = provider.MEASUREMENT_VOCABULARY
+    unavailable = [value for value in documented if value.startswith("unavailable:")]
+    assert unavailable == [
+        MEASUREMENT_CAPTURE_DISABLED,
+        MEASUREMENT_NO_PRIOR,
+        MEASUREMENT_NO_SLOT,
+        MEASUREMENT_STALE_VIEW,
+    ]
+    docs = (
+        Path(__file__).resolve().parents[1] / "docs/routing.md"
+    ).read_text(encoding="utf-8")
+    for value in documented:
+        assert f"`{value}`" in docs, (
+            f"measurement cause {value!r} is not documented in routing.md"
+        )
+
+
+def test_unknown_measurement_cause_fails_closed(caplog):
+    """AC3 — an unrecognised cause is normalised, never logged as free text.
+
+    A future producer that sets ``measurement=unavailable:bogus`` must not reach
+    the line: ``_closed_measurement_value`` maps it to
+    ``unavailable:stale_view``, so the vocabulary cannot widen silently and a
+    typo cannot masquerade as a measured cause.
+    """
+    import logging
+
+    facts = provider.ResidentPrefixFacts(
+        n_past_actual=None,
+        reuse_ratio=0.0,
+        slot_owner_session=None,
+        source=provider.RESIDENCY_SOURCE_NON_RESIDENT,
+        view_known=True,
+        measurement="unavailable:bogus",
+    )
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        provider._log_residency_decision(
+            session_id="sess-a",
+            estimated_tokens=EST_TOKENS,
+            decision=SKIP_RESIDENT_PREFIX,
+            model_name=MODEL,
+            facts=facts,
+            min_ratio=0.5,
+        )
+
+    line = _decision_line(caplog)
+    assert f"measurement={MEASUREMENT_STALE_VIEW}" in line
+    assert "unavailable:bogus" not in line
+
+
+def test_residency_attribution_is_additive(caplog, monkeypatch):
+    """AC4 — only an appended field may change; every existing key stays put.
+
+    A foreign-lease refusal is captured and its key order compared with the
+    deployed ``DECISION_LINE_KEYS``. The implementation child may append
+    ``residency_cause=`` **after** ``new_tokens=`` (the deployed tail), then
+    the no-slot attribution fields (``no_slot_cause=``, and
+    ``no_slot_holders=`` when the pool is exhausted), then the slot-affinity
+    field (``id_slot_pinned=``, LP-0MXHNBJYD008YTRO AC4), but must not move,
+    rename or drop a pre-existing key, and the refusal keeps the denominator
+    wording plus the configured ``min_ratio=`` unchanged.
+    """
+    import logging
+
+    view = _view(
+        slots=[_slot(0, EST_TOKENS)],
+        owners={("", 0): "sess-other"},
+        monkeypatch=monkeypatch,
+    )
+    with caplog.at_level(logging.INFO, logger="llama-proxy"):
+        skip, reason = _gate(
+            session_id="sess-a",
+            view=view,
+            predicted_ratio=0.99,
+            monkeypatch=monkeypatch,
+        )
+
+    assert (skip, reason) == (True, SKIP_RESIDENT_PREFIX)
+    line = _decision_line(caplog)
+    keys = _decision_keys(line)
+    # The *deployed* grammar is the base keys without the appended tail
+    # (pin + the two pricing fields + the two provenance fields).
+    baseline = list(DECISION_LINE_KEYS)[:-5]
+    assert keys[: len(baseline)] == baseline, (
+        "a pre-existing decision-line key moved, was renamed or was dropped"
+    )
+    extras = keys[len(baseline):]
+    expected_extras = []
+    if RESIDENCY_CAUSE_FIELD in keys:
+        expected_extras.append(RESIDENCY_CAUSE_FIELD)
+    if "no_slot_cause" in keys:
+        expected_extras.append("no_slot_cause")
+    if "no_slot_holders" in keys:
+        expected_extras.append("no_slot_holders")
+    # Slot affinity is appended after the cause fields
+    # (LP-0MXHNBJYD008YTRO AC4)...
+    expected_extras.append(SLOT_PIN_FIELD)
+    # ...and the pricing basis after it (LP-0MXI6I6WP007C1XD AC2): every
+    # decision line names the size the gate priced and whether that basis was
+    # the dispatched delta or the full conversation.
+    expected_extras.append("dispatch_estimated_tokens")
+    expected_extras.append("pricing_basis")
+    # Decision-time residency provenance, appended last
+    # (LP-0MXBECMTA006JU7R).
+    expected_extras.append(SNAPSHOT_AGE_FIELD)
+    expected_extras.append(REFRESH_OUTCOME_FIELD)
+    assert extras == expected_extras, (
+        "only the documented appended fields may follow the deployed tail, "
+        f"got {extras}"
+    )
+    assert f"decision={SKIP_RESIDENT_PREFIX}" in line
+    assert "min_ratio=0.50" in line
+    assert "new_tokens=" in line
+    if expected_extras:
+        assert _residency_cause_field(line) in RESIDENCY_CAUSE_VOCABULARY
+
+
+def _fixed_refusal_fixture_line(index: int) -> str:
+    """One fixed post-change refusal line in the 5,881-of-5,916 shape.
+
+    A static fixture (not emitted by the ladder): it pins the *encoding* the
+    implementation child must reproduce — the foreign-lease decisions carry a
+    foreign ``slot_owner_session`` and ``residency_cause=foreign_lease``; the
+    remainder carry none and ``residency_cause=not_resident``.
+    """
+    foreign = index < FOREIGN_LEASE_FIXTURE_FOREIGN
+    owner = f"herdr-{index:04d}" if foreign else "none"
+    cause = (
+        RESIDENCY_CAUSE_FOREIGN_LEASE if foreign else RESIDENCY_CAUSE_NOT_RESIDENT
+    )
+    return (
+        "2026-12-01 14:25:00,000 - INFO - routing_resident_prefix provider=local "
+        "model=Qwen3 decision=resident_prefix_insufficient n_past_actual=none "
+        "estimated_tokens=19600 reuse_ratio=none "
+        f"slot_owner_session={owner} residency_source=non_resident "
+        "measurement=unavailable:no_slot min_ratio=0.50 tenants=2 occupants=1 "
+        "session=sess-returning threshold_applied=cold threshold_value=38000 "
+        "admission_overhead_ms=0.412 slot_candidate=none new_tokens=none "
+        f"{RESIDENCY_CAUSE_FIELD}={cause}"
+    )
+
+
+def _recover_foreign_lease_share(lines) -> tuple[int, int]:
+    """Documented recovery, equivalent to one grep over a log window.
+
+    ``grep -c 'decision=resident_prefix_insufficient'`` gives the denominator;
+    the subset also carrying ``residency_cause=foreign_lease`` is the numerator.
+    No join to the residency view or the seed log is needed.
+    """
+    total = sum(
+        1 for line in lines if "decision=resident_prefix_insufficient" in line
+    )
+    foreign = sum(
+        1
+        for line in lines
+        if "decision=resident_prefix_insufficient" in line
+        and f"{RESIDENCY_CAUSE_FIELD}={RESIDENCY_CAUSE_FOREIGN_LEASE}" in line
+    )
+    return foreign, total
+
+
+def test_foreign_lease_share_recoverable_from_a_fixed_log_fixture():
+    """AC5 — the 5,881-of-5,916 shape is recoverable from the line alone.
+
+    Parsing a fixed window fixture with the documented one-pass recovery
+    returns the exact foreign-lease numerator and total, so the split that
+    currently needs a ``slot_owner_session``-vs-``session=`` join is a single
+    grep once the field ships.
+    """
+    lines = [
+        _fixed_refusal_fixture_line(i) for i in range(FOREIGN_LEASE_FIXTURE_TOTAL)
+    ]
+    foreign, total = _recover_foreign_lease_share(lines)
+    assert total == FOREIGN_LEASE_FIXTURE_TOTAL
+    assert foreign == FOREIGN_LEASE_FIXTURE_FOREIGN
+    assert foreign / total == pytest.approx(0.99408, abs=5e-5)
+
+
+def test_residency_attribution_pins_are_owned_and_strict():
+    """Audit — every attribution pin is owned, and only pending ones are xfail.
+
+    Mirrors ``test_f1_scenario_owners_are_pinned``: pending pins live in
+    ``ATTRIBUTION_PINS`` with a strict-xfail marker naming their owner, and
+    shipped pins live in ``IMPLEMENTED_ATTRIBUTION_PINS`` with **no** marker.
+    A dropped, softened or mis-owned pin fails here, so no attribution pin can
+    silently disappear from the suite or keep claiming to be pending.
+    """
+    import sys
+
+    module = sys.modules[__name__]
+    missing = [
+        name
+        for name in list(ATTRIBUTION_PINS) + list(IMPLEMENTED_ATTRIBUTION_PINS)
+        if not hasattr(module, name)
+    ]
+    assert not missing, f"attribution pins missing from the module: {missing}"
+    assert not set(ATTRIBUTION_PINS) & set(IMPLEMENTED_ATTRIBUTION_PINS), (
+        "a pin cannot be both pending and implemented"
+    )
+    for name, owners in ATTRIBUTION_PINS.items():
+        fn = getattr(module, name)
+        marks = list(getattr(fn, "pytestmark", []) or [])
+        xfails = [
+            m for m in marks
+            if getattr(getattr(m, "mark", m), "name", None) == "xfail"
+        ]
+        assert xfails, f"{name}: attribution pins must be strict xfail while pending"
+        kwargs = getattr(getattr(xfails[0], "mark", xfails[0]), "kwargs", {})
+        assert kwargs.get("strict") is True, f"{name}: xfail must be strict"
+        reason = kwargs.get("reason", "")
+        assert any(owner in reason for owner in owners), (
+            f"{name}: xfail reason {reason!r} must name one of {owners}"
+        )
+    for name, owners in IMPLEMENTED_ATTRIBUTION_PINS.items():
+        fn = getattr(module, name)
+        marks = list(getattr(fn, "pytestmark", []) or [])
+        assert not [
+            m for m in marks
+            if getattr(getattr(m, "mark", m), "name", None) == "xfail"
+        ], (
+            f"{name}: implemented by {owners} — delete its xfail marker "
+            "instead of leaving a skipped pin"
+        )
+
+
+def test_a_tenancy_idle_lapse_logs_a_named_reason(caplog):
+    """AC3/AC4(c): a 180 s tenancy lapse logs a countable reason, never silent."""
+    import logging as _logging
+
+    caplog.set_level(_logging.INFO, logger="llama-proxy.router_helpers")
+    now = 1000.0
+    srv = _SrvStub()
+    srv.record("sess-a", now=now, ttl=500.0)
+
+    router_helpers.evaluate_session_tenancy(
+        srv, "sess-b", tenants=1, idle_seconds=180.0, now=now + 200.0
+    )
+
+    assert "tenancy_idle_lapse" in caplog.text
+    assert "reason=tenancy_idle_lapsed" in caplog.text
+    assert "session=sess-a" in caplog.text

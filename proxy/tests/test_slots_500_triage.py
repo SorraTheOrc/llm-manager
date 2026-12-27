@@ -252,6 +252,13 @@ class TestIncidentReproduction:
         assert out.returncode == 0, out.stderr
         res = json.loads(out.stdout)
         split = res["classification"]["responder_status"]
+        stats = res["classification"].get("stats", {})
+        if not stats.get("slots_total"):
+            # The live corpus rotates: once every llama-server log carrying
+            # ``/slots`` records has been rotated out, the incident lines are
+            # no longer present and the classification is legitimately empty
+            # (LP-0MY0U330U006QM3N). Skip rather than fail on missing history.
+            pytest.skip("llama-server corpus no longer carries /slots records")
         assert sum(split.values()) > 0
         # every reported status is a real key with a positive count (no drop)
         assert all(v > 0 for v in split.values())

@@ -1,4 +1,10 @@
 
+# <!-- REFACTOR-LP-0MXI7UXW9003EV0L
+# smell: unused_import
+# severity: critical
+# description: Undefined name `pricing_tokens`
+# -->
+
 # <!-- REFACTOR-LP-0MSI4ZIF60064EOR
 # smell: modernization
 # severity: medium
@@ -18,6 +24,14 @@ Provides:
 - Availability persistence: provider cooldowns and usage-limit account
   quarantine survive proxy restarts via `proxy/provider-state.json`
   (LP-0MUI6KB67005X44B)
+- Residency refusals: a `routing_resident_prefix` decision reports a closed
+  `measurement=` vocabulary — `measured` or one of the enumerated
+  `unavailable:` causes (`no_slot`, `no_prior_measurement`, `stale_view`,
+  `capture_disabled`; see :data:`MEASUREMENT_VOCABULARY`) — and a
+  `resident_prefix_insufficient` line additionally names its
+  `residency_cause=` (`foreign_lease` / `not_resident` / `measured_zero`; see
+  :data:`RESIDENCY_CAUSE_VOCABULARY`), so a refusal is self-explaining
+  (LP-0MXB3EN05005IIVL)
 """
 
 import asyncio
@@ -29,7 +43,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -60,6 +74,7 @@ from proxy.admission_reserve import (
     CAPACITY_TOO_LARGE,
     DEFAULT_PREFERENCE,
     LOCAL_FALLBACK_DEFERRAL_EXHAUSTED,
+    LOCAL_FALLBACK_TOO_LARGE,
     PREF_LOCAL_ONLY,
     PREF_LOCAL_PREFERRED,
     PREF_REMOTE_OK,
@@ -67,6 +82,7 @@ from proxy.admission_reserve import (
     parse_preference,
     retired_preference_body,
 )
+from proxy.disconnect_reaper import mark_stream_internally_discarded
 from proxy.local_route_starvation import (
     LOCAL_ROUTE_REASON_PROVIDER_COOLDOWN,
     record_local_route_arm,
@@ -78,10 +94,13 @@ from proxy.local_route_starvation import (
 # this module could drift from it.
 from proxy.measured_cache_abort import MEASURED_CACHE_DEFICIT_REASON, _coerce_enabled
 from proxy.observability import (
+    RESIDENCY_REFRESH_OUTCOME_ABSENT,
+    RESIDENCY_REFRESH_OUTCOME_VOCABULARY,
     _arm_local_backend_unreachable,
     _is_connection_refused,
     _local_backend_unreachable_remaining_seconds,
     _record_backend_signal,
+    residency_refresh_outcome,
 )
 from proxy.priority import (
     PRIORITY_HIGH,
@@ -775,19 +794,88 @@ def _fallback_budget_evidence(budget: Any) -> dict[str, Any] | None:
         return None
 
 
+#: Request attribute holding the precise governing reason behind a local
+#: refusal that the recorded fallback token names coarsely (``local_admission_guard``).
+LOCAL_GOVERNING_REASON_ATTR = "_local_governing_reason"
+
+#: Additive local-refusal evidence fields emitted on the per-request
+#: ``local_preference_resolved`` line and the ``Fallback triggered`` line.
+LOCAL_REFUSAL_LOG_FIELDS = (
+    "governing_reason",
+    "estimated_tokens",
+    "new_tokens",
+    "budget_tokens",
+)
+
+
+def _local_refusal_log_fields(
+    request,
+    *,
+    reason: str | None = None,
+    require_recorded_match: bool = False,
+) -> dict[str, Any]:
+    """Return the additive local-refusal fields for the log line being built.
+
+    The coarse ``local_admission_guard`` token stays in ``reason=`` for existing
+    consumers; ``governing_reason=`` names the precise token that actually
+    refused (``prefill_budget_exceeded``, ``eta_exceeds_budget_direct``, ...),
+    and the token counts the guard compared (``estimated_tokens`` /
+    ``new_tokens`` / ``budget_tokens``) travel alongside it so one line is
+    self-contained.
+
+    With *require_recorded_match* the fields are returned only when *reason* is
+    the reason recorded on the request — that keeps a remote-to-remote fallback
+    (e.g. ``reason=HTTP 502``) from claiming a local refusal recorded earlier in
+    the same turn. Best-effort: returns ``{}`` on any error.
+    """
+    try:
+        if request is None:
+            return {}
+        recorded = getattr(request, "_local_fallback_reason", None)
+        if require_recorded_match:
+            if not recorded or recorded != reason:
+                return {}
+            governing = getattr(request, LOCAL_GOVERNING_REASON_ATTR, None) or recorded
+        else:
+            if not reason or reason == "none":
+                return {}
+            governing = (
+                getattr(request, LOCAL_GOVERNING_REASON_ATTR, None)
+                or recorded
+                or reason
+            )
+        fields: dict[str, Any] = {"governing_reason": str(governing)}
+        evidence = getattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, None)
+        if isinstance(evidence, dict):
+            for key in ("estimated_tokens", "new_tokens", "budget_tokens"):
+                value = evidence.get(key)
+                if value is not None:
+                    try:
+                        fields[key] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+        return fields
+    except Exception:  # pragma: no cover - observability is best-effort
+        return {}
+
+
 def _fallback_evidence(
     session_id: str | None,
     reason: str | None,
     budget: dict[str, Any] | None = None,
+    request=None,
 ) -> str:
     """Build the trailing ``key=value`` evidence for a ``Fallback triggered`` line.
 
     Always carries ``session=`` (``unknown`` when the request had no session
     UUID) and ``attempt=``. When *reason* is budget-driven (``provider_budget_exhausted*``)
     and *budget* holds the snapshot, it also carries the budget evidence
-    (``limit=``/``remaining=``/``waited=``). Appended **after** ``reason=``,
-    which is why every end-anchored consumer regex was updated in the same
-    change (LP-0MVMBMSWR0036RES AC4).
+    (``limit=``/``remaining=``/``waited=``). When the fallback is a recorded
+    local refusal, the additive local-refusal evidence
+    (:func:`_local_refusal_log_fields`: ``governing_reason=`` plus the token
+    counts the refusal compared) follows, before the trailing ``turn=``.
+    Appended **after** ``reason=``, which is why every end-anchored consumer
+    regex was updated in the same change (LP-0MVMBMSWR0036RES AC4).
     """
     parts = [
         f"session={session_id or 'unknown'}",
@@ -797,6 +885,12 @@ def _fallback_evidence(
         parts.append(f"limit={budget.get('limit', 0)}")
         parts.append(f"remaining={budget.get('remaining', 0)}")
         parts.append(f"waited={float(budget.get('waited', 0.0)):.3f}")
+    local_fields = _local_refusal_log_fields(
+        request, reason=reason, require_recorded_match=True
+    )
+    for key in LOCAL_REFUSAL_LOG_FIELDS:
+        if key in local_fields:
+            parts.append(f"{key}={local_fields[key]}")
     # Per-turn correlation id (LP-0MVMBM467005BT4A AC1): carried on every
     # ``Fallback triggered`` line so the hop is attributable to one turn without
     # FIFO/nearest-line heuristics. Appended last so every existing field — and
@@ -895,11 +989,27 @@ def update_cached_ratio(
 def _get_cached_ratio(model_name: str, session_id: str | None) -> float:
     """Get the cached-tokens ratio for a (model, session) pair.
 
-    Returns 0.0 (cold) when no entry exists (conservative default).
+    Returns 0.0 (the conservative price) when no entry exists. The value alone
+    cannot tell "never measured" from "measured cold"; use
+    :func:`_has_cached_ratio` when that distinction matters
+    (LP-0MXHNAWEG000Y9OE).
     """
     if not model_name or not session_id:
         return 0.0
     return _last_cached_ratio.get((model_name, session_id), 0.0)
+
+
+def _has_cached_ratio(model_name: str, session_id: str | None) -> bool:
+    """Whether a routing cached-tokens ratio was recorded for this pair.
+
+    Distinguishes an **absent** ratio (no evidence: the dispatch is
+    ``cache_state=unknown``) from a genuinely recorded ``0.0`` (a measured or
+    predicted cold cache), which the ``0.0`` default of
+    :func:`_get_cached_ratio` cannot express (LP-0MXHNAWEG000Y9OE).
+    """
+    if not model_name or not session_id:
+        return False
+    return (model_name, session_id) in _last_cached_ratio
 
 
 def _get_cached_ratio_source(model_name: str, session_id: str | None) -> str | None:
@@ -942,6 +1052,50 @@ def _residency_is_measured(model_name: str | None, session_id: str | None) -> bo
         return False
 
 
+def _has_measured_warm_local_cache(
+    model_name: str | None, session_id: str | None
+) -> bool:
+    """Whether *session* has measured warm local-cache evidence (AC6).
+
+    Reuses the existing measured-residency evidence (``_residency_is_measured``
+    — a ``prompt_progress`` capture or a cached ratio recorded from a previous
+    local response's usage data) and requires a **positive** reusable prefix:
+    a measured cold zero (``cache=0`` / ratio ``0.0``) is not warm. Predicted
+    or restored/save ratios are excluded by ``_residency_is_measured`` itself;
+    no second estimator or re-pricing is introduced (LP-0MXW0AKJB000VA4E AC6).
+    """
+    if not model_name or not session_id:
+        return False
+    try:
+        if not _residency_is_measured(model_name, session_id):
+            return False
+    except Exception:
+        return False
+    try:
+        from proxy.measured_prefill import get_measured_prefill
+
+        measured = get_measured_prefill(model_name, session_id)
+        if measured is not None:
+            ratio = measured.measured_cached_ratio
+            if ratio is not None and float(ratio) > 0.0:
+                return True
+            # A measured record with cache>0 but unusable total is still
+            # positive reuse evidence.
+            if (
+                getattr(measured, "cache", None) is not None
+                and int(measured.cache) > 0
+            ):
+                return True
+    except Exception:
+        pass
+    try:
+        if _get_cached_ratio_source(model_name, session_id) == _CACHED_RATIO_SOURCE_USAGE:
+            return _get_cached_ratio(model_name, session_id) > 0.0
+    except Exception:
+        return False
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Expected-reuse credit from the previous prompt (LP-0MVI2XOTY008Q4UV)
 # ---------------------------------------------------------------------------
@@ -968,6 +1122,17 @@ def _residency_is_measured(model_name: str | None, session_id: str | None) -> bo
 #: today's behaviour is unchanged when no usage data is present.
 _last_prompt_prefix: dict[tuple[str, str], tuple[int, list[str]]] = {}
 
+#: Per-(model, session) *sidecar* measurement: (measured_prompt_tokens,
+#: fingerprints). Kept separately from ``_last_prompt_prefix`` because the
+#: divergence ceiling (``_apply_divergence_ceiling``) deliberately caps the
+#: *routing credit* at the tokens this dispatch proved reusable — which can be
+#: zero after a full re-prefill — while the snapshot being saved still holds the
+#: whole prompt. A snapshot sidecar describes what the KV now contains, so it
+#: must pair the measured prompt size with the recorded fingerprints; reusing
+#: the capped routing value would strand the snapshot as ``missing_sidecar``
+#: (LP-0MXB3EIRL00627QL). Never written from an estimate.
+_last_sidecar_prefix: dict[tuple[str, str], tuple[int, list[str]]] = {}
+
 #: Fraction of the recorded prompt credited at routing time (matches the
 #: sidecar's safety margin; llama.cpp may invalidate its own checkpoints).
 _DEFAULT_PREFIX_CREDIT_MARGIN = 0.9
@@ -984,6 +1149,15 @@ _DEFAULT_PREFIX_CREDIT_MARGIN = 0.9
 #: price holds the prompt to the cold threshold on its real prefill work.
 LARGE_APPEND_BYTES_THRESHOLD_KEY: str = "local_large_append_bytes_threshold"
 
+#: ``local_large_append_bytes_per_token`` (default 4): bytes of message content
+#: per token, used to turn an append's byte size into the tokens it must
+#: prefill (LP-0MXMI4S79001IMJP). Four is the ratio the existing 32 KiB append
+#: threshold already implies (~8 k tokens) and it is calibrated against the
+#: recorded 2026-11-03 incident: 51 945 appended bytes predicted 12 986 new
+#: tokens against 13 002 actually prefilled (0.1 % error).
+LARGE_APPEND_BYTES_PER_TOKEN_KEY: str = "local_large_append_bytes_per_token"
+DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN: int = 4
+
 #: Shipped threshold for the large-append rule: 32 KiB (≈8k tokens) of
 #: appended content. Above it the append alone is a material prefill, so the
 #: measured ratio is not a safe basis for the price. The incident's 51,945-byte
@@ -993,6 +1167,31 @@ DEFAULT_LARGE_APPEND_BYTES_THRESHOLD: int = 32768
 #: Sentinel that disables the large-append rule (``0``, matching the other
 #: threshold knobs in this module): the price is exactly today's.
 DISABLED_LARGE_APPEND_BYTES_THRESHOLD: int = 0
+
+
+def large_append_bytes_per_token(config: dict | None) -> int:
+    """Resolve ``local_large_append_bytes_per_token`` (default 4).
+
+    Values ``<= 0`` are rejected (they would price every token as cached) and
+    fall back to the default, so a malformed knob can only make the price more
+    conservative, never less.
+    """
+    candidates: list[Any] = []
+    if isinstance(config, dict):
+        server_cfg = config.get("server", config)
+        if isinstance(server_cfg, dict):
+            candidates.append(server_cfg.get(LARGE_APPEND_BYTES_PER_TOKEN_KEY))
+        candidates.append(config.get(LARGE_APPEND_BYTES_PER_TOKEN_KEY))
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return DEFAULT_LARGE_APPEND_BYTES_PER_TOKEN
 
 
 def large_append_bytes_threshold(config: dict | None) -> int:
@@ -1242,6 +1441,28 @@ def record_measured_divergence(
         if deficit_ratio < min_ratio:
             return None
 
+        # Only an *optimistic* admission can be disproved by the measurement.
+        # A cold-priced turn (admission already charged almost the whole
+        # prompt as new) has no predicted reuse to correct: the prompt it just
+        # prefilled is now resident and must become the next turn's recorded
+        # prefix. Treating that cold prefill as a divergence capped the fresh
+        # record to ``cache=0`` and left returning local-history sessions
+        # refused as ``measured`` ``n_past_actual=0`` even though their
+        # snapshot was on disk (this item, AC2). The threshold is the same
+        # ``min_deficit_ratio``: if the admission itself predicted less reuse
+        # than the divergence threshold, there is nothing material to correct.
+        if priced_new_tokens is not None:
+            try:
+                priced = float(priced_new_tokens)
+            except (TypeError, ValueError):
+                priced = None
+            if priced is not None and math.isfinite(priced) and priced >= 0.0:
+                predicted_cached_ratio = max(
+                    0.0, (float(total_tokens) - priced) / float(total_tokens)
+                )
+                if predicted_cached_ratio < min_ratio:
+                    return None
+
         now = time.monotonic()
         correction = DivergenceCorrection(
             reusable_tokens=cache_tokens,
@@ -1464,6 +1685,13 @@ def record_prompt_prefix(
         logger.debug("record_prompt_prefix failed", exc_info=True)
         return
     key = (model_name, session_id)
+    # Keep the *uncapped* measured prompt for sidecar pairing before the
+    # routing-credit ceiling is applied. The ceiling answers "how much may the
+    # next turn be credited?", not "how many tokens does the snapshot hold?"
+    # (LP-0MXB3EIRL00627QL).
+    record_sidecar_prefix_measurement(
+        model_name, session_id, tokens, fingerprints=fingerprints
+    )
     tokens = _apply_divergence_ceiling(model_name, session_id, tokens)
     if key not in _last_prompt_prefix and len(_last_prompt_prefix) >= _MAX_CACHED_RATIO_ENTRIES:
         try:
@@ -1472,6 +1700,87 @@ def record_prompt_prefix(
         except (StopIteration, KeyError):
             pass
     _last_prompt_prefix[key] = (tokens, fingerprints)
+
+
+def record_sidecar_prefix_measurement(
+    model_name: str | None,
+    session_id: str | None,
+    prompt_tokens: int,
+    messages: list | None = None,
+    *,
+    fingerprints: list[str] | None = None,
+) -> bool:
+    """Record the measured prompt that a snapshot sidecar may claim.
+
+    A sidecar's ``cached_tokens`` must describe what the saved KV cache
+    actually holds, so it may only be written from a measurement. Unlike
+    ``_last_prompt_prefix`` (whose value the divergence ceiling caps for
+    routing credit), this store keeps the **measured** prompt size so an
+    eviction or router save can pair a snapshot whose routing credit was
+    corrected to zero after a full re-prefill. It is also written when a
+    completed local turn carried no extractable usage block but llama-server's
+    ``prompt_progress`` reported the exact prompt size (``n_tokens``).
+
+    *fingerprints* lets a caller that already holds the message digests avoid
+    recomputing them (the usage path). Never raises; a metric path must not
+    break a stream. Returns ``True`` when a record was stored.
+    """
+    if not model_name or not session_id:
+        return False
+    try:
+        tokens = int(prompt_tokens or 0)
+    except (TypeError, ValueError):
+        return False
+    if tokens <= 0:
+        return False
+    try:
+        if fingerprints is None:
+            from proxy.slot_cache_ratio import message_fingerprints
+
+            fingerprints = message_fingerprints(messages)
+        stored = list(fingerprints or [])
+        if not stored:
+            return False
+    except Exception:
+        logger.debug("record_sidecar_prefix_measurement failed", exc_info=True)
+        return False
+    key = (model_name, session_id)
+    if (
+        key not in _last_sidecar_prefix
+        and len(_last_sidecar_prefix) >= _MAX_CACHED_RATIO_ENTRIES
+    ):
+        try:
+            oldest = next(iter(_last_sidecar_prefix))
+            _last_sidecar_prefix.pop(oldest, None)
+        except (StopIteration, KeyError):
+            pass
+    _last_sidecar_prefix[key] = (tokens, stored)
+    return True
+
+
+def get_sidecar_prefix_measurement(
+    model_name: str | None, session_id: str | None
+) -> tuple[int, list[str]] | None:
+    """Return ``(measured_prompt_tokens, fingerprints)`` for a sidecar, or ``None``.
+
+    This is the uncapped counterpart to :func:`get_recorded_prompt_prefix`: the
+    token count is the measured prompt size (usage block or llama-server's
+    ``prompt_progress`` total), never an estimate. An entry with no positive
+    count or no fingerprints is treated as absent (nothing to pair).
+    """
+    if not model_name or not session_id:
+        return None
+    record = _last_sidecar_prefix.get((model_name, session_id))
+    if record is None:
+        return None
+    try:
+        tokens, fingerprints = record
+        tokens = int(tokens or 0)
+    except (TypeError, ValueError):
+        return None
+    if tokens <= 0 or not fingerprints:
+        return None
+    return tokens, list(fingerprints)
 
 
 def expected_cached_ratio(
@@ -1538,32 +1847,35 @@ def expected_cached_ratio(
     except Exception:
         logger.debug("prefix credit check failed", exc_info=True)
         return measured
-    # Large-append rule (LP-0MW81DLWY003XOZ2): a single message can append a
-    # large block of genuinely new work, which the previous response's measured
-    # ratio cannot see — it describes how much of the *previous* prompt was
-    # cached. Above the configured append size the price is forced to a full
-    # prefill (``cached_ratio = 0``), so the cold threshold is evaluated on the
-    # real prefill work instead of a ratio that was never about this content.
-    # ``0`` disables the rule (sentinel) and restores the previous price.
+    # Large-append rule (LP-0MW81DLWY003XOZ2, corrected by LP-0MXMI4S79001IMJP):
+    # a single message can append a large block of genuinely new work, which the
+    # previous response's measured ratio cannot see — it describes how much of
+    # the *previous* prompt was cached. The rule's purpose is that **the append
+    # is never credited as cached**; it is not that the whole conversation is
+    # priced cold. Pricing the whole prompt cold throws away a resident prefix
+    # llama-server will reuse: measured 2026-12-13/14, 1 086 force-colds on a
+    # median 111 486-byte append (~27.9 k tokens) against a 32 768-byte
+    # threshold, 886 of them within 10 s of a size refusal in the same session.
+    #
+    # So the append bounds the price instead of replacing it: at most
+    # ``estimate - appended_tokens`` tokens can be served from the resident
+    # prefix, which caps the ratio at ``1 - appended_tokens / estimate``. The
+    # append itself still earns zero credit, and a prompt that is *entirely*
+    # append still prices 0.0 exactly as before. ``0`` (threshold) disables the
+    # rule (sentinel) and restores the previous price.
+    append_cap: float | None = None
+    appended_bytes = 0
+    appended_tokens = 0
     try:
         from proxy.slot_cache_ratio import appended_content_bytes
 
         threshold = large_append_bytes_threshold(server_config)
         if threshold > 0:
-            appended = appended_content_bytes(messages, fingerprints)
-            if appended > threshold:
-                # One stable line so a session that is suddenly priced cold is
-                # explainable (the price, not the measurement, changed).
-                logger.info(
-                    "routing_large_append_full_prefill model=%s session=%s "
-                    "appended_bytes=%d threshold=%d estimated_tokens=%d",
-                    model_name,
-                    session_id or "unknown",
-                    appended,
-                    threshold,
-                    estimate,
-                )
-                return 0.0
+            appended_bytes = appended_content_bytes(messages, fingerprints)
+            if appended_bytes > threshold:
+                per_token = large_append_bytes_per_token(server_config)
+                appended_tokens = -(-appended_bytes // per_token)  # ceil
+                append_cap = max(0.0, 1.0 - appended_tokens / float(estimate))
     except Exception:
         logger.debug("large-append check failed", exc_info=True)
     credit_tokens = min(prev_tokens, estimate)
@@ -1574,7 +1886,46 @@ def expected_cached_ratio(
         model_name, session_id, credit_tokens
     )
     credit = min(1.0, margin * credit_tokens / estimate)
-    return max(measured, credit)
+    price = max(measured, credit)
+    if append_cap is None:
+        return price
+    capped = min(price, append_cap)
+    # Two stable lines, so a session that is suddenly priced cold stays
+    # explainable and the two cases never share a name: ``full_prefill`` keeps
+    # its deployed meaning (nothing can be credited — the append is the whole
+    # prompt, or the resident prefix earns no credit), while ``capped`` says the
+    # append, not the measurement, bounded the price.
+    if capped <= 0.0:
+        logger.info(
+            "routing_large_append_full_prefill model=%s session=%s "
+            "appended_bytes=%d threshold=%d estimated_tokens=%d "
+            "appended_tokens=%d append_cap=%.4f ratio_after=%.4f",
+            model_name,
+            session_id or "unknown",
+            appended_bytes,
+            threshold,
+            estimate,
+            appended_tokens,
+            append_cap,
+            capped,
+        )
+    else:
+        logger.info(
+            "routing_large_append_capped model=%s session=%s "
+            "appended_bytes=%d threshold=%d estimated_tokens=%d "
+            "appended_tokens=%d append_cap=%.4f ratio_after=%.4f "
+            "ratio_before=%.4f",
+            model_name,
+            session_id or "unknown",
+            appended_bytes,
+            threshold,
+            estimate,
+            appended_tokens,
+            append_cap,
+            capped,
+            price,
+        )
+    return capped
 
 
 def clear_cached_ratio_for_session(session_id: str | None) -> None:
@@ -1595,6 +1946,8 @@ def clear_cached_ratio_for_session(session_id: str | None) -> None:
     # sidecar are being discarded, so no credit may survive (LP-0MVI2XOTY008Q4UV).
     for key in [k for k in _last_prompt_prefix if k[1] == session_id]:
         _last_prompt_prefix.pop(key, None)
+    for key in [k for k in _last_sidecar_prefix if k[1] == session_id]:
+        _last_sidecar_prefix.pop(key, None)
     # A divergence correction derived from that prefix's measurement is
     # invalid for the same reason (LP-0MW81DS4W008DKDV AC3).
     clear_divergence_feedback(None, session_id)
@@ -1687,7 +2040,7 @@ def _estimate_prompt_tokens_for_routing(body_json: dict, tokenizer=None) -> int:
         body_json: Parsed request body.
         tokenizer: Optional native tokenizer (e.g. from
             ``_get_tokenizer_for_model``). When provided, counts with it
-            directly (exact Qwen3-native counts); falls back to tiktoken
+            directly (exact Qwen-native counts); falls back to tiktoken
             on any encode error.
     """
     if not isinstance(body_json, dict):
@@ -1738,7 +2091,7 @@ def _estimate_prompt_tokens_for_routing(body_json: dict, tokenizer=None) -> int:
     if not parts:
         return 0
 
-    # Primary path: native tokenizer when provided (exact Qwen3 counts).
+    # Primary path: native tokenizer when provided (exact Qwen counts).
     if tokenizer is not None:
         try:
             text = " ".join(parts)
@@ -1814,8 +2167,8 @@ def _get_token_estimate_multiplier(config: dict, model_config: dict | None = Non
 
     Accounts for tokenizer mismatch between tiktoken (cl100k) and the local
     model's native tokenizer. The ctx-size evaluation (LP-0MSAOQTJS000FFVM)
-    found cl100k undercounts Qwen3 native tokens ~1.69x for dense prose, so
-    routing clamps and the persistence cap must compare Qwen3-native token
+    found cl100k undercounts Qwen native tokens ~1.69x for dense prose, so
+    routing clamps and the persistence cap must compare Qwen-native token
     counts (LP-0MSEGPO77005CYCQ F2).
 
     Resolution order:
@@ -1945,7 +2298,7 @@ def _get_active_local_slots(config: dict) -> int:
     """Return the number of currently active local slots.
 
     The slot count is a single definition: the ``server`` block's
-    ``session_slot_pool_size`` (shipped value 2). The per-mode profiles are
+    ``session_slot_pool_size`` (shipped value 4 since LP-0MXXWGOKK004NA6U). The per-mode profiles are
     retired (LP-0MVDT94F0003VHUA), so there is no fast/cheap distinction left;
     the historical "default/fast: 3, cheap: 2" pairs described profiles that no
     longer exist. The time-based slot scheduler was removed (operator-directed
@@ -2106,7 +2459,7 @@ _DEFAULT_SUMMARIZER_RETRY_DELAY_SECONDS = 0.5
 # ``null`` disables the override (use the upstream default).
 _DEFAULT_SUMMARIZER_REASONING_EFFORT = "minimal"
 
-# Disable Qwen3 "thinking" for the local summarizer via the llama-server
+# Disable Qwen "thinking" for the local summarizer via the llama-server
 # ``chat_template_kwargs.enable_thinking`` request flag (LP-0MU58PBRD004OV1I).
 # Configurable via ``server.summarizer_disable_thinking``.
 _DEFAULT_SUMMARIZER_DISABLE_THINKING = True
@@ -2128,7 +2481,7 @@ _DEFAULT_SUMMARIZER_DISABLE_THINKING = True
 #     message (see proxy/compaction_summarizer.py:build_local_summarizer).
 # Keeping Pi's wording verbatim closes the prompt-quality gap from the
 # compaction comparison (docs/session-compaction-pi-comparison.md §5.1) and
-# avoids format drift across the local Qwen3 and future remote `compact`
+# avoids format drift across the local Qwen and future remote `compact`
 # (Muse → DeepSeek, LP-0MTT0O74N009E7N2) paths. Operators may override this
 # system prompt per-installation by dropping a file at
 # .sorraAgents/prompts/compaction-summarizer.txt (see
@@ -2252,7 +2605,7 @@ def compaction_config(config: dict) -> dict:
         A dict with keys:
             - trigger_ratio (float): Compaction trigger ratio.
             - summarizer_model_type (str): "local" or "remote".
-            - summarizer_model_name (str): Model identifier (e.g. "Qwen3").
+            - summarizer_model_name (str): Model identifier (e.g. "Qwen").
             - summarizer_ctx_size (int): Context size for the summariser.
             - summarizer_max_tokens (int): Max output tokens for summary.
             - summarizer_system_prompt (str): Dedicated system prompt.
@@ -2284,7 +2637,7 @@ def compaction_config(config: dict) -> dict:
     if not isinstance(model_cfg, dict):
         model_cfg = {}
     summarizer_model_type = model_cfg.get("type", "local")
-    summarizer_model_name = model_cfg.get("llama_model", "Qwen2.5-7B")
+    summarizer_model_name = model_cfg.get("llama_model", "Qwen")
 
     # Summariser context size
     ctx_size = server.get("summarizer_ctx_size")
@@ -2314,7 +2667,7 @@ def compaction_config(config: dict) -> dict:
     if isinstance(reasoning_effort, str):
         reasoning_effort = reasoning_effort.strip() or None
 
-    # Disable local Qwen3 thinking for the summarizer (chat-template flag)
+    # Disable local Qwen thinking for the summarizer (chat-template flag)
     disable_thinking = server.get("summarizer_disable_thinking")
     if disable_thinking is None:
         disable_thinking = config.get("summarizer_disable_thinking")
@@ -2657,7 +3010,7 @@ def _effective_large_context_thresholds(config: dict) -> tuple[int, int]:
         # The per-mode ratios are retired (0 → disabled) and the mode axis is
         # gone (LP-0MVDT94F0003VHUA), so one unified ratio profile applies at
         # ANY slot count — the pool size (``session_slot_pool_size``, currently
-        # 2) does not select a ratio set.
+        # 4) does not select a ratio set.
         try:
             _hard_cap = compute_hard_routing_cap("fast", config)
         except Exception:
@@ -3021,7 +3374,7 @@ async def _estimate_effective_prompt_tokens_for_routing(
     - existing session history token estimate (if a session header resolves)
 
     ``tokenizer`` (optional native tokenizer, LP-0MSEQ71IF0003FRT) is passed
-    through to both estimates so routing clamps compare Qwen3-native counts
+    through to both estimates so routing clamps compare Qwen-native counts
     consistently with the persistence cap.
     """
     estimated_tokens = _estimate_prompt_tokens_for_routing(body_json, tokenizer=tokenizer)
@@ -3061,6 +3414,64 @@ async def _estimate_effective_prompt_tokens_for_routing(
         return max(estimated_tokens, session_tokens)
     except Exception:
         return estimated_tokens
+
+
+async def _projected_dispatch_tokens(
+    request,
+    body_json: dict,
+    estimated_tokens: int,
+    tokenizer=None,
+) -> int | None:
+    """Project the token size of the body the dispatcher will actually send.
+
+    A returning session does **not** resend its conversation: ``_handle_session``
+    forwards only the delta (``delta_messages``) once the stored history matches.
+    The residency ladder can only price what is sent, so this projects that
+    body's size from the same session store and the same ``compute_delta`` the
+    dispatcher itself uses.
+
+    Returns ``None`` — keeping the pre-change full-prompt pricing — whenever a
+    projection is not justified: no request/session header, no store, no stored
+    history, a history mismatch, an empty delta, or a projection that is not
+    smaller than the conversation. Fail-open by contract: any exception reads
+    as "cannot project", never as an error and never as a fabricated delta.
+    """
+    try:
+        from proxy.session import _resolve_session_id_header
+
+        session_id, _ = _resolve_session_id_header(getattr(request, "headers", {}))
+        if not session_id:
+            return None
+
+        import proxy.server as _srv
+
+        session_manager = getattr(_srv, "session_manager", None)
+        if session_manager is None:
+            return None
+
+        session = await session_manager.get(session_id)
+        if session is None:
+            return None
+
+        stored = getattr(session, "messages", None)
+        incoming = body_json.get("messages") if isinstance(body_json, dict) else None
+        if not isinstance(stored, list) or not stored:
+            return None
+        if not isinstance(incoming, list) or not incoming:
+            return None
+
+        delta, history_matches = session_manager.compute_delta(stored, incoming)
+        if not history_matches or not delta:
+            return None
+
+        dispatch_tokens = _estimate_prompt_tokens_for_routing(
+            {"messages": delta}, tokenizer=tokenizer
+        )
+        if dispatch_tokens <= 0 or dispatch_tokens >= int(estimated_tokens):
+            return None
+        return int(dispatch_tokens)
+    except Exception:
+        return None
 
 
 class _RoutingEstimateCache:
@@ -3183,12 +3594,43 @@ IDLE_OVERRIDABLE_SKIP_REASONS: tuple[str, ...] = (
 )
 
 #: Provenance of a residency measurement, reported in the admission log line.
-RESIDENCY_SOURCE_MEASURED = "measured"       # live context_tokens from /slots
+RESIDENCY_SOURCE_MEASURED = "measured"       # live cached prefix from /slots
 RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH = "measured_last_dispatch"
+#: A live slot measured exactly 0 but the session has a **recorded prefix**
+#: whose message fingerprints still prefix-match the incoming conversation, so
+#: the restored snapshot the dispatcher is about to load is priced from that
+#: record instead of the empty slot (LP-0MXI6I52V0027124 D2).
+RESIDENCY_SOURCE_RECORDED_PREFIX = "recorded_prefix"
+#: The router's own routing credit (:func:`expected_cached_ratio`) — the ratio
+#: it already trusts and logs as ``routing_check cached_ratio=``. Covers the
+#: case the in-memory record cannot: a prefix restored from the **disk
+#: sidecar** by :func:`proxy.slot_cache_ratio.seed_cached_ratio`, which is how
+#: 82 % of restores are found (LP-0MXI6I52V0027124).
+RESIDENCY_SOURCE_ROUTING_CREDIT = "routing_credit"
+#: A prefix measured by *another* session whose message fingerprints still cover
+#: this conversation (LP-0MXLSILDX006NBWU). llama-server's prompt cache is global,
+#: so this warmth is real even when this session's own slot is empty — which is
+#: exactly when the per-session rungs above cannot help.
+RESIDENCY_SOURCE_CROSS_SESSION = "cross_session"
+
+#: Why a cross-session warmth credit did not decide the verdict
+#: (LP-0MXM4UGM6004UVXZ). Closed on purpose: a free-text reason would recreate the
+#: ambiguity these fields remove.
+WARMTH_DECLINE_OWN_SUFFICIENT = "own_ratio_sufficient"
+WARMTH_DECLINE_NOT_BETTER = "credit_not_better"
+WARMTH_DECLINE_BELOW_MIN = "below_min_ratio"
+WARMTH_DECLINE_NOT_REACHED = "not_reached"
+
+WARMTH_DECLINE_REASONS = (
+    WARMTH_DECLINE_OWN_SUFFICIENT,
+    WARMTH_DECLINE_NOT_BETTER,
+    WARMTH_DECLINE_BELOW_MIN,
+    WARMTH_DECLINE_NOT_REACHED,
+)
 #: ``measured_last_dispatch``: the last local dispatch's measured ``total``
 #: (``proxy.measured_prefill``) for the ``(model, session)`` pair. The next
 #: *measurement* rung when the deployed llama.cpp build reports no per-slot
-#: ``context_tokens`` (LP-0MVT2PY3J00077W6).
+#: cached-prefix field (LP-0MVT2PY3J00077W6).
 RESIDENCY_SOURCE_SESSION_SLOT = "session_slot"  # owns the slot, size unknown
 RESIDENCY_SOURCE_NON_RESIDENT = "non_resident"  # owns no slot (view is fresh)
 RESIDENCY_SOURCE_UNKNOWN = "unknown"            # no fresh view and no ownership
@@ -3292,6 +3734,12 @@ class ResidentPrefixFacts:
     slot_owner_session: str | None
     source: str
     view_known: bool = False
+    #: ``residency_snapshot_age_s=`` provenance (LP-0MXBECMTA006JU7R): the age
+    #: of the residency view this decision was actually measured against, from
+    #: the same :attr:`proxy.residency.ResidencyView.snapshot_age` the ladder
+    #: read. ``None`` when no snapshot exists (never ``0.0``, which would read
+    #: as a snapshot taken at decision time).
+    snapshot_age: float | None = None
     #: ``measurement=`` provenance: ``MEASUREMENT_MEASURED`` when the ratio
     #: came from a real measurement, otherwise one of the closed
     #: ``unavailable:<reason>`` values (see :func:`measurement_reason`).
@@ -3299,10 +3747,29 @@ class ResidentPrefixFacts:
 
     @property
     def resident(self) -> bool:
-        """True when the session owns a slot (measured or restore path)."""
+        """True when the session has a reusable prefix (measured or restore path).
+
+        This is a *closed whitelist*, and a source missing from it can never
+        admit: the ladder refuses at ``elif not facts.resident`` **before** it
+        ever compares ``reuse_ratio`` to ``min_ratio``. Adding a rung therefore
+        means adding its source here — the recorded-prefix and routing-credit
+        rungs shipped without doing so and refused 19 decisions carrying
+        ``reuse_ratio`` up to 0.73 (2011-12-11, LP-0MXI6I52V0027124), which is
+        what this membership and its test exist to prevent.
+        """
         return self.source in (
             RESIDENCY_SOURCE_MEASURED,
             RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
+            # Restore-path bases (LP-0MXI6I52V0027124). Both describe a prefix
+            # the dispatcher restores for this session: the recorded one is
+            # fingerprint-checked against the incoming conversation, and the
+            # routing credit was validated the same way when it was seeded.
+            # ``session_slot`` above is weaker than either — pure ownership with
+            # no measurement at all — so excluding these two while admitting
+            # that one would be incoherent.
+            RESIDENCY_SOURCE_RECORDED_PREFIX,
+            RESIDENCY_SOURCE_ROUTING_CREDIT,
+            RESIDENCY_SOURCE_CROSS_SESSION,
             RESIDENCY_SOURCE_SESSION_SLOT,
         )
 
@@ -3317,7 +3784,7 @@ def measurement_reason(
 
     Deterministic precedence (LP-0MVT2Q1SD009JLKD), first match wins:
 
-    1. a **measured** source (live ``context_tokens`` or the last measured
+    1. a **measured** source (live cached prefix or the last measured
        dispatch) ⇒ ``measured`` — a real measurement needs no reason, and the
        capture rollback never re-labels one;
     2. a **slot-owning** session (``session_slot``) ⇒
@@ -3362,6 +3829,244 @@ def _closed_measurement_value(measurement: str | None) -> str:
     if isinstance(measurement, str) and measurement in MEASUREMENT_VOCABULARY:
         return measurement
     return MEASUREMENT_UNAVAILABLE_STALE_VIEW
+
+
+#: ``residency_cause=`` vocabulary (LP-0MXB3EN05005IIVL AC1). A
+#: ``resident_prefix_insufficient`` line carries exactly one of these, so the
+#: two causes that were previously separable only by joining
+#: ``slot_owner_session`` against ``session=`` are readable from the line
+#: alone. The 48 h baseline had 5,916 such decisions, 5,881 of them
+#: foreign-lease (99.4 %):
+#:
+#: - ``foreign_lease`` — the session owns no slot and the pool's occupant is a
+#:   *different* session, named by ``slot_owner_session=``. The candidate slot
+#:   was leased to another session, so this is not a genuinely cold prompt.
+#: - ``not_resident`` — the session owns no slot and no foreign owner is known
+#:   (a fresh view with an empty/unowned pool): the refusal is a genuine
+#:   measured zero of this session's reusable prefix.
+#: - ``measured_zero`` — the session owns its own slot but the *measured*
+#:   reusable ratio is below ``min_ratio=`` (the measured-insufficiency
+#:   refusal), including a genuine measured zero.
+RESIDENCY_CAUSE_FOREIGN_LEASE: str = "foreign_lease"
+RESIDENCY_CAUSE_NOT_RESIDENT: str = "not_resident"
+RESIDENCY_CAUSE_MEASURED_ZERO: str = "measured_zero"
+
+#: The whole closed vocabulary: ``residency_cause=`` is exactly one of these
+#: when it appears on a ``resident_prefix_insufficient`` line.
+RESIDENCY_CAUSE_VOCABULARY: tuple[str, ...] = (
+    RESIDENCY_CAUSE_FOREIGN_LEASE,
+    RESIDENCY_CAUSE_NOT_RESIDENT,
+    RESIDENCY_CAUSE_MEASURED_ZERO,
+)
+
+
+def residency_cause(facts, session_id: str | None = None) -> str | None:
+    """The ``residency_cause=`` token that explains one residency refusal.
+
+    The attribution is *derived from the same facts the verdict used* — never a
+    re-measurement and never a routing input (behaviour-neutral: the refusal
+    and the chosen provider are unchanged; only the line gains a field):
+
+    - a session that owns its slot and still fails the gate is a **measured**
+      insufficiency (``measured_zero``) — the reusable ratio is zero or below
+      ``min_ratio=``;
+    - a session that owns no slot is a **foreign lease** (``foreign_lease``)
+      when a different session is named as the pool's occupant, and otherwise
+      **genuinely non-resident** (``not_resident``).
+
+    ``None`` (no residency facts at all) reports no cause: there is nothing to
+    attribute. Never raises: a metric derivation must not become an admission
+    failure mode.
+    """
+    if facts is None:
+        return None
+    try:
+        if getattr(facts, "resident", False):
+            return RESIDENCY_CAUSE_MEASURED_ZERO
+        owner = getattr(facts, "slot_owner_session", None)
+        if owner and owner != session_id:
+            return RESIDENCY_CAUSE_FOREIGN_LEASE
+        return RESIDENCY_CAUSE_NOT_RESIDENT
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def _closed_residency_cause(cause: str | None) -> str | None:
+    """Normalise *cause* into the closed vocabulary (``None`` stays ``None``).
+
+    A future producer that sets an unrecognised value must not widen the
+    vocabulary or masquerade as a documented cause: an out-of-vocabulary string
+    is reported as ``not_resident`` (the refusal happened without a known
+    foreign owner), never logged as free text. ``None`` (no residency facts)
+    remains absent.
+    """
+    if cause is None:
+        return None
+    if isinstance(cause, str) and cause in RESIDENCY_CAUSE_VOCABULARY:
+        return cause
+    return RESIDENCY_CAUSE_NOT_RESIDENT
+
+
+#: ``no_slot_cause=`` vocabulary (LP-0MXHNB0N2002WBOT AC2). A
+#: ``measurement=unavailable:no_slot`` line carries exactly one of these,
+#: derived from the admission's **acquisition outcome** — never from the
+#: decision ordering, which the adjudication item LP-0MXHNBAPZ002Y9HP refuted
+#: (candidate-first admission is exercised on every decision):
+#:
+#: - ``first_dispatch`` — the session holds no slot and the configured pool was
+#:   not full: this admission's session simply had no slot yet (the first
+#:   dispatch of a turn, or a deployment without slot bookkeeping);
+#: - ``pool_exhausted`` — every slot of the configured pool is registered as
+#:   held by another session, so the candidate acquisition could not assign
+#:   one. The line also names the holders and their ages
+#:   (``no_slot_holders=<session>@slot<id>:<age>s,…``), which is the
+#:   starvation/leak evidence H2's reframing needs;
+#: - ``reassigned_in_turn`` — a candidate was acquired before the verdict and
+#:   the registry no longer held it when the residency facts were resolved
+#:   (released or re-assigned within the same admission).
+NO_SLOT_CAUSE_FIRST_DISPATCH: str = "first_dispatch"
+NO_SLOT_CAUSE_POOL_EXHAUSTED: str = "pool_exhausted"
+NO_SLOT_CAUSE_REASSIGNED_IN_TURN: str = "reassigned_in_turn"
+
+#: The whole closed vocabulary, in report order.
+NO_SLOT_CAUSE_VOCABULARY: tuple[str, ...] = (
+    NO_SLOT_CAUSE_FIRST_DISPATCH,
+    NO_SLOT_CAUSE_POOL_EXHAUSTED,
+    NO_SLOT_CAUSE_REASSIGNED_IN_TURN,
+)
+
+
+def no_slot_cause(
+    *,
+    candidate_acquired: bool,
+    pool_size: int,
+    holder_count: int,
+) -> str:
+    """Return the ``no_slot_cause=`` token for one unmeasurable admission.
+
+    The three causes are exactly the acquisition outcomes the admission
+    already holds:
+
+    - a candidate handed back by the acquisition is
+      ``reassigned_in_turn`` — the registry lost it between acquisition and
+      resolution (a release or a change of hands inside the same admission), so
+      this is the re-assignment race, not a cold pool;
+    - no candidate and every slot of the configured pool registered as held is
+      ``pool_exhausted`` (starvation/leak — see ``no_slot_holders=``);
+    - anything else — no candidate while a slot was free, or no slot
+      bookkeeping at all — is ``first_dispatch``: the session simply had no
+      slot at decision time.
+
+    Never raises: a metric derivation must not become an admission failure
+    mode.
+    """
+    try:
+        if candidate_acquired:
+            return NO_SLOT_CAUSE_REASSIGNED_IN_TURN
+        if pool_size > 0 and holder_count >= pool_size:
+            return NO_SLOT_CAUSE_POOL_EXHAUSTED
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return NO_SLOT_CAUSE_FIRST_DISPATCH
+
+
+def _closed_no_slot_cause(cause: str | None) -> str | None:
+    """Normalise *cause* into the closed vocabulary (``None`` stays ``None``).
+
+    A future producer that sets an unrecognised value must not widen the
+    vocabulary or masquerade as a documented cause: an out-of-vocabulary string
+    is reported as ``first_dispatch`` (no slot was held, nothing named the
+    cause), never logged as free text. ``None`` (no residency facts at all —
+    the ladder is disabled) remains absent, so a disabled ladder logs no
+    ``no_slot_cause=`` at all.
+    """
+    if cause is None:
+        return None
+    if isinstance(cause, str) and cause in NO_SLOT_CAUSE_VOCABULARY:
+        return cause
+    return NO_SLOT_CAUSE_FIRST_DISPATCH
+
+
+def _closed_refresh_outcome(outcome: str | None) -> str:
+    """Normalise *outcome* into the closed ``residency_refresh_outcome=`` set.
+
+    The published field is always exactly one value from
+    :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY` (imported from
+    ``proxy.observability``, the record's owner). A future producer's
+    unrecognised or missing value reports ``absent`` — no refresh evidence —
+    so the vocabulary cannot widen silently.
+    """
+    if isinstance(outcome, str) and outcome in RESIDENCY_REFRESH_OUTCOME_VOCABULARY:
+        return outcome
+    return RESIDENCY_REFRESH_OUTCOME_ABSENT
+
+
+def _closed_residency_snapshot_age(age) -> str:
+    """Render the decision-time snapshot age as ``<seconds 3dp>`` or ``none``.
+
+    Derived from the same :attr:`proxy.residency.ResidencyView.snapshot_age`
+    the ladder read (carried on ``ResidentPrefixFacts.snapshot_age``). A
+    missing/None age — no snapshot exists, or the residency gate is disabled —
+    reports ``none`` and never ``0.000``, which would read as a snapshot taken
+    at decision time (the opposite of "never sampled").
+    """
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return "none"
+    value = float(age)
+    if not math.isfinite(value) or value < 0.0:
+        return "none"
+    return f"{value:.3f}"
+
+
+def _no_slot_attribution(
+    candidate_slot,
+    *,
+    endpoint: str | None = None,
+    server_config: dict | None = None,
+) -> tuple[str, str]:
+    """Return ``(cause, holders)`` for a ``measurement=unavailable:no_slot`` line.
+
+    Derived only from state the admission already holds — the candidate
+    acquisition outcome (``candidate_slot`` is ``None`` when none was
+    assigned), the configured pool size and the live ownership registry — so
+    the attribution is a pure reading of the same evidence the verdict used,
+    never a re-measurement and never a routing input. ``holders`` is the
+    ``<session>@slot<id>:<age>s,…`` list (or ``none``) named on a
+    ``pool_exhausted`` line only.
+
+    Never raises and never refuses local work: any failure reads as
+    ``first_dispatch`` with no holders, the least-specific honest explanation.
+    """
+    try:
+        candidate_acquired = candidate_slot is not None
+        pool_size = 0
+        holders: tuple[tuple[int, str, float], ...] = ()
+        if not candidate_acquired:
+            from proxy.session import candidate_pool_size, slot_pool_holders
+
+            pool_size = candidate_pool_size(server_config)
+            holders = slot_pool_holders(endpoint)
+        in_pool = [
+            (slot_id, owner, age)
+            for slot_id, owner, age in holders
+            if pool_size > 0 and 0 <= slot_id < pool_size
+        ]
+        cause = no_slot_cause(
+            candidate_acquired=candidate_acquired,
+            pool_size=pool_size,
+            holder_count=len({slot_id for slot_id, _owner, _age in in_pool}),
+        )
+        holders_text = (
+            ",".join(
+                f"{owner}@slot{slot_id}:{age:.1f}s"
+                for slot_id, owner, age in in_pool
+            )
+            if cause == NO_SLOT_CAUSE_POOL_EXHAUSTED
+            else "none"
+        )
+        return cause, holders_text or "none"
+    except Exception:  # pragma: no cover - defensive
+        return NO_SLOT_CAUSE_FIRST_DISPATCH, "none"
 
 
 def _server_section(config: dict | None) -> dict | None:
@@ -3480,11 +4185,21 @@ def _acquire_admission_candidate(
     if not session_id:
         return None
     try:
-        from proxy.session import acquire_slot_candidate, candidate_pool_size
+        from proxy.session import (
+            acquire_slot_candidate,
+            candidate_pool_size,
+            reap_idle_slot_owners,
+        )
 
         pool_size = candidate_pool_size(server_config)
         if pool_size <= 0:
             return None
+        # Liveness before admission (LP-0MXHNBSR0001E88G AC3/AC5): a binding
+        # whose holder is no longer live and whose age exceeds
+        # ``server.slot_owner_ttl_s`` is a stale registry entry, not a lease.
+        # Reaping here — never raising, and never before the TTL — is what lets
+        # a starved pool recover on its own instead of waiting for a restart.
+        reap_idle_slot_owners(server_config)
         return acquire_slot_candidate(
             session_id, endpoint=endpoint, pool_size=pool_size
         )
@@ -3604,6 +4319,138 @@ def _measured_capture_enabled(server_config=None) -> bool:
         return False
 
 
+def _recorded_prompt_prefix_facts(
+    model_name: str | None,
+    session_id: str | None,
+    messages: Sequence | None,
+    estimated_tokens: int,
+    *,
+    server_config: dict | None = None,
+    endpoint: str | None = None,
+) -> int | None:
+    """The recorded prefix token count, only when it can still be delivered.
+
+    LP-0MXI6I52V0027124, bounded by LP-0MXNCZJF3004O8VE. The recorded prefix is
+    what the slot snapshot holds for this session; it can price a restored
+    dispatch only while its message fingerprints still prefix-match the incoming
+    conversation. Any mismatch, a missing record, or any exception reads as *no
+    measurement* — never as a fabricated prefix.
+
+    Two further bounds make the credit evidence about the **present** rather than
+    the past, because a record alone proved insufficient: measured 2026-12-14,
+    6 of 18 `measured_cache_abort` events followed a `recorded_prefix` credit,
+    with deficits 0.40–0.86 — the engine reused far less than the record
+    promised.
+
+    1. **Message coverage.** The record describes ``len(fingerprints)`` messages;
+       a snapshot holding 9 of 66 can serve at most 9/66 of the prompt, so the
+       credit is capped at ``coverage × estimated_tokens``. This is the same
+       bound the sidecar credit uses (LP-0MXN6C33G006WO59).
+    2. **Restorability.** When the slot path is configured, a record whose
+       snapshot file is absent earns nothing (the dispatcher would restore
+       nothing), and one older than ``session_slot_ratio_ttl_seconds`` earns
+       nothing. When the path is *not* configured the check is skipped (fail
+       open) — the bound is never invented from absent data.
+    """
+    if not model_name or not session_id or not messages:
+        return None
+    try:
+        from proxy.slot_cache_ratio import (
+            message_fingerprints,
+            prefix_matches,
+            ttl_seconds,
+        )
+
+        recorded = get_recorded_prompt_prefix(model_name, session_id)
+        if not recorded:
+            return None
+        tokens, fingerprints = recorded
+        if int(tokens) <= 0:
+            return None
+        incoming = list(messages)
+        if not prefix_matches(fingerprints, message_fingerprints(incoming)):
+            return None
+
+        # (1) Message coverage — the record's promise cannot exceed its reach.
+        stored_messages = len(fingerprints) if isinstance(fingerprints, (list, tuple)) else 0
+        credit = int(tokens)
+        coverage = None
+        if stored_messages > 0 and incoming:
+            coverage = min(1.0, stored_messages / float(len(incoming)))
+            bounded = int(min(credit, round(coverage * float(estimated_tokens))))
+            if bounded != credit:
+                # The applied coverage bound is logged on the rung itself
+                # (LP-0MXNCZJF3004O8VE AC2) so an over-credit is provable.
+                try:
+                    logger.info(
+                        "recorded_prefix_coverage_bound session=%s stored_messages=%d "
+                        "incoming_messages=%d coverage=%.4f uncapped_tokens=%d "
+                        "bounded_tokens=%d",
+                        session_id or "unknown",
+                        stored_messages,
+                        len(incoming),
+                        coverage,
+                        credit,
+                        bounded,
+                    )
+                except Exception:
+                    pass
+            credit = bounded
+        if credit <= 0:
+            return None
+
+        # (2) Restorability — a record with no snapshot restores nothing.
+        if not _recorded_snapshot_is_restorable(
+            session_id, server_config=server_config, endpoint=endpoint, ttl=ttl_seconds
+        ):
+            return None
+        return credit
+    except Exception:
+        return None
+
+
+def _recorded_snapshot_is_restorable(
+    session_id: str | None,
+    *,
+    server_config: dict | None = None,
+    endpoint: str | None = None,
+    ttl=None,
+) -> bool:
+    """Whether the session's snapshot still exists and is not past its TTL.
+
+    Fail **open** when the slot path is unconfigured or the check errors: this is
+    a bound on an existing credit, not a new gate, so an environment without
+    persistence keeps today's behaviour (the record is then the only evidence
+    available). Fail **closed** only on a determined absence — a snapshot that is
+    not there cannot be restored.
+    """
+    try:
+        if not isinstance(server_config, dict):
+            return True
+        slot_path = server_config.get("session_slot_save_path")
+        if not slot_path or not session_id:
+            return True
+        import time as _time
+        from pathlib import Path as _Path
+
+        from proxy.session import _slot_filename_for_session
+        from proxy.slot_cache_ratio import ttl_seconds as _ttl_seconds
+
+        path = _Path(_slot_filename_for_session(session_id, _Path(str(slot_path))))
+        if not path.exists():
+            return False
+        resolved_ttl = (
+            ttl(server_config) if ttl is not None else _ttl_seconds(server_config)
+        )
+        if resolved_ttl and resolved_ttl > 0:
+            age = _time.time() - path.stat().st_mtime
+            if age > float(resolved_ttl):
+                return False
+        return True
+    except Exception:
+        return True
+
+
 def _measured_last_dispatch_total(
     model_name: str | None, session_id: str | None
 ) -> int | None:
@@ -3611,7 +4458,7 @@ def _measured_last_dispatch_total(
 
     llama-server's own ``prompt_progress`` ``total`` is the only measurement of
     the session's prefix available on a build that reports no per-slot
-    ``context_tokens``. Purely in-process (no ``/slots`` query, so the >15 s
+    cached-prefix field. Purely in-process (no ``/slots`` query, so the >15 s
     ``/slots`` hold cannot stall admission — ``LP-0MUXTW4MD003TVIC``).
 
     Fail-open by contract: a missing model/session, a missing store entry, a
@@ -3642,19 +4489,25 @@ def resolve_resident_prefix(
     endpoint: str | None = None,
     model_name: str | None = None,
     server_config: dict | None = None,
+    messages: Sequence | None = None,
+    routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
+    warmth_trigger_min_ratio: float = 0.5,
 ) -> ResidentPrefixFacts:
     """Measure the session's reusable prefix and classify its residency.
 
     The fallback ladder (never a hard local outage):
 
-    1. ``context_tokens`` known ⇒ measured ratio
-       ``min(context_tokens, estimated_tokens) / estimated_tokens``;
-    2. ``context_tokens`` unknown but the session owns a live slot *and* a
+    1. the slot's **cached prefix** (``cached_prefix_tokens`` —
+       ``n_prompt_tokens_cache``, else ``n_past``; never
+       ``n_prompt_tokens_processed``, LP-0MXUAJQS60060IO4) known ⇒ measured
+       ratio ``min(cached_prefix, estimated_tokens) / estimated_tokens``;
+    2. cached prefix unknown but the session owns a live slot *and* a
        prior local dispatch was measured ⇒ measured ratio from that dispatch's
        ``total`` (``measured_last_dispatch``: the deployed llama.cpp b8782
-       build reports no per-slot ``context_tokens``, so rung 1 is unreachable
+       build reports no per-slot cached-prefix field, so rung 1 is unreachable
        there — LP-0MVT2PY3J00077W6);
-    3. ``context_tokens`` and the store unknown but the session owns the slot ⇒
+    3. cached prefix and the store unknown but the session owns the slot ⇒
        treat as resident (the restore path: the slot holds this session's
        prefix but nothing measures its size);
     4. neither ⇒ non-resident (the caller then falls back to today's
@@ -3727,6 +4580,23 @@ def resolve_resident_prefix(
         if refreshed is not None:
             view = refreshed
 
+    # LP-0MXBECMTA006JU7R: the snapshot age the decision actually used —
+    # derived from the same ``ResidencyView.snapshot_age`` the ladder read
+    # (after at most one re-read). ``None`` when no snapshot exists; never a
+    # fabricated ``0.0``.
+    snapshot_age: float | None = None
+    try:
+        raw_snapshot_age = getattr(view, "snapshot_age", None)
+        if (
+            not isinstance(raw_snapshot_age, bool)
+            and isinstance(raw_snapshot_age, (int, float))
+            and math.isfinite(float(raw_snapshot_age))
+            and float(raw_snapshot_age) >= 0.0
+        ):
+            snapshot_age = float(raw_snapshot_age)
+    except Exception:
+        snapshot_age = None
+
     known = bool(getattr(view, "known", False))
     slot = None
     if view is not None and known:
@@ -3735,21 +4605,58 @@ def resolve_resident_prefix(
         except Exception:
             slot = None
 
-    context_tokens = getattr(slot, "context_tokens", None) if slot is not None else None
+    # LP-0MXUAJQS60060IO4: the residency measurement is the slot's **cached
+    # prefix** (``n_prompt_tokens_cache``, else ``n_past``), never
+    # ``n_prompt_tokens_processed`` — on the deployed build that field is the
+    # count of *newly prefilled* tokens (4 on a 34 219-token prompt), which
+    # priced a warm prompt as a cold stranger. Unknown stays unknown.
+    cached_prefix = (
+        getattr(slot, "cached_prefix_tokens", None) if slot is not None else None
+    )
     owner = getattr(slot, "owner_session", None) if slot is not None else None
     if slot is not None and owner is None:
         owner = _session_owns_slot(session_id, endpoint)
 
-    if context_tokens is not None and estimated_tokens > 0:
-        reusable = min(int(context_tokens), int(estimated_tokens))
-        return ResidentPrefixFacts(
-            n_past_actual=int(context_tokens),
-            reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
-            slot_owner_session=owner or session_id,
-            source=RESIDENCY_SOURCE_MEASURED,
-            view_known=known,
-            measurement=MEASUREMENT_MEASURED,
-        )
+    # D2 (LP-0MXI6I52V0027124): a live slot reporting exactly **0** is not
+    # the end of the ladder. The snapshot path saves the session's context
+    # after every served turn and restores it during dispatch, so at decision
+    # time an empty slot usually means "the prefix has not been restored yet",
+    # not "the session has no prefix". Returning here on 0 shadowed every
+    # recorded rung — measured 2026-12-10 as ``residency_source=measured`` 607
+    # against ``measured_last_dispatch`` 0 — so admission could never see a
+    # restorable prefix. The zero is remembered and returned unchanged if no
+    # recorded rung can answer, which keeps ``residency_cause=measured_zero``
+    # honest for a genuinely cold session.
+    zero_measured_context = cached_prefix is not None and int(cached_prefix) == 0
+
+    _own_ratio_measured = None
+    if cached_prefix is not None and not zero_measured_context and estimated_tokens > 0:
+        reusable = min(int(cached_prefix), int(estimated_tokens))
+        _own_ratio_measured = min(1.0, max(0.0, reusable / float(estimated_tokens)))
+        # Rung 1 normally answers immediately. It defers only when the shared
+        # prompt cache is measurably BETTER for this prompt than the session's own
+        # slot and the own measurement is below the ladder's threshold — the case
+        # rung 2d exists for (LP-0MXM1R2C70041LXK). Without this deferral rung 2d
+        # could never see an "insufficient" measurement, which is the volume.
+        _warm_better = False
+        try:
+            _warm_better = bool(
+                cross_session_ratio
+                and float(cross_session_ratio) > _own_ratio_measured
+                and _own_ratio_measured < float(warmth_trigger_min_ratio or 0.0)
+            )
+        except (TypeError, ValueError):
+            _warm_better = False
+        if not _warm_better:
+            return ResidentPrefixFacts(
+                n_past_actual=int(cached_prefix),
+                reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_MEASURED,
+                view_known=known,
+                snapshot_age=snapshot_age,
+                measurement=MEASUREMENT_MEASURED,
+            )
 
     owned_slot = _session_owns_slot(session_id, endpoint)
     # Read the capture rollback switch once, and only when a measurement could
@@ -3780,8 +4687,150 @@ def resolve_resident_prefix(
                 slot_owner_session=owner or session_id,
                 source=RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
                 view_known=known,
+                snapshot_age=snapshot_age,
                 measurement=MEASUREMENT_MEASURED,
             )
+
+    # Rung 2b — the **recorded prefix** (LP-0MXI6I52V0027124 D2). The
+    # dispatcher is about to restore the session's snapshot; the recorded
+    # prompt prefix describes exactly what that snapshot will contain, and the
+    # fingerprint check proves it still covers the incoming conversation's
+    # head (a changed system prompt or a truncated history earns nothing).
+    # Only consulted for a live *zero*, so the pre-change behaviour of every
+    # other rung is untouched.
+    if (
+        zero_measured_context
+        # Ownership evidence comes from either source: the registry binding
+        # (``owned_slot``) or the snapshot's own ``owner_session`` — both are
+        # the same registry joined differently, and the record is only trusted
+        # while the session still owns a slot.
+        and (owned_slot is not None or owner is not None)
+        and estimated_tokens > 0
+        and capture_enabled
+        and isinstance(messages, (list, tuple))
+    ):
+        recorded = _recorded_prompt_prefix_facts(
+            model_name,
+            session_id,
+            messages,
+            estimated_tokens,
+            server_config=server_config,
+            endpoint=endpoint,
+        )
+        if recorded is not None:
+            recorded_tokens = recorded
+            reusable = min(recorded_tokens, int(estimated_tokens))
+            return ResidentPrefixFacts(
+                n_past_actual=recorded_tokens,
+                reuse_ratio=min(1.0, max(0.0, reusable / float(estimated_tokens))),
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_RECORDED_PREFIX,
+                view_known=known,
+                snapshot_age=snapshot_age,
+                measurement=MEASUREMENT_MEASURED,
+            )
+
+    # Rung 2d — cross-session warmth (LP-0MXLSILDX006NBWU). llama-server's prompt
+    # cache is global: a prefix another session measured is still warm for this
+    # one, even when this session's own slot holds nothing. Without this rung the
+    # gate answers `resident_prefix_insufficient` on `n_past_actual=0` while the
+    # engine is about to reuse most of the prompt — measured 2026-12-13: 13 warmth
+    # credits at 0.70-0.81 fired and not one converted into an admit.
+    #
+    # The credit is the *same* one the pricing path uses, so the two cannot
+    # disagree; `min_ratio` is still applied below, so a weak credit still refuses.
+    #
+    # Widened trigger (LP-0MXM1R2C70041LXK): the rung used to require an *exactly
+    # empty* slot, but the volume that needs it is the **insufficient** case — a
+    # session holding some of the prompt, not none. Measured 2026-12-13 over 3.2 h:
+    # 453 cross-session credits computed, only **2** decisions reached this rung,
+    # while ~1,200 requests resolved remote with `resident_prefix_insufficient` as
+    # the dominant refusal. A slot that is strictly *better* served by the shared
+    # cache than by its own contents must be able to say so.
+    #
+    # The comparison below is what keeps this safe: the rung can only improve the
+    # outcome. It never admits on a credit weaker than the session's own
+    # measurement, and `min_ratio` is still applied by the ladder.
+    # The session's own measured ratio, computed here because this function *is*
+    # the ladder — there is no upstream `facts` to consult.
+    _warmth_trigger_ratio = float(warmth_trigger_min_ratio or 0.0)
+    _own_ratio_for_warmth = 0.0
+    if cached_prefix is not None and estimated_tokens > 0:
+        try:
+            _own_ratio_for_warmth = min(
+                1.0, max(0.0, min(int(cached_prefix), int(estimated_tokens))
+                         / float(estimated_tokens))
+            )
+        except (TypeError, ValueError):
+            _own_ratio_for_warmth = 0.0
+    if (
+        estimated_tokens > 0
+        and cross_session_ratio
+        and _own_ratio_for_warmth < _warmth_trigger_ratio
+    ):
+        try:
+            credit = min(1.0, max(0.0, float(cross_session_ratio)))
+        except (TypeError, ValueError):
+            credit = 0.0
+        # A credit weaker than (or equal to) the session's own measurement would
+        # make the outcome worse or identical: never fire on it.
+        if credit > 0.0 and credit > _own_ratio_for_warmth:
+            return ResidentPrefixFacts(
+                n_past_actual=int(round(credit * int(estimated_tokens))),
+                reuse_ratio=credit,
+                slot_owner_session=owner or session_id,
+                source=RESIDENCY_SOURCE_CROSS_SESSION,
+                view_known=known,
+                snapshot_age=snapshot_age,
+                measurement=MEASUREMENT_MEASURED,
+            )
+
+    # Rung 2c — the router's own routing credit (LP-0MXI6I52V0027124).
+    # ``expected_cached_ratio`` is the ratio the routing decision already
+    # trusts and logs as ``routing_check cached_ratio=``; when it is non-zero
+    # the router has *already established* that this request's prefix is
+    # resident — usually from a snapshot restored off the on-disk sidecar by
+    # ``seed_cached_ratio``, which the in-memory record above cannot see. In
+    # the 2026-12-10 window that store answered 82 % of restores at ratio
+    # 0.90 while this ladder reported zero on every one of them.
+    #
+    # The ratio is *priced back into tokens* so the facts stay in the shape
+    # every other rung returns; ``reuse_ratio`` is the credit verbatim, so the
+    # gate admits exactly when the router already believed the prefix was
+    # resident and never a token more.
+    if (
+        zero_measured_context
+        and estimated_tokens > 0
+        and routing_cached_ratio
+        and float(routing_cached_ratio) > 0.0
+    ):
+        credit = min(1.0, max(0.0, float(routing_cached_ratio)))
+        credited_tokens = int(round(credit * int(estimated_tokens)))
+        return ResidentPrefixFacts(
+            n_past_actual=credited_tokens,
+            reuse_ratio=credit,
+            slot_owner_session=owner or session_id,
+            source=RESIDENCY_SOURCE_ROUTING_CREDIT,
+            view_known=known,
+            snapshot_age=snapshot_age,
+            measurement=MEASUREMENT_MEASURED,
+        )
+
+    # A live zero that no recorded rung could answer stays a measured zero:
+    # the slot is genuinely empty and the session has no usable record, which
+    # is the honest refusal (``residency_cause=measured_zero``). Returning it
+    # here — before the ownership-only rung — keeps the verbatim zero the
+    # ladder has always reported.
+    if zero_measured_context:
+        return ResidentPrefixFacts(
+            n_past_actual=0,
+            reuse_ratio=0.0,
+            slot_owner_session=owner or session_id,
+            source=RESIDENCY_SOURCE_MEASURED,
+            view_known=known,
+            snapshot_age=snapshot_age,
+            measurement=MEASUREMENT_MEASURED,
+        )
 
     # Unknown size: ownership is the authoritative signal (restore path).
     if owned_slot is not None:
@@ -3791,6 +4840,7 @@ def resolve_resident_prefix(
             slot_owner_session=owner or session_id,
             source=RESIDENCY_SOURCE_SESSION_SLOT,
             view_known=known,
+            snapshot_age=snapshot_age,
             measurement=measurement_reason(
                 RESIDENCY_SOURCE_SESSION_SLOT,
                 view_known=known,
@@ -3822,6 +4872,7 @@ def resolve_resident_prefix(
         slot_owner_session=owner,
         source=source,
         view_known=known,
+        snapshot_age=snapshot_age,
         # A fresh view with no slot of this session's is a *measured* zero
         # (``no_slot``); an absent/stale view is genuinely unknown
         # (``stale_view``).
@@ -3829,26 +4880,56 @@ def resolve_resident_prefix(
     )
 
 
-#: Residency sources that carry a real reusable-prefix MEASUREMENT
-#: (LP-0MWRQ6LSV009DVP4 AC1). ``session_slot`` is deliberately excluded — the
-#: slot is owned but its size is unknown (``n_past_actual is None``), so there
-#: is no measurement to price from.
+#: Residency sources whose ``n_past_actual`` the ETA may price from
+#: (LP-0MWRQ6LSV009DVP4 AC1, widened by LP-0MXHMXRI0009E2QK).
+#:
+#: ``measured`` is a live cached-prefix reading; ``measured_last_dispatch``
+#: is the ``(model, session)`` store. Both observe what is resident.
+#:
+#: ``routing_credit`` is included because it is the ratio the routing decision
+#: already trusts — and, since LP-0MXN6C33G006WO59, one that can never exceed
+#: the snapshot's message coverage.
+#:
+#: ``recorded_prefix`` is **excluded** (LP-0MXNT9QQE009RLFE, reverting the
+#: widening in LP-0MXHMXRI0009E2QK): it proves the session *recorded* a prefix,
+#: not that the snapshot is restorable now. Bounding it by coverage and
+#: restorability (LP-0MXNCZJF3004O8VE) did not fix it — `scripts/validate_residency_chain.py`
+#: found **13 of 44** `measured_cache_abort` events still following a
+#: `recorded_prefix` credit. A rung that needs repeated tightening is not
+#: evidence, so it is removed rather than tightened again; the routing ladder
+#: keeps the rung, only the guard stops pricing from it.
+#:
+#: Why the widening happened at all: measured 2026-12-14, **215 of 240** guard
+#: size-rejections (90 %) charged *zero* residency credit, and **58 of 58**
+#: rejections of prompts ≥ 128k did — so the guard priced a whole prompt cold
+#: while the ladder had already proven a prefix resident. `measured` and
+#: `routing_credit` remain to close that gap.
+#:
+#: ``session_slot`` stays excluded — the slot is owned but its size is unknown
+#: (``n_past_actual is None``), so there is nothing to price from.
 _ETA_MEASURED_SOURCES = (
     RESIDENCY_SOURCE_MEASURED,
     RESIDENCY_SOURCE_MEASURED_LAST_DISPATCH,
+    RESIDENCY_SOURCE_ROUTING_CREDIT,
 )
 
 
 def _eta_measured_n_past(facts) -> int | None:
     """The measured ``n_past_actual`` the ETA may price from, or ``None``.
 
-    Parent AC1 (LP-0MWRQ6LSV009DVP4): when a *measured* resident prefix exists
-    (``source`` is ``measured`` — live ``context_tokens`` — or
-    ``measured_last_dispatch`` — the ``(model, session)`` measurement store),
-    the ETA is priced from ``min(n_past_actual, estimated_tokens)``. Every
-    other source (``session_slot`` with ``n_past_actual is None``,
-    ``non_resident``, ``unknown``, a stale view) returns ``None`` so the guard
-    keeps the predicted ratio: no measurement is inferred from absent data.
+    Parent AC1 (LP-0MWRQ6LSV009DVP4): when a resident prefix the ladder has
+    already proven exists — ``source`` in :data:`_ETA_MEASURED_SOURCES` — the
+    ETA is priced from ``min(n_past_actual, estimated_tokens)``. Every other
+    source (``session_slot`` with ``n_past_actual is None``, ``non_resident``,
+    ``unknown``, a stale view) returns ``None`` so the guard keeps the predicted
+    ratio: no measurement is inferred from absent data.
+
+    ``routing_credit`` joined that set in LP-0MXHMXRI0009E2QK: it carries a
+    token count derived from coverage-bounded evidence, and it is what the
+    routing gate already admitted on. ``recorded_prefix`` joined it there too and
+    was **removed** again by LP-0MXNT9QQE009RLFE: the chain validation found 13 of
+    44 `measured_cache_abort` events still following that rung after it was
+    bounded, so the guard no longer prices from it.
     """
     if facts is None:
         return None
@@ -3865,6 +4946,9 @@ def _resolve_eta_residency(
     endpoint: str | None = None,
     server_config: dict | None = None,
     view=None,
+    messages=None,
+    routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[int | None, "ResidentPrefixFacts | None"]:
     """Resolve the measured resident prefix for ETA pricing **once**.
 
@@ -3874,6 +4958,12 @@ def _resolve_eta_residency(
     processing a prompt batch, LP-0MUXTW4MD003TVIC). Fail-open: any error
     returns ``(None, None)``, so the guard keeps the predicted-ratio price and
     never breaks routing on an observability path (LP-0MWRQ6LSV009DVP4 AC1).
+
+    *messages*, *routing_cached_ratio* and *cross_session_ratio* are the same
+    inputs the routing gate passes (LP-0MXHMXRI0009E2QK AC-R1.1). Without them
+    the ladder's ``recorded_prefix`` rung cannot run and the ``routing_credit``
+    rung has no credit, so the guard fell back to pricing the whole prompt cold
+    while the gate had already proven a prefix resident.
     """
     try:
         facts = resolve_resident_prefix(
@@ -3883,6 +4973,13 @@ def _resolve_eta_residency(
             endpoint=endpoint,
             model_name=model_name,
             server_config=server_config,
+            # The same evidence the routing gate resolves from
+            # (LP-0MXHMXRI0009E2QK AC-R1.1). Passing it here is what lets the
+            # guard price a fingerprint-proven recorded prefix or a
+            # coverage-bounded restored credit instead of the whole prompt.
+            messages=messages,
+            routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
     except Exception:  # pragma: no cover - defensive
         return None, None
@@ -3991,6 +5088,14 @@ def _log_residency_decision(
     admission_overhead_ms: float | None = None,
     slot_candidate: int | None = None,
     new_tokens: int | None = None,
+    candidate_slot=None,
+    endpoint: str | None = None,
+    server_config: dict | None = None,
+    pricing_tokens: int | None = None,
+    pricing_basis: str | None = None,
+    warmth_credit: float | None = None,
+    warmth_own_ratio: float | None = None,
+    warmth_decline: str | None = None,
 ) -> None:
     """Emit the residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5).
 
@@ -4036,6 +5141,46 @@ def _log_residency_decision(
     because every admitting rung prices the prompt.
 
     Never raises: logging must not become an admission failure mode.
+
+    ``residency_cause=`` (LP-0MXB3EN05005IIVL AC1) is appended **after**
+    ``new_tokens=`` (the deployed tail) on a ``resident_prefix_insufficient``
+    line only, so every pre-existing key keeps its relative order. It names the
+    refusal cause from :data:`RESIDENCY_CAUSE_VOCABULARY` (``foreign_lease`` /
+    ``not_resident`` / ``measured_zero``), making the foreign-lease share of
+    this refusal class recoverable from the one line instead of a
+    ``slot_owner_session``-vs-``session=`` join. Every other decision keeps its
+    pre-change grammar byte-for-byte.
+
+    ``no_slot_cause=`` (LP-0MXHNB0N2002WBOT AC2) is appended on a
+    ``measurement=unavailable:no_slot`` line only — the one place an operator
+    could previously only guess *why* there was no slot. It names the
+    acquisition outcome from :data:`NO_SLOT_CAUSE_VOCABULARY`
+    (``first_dispatch`` / ``pool_exhausted`` / ``reassigned_in_turn``), and a
+    ``pool_exhausted`` line also names ``no_slot_holders=``
+    (``<session>@slot<id>:<age>s,…``). The attribution is derived here from the
+    same evidence the verdict used (``candidate_slot``, ``server_config`` and
+    the live registry), so a line cannot be logged without a cause; a disabled
+    ladder has no residency facts (``measurement=unavailable:stale_view``) and
+    logs neither field. Both fields are additive suffixes after the deployed
+    grammar, so positional consumers keep working.
+
+    ``residency_snapshot_age_s=`` and ``residency_refresh_outcome=``
+    (LP-0MXBECMTA006JU7R) are the final additive suffix, after every existing
+    suffix key (including ``warmth_decline=``). The first reports the age of
+    the residency snapshot this decision actually used, from the same
+    ``ResidencyView.snapshot_age`` the ladder read: a number in seconds (three
+    decimals), or ``none`` when no snapshot exists or the gate is disabled
+    (never ``0.000``, which would read as a snapshot taken at decision time).
+    The second reports the outcome of the most recent snapshot refresh from
+    the closed vocabulary :data:`RESIDENCY_REFRESH_OUTCOME_VOCABULARY`
+    (``fresh`` / ``aged`` / ``absent`` / ``poll_failed`` / ``poll_timeout`` /
+    ``poll_skipped``), so a stale or absent view is attributable from the line
+    alone instead of correlated with an unrelated ``status_request`` sample.
+    The decided policy (LP-0MXBECO6U003HK6O, documented in
+    LP-0MXBECPK70033O2U) keeps the 5 s residency ceiling strict — an aged
+    snapshot still yields ``unavailable:stale_view`` and never a measured
+    ratio — and hardens the refresh path instead, so a ``poll_timeout`` /
+    ``poll_failed`` / ``poll_skipped`` outcome explains why the snapshot aged.
     """
     try:
         n_past = getattr(facts, "n_past_actual", None)
@@ -4043,6 +5188,19 @@ def _log_residency_decision(
         owner = getattr(facts, "slot_owner_session", None)
         source = getattr(facts, "source", "none")
         measurement = _closed_measurement_value(getattr(facts, "measurement", None))
+        # No-slot attribution (LP-0MXHNB0N2002WBOT AC2): every
+        # ``unavailable:no_slot`` line names its acquisition outcome, derived
+        # from the same evidence the verdict used. A disabled ladder has no
+        # residency facts, so the measurement is ``unavailable:stale_view`` and
+        # neither additive field is emitted.
+        no_slot_cause_value = None
+        no_slot_holders = None
+        if measurement == MEASUREMENT_UNAVAILABLE_NO_SLOT:
+            no_slot_cause_value, no_slot_holders = _no_slot_attribution(
+                candidate_slot,
+                endpoint=endpoint,
+                server_config=server_config,
+            )
         occupants = len(getattr(tenancy, "occupants", ()) or ())
         tenant_limit = getattr(tenancy, "tenant_limit", None)
         # ``reuse_ratio`` is a *measurement*, so it must be reported as
@@ -4052,7 +5210,8 @@ def _log_residency_decision(
         # slot (``n_past_actual=none``) and make ``proxy-usage-analysis`` count
         # a non-measurement in its "measured ratio" denominator and in the
         # resident/evicted ratio rows (LP-0MVNPZY22008B536). A genuine
-        # measured 0 (a slot reporting ``context_tokens=0``) still logs 0.0000.
+        # measured 0 (a slot reporting ``cached_prefix_tokens=0``) still logs
+        # 0.0000.
         measured_ratio = n_past is not None and isinstance(reuse, (int, float))
         # Additive provenance field, immediately after ``residency_source=``
         # (LP-0MVT2PY3J00077W6): a measured decision says so; a decision that
@@ -4084,13 +5243,102 @@ def _log_residency_decision(
             if isinstance(admission_overhead_ms, (int, float))
             else "none"
         )
+        # Additive tail (LP-0MXB3EN05005IIVL AC1): the cause only exists on a
+        # ``resident_prefix_insufficient`` refusal, so admissions and every
+        # other rung keep their deployed grammar untouched. ``None`` (no
+        # residency facts) adds nothing at all.
+        cause = (
+            _closed_residency_cause(residency_cause(facts, session_id))
+            if decision == SKIP_REASON_RESIDENT_PREFIX
+            else None
+        )
+        cause_suffix = f" residency_cause={cause}" if cause is not None else ""
+        # No-slot attribution suffix (LP-0MXHNB0N2002WBOT AC2): appended after
+        # the deployed tail (and after ``residency_cause=``), so the grammar
+        # only grows. A closed-vocabulary value is always emitted on a no-slot
+        # line; ``None`` (ladder disabled) adds nothing.
+        no_slot_suffix = ""
+        if measurement == MEASUREMENT_UNAVAILABLE_NO_SLOT:
+            closed_no_slot_cause = _closed_no_slot_cause(no_slot_cause_value)
+            # The derivation never returns ``None`` for a no-slot measurement;
+            # this guard keeps the contract (exactly one vocabulary value on
+            # every no-slot line) if that ever changes.
+            if closed_no_slot_cause is None:
+                closed_no_slot_cause = NO_SLOT_CAUSE_FIRST_DISPATCH
+            no_slot_suffix = f" no_slot_cause={closed_no_slot_cause}"
+            if closed_no_slot_cause == NO_SLOT_CAUSE_POOL_EXHAUSTED:
+                no_slot_suffix += f" no_slot_holders={no_slot_holders or 'none'}"
+        # Slot affinity (LP-0MXHNBJYD008YTRO AC4): the additive final field says
+        # whether this admission's dispatch will ask llama-server to serve the
+        # slot the session **owns** (``session._slot_owners``) instead of
+        # letting llama.cpp pick one. It is derived from the same read-only
+        # registry lookup the dispatch itself uses, so the line and the
+        # upstream body agree; ``false`` means the pre-change unpinned dispatch
+        # (no ownership, or the single rollback key is off). Appended after the
+        # deployed tail, so every pre-existing key keeps its relative position.
+        try:
+            from proxy import slot_pin as _slot_pin_module
+
+            _pinned_slot = _slot_pin_module.pinned_slot_id(
+                session_id, endpoint=endpoint, server_config=server_config
+            )
+        except Exception:
+            _pinned_slot = None
+        pin_suffix = (
+            " id_slot_pinned=true" if _pinned_slot is not None
+            else " id_slot_pinned=false"
+        )
+        # Pricing basis (LP-0MXI6I6WP007C1XD AC2): the size the gate actually
+        # priced, and whether that basis was the dispatched delta or the full
+        # conversation — so a refusal is traceable to the basis it was decided
+        # on rather than reconstructed from a second log line.
+        pricing_suffix = (
+            f" dispatch_estimated_tokens={int(pricing_tokens)}"
+            f" pricing_basis={pricing_basis}"
+            if pricing_tokens is not None and pricing_basis is not None
+            else ""
+        )
+        # Cross-session warmth attribution (LP-0MXM4UGM6004UVXZ): what a refusal
+        # CONSIDERED, so "the guard declined it" and "the ladder was never
+        # consulted" stop looking identical in the log. Emitted only when a credit
+        # existed AND the verdict did not use it; a credit-free line is
+        # byte-identical to the deployed grammar.
+        warmth_suffix = (
+            f" warmth_credit={float(warmth_credit):.4f}"
+            f" warmth_own_ratio="
+            f"{'none' if warmth_own_ratio is None else f'{float(warmth_own_ratio):.4f}'}"
+            f" warmth_decline={warmth_decline}"
+            if warmth_credit is not None and warmth_decline is not None
+            else ""
+        )
+        # Decision-time provenance (LP-0MXBECMTA006JU7R): the age of the
+        # residency snapshot the decision actually used (from the same
+        # ``ResidencyView.snapshot_age`` the ladder read; ``none`` when no
+        # snapshot exists or the ladder is disabled — never ``0.000``) and the
+        # outcome of the most recent snapshot refresh from the closed
+        # vocabulary in ``proxy.observability``. Both are appended after the
+        # deployed tail and after the warmth suffix, so every pre-existing key
+        # keeps its relative order and positional consumers keep working.
+        snapshot_age_field = _closed_residency_snapshot_age(
+            getattr(facts, "snapshot_age", None)
+        )
+        try:
+            refresh_outcome = _closed_refresh_outcome(residency_refresh_outcome())
+        except Exception:
+            refresh_outcome = RESIDENCY_REFRESH_OUTCOME_ABSENT
+        provenance_suffix = (
+            f" residency_snapshot_age_s={snapshot_age_field}"
+            f" residency_refresh_outcome={refresh_outcome}"
+        )
         logger.info(
             "routing_resident_prefix provider=local model=%s decision=%s "
             "n_past_actual=%s estimated_tokens=%d reuse_ratio=%s "
             "slot_owner_session=%s residency_source=%s measurement=%s min_ratio=%s "
             "tenants=%s occupants=%d session=%s "
             "threshold_applied=%s threshold_value=%s admission_overhead_ms=%s "
-            "slot_candidate=%s new_tokens=%s",
+            "slot_candidate=%s new_tokens=%s"
+            + cause_suffix + no_slot_suffix + pin_suffix + pricing_suffix
+            + warmth_suffix + provenance_suffix,
             model_name or "unknown",
             decision,
             n_past if n_past is not None else "none",
@@ -4131,6 +5379,9 @@ def _should_skip_local(
     candidate_slot=None,
     own_candidate: bool | None = None,
     overhead_start: float | None = None,
+    dispatch_estimated_tokens: int | None = None,
+    routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """The local admission ladder, owning its slot candidate's lifecycle.
 
@@ -4194,6 +5445,9 @@ def _should_skip_local(
             server_config=server_config,
             candidate_slot=candidate_slot,
             overhead_start=overhead_start,
+            dispatch_estimated_tokens=dispatch_estimated_tokens,
+            routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
     except BaseException:
         # An exception inside the decision never leaves the candidate behind
@@ -4204,6 +5458,42 @@ def _should_skip_local(
     if own_candidate and verdict[0]:
         _release_admission_candidate(candidate_slot, reason=verdict[1])
     return verdict
+
+
+def warmth_decline_reason(
+    decision: str,
+    facts,
+    cross_session_ratio: float | None,
+    resident_prefix_min_ratio: float,
+) -> tuple[str | None, float | None]:
+    """Why the cross-session credit did not decide this verdict (or None).
+
+    Returns ``(reason, own_ratio)``. Only reported when a credit actually
+    existed, so a credit-free decision keeps the deployed grammar exactly.
+    Extracted to module level (LP-0MXM4UGM6004UVXZ AC4) so tests call the real
+    derivation instead of re-implementing it.
+    """
+    if cross_session_ratio is None:
+        return None, None
+    try:
+        credit = float(cross_session_ratio)
+    except (TypeError, ValueError):
+        return None, None
+    own = getattr(facts, "reuse_ratio", None)
+    if getattr(facts, "source", None) == RESIDENCY_SOURCE_CROSS_SESSION:
+        # The credit DID decide it — nothing declined.
+        return None, own
+    if decision == SKIP_REASON_RESIDENT_PREFIX and own is not None:
+        try:
+            own_f = float(own)
+        except (TypeError, ValueError):
+            return WARMTH_DECLINE_NOT_REACHED, None
+        if own_f >= resident_prefix_min_ratio:
+            return WARMTH_DECLINE_OWN_SUFFICIENT, own_f
+        if credit <= own_f:
+            return WARMTH_DECLINE_NOT_BETTER, own_f
+        return WARMTH_DECLINE_BELOW_MIN, own_f
+    return WARMTH_DECLINE_NOT_REACHED, own
 
 
 def _should_skip_local_verdict(
@@ -4223,6 +5513,9 @@ def _should_skip_local_verdict(
     server_config: dict | None = None,
     candidate_slot=None,
     overhead_start: float | None = None,
+    dispatch_estimated_tokens: int | None = None,
+    routing_cached_ratio: float | None = None,
+    cross_session_ratio: float | None = None,
 ) -> tuple[bool, str | None]:
     """Determine whether a local provider should be skipped due to large context.
 
@@ -4290,7 +5583,8 @@ def _should_skip_local_verdict(
        sidecar ratio and logs ``admit_predicted`` / ``skip_predicted`` again
        (LP-0MW81DJZ60049X5W);
     3. **resident-prefix gate** — admit only when the session's *measured*
-       reusable prefix (live `/slots` `context_tokens`, else the session's last
+       reusable prefix (live `/slots` cached prefix — `n_prompt_tokens_cache`,
+       else `n_past`; LP-0MXUAJQS60060IO4 — else the session's last
        measured dispatch — see `resolve_resident_prefix`) is at least
        `resident_prefix_min_ratio` of the prompt, else skip with
        `resident_prefix_insufficient`; a *measured zero* (fresh view, no slot
@@ -4367,6 +5661,31 @@ def _should_skip_local_verdict(
     if estimated_tokens is None:
         estimated_tokens = _estimate_prompt_tokens_for_routing(body_json)
 
+    # ── Pricing basis (LP-0MXI6I6WP007C1XD) ────────────────────────────────
+    # ``estimated_tokens`` is the **client conversation**, and it stays the
+    # capacity figure: it is what must fit the window (Checks 1 and 2).
+    #
+    # It is *not* what the residency ladder can price. A returning session
+    # dispatches only its delta (``_handle_session`` → ``delta_messages``), so
+    # pricing the conversation asked "is this 49 821-token prefix warm?" of a
+    # 7 922-token body that will never be sent — unanswerable by construction,
+    # and measured on 2026-12-10 as 672 of 674 refusals with 0 admissions while
+    # the same requests were admitted locally on a restored ratio.
+    #
+    # ``dispatch_estimated_tokens`` is the projected size of the body the
+    # dispatcher will send (``None`` when it cannot be projected, which keeps
+    # the pre-change full-prompt pricing byte-for-byte). Every *cost* figure
+    # below — the residency measurement, ``priced_new_tokens`` and the
+    # predicted-ratio price — is computed from this basis, and the decision
+    # line names which basis was used.
+    pricing_tokens = (
+        int(dispatch_estimated_tokens)
+        if isinstance(dispatch_estimated_tokens, int)
+        and 0 < int(dispatch_estimated_tokens) < int(estimated_tokens)
+        else int(estimated_tokens)
+    )
+    pricing_basis = "delta" if pricing_tokens < int(estimated_tokens) else "full"
+
     # Check 1: Warm-cache threshold (hard cap on total context)
     if warm_cache_threshold > 0 and estimated_tokens > warm_cache_threshold:
         return (True, "context_too_large")
@@ -4410,6 +5729,11 @@ def _should_skip_local_verdict(
     # a cold-priced admission, a measured-resident (warm) admission and an
     # unmeasured-cold denial are distinguishable from the line alone. One
     # helper here means a future rung cannot forget to pass them.
+    def _warmth_decline(decision: str, facts) -> tuple[str | None, float | None]:
+        return warmth_decline_reason(
+            decision, facts, cross_session_ratio, resident_prefix_min_ratio
+        )
+
     def _log_decision(decision: str, facts, min_ratio, tenancy=None) -> None:
         _log_residency_decision(
             session_id=session_id,
@@ -4429,6 +5753,20 @@ def _should_skip_local_verdict(
             # LP-0MW959SE30012HJJ AC6a: the price this verdict was held to, so
             # a wrong price is traceable from the one line.
             new_tokens=priced_new_tokens,
+            # LP-0MXHNB0N2002WBOT AC2: the acquisition evidence the no-slot
+            # cause is derived from (the candidate handed back, the pool
+            # geometry and the endpoint whose registry is read).
+            candidate_slot=candidate_slot,
+            endpoint=endpoint,
+            server_config=server_config,
+            # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis travel
+            # with the decision, so the line names what the gate actually
+            # priced instead of leaving it to be reconstructed.
+            pricing_tokens=pricing_tokens,
+            pricing_basis=pricing_basis,
+            warmth_credit=cross_session_ratio,
+            warmth_own_ratio=_warmth_decline(decision, facts)[1],
+            warmth_decline=_warmth_decline(decision, facts)[0],
         )
 
     if resident_prefix_min_ratio > 0.0:
@@ -4457,10 +5795,24 @@ def _should_skip_local_verdict(
             )
         facts = resolve_resident_prefix(
             session_id,
-            estimated_tokens,
+            pricing_tokens,
             view=residency_view,
             endpoint=endpoint,
             model_name=model_name,
+            # The router's routing credit, when the caller already computed it
+            # (LP-0MXI6I52V0027124 rung 2c): a zero measurement is then priced
+            # from the ratio the routing decision already trusts.
+            routing_cached_ratio=routing_cached_ratio,
+            cross_session_ratio=cross_session_ratio,
+            warmth_trigger_min_ratio=resident_prefix_min_ratio,
+            # LP-0MXI6I52V0027124 D2: a live zero may be answered by the
+            # session's recorded prefix, but only when its fingerprints still
+            # cover this conversation's head.
+            messages=(
+                (body_json or {}).get("messages")
+                if isinstance(body_json, dict)
+                else None
+            ),
         )
         # Stop the overhead clock the moment the added work is done: the figure
         # then covers candidate acquisition + residency resolution and *not* the
@@ -4475,11 +5827,11 @@ def _should_skip_local_verdict(
             # *instead of*). A wrong admission or a wrong refusal is then
             # traceable from the line alone (LP-0MW959SE30012HJJ AC6a/AC6e).
             reusable = (
-                min(facts.n_past_actual, estimated_tokens)
+                min(facts.n_past_actual, pricing_tokens)
                 if facts.n_past_actual is not None
-                else estimated_tokens
+                else pricing_tokens
             )
-            priced_new_tokens = max(0, estimated_tokens - reusable)
+            priced_new_tokens = max(0, pricing_tokens - reusable)
         if facts.source == RESIDENCY_SOURCE_UNKNOWN:
             if unmeasured_cold_enabled:
                 # Unmeasured is COLD (LP-0MW81DFML006O5KL). With no
@@ -4561,11 +5913,11 @@ def _should_skip_local_verdict(
     ratio = expected_cached_ratio(
         model_name,
         session_id,
-        estimated_tokens,
+        pricing_tokens,
         (body_json or {}).get("messages") if isinstance(body_json, dict) else None,
         server_config=server_config,
     )
-    new_tokens = int(estimated_tokens * (1 - ratio))
+    new_tokens = int(pricing_tokens * (1 - ratio))
     # The predicted price is the one this path's verdict uses, so it is the one
     # the decision line reports (AC6a) — same field, same meaning on whichever
     # rung priced the prompt.
@@ -4712,6 +6064,8 @@ def _evaluate_idle_admission_override(
     estimated_tokens: int,
     cached_ratio: float = 0.0,
     session_id: str | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ) -> dict | None:
     """Decide whether idle local capacity should serve a bypassed request.
 
@@ -4763,7 +6117,13 @@ def _evaluate_idle_admission_override(
         if idle_seconds < threshold:
             return None
         admission = _idle_admission_budget_verdict(
-            config, provider_cfg, estimated_tokens, cached_ratio, session_id
+            config,
+            provider_cfg,
+            estimated_tokens,
+            cached_ratio,
+            session_id,
+            routing_new_tokens=routing_new_tokens,
+            cross_session_ratio=cross_session_ratio,
         )
         return {
             "admitted": admission is None or bool(admission.admit),
@@ -4784,6 +6144,9 @@ def _idle_admission_budget_verdict(
     estimated_tokens: int,
     cached_ratio: float,
     session_id: str | None = None,
+    *,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ):
     """Run the shared cold-prefill admission guard for the idle bypass path.
 
@@ -4825,15 +6188,36 @@ def _idle_admission_budget_verdict(
         measured_n_past, _eta_facts = _resolve_eta_residency(
             model_name, session_id, estimated_tokens,
             server_config=server_cfg,
+            routing_cached_ratio=cached_ratio,
+            cross_session_ratio=cross_session_ratio,
         )
+        try:
+            gate_new_tokens = (
+                max(0, int(routing_new_tokens))
+                if routing_new_tokens is not None
+                else max(0, int(estimated_tokens * (1.0 - float(cached_ratio or 0.0))))
+            )
+        except (TypeError, ValueError):
+            gate_new_tokens = None
         decision = prefill_eta.evaluate_admission(
             config,
             model_name,
             estimated_tokens,
             cached_ratio,
             "medium",
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # Only a resident prefix actually resolved FOR THIS PROMPT is
+            # measured evidence (LP-0MWM0CT2J006H0RX): a prior-turn usage ratio
+            # (``_residency_is_measured``) is a prediction for the new prompt —
+            # the group-2 43 319-token dispatch was priced 99.5 % warm from one
+            # and stalled the full deadline. Without a resolved prefix the
+            # guard prices conservatively (whole prompt cold).
+            residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
+            # Same gate evidence the routing decision holds
+            # (LP-0MXUAJRHO005ROMN): reconciles a gate-confirmed warm prompt
+            # against an implausibly small guard measurement.
+            gate_cached_ratio=cached_ratio,
+            gate_new_tokens=gate_new_tokens,
         )
         # LP-0MVODJ3P6000AIUM AC1: return the decision for BOTH verdicts so
         # the idle-admit accept path can thread the ETA the guard actually
@@ -4851,6 +6235,12 @@ def _idle_admission_budget_verdict(
                 provider=(
                     provider_cfg.get("name") if isinstance(provider_cfg, dict) else None
                 ),
+                # The session this verdict priced (LP-0MXNBG3AW009QDM6). Without
+                # it the line says `session=unknown` and cannot be joined to the
+                # ladder verdict, the dispatch or the fallback for the same turn
+                # -- the refusal became unattributable even though the caller
+                # named a session.
+                session_id=session_id,
                 model=model_name,
                 priority="medium",
                 free_slot=False,
@@ -4859,6 +6249,150 @@ def _idle_admission_budget_verdict(
     except Exception:
         logger.debug("idle admission budget verdict failed", exc_info=True)
         return None
+
+
+async def _maybe_admit_idle_lease_reuse(
+    config: dict,
+    provider_cfg: dict,
+    *,
+    endpoint: str | None,
+    session_id: str | None,
+    cur_local: int,
+    max_local: int,
+    routing_estimate,
+    body_json,
+    server_config: dict | None,
+    request=None,
+    routing_cached_ratio: float | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
+) -> tuple[int, object] | None:
+    """Price and admit a newcomer onto a verified-idle foreign lease.
+
+    LP-0MXB3EO7T0073POF (parent LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). The routing
+    concurrency gate reads a pool as "full" when foreign dispatches are merely
+    **leased** rather than generating (the 13.8 % ``local_concurrency_limit``
+    class). This helper is the one reuse verdict the gate consults:
+
+    - the one-value ``local_idle_lease_reuse_enabled`` rollback is resolved
+      first, so ``false`` restores the pre-change occupancy semantics exactly;
+    - occupancy is recounted with ``idle_reuse_admitted=True``; the difference
+      between the two counts is the number of **verified-idle foreign leases**
+      (``candidates``). Only when excluding them would free the pool is the
+      request priced at all;
+    - the shared :func:`_idle_admission_budget_verdict` — the single
+      implementation of the cold-prefill budget and :mod:`proxy.prefill_eta`
+      deadline maths — prices the prompt. A refusal (budget or deadline) keeps
+      the request remote; there is no second copy of the budget maths here;
+    - the counting is a pure read: no record, credit, counter or slot is
+      mutated, so ``_try_acquire_local_dispatch`` stays the only capacity
+      authority and ``release_slot_candidate`` / ``release_session_candidate``
+      the only release seam.
+
+    Returns ``(recounted_local, decision)`` when the guard admitted the reuse,
+    else ``None`` (today's fall-through, attributed by the caller when a
+    candidate pool was refused). The ``decision`` is threaded to the dispatch
+    record by the caller so the ETA the guard actually costed is not re-priced.
+    """
+    if not _local_idle_lease_reuse_enabled(config):
+        return None
+    try:
+        reuse_cur, _ = _local_concurrency_info(
+            config,
+            endpoint=endpoint,
+            session_id=session_id,
+            idle_reuse_admitted=True,
+        )
+    except Exception:
+        return None
+    try:
+        candidates = max(0, int(cur_local or 0) - int(reuse_cur or 0))
+        reuse_cur_int = int(reuse_cur or 0)
+    except (TypeError, ValueError):
+        return None
+    if candidates <= 0 or reuse_cur_int >= max_local:
+        return None
+    try:
+        estimated_tokens = int(await routing_estimate.get())
+    except Exception:
+        estimated_tokens = 0
+    model_name = (
+        provider_cfg.get("llama_model", "")
+        if isinstance(provider_cfg, dict) else ""
+    )
+    try:
+        if routing_cached_ratio is not None:
+            cached_ratio = float(routing_cached_ratio)
+        else:
+            cached_ratio = expected_cached_ratio(
+                model_name,
+                session_id,
+                estimated_tokens,
+                body_json.get("messages") if isinstance(body_json, dict) else None,
+                server_config=server_config,
+            )
+    except (TypeError, ValueError):
+        cached_ratio = 0.0
+    decision = _idle_admission_budget_verdict(
+        config,
+        provider_cfg,
+        estimated_tokens,
+        cached_ratio,
+        session_id,
+        routing_new_tokens=routing_new_tokens,
+        cross_session_ratio=cross_session_ratio,
+    )
+    # ``None`` means the guard is inert because it could not price the prompt
+    # at all (policy off, no budget knob, empty estimate): the conservative
+    # outcome is to keep today's fall-through rather than reuse unpriced
+    # capacity. A non-None decision is admitted unless it explicitly refuses.
+    admitted = decision is not None and bool(getattr(decision, "admit", False))
+    provider_name = (
+        provider_cfg.get("name") if isinstance(provider_cfg, dict) else None
+    ) or "unknown"
+    if admitted:
+        # Snapshot before lending (LP-0MXMI4T8N006NR8B AC1): the owner's KV is
+        # still intact at the verified-idle reuse decision, so persist its
+        # snapshot before the slot is lent. Never refuses local work.
+        try:
+            from proxy import session as _session_mod
+
+            await _session_mod.save_idle_lease_owners_before_lend(
+                server_config, endpoint=endpoint
+            )
+        except Exception:
+            pass
+        try:
+            logger.info(
+                "routing_idle_lease_reuse provider=%s model=%s session=%s "
+                "candidates=%d outcome=admitted occupancy=%d max=%d%s",
+                provider_name,
+                model_name or "unknown",
+                session_id or "unknown",
+                candidates,
+                reuse_cur_int,
+                max_local,
+                turn_field(request),
+            )
+        except Exception:
+            pass
+        return (reuse_cur_int, decision)
+    try:
+        logger.info(
+            "routing_idle_lease_reuse provider=%s model=%s session=%s "
+            "candidates=%d outcome=refused reason=%s occupancy=%d max=%d%s",
+            provider_name,
+            model_name or "unknown",
+            session_id or "unknown",
+            candidates,
+            getattr(decision, "reason", None) or "unknown",
+            reuse_cur_int,
+            max_local,
+            turn_field(request),
+        )
+    except Exception:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -8186,7 +9720,11 @@ def _get_proxy_to_local():
 
 
 def _local_concurrency_info(
-    config: dict, endpoint: str | None = None, session_id: str | None = None
+    config: dict,
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    idle_reuse_admitted: bool = False,
 ) -> tuple:
     """Per-endpoint-aware wrapper around ``_get_local_concurrency_info``.
 
@@ -8201,6 +9739,10 @@ def _local_concurrency_info(
     forwarded only when the target accepts it, so ``(config)``-only and
     ``(config, endpoint=…)`` stubs used by existing tests keep working
     unchanged.
+
+    *idle_reuse_admitted* (LP-0MXB3EO7T0073POF) is forwarded on the same terms:
+    only when the target accepts it, so a stubbed counter never sees the reuse
+    kwarg it does not understand.
     """
     fn = _get_local_concurrency_info
     try:
@@ -8212,14 +9754,20 @@ def _local_concurrency_info(
         accepts_session = "session_id" in params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
+        accepts_idle_reuse = "idle_reuse_admitted" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
     except Exception:
         accepts_endpoint = False
         accepts_session = False
+        accepts_idle_reuse = False
     kwargs: dict = {}
     if accepts_endpoint and endpoint is not None:
         kwargs["endpoint"] = endpoint
     if accepts_session and session_id is not None:
         kwargs["session_id"] = session_id
+    if accepts_idle_reuse and idle_reuse_admitted:
+        kwargs["idle_reuse_admitted"] = True
     return fn(config, **kwargs)
 
 
@@ -8308,8 +9856,73 @@ def _is_own_record_non_occupancy(
 _is_own_idle_lease = _is_own_record_non_occupancy
 
 
+#: Rollback key for verified-idle foreign-lease reuse (LP-0MXB3EO7T0073POF,
+#: parent LP-0MX4UR1ET006Q4XF AC3). ``False`` restores the pre-change occupancy
+#: semantics exactly: a foreign idle lease counts as occupancy again.
+IDLE_LEASE_REUSE_CONFIG_KEY = "local_idle_lease_reuse_enabled"
+
+#: Attribution event for the reuse verdict (additive to ``local_concurrency_limit``).
+IDLE_LEASE_REUSE_EVENT = "routing_idle_lease_reuse"
+
+
+def _local_idle_lease_reuse_enabled(config) -> bool:
+    """Resolve the one-value rollback for verified-idle foreign-lease reuse.
+
+    Shipped default is ``True`` (reuse enabled); an explicit ``false`` / ``0`` /
+    ``off`` / ``no`` disables it and restores the pre-change occupancy semantics
+    byte-for-byte. A missing or malformed value keeps the default, so a typo can
+    never silently disable the reuse.
+    """
+    server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+    if not isinstance(server_cfg, dict):
+        return True
+    value = server_cfg.get(IDLE_LEASE_REUSE_CONFIG_KEY, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "off", "no")
+    return bool(value)
+
+
+def _is_foreign_verified_idle_non_occupancy(
+    key, record: dict, session_id: str | None
+) -> bool:
+    """True when *key* is a **foreign**, verified-idle dispatch lease.
+
+    Generalises :func:`_is_own_record_non_occupancy` from the requester's own
+    record to another session's lease (LP-0MXB3EO7T0073POF, parent
+    LP-0MX4UR1ET006Q4XF AC3). A foreign lease is reusable **only** when its
+    stream carries no in-flight dispatch token — ``active: False`` inside the
+    no-preemption retention, or finished-but-not-yet-released (``active: True``
+    with an empty ``streaming_dispatch_tokens`` set). A lease holding at least
+    one streaming token is genuine in-flight work and is never a candidate.
+
+    The requester's own record is deliberately excluded here: it is already
+    handled by :func:`_is_own_record_non_occupancy`, which applies regardless of
+    the reuse key (the LP-0MW0VH2LB008JSKQ behaviour). A legacy record without
+    the ``streaming_dispatch_tokens`` marker cannot be verified idle, so it
+    returns ``False`` and keeps the pre-change ``active``-only counting.
+
+    Pure read: it never mutates the record, the registry or a counter.
+    """
+    if not session_id or not isinstance(record, dict):
+        return False
+    key_session = key[1] if isinstance(key, tuple) and len(key) == 2 else key
+    if key_session == session_id:
+        return False
+    # Local import for the same cycle-avoidance reason as the own predicate.
+    from proxy.router_helpers import _dispatch_streaming_tokens
+
+    streaming = _dispatch_streaming_tokens(record)
+    if streaming is None:
+        return False
+    return not streaming
+
+
 def _get_local_concurrency_info(
-    config: dict, endpoint: str | None = None, session_id: str | None = None
+    config: dict,
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    idle_reuse_admitted: bool = False,
 ) -> tuple:
     """Lazily import and return (current_generating_active, max_local) from config.
 
@@ -8332,6 +9945,15 @@ def _get_local_concurrency_info(
     pool-description readers used by the status surface) excludes nothing and
     keeps today's count exactly (LP-0MW0VH2LB008JSKQ AC3).
 
+    *idle_reuse_admitted* (LP-0MXB3EO7T0073POF) is set by the routing gate only
+    after the shared prefill-ETA guard admitted the request onto a
+    verified-idle **foreign** lease. With it ``True`` a foreign record whose
+    ``streaming_dispatch_tokens`` list is empty is non-occupancy, exactly like
+    the requester's own record; a record holding a token, a legacy record
+    without the marker and an expired record keep the pre-change counting. The
+    default ``False`` keeps every existing caller byte-for-byte, and the
+    ``local_idle_lease_reuse_enabled`` key gates the whole behaviour.
+
     Returns the current generating-only count and the configured
     local concurrency limit.  Reads ``session_slot_pool_size`` (same value
     that controls ``--parallel`` in llama-server); the legacy
@@ -8342,6 +9964,7 @@ def _get_local_concurrency_info(
     """
     cur_active = 0
     max_local = 1
+    reuse_enabled = idle_reuse_admitted and _local_idle_lease_reuse_enabled(config)
     try:
         import proxy.server as _srv
         if endpoint:
@@ -8376,12 +9999,20 @@ def _get_local_concurrency_info(
                         if isinstance(key, tuple) and len(key) == 2 and key[0] == endpoint:
                             if _is_own_record_non_occupancy(key, record, session_id):
                                 continue
+                            if reuse_enabled and _is_foreign_verified_idle_non_occupancy(
+                                key, record, session_id
+                            ):
+                                continue
                             if record.get("active") or record.get("expires_at", 0) > now:
                                 cur_active += 1
                         elif not isinstance(key, tuple) and endpoint == default_ep:
                             # Legacy plain-key record occupies the default
                             # server's pool alongside tuple-keyed records.
                             if _is_own_record_non_occupancy(key, record, session_id):
+                                continue
+                            if reuse_enabled and _is_foreign_verified_idle_non_occupancy(
+                                key, record, session_id
+                            ):
                                 continue
                             if record.get("active") or record.get("expires_at", 0) > now:
                                 cur_active += 1
@@ -8446,18 +10077,23 @@ def sidecar_cached_tokens(
     messages: list | None,
     *,
     measured_prompt_tokens: int = 0,
+    server_config: dict | None = None,
 ) -> int:
     """Token count to record in a slot-snapshot sidecar (``0`` = write none).
 
     The sidecar is written *after* the slot save, so ``cached_tokens`` is how
-    much of the served prompt is now resident in the saved KV cache. Three
-    sources, in decreasing order of trustworthiness:
+    much of the served prompt is now resident in the saved KV cache. Sources,
+    in decreasing order of trustworthiness:
 
     1. the upstream usage block's ``prompt_tokens`` for *this* request
        (unchanged behaviour — a direct measurement);
     2. the recorded prompt prefix from a previous measured local turn, but
        only when its fingerprints prefix-match *messages* — that makes it a
        genuine lower bound for the saved KV rather than a stale guess;
+    2b. with ``local_residency_sidecar_full_coverage_enabled`` on, the
+       *uncapped* sidecar measurement (:func:`get_sidecar_prefix_measurement`)
+       when the routing-credit prefix was corrected to zero by a measured
+       divergence but the snapshot still holds the whole measured prompt;
     3. the router's own prompt estimate (``_estimate_prompt_tokens_for_routing``,
        the same tokenizer the routing decision uses, counting message text
        only — it ignores tool definitions and per-message overhead, so it
@@ -8488,6 +10124,22 @@ def sidecar_cached_tokens(
                 return recorded[0]
         except Exception:
             logger.debug("sidecar prefix check failed", exc_info=True)
+    # 2b: a divergence correction can zero the *routing* prefix while the
+    # saved KV still holds the whole measured prompt. The uncapped measurement
+    # is a direct measurement, so it beats the estimate fallback; the key
+    # restores the pre-change fallback (estimate only) byte-for-byte when off
+    # (LP-0MXB3EIRL00627QL).
+    try:
+        from proxy.slot_cache_ratio import full_coverage_enabled
+
+        if full_coverage_enabled(server_config):
+            measurement = get_sidecar_prefix_measurement(model_name, session_id)
+            if measurement is not None and prefix_matches(
+                measurement[1], incoming
+            ):
+                return measurement[0]
+    except Exception:
+        logger.debug("sidecar measurement check failed", exc_info=True)
     try:
         estimate = _estimate_prompt_tokens_for_routing({"messages": messages})
         return max(0, int(estimate or 0))
@@ -8506,8 +10158,10 @@ def _local_slot_saturation(
 
     - ``"generating"`` — the generating-only pool is at capacity
       (LP-0MTH7JX82000YS5N).
-    - ``"prefill"`` — the prefill-in-flight count is at the slot-pool cap
-      (the router's prefill-aware guard, LP-0MTJET4I5009EHNX).
+    - ``"prefill"`` — the live prefill-in-flight count (markers backed by an
+      ``active`` dispatch record) is at the prefill cap (the router's
+      prefill-aware guard, LP-0MTJET4I5009EHNX; live pricing per
+      LP-0MWM8BQ5H008N3WF).
     - ``None`` — at least one slot is free for a new dispatch.
 
     Generating is checked first so a busy generating pool (the common case)
@@ -8530,11 +10184,14 @@ def _local_slot_saturation(
         import proxy.server as _srv
         from proxy.router_helpers import (
             _effective_prefill_cap,
-            _get_prefill_in_flight_count,
+            _get_live_prefill_in_flight_count,
         )
 
         server_cfg = config.get("server", config) if isinstance(config, dict) else {}
-        if _get_prefill_in_flight_count(_srv) >= _effective_prefill_cap(
+        # Price the *live* prefill count (LP-0MWM8BQ5H008N3WF): an orphaned
+        # marker with no ``active`` dispatch record must not read as prefill
+        # saturation and keep a queued waiter from being admitted.
+        if _get_live_prefill_in_flight_count(_srv) >= _effective_prefill_cap(
             server_cfg, max_local
         ):
             return "prefill"
@@ -8561,7 +10218,12 @@ def _local_slot_free(
 # Bounded cross-session contention queue (LP-0MSORQVK50012Q4D)
 # ---------------------------------------------------------------------------
 
-def _contention_queue_enabled(config: dict, priority: str | None = None) -> bool:
+def _contention_queue_enabled(
+    config: dict,
+    priority: str | None = None,
+    *,
+    warm_remote_ok: bool = False,
+) -> bool:
     """True when the contention queue should engage for *priority* (AC3).
 
     The queue policy was a per-mode knob known to the active mode config
@@ -8579,7 +10241,15 @@ def _contention_queue_enabled(config: dict, priority: str | None = None) -> bool
 
     The configured depth/wait caps always bound the queue. Fail-open: any
     error → queue disabled (a broken policy never parks a request).
+
+    *warm_remote_ok* is the one documented exception to the ``high`` never-queue
+    rule (LP-0MXW0AKJB000VA4E AC7): a ``remote-ok`` request with measured warm
+    local-cache evidence may wait for a local slot at every priority, including
+    ``high``, bounded by ``remote_ok_warm_queue_max_wait_seconds`` (callers
+    only pass ``True`` when that budget is non-zero and the cache is warm).
     """
+    if warm_remote_ok:
+        return True
     try:
         from proxy.router import _get_contention_queue_config
 
@@ -8674,6 +10344,12 @@ async def _queue_context_bypass(
     # Pass the priority-driven recovery flag (AC3): low priority recovers
     # economic bypasses locally even when the base config flag is off.
     _recover_economic = _economic_bypass_serves_local(config, priority)
+    # Same pricing basis as the main gate (LP-0MXI6I6WP007C1XD): the queue
+    # decision must not price a prompt the dispatcher will not send, or a
+    # request the main gate admits would be refused here for a different basis.
+    _dispatch_estimate = await _projected_dispatch_tokens(
+        request, body_json, _estimated_tokens
+    )
     _skip_local, _skip_reason = _should_skip_local(
         _llama_model, session_id, body_json, _cold_threshold,
         estimated_tokens=_estimated_tokens,
@@ -8685,6 +10361,7 @@ async def _queue_context_bypass(
         session_tenants=_resolve_tenants(config),
         tenancy_idle_seconds=_resolve_tenancy_idle(config),
         server_config=_server_section(config),
+        dispatch_estimated_tokens=_dispatch_estimate,
     )
     return _skip_local, _skip_reason
 
@@ -8709,8 +10386,232 @@ def _resolve_tenancy_idle(config: dict | None) -> float | None:
         return None
 
 
+def _default_local_endpoint(config: dict | None) -> str:
+    """The default single-server local endpoint the proxy itself launches."""
+    try:
+        server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+        port = int(server_cfg.get("llama_server_port", 8080) or 8080)
+    except (TypeError, ValueError):
+        port = 8080
+    return f"http://localhost:{port}"
+
+
+def _measured_slot_state(
+    config: dict | None, endpoint: str | None = None
+) -> tuple[set[int], set[int]]:
+    """Return measured ``(occupied_slot_ids, prefilling_slot_ids)``.
+
+    LP-0MVZF50MJ00654O1: the admission gate's occupancy used to come only from
+    proxy-owned dispatch records and prefill markers, so a slot genuinely held
+    on llama-server by work the proxy does not own (a direct-to-backend
+    compaction summary, an abandoned/draining prefill, or a marker/bookkeeping
+    race) was priced at 0 while a small warm prompt queued behind it until the
+    prefill deadline. This reads the *measured* slot signals the rest of the
+    proxy already derives:
+
+    - the fresh cached ``/slots`` detail via :mod:`proxy.residency`
+      (``is_processing`` / ``n_decoded`` -> prefill when nothing decoded yet),
+      and
+    - the fresh llama-server log progress cache
+      (``observability._slot_progress_cache``), which is exactly the signal
+      that remains when ``/slots`` is held for >15 s during a long prefill
+      (LP-0MUXTW4MD003TVIC).
+
+    The union is delegated to :func:`observability.measured_occupied_slot_ids`
+    (the same derivation the status surface and residual analyser use, so
+    occupancy cannot drift between them), then reconciled against the fresh
+    ``/slots`` detail: a slot that snapshot reports idle is not occupied even
+    if a fossil log line is still inside its trust window. Fail-open: a
+    missing/stale snapshot and an empty progress cache return ``(set(), set())``
+    byte-for-byte as before. Never raises.
+    """
+    occupied: set[int] = set()
+    prefilling: set[int] = set()
+    try:
+        from proxy import observability
+        from proxy.residency import get_residency_view
+
+        view = get_residency_view(endpoint=endpoint)
+        fresh_slots: list[dict] = []
+        fresh_idle: set[int] = set()
+        decode_ids: set[int] = set()
+        if view.known:
+            for slot in view.slots:
+                if (
+                    endpoint is not None
+                    and slot.endpoint
+                    and slot.endpoint != endpoint
+                ):
+                    continue
+                fresh_slots.append(
+                    {"slot_id": slot.slot_id, "is_processing": slot.is_processing}
+                )
+                if not slot.is_processing:
+                    fresh_idle.add(slot.slot_id)
+                    continue
+                if slot.prefilling:
+                    prefilling.add(slot.slot_id)
+                else:
+                    decode_ids.add(slot.slot_id)
+        occupied = set(
+            observability.measured_occupied_slot_ids(fresh_slots)
+        )
+        # The log-derived progress cache is only the proxy-launched local
+        # server's log, so it is scoped to the default endpoint.
+        log_scoped = endpoint is None or endpoint == _default_local_endpoint(config)
+        if not log_scoped:
+            occupied &= {
+                entry["slot_id"]
+                for entry in fresh_slots
+                if entry.get("is_processing")
+            }
+        else:
+            now = time.time()
+            for sid, entry in list(observability._slot_progress_cache.items()):
+                if not isinstance(sid, int) or isinstance(sid, bool):
+                    continue
+                if sid in decode_ids or sid in fresh_idle:
+                    continue
+                if not observability._slot_progress_is_fresh(entry, now):
+                    continue
+                try:
+                    progress = float(entry.get("progress"))
+                except (TypeError, ValueError):
+                    continue
+                if progress < 1.0:
+                    prefilling.add(sid)
+        # A fresh snapshot saying the slot is idle is authoritative over a
+        # fossil log-progress entry inside the log cache's trust window.
+        occupied -= fresh_idle
+    except Exception:
+        return set(), set()
+    return occupied, prefilling
+
+
+def _measured_slot_remaining_seconds(
+    model_name: str | None,
+    config: dict | None,
+    endpoint: str | None = None,
+) -> float:
+    """Measured remaining prefill service from llama-server log progress.
+
+    LP-0MVZF50MJ00654O1: an occupant measured only through the log-progress
+    cache (a direct-to-backend compaction summary, a draining prefill, or any
+    slot with no live proxy dispatch record) has no ``new_tokens``/``eta``
+    record to price from. Its own ``prompt processing progress`` line carries
+    both the tokens consumed and the fraction of the prompt completed, so the
+    remaining uncached tokens are ``n_tokens * (1 - progress) / progress`` —
+    the occupant's measured work — priced at the contended co-residency rate.
+
+    Fail-open: only a genuinely in-progress entry (``0 < progress < 1``) with
+    positive ``n_tokens`` and a calibrated contended window contributes; a
+    missing/stale cache, an uncalibrated window or a malformed entry yields
+    ``0.0`` and leaves the symmetric floor in charge. Never raises.
+    """
+    if not model_name or config is None:
+        return 0.0
+    if endpoint is not None and endpoint != _default_local_endpoint(config):
+        # The tailed llama-server log belongs to the proxy-launched default
+        # server; never attribute its progress to another endpoint's slot.
+        return 0.0
+    try:
+        from proxy import observability, prefill_eta
+        from proxy.residency import get_residency_view
+
+        view = get_residency_view(endpoint=endpoint)
+        decode_ids: set[int] = set()
+        if view.known:
+            decode_ids = {
+                slot.slot_id
+                for slot in view.slots
+                if slot.is_processing and not slot.prefilling
+            }
+        now = time.time()
+        total = 0.0
+        for sid, entry in list(observability._slot_progress_cache.items()):
+            if not isinstance(sid, int) or isinstance(sid, bool):
+                continue
+            if sid in decode_ids:
+                continue
+            if not observability._slot_progress_is_fresh(entry, now):
+                continue
+            try:
+                n_tokens = int(entry.get("n_tokens"))
+                progress = float(entry.get("progress"))
+            except (TypeError, ValueError):
+                continue
+            if n_tokens <= 0 or not (0.0 < progress < 1.0):
+                continue
+            remaining_tokens = int(round(n_tokens * (1.0 - progress) / progress))
+            if remaining_tokens <= 0:
+                continue
+            seconds, coeffs = prefill_eta.estimate_prefill_seconds(
+                model_name, remaining_tokens, 0.0, config, contended=True
+            )
+            if not coeffs.calibrated:
+                continue
+            if not math.isfinite(seconds) or seconds <= 0.0:
+                continue
+            total += float(seconds)
+        return max(0.0, total)
+    except Exception:
+        return 0.0
+
+
+def _verified_idle_foreign_record_count(
+    config: dict, endpoint: str | None, session_id: str | None
+) -> int:
+    """Count present foreign verified-idle dispatch records for *endpoint*.
+
+    LP-0MXMI4TYQ002JJSC: used only to remove verified-idle foreign leases from
+    the guard's occupancy read while keeping the shared ``_local_concurrency_info``
+    call anonymous (so the own-record predicate stays routing-only). A record
+    that is not verified idle, the requester's own record, an expired record
+    and a legacy record without the streaming marker are not counted.
+    """
+    if not session_id or not endpoint:
+        return 0
+    try:
+        import proxy.server as _srv
+
+        records = getattr(_srv, "local_dispatch_records", None)
+        if not isinstance(records, dict) or not records:
+            return 0
+        try:
+            _server_cfg = config.get("server", config) if isinstance(config, dict) else {}
+            default_ep = "http://localhost:{}".format(
+                int(_server_cfg.get("llama_server_port", 8080) or 8080)
+            )
+        except (TypeError, ValueError):
+            default_ep = "http://localhost:8080"
+        if endpoint == default_ep and not any(isinstance(k, tuple) for k in records):
+            # Legacy global-counter path: no per-record state to discount.
+            return 0
+        now = time.monotonic()
+        count = 0
+        for key, record in list(records.items()):
+            if not isinstance(record, dict):
+                continue
+            if isinstance(key, tuple) and len(key) == 2:
+                if key[0] != endpoint:
+                    continue
+            elif endpoint != default_ep:
+                continue
+            if not (record.get("active") or record.get("expires_at", 0) > now):
+                continue
+            if _is_foreign_verified_idle_non_occupancy(key, record, session_id):
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
 def _local_gate_occupancy(
-    config: dict, max_local: int, endpoint: str | None = None
+    config: dict,
+    max_local: int,
+    endpoint: str | None = None,
+    *,
+    requester_session_id: str | None = None,
 ) -> tuple[int, int]:
     """Return ``(busy_slots, in_flight_prefills)`` for this request's gate.
 
@@ -8725,7 +10626,14 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     - the prefill-in-flight count (``_get_live_prefill_in_flight_count``), which is
       the signal that remains when per-slot prefill progress is unobservable
       (``prefill_progress_unobservable``, ``alive=False``). An in-flight
-      prefill must never be read as "free soon".
+      prefill must never be read as "free soon", and
+    - the **measured** slot occupancy (:func:`_measured_slot_state`): a slot
+      llama-server reports processing via the fresh ``/slots`` snapshot or
+      fresh log-derived prompt progress, even when the proxy owns no dispatch
+      record or marker for it (LP-0MVZF50MJ00654O1 — the gate-visibility tail:
+      a direct-to-backend compaction summary or a draining/abandoned prefill
+      held the slot while a small warm prompt was priced ``busy_slots=0`` and
+      stalled to the prefill deadline).
 
     LP-0MVKUKFSO008GI6O AC3: only in-flight entries *backed by a live
     dispatch record* are counted — an orphaned marker (record released by the
@@ -8734,6 +10642,13 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     The 2026-10-23 incident shows a single stuck marker reporting
     ``busy_slots=1 in_flight_prefills=1; available_slots=0`` for every other
     session.
+
+    *requester_session_id* (LP-0MXMI4TYQ002JJSC) discounts **foreign**
+    verified-idle leases (the same non-occupancy predicate and
+    ``local_idle_lease_reuse_enabled`` rollback the routing concurrency gate
+    uses) from the counted occupancy, without forwarding the session into the
+    anonymous ``_local_concurrency_info`` read (so the own-record predicate
+    stays routing-only). Absent it the pre-change pool-wide count is kept.
 
     Never raises: a routing decision must not break on an observability gap.
     """
@@ -8749,15 +10664,37 @@ the occupied gate ahead of it* against the budget, so it needs the number of
     try:
         cur_local, _ = _local_concurrency_info(config, endpoint=endpoint)
         cur_local = max(0, int(cur_local or 0))
+        if requester_session_id:
+            cur_local = max(
+                0,
+                cur_local
+                - _verified_idle_foreign_record_count(
+                    config, endpoint, requester_session_id
+                ),
+            )
     except Exception:
         cur_local = 0
+    measured_busy = 0
+    measured_prefill = 0
+    try:
+        measured_occupied, measured_prefilling = _measured_slot_state(
+            config, endpoint=endpoint
+        )
+        measured_busy = len(measured_occupied)
+        measured_prefill = len(measured_prefilling)
+    except Exception:
+        measured_busy = 0
+        measured_prefill = 0
     try:
         pool = max(1, int(max_local or 1))
     except (TypeError, ValueError):
         pool = 1
+    # A measured in-progress prefill occupies the serialised prefill gate even
+    # when the proxy holds no marker for it.
+    in_flight = max(in_flight, measured_prefill)
     # Never claim more occupants than the gate can physically hold: a stale
     # counter must not multiply the occupancy term without bound.
-    busy = min(pool, max(cur_local, in_flight))
+    busy = min(pool, max(cur_local, in_flight, measured_busy))
     return busy, in_flight
 
 
@@ -8792,6 +10729,57 @@ def _local_occupant_prefill_seconds(
         )
     except Exception:
         return 0.0
+
+
+def _local_occupant_occupancy(
+    endpoint: str | None = None,
+    session_id: str | None = None,
+    *,
+    model_name: str | None = None,
+    config: dict | None = None,
+):
+    """Component-split measured occupancy of other sessions' live prefills.
+
+    LP-0MWL0LX3B004U3OR AC4: wraps :func:`_live_prefill_occupancy` so the guard
+    log can report the measured service and the raw lease hold separately,
+    making an over-priced occupancy verdict attributable from one line. Returns
+    ``None`` on any observability gap — the caller then logs ``0.0`` for every
+    component, exactly as before this split.
+
+    LP-0MVZF50MJ00654O1: the live dispatch records cover only proxy-owned
+    work. When *model_name* and *config* are supplied, the measured remaining
+    prefill service of any occupied slot carrying fresh llama-server log
+    progress (:func:`_measured_slot_remaining_seconds`) is taken as a floor
+    with ``max`` (never summed, so a tracked occupant is not double-counted);
+    the projection therefore includes the slot holder's measured service even
+    when no dispatch record exists.
+    """
+    try:
+        import proxy.server as _srv
+        from proxy.router_helpers import OccupantOccupancy, _live_prefill_occupancy
+
+        occupancy = _live_prefill_occupancy(
+            _srv, exclude_session=session_id, endpoint=endpoint
+        )
+    except Exception:
+        return None
+    try:
+        if model_name and config is not None:
+            measured = _measured_slot_remaining_seconds(
+                model_name, config, endpoint=endpoint
+            )
+            if measured > occupancy.total_seconds:
+                occupancy = OccupantOccupancy(
+                    measured_service_seconds=max(
+                        occupancy.measured_service_seconds, measured
+                    ),
+                    lease_hold_seconds=occupancy.lease_hold_seconds,
+                    total_seconds=measured,
+                    verified_idle_excluded=occupancy.verified_idle_excluded,
+                )
+    except Exception:
+        pass
+    return occupancy
 
 
 #: Attribute holding the real expiry (seconds from now) behind the recorded
@@ -9001,13 +10989,29 @@ def _deferral_escalation_applies(
       (parent assumption A4);
     * the escalation switched on (``local_deferral_max_refusals > 0``).
 
+    The budget belongs to the **retry loop**, not to the session
+    (LP-0MXNUGB970046L8P): the escalation answers the loop that spent it, so
+    the spent budget is restored here and the *next* request from the session
+    re-tests local with a fresh count instead of being locked remote for the
+    counter's 1 h TTL. A transient burst of refusals can therefore promote one
+    request, never the session. The decision is idempotent per request: the
+    stamped ``_deferral_escalated`` flag short-circuits a second call in the
+    same dispatch (a loop re-entry or the other cycle), so the restored budget
+    can never turn a promotion back into a refusal.
+
     Side effects on ``True``: the escalation reason token is stamped on the
     request (so the response header, the ``reason=`` log field and the outcome
-    line all name it) and exactly one escalation line is emitted for the
-    request, however many cycle re-entries it takes.
+    line all name it), the session's refusal budget is restored, and exactly
+    one escalation line is emitted for the request, however many cycle
+    re-entries it takes.
     """
     if preference != PREF_LOCAL_PREFERRED:
         return False
+    try:
+        if getattr(request, "_deferral_escalated", False):
+            return True
+    except Exception:  # pragma: no cover - stamping is best-effort
+        pass
     threshold = _deferral_max_refusals(config)
     if threshold <= 0:
         return False
@@ -9018,7 +11022,13 @@ def _deferral_escalation_applies(
         return False
     if not _has_non_local_provider(model_config):
         return False
+    spent = local_deferral.refusal_count(session, threshold=threshold)
+    # Bounded deferral ends THIS retry loop: restore the budget so the next
+    # request re-tests local with a fresh count rather than being locked remote
+    # for the counter's TTL (LP-0MXNUGB970046L8P).
+    local_deferral.reset(session)
     try:
+        setattr(request, "_deferral_escalated", True)
         escalations = int(getattr(request, "_deferral_escalations", 0) or 0) + 1
         setattr(request, "_deferral_escalations", escalations)
         setattr(request, "_local_routing_outcome", LOCAL_ROUTING_OUTCOME_PROMOTED)
@@ -9028,15 +11038,59 @@ def _deferral_escalation_applies(
     if escalations == 1:
         _log_deferral_escalation(
             session,
-            local_deferral.refusal_count(session, threshold=threshold),
+            spent,
             threshold,
             preference=preference,
         )
     return True
 
 
+def _note_local_governing_reason(request, reason: str | None) -> None:
+    """Record (or clear) the precise reason behind a local refusal.
+
+    The coarse ``local_admission_guard`` token is kept for compatibility on
+    the recorded fallback reason, while this attribute carries the precise
+    governing token so the outcome and ``Fallback triggered`` lines can report
+    both without re-deriving it from another log line.
+    """
+    try:
+        setattr(request, LOCAL_GOVERNING_REASON_ATTR, reason)
+    except Exception:
+        pass
+
+
+def _note_local_decision_pricing(request, decision) -> None:
+    """Merge the token counts an admission decision compared onto *request*.
+
+    ``estimated_tokens`` (current context size), ``new_tokens`` (priced
+    uncached tokens) and ``budget_tokens`` (the bound) are carried verbatim
+    from the guard decision so the outcome and fallback lines report the same
+    numbers the refusal compared.
+    """
+    try:
+        if decision is None:
+            return
+        evidence: dict[str, int] = {}
+        for key in ("estimated_tokens", "new_tokens", "budget_tokens"):
+            value = getattr(decision, key, None)
+            if value is not None:
+                evidence[key] = int(value)
+        if not evidence:
+            return
+        existing = getattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, None)
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        merged.update(evidence)
+        setattr(request, LOCAL_FALLBACK_TOKEN_EVIDENCE_ATTR, merged)
+    except Exception:
+        pass
+
+
 def _note_local_fallback_reason(
-    request, reason: str | None, retry_after_s: int | float | None = None
+    request,
+    reason: str | None,
+    retry_after_s: int | float | None = None,
+    *,
+    governing_reason: str | None = None,
 ) -> None:
     """Record why local was not used, for ``X-Local-Fallback-Reason``.
 
@@ -9051,16 +11105,35 @@ def _note_local_fallback_reason(
     ETA formula (LP-0MVQ23B80009OZ9V AC1–AC4). It is always overwritten, so a
     later exit can never inherit a stale expiry; ``None`` clears it. Never
     raises: header bookkeeping must not break routing.
+
+    The precise governing reason is stamped alongside the coarse fallback
+    token: for ``local_admission_guard`` it comes from the admission decision
+    that refused the request, and the decision's token counts are merged into
+    the refusal evidence so the per-request outcome line is self-contained.
     """
     try:
         setattr(request, "_local_fallback_reason", reason)
         setattr(request, LOCAL_FALLBACK_RETRY_AFTER_ATTR, retry_after_s)
+        _note_local_governing_reason(request, reason)
+        if reason == "local_admission_guard":
+            decision = getattr(request, "_local_admission_decision", None)
+            precise = governing_reason or (
+                getattr(decision, "reason", None) if decision is not None else None
+            )
+            if precise:
+                _note_local_governing_reason(request, str(precise))
+            if decision is not None:
+                _note_local_decision_pricing(request, decision)
     except Exception:
         pass
 
 
 def _note_local_token_evidence(
-    request, *, new_tokens=None, budget_tokens=None
+    request,
+    *,
+    estimated_tokens=None,
+    new_tokens=None,
+    budget_tokens=None,
 ) -> None:
     """Record the token evidence a refused client needs to size a compaction.
 
@@ -9069,9 +11142,15 @@ def _note_local_token_evidence(
     ``context_too_large`` can carry the same evidence the admission guard
     emits instead of forcing the client to guess (LP-0MVNTT4X8009IO2X AC4).
     Missing values are omitted rather than reported as a misleading ``0``.
+
+    *estimated_tokens* is the current context size the routing probe priced;
+    it joins ``new_tokens``/``budget_tokens`` in the same evidence map so the
+    outcome and fallback lines can report all three.
     """
     evidence: dict[str, int] = {}
     try:
+        if estimated_tokens is not None:
+            evidence["estimated_tokens"] = int(estimated_tokens)
         if new_tokens is not None:
             evidence["new_tokens"] = int(new_tokens)
         if budget_tokens is not None:
@@ -9380,6 +11459,8 @@ async def _promote_too_large_local_request(
         session_id,
         estimated,
         server_config=(config.get("server", config) if isinstance(config, dict) else None),
+        messages=(body_json or {}).get("messages") if isinstance(body_json, dict) else None,
+        routing_cached_ratio=cached_ratio,
     )
     try:
         decision = prefill_eta.evaluate_admission(
@@ -9388,8 +11469,15 @@ async def _promote_too_large_local_request(
             estimated,
             cached_ratio,
             priority,
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # Only a resident prefix resolved for this prompt is measured
+            # evidence (LP-0MWM0CT2J006H0RX); a prior-turn ratio alone is a
+            # prediction and the guard prices the prompt conservatively.
+            residency_measured=(measured_n_past is not None),
             measured_n_past=measured_n_past,
+            # Gate warmth evidence (LP-0MXUAJRHO005ROMN): the same ratio and
+            # new-token price derived for the routing decision.
+            gate_cached_ratio=cached_ratio,
+            gate_new_tokens=new_tokens,
         )
     except Exception:  # pragma: no cover - defensive, mirrors the guard
         logger.debug("too-large verdict: admission guard failed", exc_info=True)
@@ -9419,6 +11507,12 @@ async def _promote_too_large_local_request(
         setattr(request, "_local_routing_outcome", LOCAL_ROUTING_OUTCOME_PROMOTED)
     except Exception:  # pragma: no cover - stamping is best-effort
         pass
+    # Name the reason (LP-0MXMHWQ77004W6LY): without it the per-request outcome
+    # line read `outcome=promoted reason=none` and this — the largest lost-local
+    # class — was unattributable from the log. The token is the canonical
+    # too_large value, so the header, the outcome line and the refusal body can
+    # never disagree (the deferral escalation below already does the same).
+    _note_local_fallback_reason(request, LOCAL_FALLBACK_TOO_LARGE)
     # No log line here: the single per-request outcome line
     # (LP-0MVSM06Z8003UQTM) reports the stamped outcome.
     return stripped
@@ -9814,6 +11908,13 @@ def _log_local_preference_resolved(
     exhaustion (``outcome=exhausted``) without correlating per-skip lines
     (AC2).
 
+    For a local refusal that led to a remote fallback (or a refusal outcome),
+    the line additionally names the precise governing reason and the token
+    counts the refusal compared (``governing_reason=`` / ``estimated_tokens=`` /
+    ``new_tokens=`` / ``budget_tokens=``). New fields are additive: the
+    pre-existing ``reason=`` keeps its coarse token (e.g.
+    ``local_admission_guard``) so existing consumers keep parsing the line.
+
     Side-effect free by contract (AC4): wrapped in ``try/except`` and it never
     touches the response, so observability can never break or alter a request.
     """
@@ -9821,6 +11922,29 @@ def _log_local_preference_resolved(
         preference = _request_local_preference(request)
         outcome = _local_routing_outcome_for_response(response, request)
         reason = _local_routing_reason_for_response(response, request)
+        extra = ""
+        if (
+            reason != "none"
+            and outcome != LOCAL_ROUTING_OUTCOME_LOCAL
+        ):
+            fields = _local_refusal_log_fields(request, reason=reason)
+            if fields:
+                extra = " " + " ".join(
+                    f"{key}={fields[key]}"
+                    for key in LOCAL_REFUSAL_LOG_FIELDS
+                    if key in fields
+                )
+        try:
+            _queued_duration_s = getattr(
+                request, REMOTE_OK_QUEUED_DURATION_ATTR, None
+            )
+        except Exception:
+            _queued_duration_s = None
+        if _queued_duration_s is not None:
+            extra = (
+                f"{extra} queued=true "
+                f"queued_duration_s={float(_queued_duration_s):.2f}"
+            )
         session_id = "unknown"
         try:
             from proxy.session import _resolve_session_id_header
@@ -9831,11 +11955,12 @@ def _log_local_preference_resolved(
         except Exception:
             session_id = "unknown"
         logger.info(
-            "local_preference_resolved preference=%s outcome=%s reason=%s "
+            "local_preference_resolved preference=%s outcome=%s reason=%s%s "
             "session=%s model=%s",
             preference,
             outcome,
             reason,
+            extra,
             session_id or "unknown",
             (model_config or {}).get("name") or "unknown",
         )
@@ -10152,6 +12277,50 @@ def _contention_queue_wait_budget_seconds(
     return max(0.0, window - spent)
 
 
+def _remote_ok_warm_queue_max_wait_seconds(config: dict | None) -> float:
+    """Resolve the configured warm-cache ``remote-ok`` wait budget (AC4)."""
+    try:
+        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
+
+        server_cfg = (
+            config.get("server", config) if isinstance(config, dict) else {}
+        )
+        return float(_get_remote_ok_warm_queue_max_wait_seconds(server_cfg))
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+
+
+def _remote_ok_warm_queue_budget_seconds(
+    config: dict | None, already_waited_seconds: float | None
+) -> float:
+    """Wait budget left for a warm-cache ``remote-ok`` request (AC4/AC1).
+
+    Resolves ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 45 s,
+    ``0`` disables). The warm remote-ok budget is independent of
+    ``contention_queue_max_wait_seconds`` so raising it for warm work sessions
+    does not widen every other queue waiter's wait. The turn's already-spent
+    queue wait is deducted so one turn still spends at most one budget.
+    """
+    try:
+        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
+
+        server_cfg = (
+            config.get("server", config) if isinstance(config, dict) else {}
+        )
+        window = float(
+            _get_remote_ok_warm_queue_max_wait_seconds(server_cfg)
+        )
+        if window <= 0:
+            return 0.0
+    except Exception:  # pragma: no cover - defensive
+        return 0.0
+    try:
+        spent = max(0.0, float(already_waited_seconds or 0.0))
+    except (TypeError, ValueError):
+        spent = 0.0
+    return max(0.0, window - spent)
+
+
 def _contention_queue_remaining_seconds(
     config: dict | None, elapsed_wait_seconds: float | None
 ) -> int:
@@ -10268,6 +12437,7 @@ async def _stamp_local_routing_token_evidence(
         )
         _note_local_token_evidence(
             request,
+            estimated_tokens=estimated,
             new_tokens=int(estimated * (1 - ratio)),
             budget_tokens=_cold_prefill_budget_tokens(config),
         )
@@ -10479,6 +12649,9 @@ async def _prefill_admission_guard(
     free_slot: bool = False,
     capacity_admitted: bool = False,
     last_resort_admitted: bool = False,
+    routing_cached_ratio: float | None = None,
+    routing_new_tokens: int | None = None,
+    cross_session_ratio: float | None = None,
 ):
     """Evaluate (and log) the prefill-ETA admission guard.
 
@@ -10549,13 +12722,33 @@ async def _prefill_admission_guard(
             else ""
         )
         server_cfg = config.get("server", config) if isinstance(config, dict) else {}
-        ratio = expected_cached_ratio(
-            model_name,
-            session_id,
-            estimated_tokens,
-            messages,
-            server_config=server_cfg,
-        )
+        if routing_cached_ratio is not None:
+            try:
+                ratio = min(1.0, max(0.0, float(routing_cached_ratio)))
+            except (TypeError, ValueError):
+                ratio = expected_cached_ratio(
+                    model_name,
+                    session_id,
+                    estimated_tokens,
+                    messages,
+                    server_config=server_cfg,
+                )
+        else:
+            ratio = expected_cached_ratio(
+                model_name,
+                session_id,
+                estimated_tokens,
+                messages,
+                server_config=server_cfg,
+            )
+        try:
+            gate_new_tokens = (
+                max(0, int(routing_new_tokens))
+                if routing_new_tokens is not None
+                else max(0, int(estimated_tokens * (1.0 - ratio)))
+            )
+        except (TypeError, ValueError):
+            gate_new_tokens = None
         # Measured-basis ETA pricing (LP-0MWRQ6LSV009DVP4 AC1): resolve the
         # session's measured resident prefix once, from the already-cached
         # residency view (never a synchronous /slots query). The measured
@@ -10568,20 +12761,48 @@ async def _prefill_admission_guard(
             estimated_tokens,
             endpoint=endpoint,
             server_config=server_cfg,
+            messages=messages,
+            # The ratio the routing decision already trusts: the gate prices
+            # from it, so the guard must see it too (AC-R1.1).
+            routing_cached_ratio=ratio,
+            # Cross-session warmth handed off by the routing gate, so the
+            # guard prices the same measured warmth (LP-0MXUAJRHO005ROMN).
+            cross_session_ratio=cross_session_ratio,
         )
         # Occupancy-aware verdict (LP-0MVICD2YW004DJPV): the wait a newcomer
         # actually faces is its own prefill *plus* the occupied gate ahead of
         # it, so the guard needs the occupants before it can compare against
         # the budget.
         occupancy, in_flight_prefills = _local_gate_occupancy(
-            config, max_local, endpoint=endpoint
+            config,
+            max_local,
+            endpoint=endpoint,
+            requester_session_id=session_id,
         )
         # Occupant-evidence pricing (LP-0MVOFVCA2008DQVE): price the remaining
         # service the in-flight prefills still owe, not the newcomer's own
         # ETA, so the deadline bound reflects the real time to first byte.
-        occupant_prefill_seconds = _local_occupant_prefill_seconds(
-            endpoint=endpoint, session_id=session_id
+        # LP-0MWL0LX3B004U3OR AC4: carry the component split to the log so the
+        # priced term (``occupant_hold_s``) is attributable to its measured
+        # service vs its raw lease hold.
+        occupant_occupancy = _local_occupant_occupancy(
+            endpoint=endpoint,
+            session_id=session_id,
+            model_name=model_name,
+            config=config,
         )
+        if occupant_occupancy is not None:
+            occupant_prefill_seconds = occupant_occupancy.total_seconds
+            occupant_service_seconds = occupant_occupancy.measured_service_seconds
+            occupant_lease_seconds = occupant_occupancy.lease_hold_seconds
+            occupant_verified_idle = bool(
+                getattr(occupant_occupancy, "verified_idle_excluded", 0)
+            )
+        else:
+            occupant_prefill_seconds = 0.0
+            occupant_service_seconds = 0.0
+            occupant_lease_seconds = 0.0
+            occupant_verified_idle = False
         decision = prefill_eta.evaluate_admission(
             config,
             model_name,
@@ -10591,16 +12812,28 @@ async def _prefill_admission_guard(
             busy_slots=occupancy,
             in_flight_prefills=in_flight_prefills,
             occupant_prefill_seconds=occupant_prefill_seconds,
+            occupant_verified_idle=occupant_verified_idle,
             capacity_admitted=capacity_admitted,
             # Deadline token capacity (LP-0MW957RB3000ER79 AC3): a measured
             # residency record prices the measured new tokens; anything else
             # (no measurement, a predicted/credited ratio) is priced as a cold
             # whole prompt, so a predicted-warm prompt can never slip past the
             # capacity on optimism.
-            residency_measured=_residency_is_measured(model_name, session_id),
+            # Only a resolved measured resident prefix is evidence for this
+            # prompt (LP-0MWM0CT2J006H0RX); ``_residency_is_measured`` covers a
+            # prior-turn ratio, which is a prediction, so without a prefix the
+            # guard prices conservatively (whole prompt cold).
+            residency_measured=(measured_n_past is not None),
             # Measured resident prefix for the ETA price (LP-0MWRQ6LSV009DVP4
-            # AC1); ``None`` keeps the predicted ratio.
+            # AC1); ``None`` prices conservatively in measured-basis mode.
             measured_n_past=measured_n_past,
+            # Gate warmth evidence for reconciliation (LP-0MXUAJRHO005ROMN).
+            gate_cached_ratio=ratio,
+            gate_new_tokens=gate_new_tokens,
+            # Direct (free-slot) dispatch path marker (LP-0MXBETZGJ004QT8G):
+            # lets the free-gate bound rung apply when one in-flight prefill
+            # occupies the gate on this path; queue-entry keeps the queue bound.
+            free_slot=free_slot,
         )
         if not decision.active:
             # An inert decision admits without adjudicating (an uncalibrated
@@ -10622,6 +12855,14 @@ async def _prefill_admission_guard(
                 priority=priority,
                 reason_label=reason_label,
                 free_slot=free_slot,
+                occupant_service_seconds=occupant_service_seconds,
+                occupant_lease_seconds=occupant_lease_seconds,
+                ratio_source=(
+                    "measured_prefix"
+                    if cross_session_ratio is not None
+                    and float(cross_session_ratio or 0.0) > 0.0
+                    else None
+                ),
             )
             return None
         # For the deadline refusal keep the decision's own reason so the
@@ -10648,6 +12889,14 @@ async def _prefill_admission_guard(
             priority=priority,
             reason_label=log_label,
             free_slot=free_slot,
+            occupant_service_seconds=occupant_service_seconds,
+            occupant_lease_seconds=occupant_lease_seconds,
+            ratio_source=(
+                "measured_prefix"
+                if cross_session_ratio is not None
+                and float(cross_session_ratio or 0.0) > 0.0
+                else None
+            ),
         )
         return decision
     except Exception:
@@ -10685,6 +12934,11 @@ def _local_admission_evidence(decision: Any) -> dict[str, Any]:
     budget_tokens = getattr(decision, "budget_tokens", None)
     if budget_tokens is not None:
         evidence["budget_tokens"] = int(budget_tokens)
+    # Current context size (``estimated_tokens``) the guard compared, so the
+    # attempt and the outcome/fallback lines name all three numbers together.
+    estimated_tokens = getattr(decision, "estimated_tokens", None)
+    if estimated_tokens is not None:
+        evidence["estimated_tokens"] = int(estimated_tokens)
     # Deadline token capacity evidence (LP-0MW957RB3000ER79): a capacity
     # refusal carries the token counts the guard actually compared, so the
     # 429 body states the target size explicitly (like the flat cap does).
@@ -10799,6 +13053,32 @@ def _queue_cause_from_request(request) -> str | None:
     except Exception:
         return None
     return value if isinstance(value, str) else None
+
+
+#: Request attribute recording that a warm-cache ``remote-ok`` request queued
+#: and then fell through remote, with the measured wait seconds
+#: (LP-0MXW0AKJB000VA4E AC3). ``local_preference_resolved`` reads it back so the
+#: remote move logs ``queued=true queued_duration_s=<seconds>`` only when the
+#: request really queued.
+REMOTE_OK_QUEUED_DURATION_ATTR = "_remote_ok_queued_duration_s"
+
+
+def _stamp_remote_ok_queued(
+    request, elapsed_seconds: float | None, preference: str | None
+) -> None:
+    """Best-effort stamp of a remote-ok queue-then-remote move (AC3)."""
+    if preference != PREF_REMOTE_OK or elapsed_seconds is None:
+        return
+    if _queue_cause_from_request(request) == "queue_depth_exceeded":
+        return
+    try:
+        setattr(
+            request,
+            REMOTE_OK_QUEUED_DURATION_ATTR,
+            float(elapsed_seconds or 0.0),
+        )
+    except Exception:
+        pass
 
 
 def _stamp_queue_trigger(request, trigger: str | None) -> None:
@@ -11073,30 +13353,47 @@ async def _maybe_queue_for_local_slot(
     is cumulative for the turn so ``queued_duration=``/the adaptive-timeout
     budget see the whole wait.
 
-    ``remote-ok`` never waits (LP-0MVUH9OYZ007GMWF AC4 / parent AC20). The
-    value means *"local allowed, remote acceptable"* — its name is historic,
-    it used to *strip* the local route from the chain — so when the local slot
-    is saturated the request steps straight to the next provider instead of
-    queueing: this function declines before the reservation ticket is consumed
-    and before any queue state is written, so no ticket is spent and no
-    ``contention_queue_*`` wait (and no local-capacity ``429``) is produced for
-    a request that will not wait. ``high`` priority keeps its existing
-    never-queue semantics.
+    ``remote-ok`` normally steps straight to the next provider when local
+    capacity is unavailable (LP-0MVUH9OYZ007GMWF AC4 / parent AC20): the value
+    means *"local allowed, remote acceptable"*, and a non-warm request still
+    declines before the reservation ticket is consumed and before any queue
+    state is written, so no ticket is spent and no local-capacity ``429`` is
+    produced. **Warm-cache exception** (LP-0MXW0AKJB000VA4E): when the session
+    has measured warm local-cache evidence (``_has_measured_warm_local_cache``)
+    and ``remote_ok_warm_queue_max_wait_seconds`` is non-zero (shipped default
+    30 s), the request DOES enter the queue and waits up to that budget —
+    including at ``high`` priority (the never-queue rule is superseded for this
+    case only) and even when the configured queue depth is full. A wait that
+    expires falls through remote as usual (never a 429).
 
     A valid ``X-Local-Reservation`` ticket is consumed first: a reservation is
     a pre-granted admission, so the follow-up request dispatches without
     re-checking or queueing (LP-0MVIKPCSG002B0NL AC1).
     """
-    # ``remote-ok`` declines to queue *before* the reservation ticket is
-    # consumed and before any queue bookkeeping: the value promises an
-    # immediate step to the next provider, so spending a single-use ticket (or
-    # a queue slot) on a request that will not wait would waste a resource the
-    # next request needs (LP-0MVUH9OYZ007GMWF AC4). The returned action is the
-    # pre-existing ``fallback_policy`` outcome, so both dispatch cycles fall
-    # through exactly as they do for a never-queue policy — no new branch and
-    # no new reason token.
-    if _request_local_preference(request) == PREF_REMOTE_OK:
-        return ("fallback_policy", None, None)
+    # ``remote-ok`` declines to queue for non-warm requests *before* the
+    # reservation ticket is consumed and before any queue bookkeeping: the
+    # value promises an immediate step to the next provider, so spending a
+    # single-use ticket (or a queue slot) on a request that will not wait would
+    # waste a resource the next request needs (LP-0MVUH9OYZ007GMWF AC4). A
+    # WARM-cache ``remote-ok`` request is the documented exception
+    # (LP-0MXW0AKJB000VA4E): with measured warm evidence and a non-zero
+    # ``remote_ok_warm_queue_max_wait_seconds`` budget it continues into the
+    # queue, including at ``high`` priority.
+    _preference = _request_local_preference(request)
+    _warm_remote_ok = False
+    if _preference == PREF_REMOTE_OK:
+        _warm_model = (
+            provider_cfg.get("llama_model", "")
+            if isinstance(provider_cfg, dict)
+            else ""
+        )
+        _warm_budget_enabled = _remote_ok_warm_queue_max_wait_seconds(config) > 0.0
+        _warm_remote_ok = bool(
+            _warm_budget_enabled
+            and _has_measured_warm_local_cache(_warm_model, session_id)
+        )
+        if not _warm_remote_ok:
+            return ("fallback_policy", None, None)
 
     # Atomic local-admission reservation (LP-0MVIKPCSG002B0NL): a ticket
     # claimed via POST /llama/local/reserve is a pre-granted admission. It is
@@ -11152,7 +13449,9 @@ async def _maybe_queue_for_local_slot(
         )
         return ("dispatch", "reserved", 0.0)
 
-    if not _contention_queue_enabled(config, priority):
+    if not _contention_queue_enabled(
+        config, priority, warm_remote_ok=_warm_remote_ok
+    ):
         return ("fallback_policy", None, None)
     # One authoritative prompt estimate, shared by the context-bypass check,
     # the smart-routing mirror and the prefill-ETA guard below.
@@ -11255,9 +13554,14 @@ async def _maybe_queue_for_local_slot(
     # already spent at an earlier gate is deducted from the window, so the
     # cumulated wait of a turn can never exceed the configured cap.
     _spent_wait_seconds = max(0.0, float(already_waited_seconds or 0.0))
-    _max_wait_seconds = _contention_queue_wait_budget_seconds(
-        config, _spent_wait_seconds
-    )
+    if _warm_remote_ok:
+        _max_wait_seconds = _remote_ok_warm_queue_budget_seconds(
+            config, _spent_wait_seconds
+        )
+    else:
+        _max_wait_seconds = _contention_queue_wait_budget_seconds(
+            config, _spent_wait_seconds
+        )
     logger.info(
         "contention_queue_wait max_wait=%.1fs max_depth=%d saturation=%s "
         "session=%s new_tokens=%s rate_bucket=%s trigger=%s "
@@ -11321,6 +13625,9 @@ async def _maybe_queue_for_local_slot(
             # Cumulative bookkeeping (AC3): a second wait in the same turn reports
             # the whole turn's wait, not just this gate's slice.
             already_waited_seconds=_spent_wait_seconds,
+            # Warm-cache remote-ok waits even at a full queue depth (AC8); all
+            # other waiters keep the configured depth cap.
+            depth_cap_exempt=_warm_remote_ok,
         )
     except BaseException:
         # A wait that raises (client disconnect / cancellation) ends the
@@ -13504,6 +15811,7 @@ def _handle_streaming_success(
     path: str,
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response | None:
     """If *response* is a 2xx StreamingResponse, record the attempt, add
     the ``X-Provider`` header, log the fallback (if one occurred), and
@@ -13533,10 +15841,84 @@ def _handle_streaming_success(
             logger.info(
                 "Fallback triggered for model=%s, from=%s, to=%s, reason=%s%s",
                 path, prev_provider, provider_name, fallback_reason or "streaming",
-                _fallback_evidence(session_id, fallback_reason or "streaming", budget_evidence),
+                _fallback_evidence(
+                    session_id,
+                    fallback_reason or "streaming",
+                    budget_evidence,
+                    request=request,
+                ),
             )
         return result
     return None
+
+
+def _route_redispatched_streaming_success(
+    response: Response,
+    provider_name: str,
+    provider_type: str,
+    attempts: list[dict[str, Any]],
+    prev_provider: str | None,
+    fallback_reason: str | None,
+    path: str,
+    session_id: str | None = None,
+    budget_evidence: dict[str, Any] | None = None,
+    request=None,
+    provider_cfg: dict | None = None,
+    body_json: dict | None = None,
+) -> Response | None:
+    """LP-0MXWBZU5A009KYLD: shared streaming-success routing for a FRESH
+    response obtained *after* the loop's primary ``_handle_streaming_success``
+    call — the post-queue lease re-dispatch and the local empty-retry loop.
+
+    A ``StreamingResponse`` evaluated as non-streaming here would fall into
+    the empty-response check (its body text reads as ``""``), misclassifying
+    a successful local stream as ``empty_response``: local empty retries, a
+    false ``client_disconnect`` from the abandoned generator, a
+    local-provider cooldown and an avoidable remote fallback
+    (herdr-1797799452-310619, turn 42f61cda).
+
+    Mirrors the main loop's streaming-success handling: the local-400 streak
+    reset and the resolved-model header. Returns the augmented response, or
+    ``None`` when *response* is not a streaming success (the caller then
+    continues its normal processing).
+    """
+    result = _handle_streaming_success(
+        response, provider_name, provider_type, attempts,
+        prev_provider, fallback_reason, path,
+        session_id=session_id, budget_evidence=budget_evidence,
+        request=request,
+    )
+    if result is None:
+        return None
+    if provider_type == "local":
+        _reset_local_http_400_streak(session_id, provider_name, body_json)
+    _add_resolved_model_header(result, provider_cfg)
+    return result
+
+
+async def _abandon_local_stream_response(response: Response, request) -> None:
+    """LP-0MXWBZU5A009KYLD AC3: explicitly discard a local ``StreamingResponse``
+    the proxy will not return to the client.
+
+    Marks the request scope with the internal-discard verdict *before*
+    closing the body iterator, so the router's generator-close attribution
+    logs ``reason=internally_discarded`` instead of blaming a downstream
+    ``client_disconnect`` for a proxy-internal abandon (the
+    herdr-1797799452-310619 GC-close artefact). Closing also makes the
+    discard deterministic instead of waiting for garbage collection. The
+    close runs under a bounded wait so a wedged generator can never hang the
+    routing decision. Best-effort: never raises.
+    """
+    try:
+        mark_stream_internally_discarded(request)
+    except Exception:
+        pass
+    try:
+        iterator = getattr(response, "body_iterator", None)
+        if iterator is not None and hasattr(iterator, "aclose"):
+            await asyncio.wait_for(iterator.aclose(), timeout=5.0)
+    except Exception:
+        pass
 
 
 def _prepend_sse_comment(response: Response, comment: str) -> Response:
@@ -13577,6 +15959,7 @@ def _build_fallback_success_response(
     status_override: str = "success",
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response:
     """Record a successful provider attempt, add the ``X-Provider`` header,
     log the fallback (if one occurred), and return the augmented response.
@@ -13606,7 +15989,12 @@ def _build_fallback_success_response(
             prev_provider,
             provider_name,
             fallback_reason or "unknown",
-            _fallback_evidence(session_id, fallback_reason or "unknown", budget_evidence),
+            _fallback_evidence(
+                session_id,
+                fallback_reason or "unknown",
+                budget_evidence,
+                request=request,
+            ),
         )
     return result
 
@@ -14451,6 +16839,7 @@ def _resolve_reasoning_content_promotion(
     body_text: str,
     session_id: str | None = None,
     budget_evidence: dict[str, Any] | None = None,
+    request=None,
 ) -> Response | None:
     """If the response body contains ``reasoning_content``, treat this
     empty-but-meaningful response as a success (promote it).  Records the
@@ -14494,7 +16883,10 @@ def _resolve_reasoning_content_promotion(
                 provider_name,
                 fallback_reason or "promoted_reasoning",
                 _fallback_evidence(
-                    session_id, fallback_reason or "promoted_reasoning", budget_evidence,
+                    session_id,
+                    fallback_reason or "promoted_reasoning",
+                    budget_evidence,
+                    request=request,
                 ),
             )
         return result
@@ -16082,6 +18474,7 @@ async def _proxy_with_remote_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path,
                 session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             if stream_result is not None:
                 if _pending_reroute:
@@ -16303,6 +18696,7 @@ async def _proxy_with_remote_fallback_cycle(
                         response, provider_name, provider_type, attempts,
                         prev_provider, fallback_reason, path, body_text,
                         session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                        request=request,
                     )
                     if promoted is not None:
                         # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
@@ -16341,6 +18735,7 @@ async def _proxy_with_remote_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path, body_text,
                 session_id=_budget_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
             _add_resolved_model_header(result, provider_cfg)
@@ -17013,6 +19408,30 @@ async def _proxy_with_fallback_cycle(
                 cur_local, max_local = _local_concurrency_info(
                     config, endpoint=local_endpoint, session_id=_session_id
                 )
+                # Verified-idle foreign-lease reuse (LP-0MXB3EO7T0073POF, parent
+                # LP-0MX4UR1ET006Q4XF AC3/AC6/AC7). When the pool reads "full"
+                # only because foreign leases are merely leased, price the
+                # prompt with the shared ETA guard; on an admit the idle leases
+                # are non-occupancy and the request continues local. A refusal
+                # keeps today's fall-through and is attributed by the helper's
+                # additive ``routing_idle_lease_reuse`` line, so the
+                # ``local_concurrency_limit`` denominator stays comparable.
+                _idle_lease_reuse_decision = None
+                if cur_local >= max_local:
+                    _reuse_outcome = await _maybe_admit_idle_lease_reuse(
+                        config,
+                        provider_cfg,
+                        endpoint=local_endpoint,
+                        session_id=_session_id,
+                        cur_local=cur_local,
+                        max_local=max_local,
+                        routing_estimate=_routing_estimate,
+                        body_json=body_json,
+                        server_config=server_cfg,
+                        request=request,
+                    )
+                    if _reuse_outcome is not None:
+                        cur_local, _idle_lease_reuse_decision = _reuse_outcome
                 if cur_local >= max_local:
                     # Per-mode contention queue (LP-0MSORQVK50012Q4D): in cheap
                     # mode with policy=queue, a request that finds local slots
@@ -17091,6 +19510,7 @@ async def _proxy_with_fallback_cycle(
                             if _cq_new_tokens is not None
                             else "unknown",
                         )
+                        _stamp_remote_ok_queued(request, _cq_elapsed, _preference)
                         # Deferral (LP-0MVSM06BK008FZUE): a pin-local
                         # ``deferrable`` request must never be promoted — the
                         # spent queue wait ends in the retryable 429, built by
@@ -17143,7 +19563,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_cq_reason
+                        )
                         continue
                     elif _cq_action == "refused_local_only":
                         # AC4 (LP-0MVIKPCSG002B0NL) / LP-0MVSHXTLS000VMLE: the
@@ -17243,8 +19665,8 @@ async def _proxy_with_fallback_cycle(
                     )
                 # Resolve the native tokenizer + multiplier via the shared
                 # helper (LP-0MSEQ71IF0003FRT): a named tokenizer (e.g.
-                # ``tokenizer: qwen3`` on the model entry) replaces the
-                # tiktoken-vs-Qwen3 mismatch (~1.69x undercount,
+                # ``tokenizer: qwen`` on the model entry) replaces the
+                # tiktoken-vs-Qwen mismatch (~1.69x undercount,
                 # LP-0MSAOQTJS000FFVM F2/F3) with exact counts and forces
                 # the multiplier to 1.0; without a tokenizer, the server-
                 # level / per-model token_estimate_multiplier still applies
@@ -17273,6 +19695,44 @@ async def _proxy_with_fallback_cycle(
                     logger.debug(
                         "slot snapshot ratio seeding failed", exc_info=True
                     )
+                # Cross-session warmth (LP-0MWRWBPFV00339XP): llama-server's prompt
+                # cache is global, so a fresh session whose prefix is already warm
+                # for another session can be priced from that measured reuse instead
+                # of as a cold prefill. Fail-open, read-only, and it can only RAISE
+                # the ratio — a prediction is never lowered and never relabelled as a
+                # measurement. Rollback: ``server.local_cross_session_warmth_enabled: 0``.
+                try:
+                    from proxy import warm_prefix as _warm_prefix
+
+                    if _warm_prefix.enabled(
+                        config.get("server", config) if isinstance(config, dict) else None
+                    ):
+                        _warm = _warm_prefix.lookup(
+                            _llama_model,
+                            body_json.get("messages")
+                            if isinstance(body_json, dict)
+                            else None,
+                            _estimated_tokens,
+                            server_config=(
+                                config.get("server", config)
+                                if isinstance(config, dict)
+                                else None
+                            ),
+                        )
+                        if _warm is not None:
+                            logger.info(
+                                "cross_session_warmth session=%s model=%s "
+                                "measured_warmth=%.4f estimated_tokens=%d",
+                                _session_id or "unknown",
+                                _llama_model or "unknown",
+                                _warm,
+                                int(_estimated_tokens or 0),
+                            )
+                except Exception:
+                    _warm = None
+                # Hand the SAME credit to the gate (LP-0MXLSILDX006NBWU): pricing
+                # and admission must never disagree about the same measurement.
+                _cross_session_ratio = _warm if "_warm" in dir() else None
                 # Compute once for reuse in logs and reason detection. The
                 # expected-reuse credit (LP-0MVI2XOTY008Q4UV) makes the first
                 # turn after a cold start non-zero when the prompt extends the
@@ -17295,15 +19755,38 @@ async def _proxy_with_fallback_cycle(
                     )
                 except Exception:
                     _routing_cache_state = "cold"
+                # Apply the cross-session credit AFTER the per-session ratio is
+                # computed, so it can only raise it and every downstream log keeps
+                # showing the per-session value it always did.
+                try:
+                    if "_warm" in dir() and _warm is not None and _warm > _routing_cached_ratio:
+                        _routing_cached_ratio = _warm
+                except Exception:
+                    pass
                 _routing_new_tokens = int(
                     _estimated_tokens * (1 - _routing_cached_ratio)
                 )
+                # Ratio source (LP-0MWRWBPFV00339XP AC1): names the rung the
+                # ratio came from so a warm admit is provable from the guard
+                # log line itself.
+                try:
+                    if "_warm" in dir() and _warm is not None:
+                        _routing_ratio_source = "measured_prefix"
+                    elif float(_routing_cached_ratio or 0.0) > 0.0:
+                        _routing_ratio_source = (
+                            _get_cached_ratio_source(_llama_model, _session_id)
+                            or "predicted"
+                        )
+                    else:
+                        _routing_ratio_source = "cold"
+                except Exception:
+                    _routing_ratio_source = "unknown"
                 logger.info(
                     "routing_check provider=%s model=%s "
                     "estimated_tokens=%d cold_threshold=%d warm_threshold=%d "
                     "new_tokens=%d cached_ratio=%.2f cache_state=%s "
                     "messages=%d session=%s "
-                    "chain_hold_cycle=%d preference=%s",
+                    "chain_hold_cycle=%d preference=%s cache_ratio_source=%s",
                     provider_name,
                     _llama_model or "unknown",
                     _estimated_tokens,
@@ -17316,6 +19799,7 @@ async def _proxy_with_fallback_cycle(
                     _session_id or "unknown",
                     _get_chain_hold_cycle(request),
                     _preference,
+                    _routing_ratio_source,
                 )
                 # Context-pressure compaction signal (LP-0MSDCLQ2W001LGWC):
                 # KV reads scale linearly with context (20 KB/token at f16),
@@ -17384,6 +19868,13 @@ async def _proxy_with_fallback_cycle(
                             server_config=_server_section(config),
                         )
                     )
+                # Price the body the dispatcher will send, not the client
+                # conversation (LP-0MXI6I6WP007C1XD): a returning session
+                # forwards only its delta, so pricing the conversation asked a
+                # question that body can never answer.
+                _dispatch_estimate = await _projected_dispatch_tokens(
+                    request, body_json, _estimated_tokens
+                )
                 _skip_local, _skip_reason = _should_skip_local(
                     _llama_model,
                     _session_id,
@@ -17401,6 +19892,9 @@ async def _proxy_with_fallback_cycle(
                     candidate_slot=_candidate_lease.candidate,
                     own_candidate=False,
                     overhead_start=_admission_overhead_clock,
+                    dispatch_estimated_tokens=_dispatch_estimate,
+                    routing_cached_ratio=_routing_cached_ratio,
+                    cross_session_ratio=_cross_session_ratio,
                 )
                 # LP-0MVODJ3P6000AIUM: initialised here so the admission-evidence
                 # stamp below can consult the idle-admit verdict even on the
@@ -17420,6 +19914,8 @@ async def _proxy_with_fallback_cycle(
                         _estimated_tokens,
                         _routing_cached_ratio,
                         _session_id,
+                        routing_new_tokens=_routing_new_tokens,
+                        cross_session_ratio=_cross_session_ratio,
                     )
                     if _idle_admit is not None and not _idle_admit.get(
                         "admitted", True
@@ -17671,6 +20167,7 @@ async def _proxy_with_fallback_cycle(
                     # was, so the client can compact instead of retrying.
                     _note_local_token_evidence(
                         request,
+                        estimated_tokens=_estimated_tokens,
                         new_tokens=_routing_new_tokens,
                         budget_tokens=_cold_prefill_budget_tokens(config),
                     )
@@ -17713,6 +20210,9 @@ async def _proxy_with_fallback_cycle(
                             overhead_start=_admission_overhead_start(
                                 _resident_min_ratio > 0.0
                             ),
+                            dispatch_estimated_tokens=_dispatch_estimate,
+                            routing_cached_ratio=_routing_cached_ratio,
+                            cross_session_ratio=_cross_session_ratio,
                         )
                         if _skip_after:
                             logger.info(
@@ -17886,6 +20386,12 @@ async def _proxy_with_fallback_cycle(
                     last_resort_admitted=bool(
                         getattr(request, LOCAL_LAST_RESORT_ATTR, None)
                     ),
+                    # Gate -> guard handoff (LP-0MXUAJRHO005ROMN): the same
+                    # ratio/new_tokens/cross-session warmth the routing gate
+                    # logged, so the guard cannot price a warm prompt cold.
+                    routing_cached_ratio=_routing_cached_ratio,
+                    routing_new_tokens=_routing_new_tokens,
+                    cross_session_ratio=_cross_session_ratio,
                 )
                 if _direct_admission is not None and not _direct_admission.admit:
                     # Deadline refusal (LP-0MVKUKEU80022C3U) keeps its own
@@ -17964,7 +20470,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_direct_reason
+                        )
                         # A local-only refusal is a *capacity/intent* outcome,
                         # not chain exhaustion (LP-0MVNTJJGX00375VQ AC1/AC2):
                         # the request never consulted the rest of the chain, so
@@ -18082,7 +20590,9 @@ async def _proxy_with_fallback_cycle(
                         fallback_reason = "local_admission_guard"
                         prev_provider = provider_name
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_direct_reason
+                        )
                         continue
 
                 # LP-0MVODJ3P6000AIUM AC1: stamp the admission-time pricing
@@ -18093,11 +20603,15 @@ async def _proxy_with_fallback_cycle(
                 # same verbatim values. The ETA comes from the most
                 # authoritative decision in scope: the direct free-slot guard,
                 # else the idle-admit budget verdict (which now carries its
-                # decision on the admit path). Best-effort; never throws.
+                # decision on the admit path), else the verified-idle reuse
+                # verdict (LP-0MXB3EO7T0073POF: the ETA the guard actually
+                # costed is threaded, never re-priced). Best-effort; never
+                # throws.
                 _admission_snapshot_decision = None
                 for _snapshot_candidate in (
                     _direct_admission,
                     (_idle_admit or {}).get("guard_decision"),
+                    _idle_lease_reuse_decision,
                 ):
                     if (
                         _snapshot_candidate is not None
@@ -18341,6 +20855,7 @@ async def _proxy_with_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path,
                 session_id=_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             if stream_result is not None:
                 # LP-0MTXEBQ4E001BMI2: local success resets the deterministic
@@ -18487,6 +21002,34 @@ async def _proxy_with_fallback_cycle(
                                 ),
                             )
                             continue
+                        # LP-0MXWBZU5A009KYLD AC1: the re-dispatched response
+                        # is a FRESH response the loop's earlier
+                        # ``_handle_streaming_success`` call never saw. A
+                        # successful local ``StreamingResponse`` must be routed
+                        # through the streaming-success primitive here —
+                        # falling through to the non-streaming empty-response
+                        # check classifies it as empty (its body text reads as
+                        # ""), triggering local empty retries, a false
+                        # ``client_disconnect`` from the abandoned generator,
+                        # a local-provider cooldown and an avoidable remote
+                        # fallback (herdr-1797799452-310619, turn 42f61cda).
+                        _stream_result = _route_redispatched_streaming_success(
+                            response, provider_name, provider_type, attempts,
+                            prev_provider, fallback_reason, path,
+                            session_id=_session_id,
+                            budget_evidence=_budget_evidence,
+                            request=request,
+                            provider_cfg=provider_cfg,
+                            body_json=body_json,
+                        )
+                        if _stream_result is not None:
+                            if _pending_reroute:
+                                _stream_result = _prepend_sse_comment(
+                                    _stream_result,
+                                    _pending_reroute.format(to=provider_name),
+                                )
+                                _pending_reroute = None
+                            return _stream_result
                         # Slot freed — evaluate the fresh response below.
                     elif _lease_action == "fallback":
                         _record_attempt(
@@ -18511,6 +21054,7 @@ async def _proxy_with_fallback_cycle(
                             if _cq_new_tokens is not None
                             else "unknown",
                         )
+                        _stamp_remote_ok_queued(request, _lease_elapsed, _preference)
                         all_slot_exhaustion = False
                         # The token matches the log's reason= field verbatim.
                         # Real expiry (AC3): the lease remainder, measured once
@@ -18573,7 +21117,9 @@ async def _proxy_with_fallback_cycle(
                         )
                         fallback_reason = "local_admission_guard"
                         all_slot_exhaustion = False
-                        _note_local_fallback_reason(request, fallback_reason)
+                        _note_local_fallback_reason(
+                            request, fallback_reason, governing_reason=_lease_reason
+                        )
                         continue
                     elif _lease_action == "refused_local_only":
                         # AC4 (LP-0MVIKPCSG002B0NL) / LP-0MVSHXTLS000VMLE:
@@ -19029,6 +21575,29 @@ async def _proxy_with_fallback_cycle(
                     )
                     continue
 
+            # LP-0MXWBZU5A009KYLD AC2: a ``StreamingResponse`` must never be
+            # classified as empty. A retry loop above can replace ``response``
+            # with a streaming success after the loop's primary
+            # ``_handle_streaming_success`` call; route it through that
+            # primitive here instead of the empty-response check below.
+            _stream_result = _route_redispatched_streaming_success(
+                response, provider_name, provider_type, attempts,
+                prev_provider, fallback_reason, path,
+                session_id=_session_id,
+                budget_evidence=_budget_evidence,
+                request=request,
+                provider_cfg=provider_cfg,
+                body_json=body_json,
+            )
+            if _stream_result is not None:
+                if _pending_reroute:
+                    _stream_result = _prepend_sse_comment(
+                        _stream_result,
+                        _pending_reroute.format(to=provider_name),
+                    )
+                    _pending_reroute = None
+                return _stream_result
+
             # Treat empty successful responses as failures to allow fallback
             try:
                 resp_json = None
@@ -19042,6 +21611,7 @@ async def _proxy_with_fallback_cycle(
                         response, provider_name, provider_type, attempts,
                         prev_provider, fallback_reason, path, body_text,
                         session_id=_session_id, budget_evidence=_budget_evidence,
+                        request=request,
                     )
                     if promoted is not None:
                         # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model for Pi extension
@@ -19057,6 +21627,43 @@ async def _proxy_with_fallback_cycle(
                             if local_slot_retry_delay_seconds > 0:
                                 await asyncio.sleep(local_slot_retry_delay_seconds)
                             retry_response = await _dispatch_local(ptr_local, request, path, local_endpoint)
+                            # LP-0MXWBZU5A009KYLD AC2: a streaming retry
+                            # response must never be passed to
+                            # ``_is_empty_response`` — its empty body text is
+                            # the stream, not an empty completion. A 2xx
+                            # stream is a streaming success; a non-2xx stream
+                            # is explicitly abandoned (AC3) so the router
+                            # never attributes the internal discard to the
+                            # client.
+                            if _is_streaming_response(retry_response):
+                                _stream_result = _route_redispatched_streaming_success(
+                                    retry_response, provider_name,
+                                    provider_type, attempts, prev_provider,
+                                    fallback_reason, path,
+                                    session_id=_session_id,
+                                    budget_evidence=_budget_evidence,
+                                    request=request, provider_cfg=provider_cfg,
+                                    body_json=body_json,
+                                )
+                                if _stream_result is not None:
+                                    if _pending_reroute:
+                                        _stream_result = _prepend_sse_comment(
+                                            _stream_result,
+                                            _pending_reroute.format(to=provider_name),
+                                        )
+                                        _pending_reroute = None
+                                    return _stream_result
+                                _record_attempt(
+                                    attempts,
+                                    provider=provider_name,
+                                    type=provider_type,
+                                    status="local_empty_retry",
+                                    retry_attempt=retry_idx,
+                                    status_code=int(getattr(retry_response, "status_code", 0) or 0),
+                                    body_snippet=None,
+                                )
+                                await _abandon_local_stream_response(retry_response, request)
+                                continue
                             retry_body_text = _response_body_text(retry_response)
                             _record_attempt(
                                 attempts,
@@ -19083,6 +21690,7 @@ async def _proxy_with_fallback_cycle(
                                 response, provider_name, provider_type, attempts,
                                 prev_provider, fallback_reason, path, body_text,
                                 session_id=_session_id, budget_evidence=_budget_evidence,
+                                request=request,
                             )
                             if promoted2 is not None:
                                 # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model
@@ -19136,6 +21744,7 @@ async def _proxy_with_fallback_cycle(
                 response, provider_name, provider_type, attempts,
                 prev_provider, fallback_reason, path, body_text,
                 session_id=_session_id, budget_evidence=_budget_evidence,
+                request=request,
             )
             # LP-0MTXEBQ4E001BMI2: local success resets the deterministic
             # local-400 streak (only unbroken same-session 400 runs escalate).
@@ -19202,6 +21811,29 @@ async def _proxy_with_fallback_cycle(
                         # Local retry succeeded; re-enter success-path checks by
                         # re-processing the resolved response.
                         response = resolved_response
+                        # LP-0MXWBZU5A009KYLD: a 2xx ``StreamingResponse``
+                        # returned by the HTTP-exception retry is a streaming
+                        # success — route it through the shared
+                        # streaming-success primitive (the same path as the
+                        # lease re-dispatch) instead of the non-streaming
+                        # success/empty handling below.
+                        _stream_result = _route_redispatched_streaming_success(
+                            response, provider_name, provider_type, attempts,
+                            prev_provider, fallback_reason, path,
+                            session_id=_session_id,
+                            budget_evidence=_budget_evidence,
+                            request=request,
+                            provider_cfg=provider_cfg,
+                            body_json=body_json,
+                        )
+                        if _stream_result is not None:
+                            if _pending_reroute:
+                                _stream_result = _prepend_sse_comment(
+                                    _stream_result,
+                                    _pending_reroute.format(to=provider_name),
+                                )
+                                _pending_reroute = None
+                            return _stream_result
                         body_text = _response_body_text(response)
                         slot_info = _parse_slot_exhaustion(response)
                         if slot_info is None and not _is_http_error_status(response.status_code):
@@ -19212,6 +21844,7 @@ async def _proxy_with_fallback_cycle(
                                 status_override="success_after_http_exception_retry",
                                 session_id=_session_id,
                                 budget_evidence=_budget_evidence,
+                                request=request,
                             )
                             # LP-0MR4ZIGDT004A3E1: Surface resolved provider/model
                             _add_resolved_model_header(result, provider_cfg)

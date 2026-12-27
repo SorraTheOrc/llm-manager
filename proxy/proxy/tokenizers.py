@@ -24,7 +24,17 @@ logger = logging.getLogger("llama-proxy.tokenizers")
 
 # name -> vendored tokenizer.json path (relative to this module)
 TOKENIZER_REGISTRY: dict[str, Path] = {
+    # Qwen3.6-35B-A3B vocabulary (scripts/vendor_qwen3_tokenizer.sh). Retained
+    # for the rollback preset: it is NOT byte-compatible with Qwen4 (NFC
+    # normalizer, non-special tool/thinking tokens) and over-counts decomposed
+    # Unicode text by ~1 token.
     "qwen3": Path(__file__).resolve().parent / "tokenizer_data" / "qwen3" / "tokenizer.json",
+    # Live chat-model vocabulary (LP-0MXFC2AGX003PAQV): the version-free `qwen`
+    # entry holds Qwen4-35B-A3B's tokenizer-compat file (scripts/
+    # vendor_qwen4_tokenizer.sh, LP-0MXFC28I70071WZQ), which matches the Qwen4
+    # server's own /tokenize exactly on the parity corpus recorded in
+    # docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md.
+    "qwen": Path(__file__).resolve().parent / "tokenizer_data" / "qwen" / "tokenizer.json",
 }
 
 
