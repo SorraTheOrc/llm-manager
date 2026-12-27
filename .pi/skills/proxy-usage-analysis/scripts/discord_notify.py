@@ -4,10 +4,15 @@ The nightly report is written to disk by :mod:`reporting`; this module is the
 delivery layer that pushes it to the operator instead of leaving it parked in
 ``~/proxy-usage-reports/`` (LP-0MW2BD6G8001E960):
 
-- **Report delivery.** A successful run posts ``report.md`` to the webhook as a
-  multipart file attachment, with a compact message body (window, headline
-  figures and the top recommendations) so the channel is readable without
-  opening the attachment.
+- **Report delivery.** A successful run posts the rendered report as a
+  **sequence of Discord messages** (LP-0MXBW7HZ1003WXD6), readable on a phone
+  without opening the attachment: (1) the ``## Performance metrics summary``
+  scorecard table, (2) one message per ``Unmet`` metric's data section named by
+  its ``data_section_anchor`` (deduplicated by anchor, in report order),
+  (3) the ``## Summary by hour`` table, and (4) the complete ``report.md`` as
+  a multipart file attachment riding on the final message. Every message body
+  stays within Discord's :data:`MAX_CONTENT_CHARS` limit: an oversized part is
+  split at line boundaries with table headers repeated on continuation.
 - **Missing webhook.** When no webhook is configured the report itself says so
   — a ``- Discord delivery:`` bullet is patched into the header naming the
   config path that was searched — and nothing is sent. The operator therefore
@@ -42,12 +47,13 @@ import socket
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 import config_loader
+import performance_metrics as metric_registry
 
 #: Worklog config (relative to the project root) that carries
 #: ``discord.webhook_url``.
@@ -109,6 +115,10 @@ class DeliveryResult:
     report_path: str | None = None
     attachment_name: str | None = None
     webhook_source: str | None = None
+    #: How many of the delivery sequence's logical parts were sent: the
+    #: summary, each unmet-metric detail section, the by-hour table and the
+    #: attachment. ``0`` when nothing was sent.
+    parts: int = 0
 
     def to_json(self) -> dict:
         return {
@@ -119,6 +129,7 @@ class DeliveryResult:
             "report_path": self.report_path,
             "attachment_name": self.attachment_name,
             "webhook_source": self.webhook_source,
+            "parts": self.parts,
         }
 
 
@@ -207,6 +218,210 @@ def _truncate(content: str, limit: int = MAX_CONTENT_CHARS) -> str:
         return content
     marker = "… (truncated)"
     return content[: limit - len(marker)].rstrip() + marker
+
+
+# ---------------------------------------------------------------------------
+# Report parts (LP-0MXBW7HZ1003WXD6)
+# ---------------------------------------------------------------------------
+
+#: Report headings the delivery sequence extracts verbatim.
+SUMMARY_HEADING = "## Performance metrics summary"
+BY_HOUR_HEADING = "## Summary by hour"
+
+#: The attachment is the final logical part of the delivery sequence.
+ATTACHMENT_KIND = "attachment"
+
+
+@dataclass(frozen=True)
+class DeliveryPart:
+    """One logical message part extracted from the rendered report."""
+
+    kind: str  # "summary" | "detail" | "by_hour"
+    title: str
+    content: str  # ready-to-post body, starting with the bold title
+
+
+def _section_bounds(report_text: str, heading: str) -> tuple[int, int] | None:
+    """Line range of *heading*'s section up to the next ``## `` heading."""
+    lines = report_text.splitlines()
+    target = heading.strip()
+    for index, line in enumerate(lines):
+        if line.strip() == target:
+            end = len(lines)
+            for later in range(index + 1, len(lines)):
+                if lines[later].startswith("## "):
+                    end = later
+                    break
+            return index, end
+    return None
+
+
+def extract_section(report_text: str, heading: str) -> str | None:
+    """Body of *heading*'s section (heading line excluded), or ``None``.
+
+    ``None`` means the report has no such heading — a drifted or
+    input-dependent section is skipped rather than posted as an empty message.
+    """
+    bounds = _section_bounds(report_text, heading)
+    if bounds is None:
+        return None
+    start, end = bounds
+    lines = report_text.splitlines()[start + 1 : end]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return None
+    return "\n".join(lines)
+
+
+def _render_part(title: str, body: str) -> str:
+    """Give a part a bold title so split messages stay attributable."""
+    return f"**{title}**\n\n{body}" if body else f"**{title}**"
+
+
+def _unmet_anchors(performance_metrics: Mapping | None) -> set[str]:
+    """Data-section anchors named by the window's ``Unmet`` metrics.
+
+    The metric→section mapping comes from the committed registry
+    (``metrics/performance_metrics.yaml``) via ``performance_metrics``; no
+    second mapping lives here.
+    """
+    if not isinstance(performance_metrics, Mapping):
+        return set()
+    defaults = metric_registry.load_defaults()
+    anchors: set[str] = set()
+    for metric_id, entry in performance_metrics.items():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("verdict") != metric_registry.UNMET:
+            continue
+        try:
+            copy = metric_registry.detail_copy(metric_id, defaults)
+        except ValueError:
+            continue  # an unregistered metric id contributes no section
+        anchor = copy.get("data_section_anchor")
+        if anchor:
+            anchors.add(anchor.strip())
+    return anchors
+
+
+def build_parts(
+    report_text: str,
+    performance_metrics: Mapping | None = None,
+) -> list[DeliveryPart]:
+    """Extract the ordered report parts from rendered ``report.md``.
+
+    The sequence is: (1) the performance-metrics summary table, (2) one part
+    per ``Unmet`` metric's data section in report order, deduplicated by
+    anchor, and (3) the summary-by-hour table. The attachment is added by
+    :func:`deliver` on the final message. Content is extracted from the
+    rendered report, never re-computed, so the channel cannot disagree with
+    the artefact on disk.
+    """
+    parts: list[DeliveryPart] = []
+    summary_body = extract_section(report_text, SUMMARY_HEADING)
+    if summary_body is not None:
+        title = SUMMARY_HEADING.removeprefix("## ").strip()
+        parts.append(
+            DeliveryPart("summary", title, _render_part(title, summary_body))
+        )
+
+    anchors = _unmet_anchors(performance_metrics)
+    if anchors:
+        heading_positions: dict[str, int] = {}
+        for index, line in enumerate(report_text.splitlines()):
+            if line.startswith("## "):
+                heading_positions.setdefault(line.strip(), index)
+        ordered = sorted(
+            (heading_positions[anchor], anchor)
+            for anchor in anchors
+            if anchor in heading_positions
+        )
+        for _, anchor in ordered:
+            body = extract_section(report_text, anchor)
+            if body is None:
+                continue
+            title = anchor.removeprefix("## ").strip()
+            parts.append(DeliveryPart("detail", title, _render_part(title, body)))
+
+    by_hour_body = extract_section(report_text, BY_HOUR_HEADING)
+    if by_hour_body is not None:
+        title = BY_HOUR_HEADING.removeprefix("## ").strip()
+        parts.append(
+            DeliveryPart("by_hour", title, _render_part(title, by_hour_body))
+        )
+    return parts
+
+
+def _table_headers(lines: list[str]) -> dict[int, tuple[str, str]]:
+    """Map each data-row index of a Markdown table to its header pair.
+
+    The pair is ``(header_row, separator_row)`` so a continuation message can
+    repeat it, keeping an orphaned body row readable after Discord reflows.
+    """
+    headers: dict[int, tuple[str, str]] = {}
+    block_start: int | None = None
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("|"):
+            block_start = None
+            continue
+        if block_start is None:
+            block_start = index
+            continue
+        if index <= block_start + 1:
+            continue  # the header row and its separator
+        separator = lines[block_start + 1] if block_start + 1 < len(lines) else ""
+        headers[index] = (lines[block_start], separator)
+    return headers
+
+
+def chunk_content(text: str, limit: int = MAX_CONTENT_CHARS) -> list[str]:
+    """Split *text* into message bodies no longer than *limit* characters.
+
+    Splits happen at line boundaries (never mid-line, never mid-table-row) and
+    in order with nothing dropped. A table that continues into a new message
+    repeats its header pair so the rows are still interpretable.
+    """
+    if len(text) <= limit:
+        return [text]
+    lines = text.split("\n")
+    headers = _table_headers(lines)
+    chunks: list[str] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        nonlocal current
+        if current:
+            chunks.append("\n".join(current))
+            current = []
+
+    for index, line in enumerate(lines):
+        if len(line) > limit:
+            # No line boundary exists inside an over-long line; hard-split as
+            # a last resort so no message can exceed the platform limit.
+            flush()
+            for start in range(0, len(line), limit):
+                chunks.append(line[start : start + limit])
+            continue
+        if len("\n".join(current + [line])) <= limit:
+            current.append(line)
+            continue
+        flush()
+        prefix: list[str] = []
+        header = headers.get(index)
+        if header is not None:
+            header_lines = [part for part in header if part]
+            if len("\n".join(header_lines + [line])) <= limit:
+                prefix = header_lines
+        current = prefix + [line]
+    flush()
+    return chunks or [text]
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
 def _fmt_window(window_start: datetime | None, window_end: datetime | None) -> str:
@@ -449,7 +664,7 @@ def set_delivery_note(report_path: str | Path, text: str) -> bool:
 
 def deliver(
     report_path: str | Path,
-    content: str,
+    content: str = "",
     *,
     window_start: datetime | None = None,
     enabled: bool = True,
@@ -458,12 +673,17 @@ def deliver(
     poster: Poster | None = None,
     start: str | Path | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    performance_metrics: Mapping | None = None,
 ) -> DeliveryResult:
-    """Send the report and record the outcome in the report itself.
+    """Send the report as an ordered sequence of parts and record the outcome.
 
-    Never raises: a failed send is reported through :class:`DeliveryResult`
-    and the report bullet, so the analysis result is never lost to a delivery
-    problem.
+    Parts are extracted from the rendered report by :func:`build_parts` and
+    posted sequentially; the complete ``report.md`` is attached to the final
+    message. Every logical part (summary, each unmet-metric detail section,
+    the by-hour table and the attachment) is counted so a partial delivery is
+    reported honestly. Never raises: a failed send is reported through
+    :class:`DeliveryResult` and the report bullet, so the analysis result is
+    never lost to a delivery problem.
     """
     path = Path(report_path)
     if not enabled:
@@ -472,6 +692,7 @@ def deliver(
             sent=False,
             note="disabled (--no-discord)",
             report_path=str(path),
+            parts=0,
         )
         set_delivery_note(path, result.note)
         return result
@@ -487,44 +708,92 @@ def deliver(
             ),
             report_path=str(path),
             webhook_source=source.searched,
+            parts=0,
         )
         set_delivery_note(path, result.note)
         return result
 
     name = attachment_name_for(window_start, path)
     try:
-        send_report(
-            source.url or "",
-            path,
-            content,
-            attachment_name=name,
-            poster=poster,
-            timeout=timeout,
-        )
+        report_text = path.read_text(encoding="utf-8", errors="replace")
+        report_bytes = path.read_bytes()
+        parts = build_parts(report_text, performance_metrics)
+        if not parts:
+            # A report without the expected sections still delivers its body.
+            fallback = (content or "").strip() or f"Full report attached (`{name}`)."
+            parts = [DeliveryPart(kind="message", title="", content=fallback)]
+
+        # Flatten the parts into messages, tagging the last chunk of each part
+        # and the final message that carries the attachment.
+        messages: list[tuple[str, bool, bool]] = []  # (text, completes_part, is_final)
+        for part in parts:
+            chunks = chunk_content(part.content)
+            for chunk_index, chunk in enumerate(chunks):
+                messages.append((chunk, chunk_index == len(chunks) - 1, False))
+        if messages:
+            text, completes, _ = messages[-1]
+            messages[-1] = (text, completes, True)
+
+        total_parts = len(parts) + 1  # the attachment is the final part
+        completed_parts = 0
+        messages_sent = 0
+        for text, completes_part, is_final in messages:
+            files = [(name, report_bytes)] if is_final else []
+            body, headers = _multipart_body({"content": text}, files)
+            try:
+                (poster or _post_multipart)(source.url or "", body, headers, timeout)
+            except Exception as exc:  # fail-soft: earlier parts stay posted
+                detail = str(exc) or type(exc).__name__
+                if messages_sent:
+                    note = (
+                        f"report sent as {_plural(messages_sent, 'message')} "
+                        f"({completed_parts} of {total_parts} parts) — {detail}"
+                    )
+                else:
+                    note = f"failed — {detail} (0 of {total_parts} parts sent)"
+                result = DeliveryResult(
+                    configured=True,
+                    sent=False,
+                    note=note,
+                    error=detail,
+                    report_path=str(path),
+                    attachment_name=name,
+                    webhook_source=source.searched,
+                    parts=completed_parts,
+                )
+                set_delivery_note(path, result.note)
+                return result
+            messages_sent += 1
+            if completes_part:
+                completed_parts += 1
     except Exception as exc:  # fail-soft: the report is already written
         detail = str(exc) or type(exc).__name__
         result = DeliveryResult(
             configured=True,
             sent=False,
-            note=f"failed — {detail}",
+            note=f"failed — {detail} (0 parts sent)",
             error=detail,
             report_path=str(path),
             attachment_name=name,
             webhook_source=source.searched,
+            parts=0,
         )
         set_delivery_note(path, result.note)
         return result
 
+    parts_sent = completed_parts + 1  # the attachment rides the final message
     result = DeliveryResult(
         configured=True,
         sent=True,
         note=(
-            f"report sent as an attachment (`{name}`) at "
+            f"report sent as {_plural(messages_sent, 'message')} "
+            f"({parts_sent} of {total_parts} parts) + attachment (`{name}`) at "
             f"{datetime.now().strftime('%H:%M:%S')}"
         ),
         report_path=str(path),
         attachment_name=name,
         webhook_source=source.searched,
+        parts=parts_sent,
     )
     set_delivery_note(path, result.note)
     return result

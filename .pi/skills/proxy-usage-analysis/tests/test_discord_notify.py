@@ -1,10 +1,16 @@
-"""Delivery contract for the Discord webhook (LP-0MW2BD6G8001E960).
+"""Delivery contract for the Discord webhook (LP-0MW2BD6G8001E960,
+LP-0MXBW7HZ1003WXD6).
 
 The nightly report is only useful if it reaches the operator, so these tests
-pin the four behaviours the work item asks for:
+pin the delivery behaviours the work items ask for:
 
-- a successful run posts ``report.md`` as an attachment (multipart, never a
-  pasted body);
+- a successful run posts the report as a **sequence of parts** — the scorecard
+  summary table, one detail part per unmet metric's report data section (in
+  report order, deduplicated by anchor), the by-hour table, and finally the
+  full ``report.md`` as an attachment on the last message;
+- no posted message body exceeds Discord's 2000-character limit, oversized
+  parts split at line boundaries and table headers repeat on continuation;
+- delivery is fail-soft and partially reported when a later part fails;
 - a missing webhook is *noted in the report* rather than failing silently;
 - a failed run announces itself on the same webhook;
 - the webhook URL is a credential and never reaches the report, the
@@ -53,6 +59,104 @@ def _report(tmp_path: Path, name: str = "report.md") -> Path:
     return path
 
 
+def _rich_report(
+    tmp_path: Path,
+    *,
+    by_hour_rows: list[str] | None = None,
+    name: str = "report.md",
+) -> Path:
+    """A report carrying every section the delivery sequence extracts."""
+    if by_hour_rows is None:
+        by_hour_rows = [
+            "| 2026-11-03 15:00-16:00 | serving | 12.5 % | 4 |",
+            "| 2026-11-03 16:00-17:00 | idle | 0.0 % | 0 |",
+        ]
+    rows = "\n".join(by_hour_rows)
+    path = tmp_path / name
+    path.write_text(
+        "# Proxy Usage Analysis Report\n"
+        "\n"
+        "- Generated: 2026-11-04 15:35:01\n"
+        "- Window: 2026-11-03 15:00:00 → 2026-11-04 15:00:00 (24.0h)\n"
+        "- Lines parsed: 100 | lines skipped: 0\n"
+        "\n"
+        "## Performance metrics summary\n"
+        "\n"
+        "**Baseline** is the best recorded value; **Result** is the verdict.\n"
+        "\n"
+        "| Metric | Baseline | Target | Tolerance | Actual | Result |\n"
+        "|---|---|---|---|---|---|\n"
+        "| Fallback rate | 10.0 % | 12.0 % | ±10 % | 20.0 % | Unmet |\n"
+        "| Decode speed | 30.0 tok/s | 32.0 tok/s | ±10 % | 32.0 tok/s | Met |\n"
+        "| Time to first token | 1.0 s | 1.0 s | ±10 % | n/a | Insufficient history |\n"
+        "| Contention denials per hour | 5.0 | 5.0 | ±10 % | 9.0 | Unmet |\n"
+        "| Prefill ETA accuracy | 10 % | 10 % | ±10 % | 20 % | Unmet |\n"
+        "\n"
+        "## Performance metric details\n"
+        "\n"
+        "### fallback_rate — Fallback rate\n"
+        "\n"
+        "**Importance:** detail prose that must not be posted as a part.\n"
+        "\n"
+        "## Summary by hour\n"
+        "\n"
+        "| Hour | State | GPU computing (attributable) | Requests started |\n"
+        "|---|---|---|---|\n"
+        f"{rows}\n"
+        "\n"
+        "The state vocabulary is defined after the table.\n"
+        "\n"
+        "## Fallback reasons\n"
+        "\n"
+        "| Reason | Count |\n"
+        "|---|---|\n"
+        "| context_overflow | 7 |\n"
+        "\n"
+        "## Decode speed\n"
+        "\n"
+        "| Group | Median |\n"
+        "|---|---|\n"
+        "| all | 32.0 |\n"
+        "\n"
+        "## Time to first token\n"
+        "\n"
+        "| Metric | Value |\n"
+        "|---|---|\n"
+        "| p90 | 1.0 s |\n"
+        "\n"
+        "## Error analysis\n"
+        "\n"
+        "unique-error-analysis-marker\n"
+        "\n"
+        "## Local contention prediction vs reality\n"
+        "\n"
+        "| Bucket | Denials |\n"
+        "|---|---|\n"
+        "| busy | 9.0 |\n"
+        "\n"
+        "## Session summary\n"
+        "\n"
+        "| Sessions | 3 |\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _metrics(**verdicts: str) -> dict[str, dict]:
+    """A ``performance_metrics`` block keyed by metric id."""
+    return {metric_id: {"verdict": verdict} for metric_id, verdict in verdicts.items()}
+
+
+def _unmet_metrics() -> dict[str, dict]:
+    return _metrics(
+        fallback_rate="Unmet",
+        decode_speed="Met",
+        time_to_first_token="Insufficient history",
+        contention_denials_per_hour="Unmet",
+        prefill_eta_accuracy="Unmet",
+    )
+
+
 def _config(tmp_path: Path, webhook: str | None = WEBHOOK, name: str = "config.yaml") -> Path:
     path = tmp_path / name
     lines = ["projectName: LLM Proxy", "prefix: LP"]
@@ -62,17 +166,34 @@ def _config(tmp_path: Path, webhook: str | None = WEBHOOK, name: str = "config.y
     return path
 
 
+def _payload_from_body(body: bytes) -> dict:
+    """Extract the JSON ``payload_json`` part from a multipart body."""
+    decoded = body.decode("utf-8", "replace")
+    marker = 'name="payload_json"'
+    start = decoded.index(marker)
+    start = decoded.index("\r\n\r\n", start) + 4
+    end = decoded.index("\r\n--", start)
+    return json.loads(decoded[start:end])
+
+
 class Recorder:
     """Fake poster capturing every (url, body, headers, timeout) tuple."""
 
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(self, error: Exception | None = None, fail_on: int | None = None) -> None:
         self.calls: list[tuple[str, bytes, dict, float]] = []
+        self.posted: list[tuple[str, bytes, dict, float]] = []
         self.error = error
+        self.fail_on = fail_on
 
     def __call__(self, url, body, headers, timeout):
         self.calls.append((url, body, headers, timeout))
-        if self.error is not None:
+        if self.fail_on is not None and len(self.calls) == self.fail_on:
+            raise self.error or discord_notify.DiscordDeliveryError(
+                "HTTP 500 from the Discord webhook"
+            )
+        if self.fail_on is None and self.error is not None:
             raise self.error
+        self.posted.append((url, body, headers, timeout))
 
     @property
     def body(self) -> bytes:
@@ -84,13 +205,15 @@ class Recorder:
         return self.calls[-1][2]
 
     def payload(self) -> dict:
-        """Extract the JSON ``payload_json`` part from the multipart body."""
-        body = self.body.decode("utf-8", "replace")
-        marker = 'name="payload_json"'
-        start = body.index(marker)
-        start = body.index("\r\n\r\n", start) + 4
-        end = body.index("\r\n--", start)
-        return json.loads(body[start:end])
+        """Extract the JSON ``payload_json`` part from the last body."""
+        return _payload_from_body(self.body)
+
+    def payloads(self) -> list[dict]:
+        """Every successfully posted payload, in send order."""
+        return [_payload_from_body(entry[1]) for entry in self.posted]
+
+    def contents(self) -> list[str]:
+        return [payload["content"] for payload in self.payloads()]
 
 
 # ---------------------------------------------------------------------------
@@ -224,13 +347,114 @@ class TestMultipartPayload:
 
 
 # ---------------------------------------------------------------------------
+# Part building and chunking (LP-0MXBW7HZ1003WXD6)
+# ---------------------------------------------------------------------------
+
+
+class TestPartBuilding:
+    def test_parts_follow_the_report_delivery_sequence(self, tmp_path):
+        report = _rich_report(tmp_path)
+
+        parts = discord_notify.build_parts(
+            report.read_text(encoding="utf-8"), _unmet_metrics()
+        )
+
+        assert [part.kind for part in parts] == [
+            "summary",
+            "detail",
+            "detail",
+            "by_hour",
+        ]
+        assert "Performance metrics summary" in parts[0].content
+        assert "| Metric | Baseline | Target | Tolerance | Actual | Result |" in parts[0].content
+        # Unmet metrics only, in report order, deduplicated by anchor.
+        assert "Fallback reasons" in parts[1].content
+        assert "context_overflow" in parts[1].content
+        assert "Local contention prediction vs reality" in parts[2].content
+        assert "| busy | 9.0 |" in parts[2].content
+        assert "Summary by hour" in parts[3].content
+        assert "2026-11-03 15:00-16:00" in parts[3].content
+
+    def test_shared_anchor_and_met_metrics_are_not_duplicated_or_posted(self, tmp_path):
+        report = _rich_report(tmp_path)
+
+        parts = discord_notify.build_parts(
+            report.read_text(encoding="utf-8"), _unmet_metrics()
+        )
+
+        detail_text = "\n".join(part.content for part in parts if part.kind == "detail")
+        assert detail_text.count("Local contention prediction vs reality") == 1
+        assert "Decode speed" not in detail_text
+        assert "Time to first token" not in detail_text
+        assert "Error analysis" not in detail_text
+        assert "unique-error-analysis-marker" not in detail_text
+
+    def test_no_unmet_metrics_yields_no_detail_part(self, tmp_path):
+        report = _rich_report(tmp_path)
+
+        parts = discord_notify.build_parts(
+            report.read_text(encoding="utf-8"),
+            _metrics(fallback_rate="Met", decode_speed="Insufficient history"),
+        )
+
+        assert [part.kind for part in parts] == ["summary", "by_hour"]
+        assert all(part.content.strip() for part in parts)
+
+    def test_anchorless_or_unknown_metrics_do_not_break_part_building(self, tmp_path):
+        report = _rich_report(tmp_path)
+
+        parts = discord_notify.build_parts(
+            report.read_text(encoding="utf-8"),
+            _metrics(unknown_metric="Unmet", decode_speed="Unmet"),
+        )
+
+        # decode_speed resolves; context_pressure's registered anchor is not
+        # rendered in this synthetic report, so an absent section is skipped.
+        assert [part.kind for part in parts] == ["summary", "detail", "by_hour"]
+        assert "Decode speed" in parts[1].content
+
+
+class TestChunking:
+    def test_oversized_table_splits_at_line_boundaries_without_losing_or_duplicating_rows(self):
+        rows = [
+            f"| 2026-11-03 15:{i % 60:02d}-16:00 | serving | 12.5 % | "
+            f"row-{i:03d}-{'x' * 30} |"
+            for i in range(80)
+        ]
+        text = (
+            "**Summary by hour**\n\n"
+            "| Hour | State | GPU computing (attributable) | Requests started |\n"
+            "|---|---|---|---|\n"
+            + "\n".join(rows)
+        )
+
+        chunks = discord_notify.chunk_content(text)
+
+        assert len(chunks) > 1
+        assert all(len(chunk) <= discord_notify.MAX_CONTENT_CHARS for chunk in chunks)
+        joined = "\n".join(chunks)
+        # Every row traverses whole (never mid-line, never mid-row) and once.
+        for index, row in enumerate(rows):
+            marker = f"row-{index:03d}"
+            assert joined.count(marker) == 1
+            assert any(row in chunk for chunk in chunks), f"row {marker} was split"
+        # A continued table repeats its header pair so the rows stay readable.
+        header = "| Hour | State | GPU computing (attributable) | Requests started |"
+        assert sum(1 for chunk in chunks if header in chunk) > 1
+        assert sum(1 for chunk in chunks if "|---|---|---|---|" in chunk) > 1
+
+    def test_a_part_under_the_limit_is_one_message(self):
+        assert discord_notify.chunk_content("short body") == ["short body"]
+
+
+# ---------------------------------------------------------------------------
 # Delivery outcomes
 # ---------------------------------------------------------------------------
 
 
 class TestDeliver:
-    def test_success_posts_the_attachment_and_notes_it_in_the_report(self, tmp_path):
-        report = _report(tmp_path)
+    def test_success_posts_the_sequence_and_attachment_on_the_final_message(self, tmp_path):
+        report = _rich_report(tmp_path)
         recorder = Recorder()
 
         result = discord_notify.deliver(
@@ -239,15 +463,119 @@ class TestDeliver:
             window_start=WINDOW_START,
             config_path=_config(tmp_path),
             poster=recorder,
+            performance_metrics=_unmet_metrics(),
         )
 
         assert result.configured is True
         assert result.sent is True
         assert result.attachment_name == "proxy-usage-report-2026-11-03.md"
-        assert len(recorder.calls) == 1
+        assert result.parts == 5  # summary + 2 detail parts + by_hour + attachment
+        payloads = recorder.payloads()
+        contents = recorder.contents()
+        assert len(payloads) == 4
+        assert "Performance metrics summary" in contents[0]
+        assert "| Metric | Baseline | Target | Tolerance | Actual | Result |" in contents[0]
+        assert "Fallback reasons" in contents[1]
+        assert "Local contention prediction vs reality" in contents[2]
+        assert "Summary by hour" in contents[3]
+        # Non-unmet sections never get a part of their own.
+        for content in contents[1:]:
+            assert "Decode speed" not in content
+            assert "Time to first token" not in content
+            assert "unique-error-analysis-marker" not in content
+        # The attachment rides only on the final message and carries the report.
+        assert all(b'name="files[0]"' not in call[1] for call in recorder.calls[:-1])
+        assert b'name="files[0]"; filename="proxy-usage-report-2026-11-03.md"' in recorder.calls[-1][1]
+        assert b"# Proxy Usage Analysis Report" in recorder.calls[-1][1]
         text = report.read_text()
-        assert "- Discord delivery: report sent as an attachment" in text
+        assert "- Discord delivery: report sent as " in text
+        assert "(5 of 5 parts) + attachment (`proxy-usage-report-2026-11-03.md`)" in text
         assert "proxy-usage-report-2026-11-03.md" in text
+
+    def test_no_unmet_metrics_posts_summary_and_by_hour_plus_attachment(self, tmp_path):
+        report = _rich_report(tmp_path)
+        recorder = Recorder()
+
+        result = discord_notify.deliver(
+            report,
+            "",
+            config_path=_config(tmp_path),
+            poster=recorder,
+            performance_metrics=_metrics(decode_speed="Met"),
+        )
+
+        assert result.sent is True
+        assert result.parts == 3  # summary + by_hour + attachment
+        contents = recorder.contents()
+        assert len(contents) == 2
+        assert "Performance metrics summary" in contents[0]
+        assert "Summary by hour" in contents[1]
+        assert all(content.strip() for content in contents)
+        assert "Fallback reasons" not in "\n".join(contents)
+        assert b'name="files[0]"' in recorder.calls[-1][1]
+
+    def test_no_message_exceeds_the_discord_limit_for_an_oversized_by_hour_table(self, tmp_path):
+        rows = [
+            f"| 2026-11-03 15:{i % 60:02d}-16:00 | serving | 12.5 % | "
+            f"oversized-{i:03d}-{'y' * 30} |"
+            for i in range(80)
+        ]
+        report = _rich_report(tmp_path, by_hour_rows=rows)
+        recorder = Recorder()
+
+        result = discord_notify.deliver(
+            report,
+            "",
+            config_path=_config(tmp_path),
+            poster=recorder,
+            performance_metrics=_metrics(decode_speed="Met"),
+        )
+
+        assert result.sent is True
+        contents = recorder.contents()
+        assert all(len(content) <= discord_notify.MAX_CONTENT_CHARS for content in contents)
+        by_hour_text = "\n".join(contents[1:])
+        for index, row in enumerate(rows):
+            marker = f"oversized-{index:03d}"
+            assert by_hour_text.count(marker) == 1
+            assert any(row in content for content in contents[1:])
+        assert b'name="files[0]"' in recorder.calls[-1][1]
+
+    def test_partial_failure_keeps_earlier_parts_and_reports_the_count(self, tmp_path):
+        report = _rich_report(tmp_path)
+        recorder = Recorder(
+            error=discord_notify.DiscordDeliveryError("HTTP 500 from the Discord webhook"),
+            fail_on=2,
+        )
+
+        result = discord_notify.deliver(
+            report,
+            "",
+            config_path=_config(tmp_path),
+            poster=recorder,
+            performance_metrics=_unmet_metrics(),
+        )
+
+        assert result.configured is True
+        assert result.sent is False
+        assert "HTTP 500" in (result.error or "")
+        assert result.parts == 1  # only the summary part completed before the failure
+        assert len(recorder.posted) == 1
+        assert "Performance metrics summary" in recorder.contents()[0]
+        assert "(1 of 5 parts)" in result.note
+        assert "- Discord delivery: " in report.read_text()
+        assert "(1 of 5 parts)" in report.read_text()
+        for key in (
+            "configured",
+            "sent",
+            "note",
+            "error",
+            "report_path",
+            "attachment_name",
+            "webhook_source",
+            "parts",
+        ):
+            assert key in result.to_json()
 
     def test_missing_webhook_is_noted_in_the_report_and_nothing_is_sent(self, tmp_path):
         report = _report(tmp_path)
@@ -262,6 +590,7 @@ class TestDeliver:
 
         assert result.configured is False
         assert result.sent is False
+        assert result.parts == 0
         assert "not configured" in result.note
         assert recorder.calls == []
         text = report.read_text()
@@ -278,6 +607,7 @@ class TestDeliver:
 
         assert result.configured is True
         assert result.sent is False
+        assert result.parts == 0
         assert result.note.startswith("failed — ")
         assert "HTTP 500" in (result.error or "")
         assert "- Discord delivery: failed —" in report.read_text()
@@ -291,6 +621,7 @@ class TestDeliver:
         )
 
         assert result.sent is False
+        assert result.parts == 0
         assert result.note == "disabled (--no-discord)"
         assert recorder.calls == []
         assert "- Discord delivery: disabled (--no-discord)" in report.read_text()
@@ -418,9 +749,28 @@ class TestCliWiring:
 
         summary = json.loads(capsys.readouterr().out)
         assert summary["discord_delivery"]["sent"] is True
+        assert summary["discord_delivery"]["parts"] >= 3
         assert b"# Proxy Usage Analysis Report" in recorder.body
         report = (tmp_path / "out" / "report.md").read_text()
-        assert "- Discord delivery: report sent as an attachment" in report
+        assert "- Discord delivery: report sent as " in report
+        assert "parts)" in report
+
+    def test_a_partial_delivery_failure_does_not_change_the_exit_code(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        recorder = Recorder(
+            error=discord_notify.DiscordDeliveryError("HTTP 429 from the Discord webhook"),
+            fail_on=2,
+        )
+        monkeypatch.setattr(discord_notify, "_post_multipart", recorder)
+
+        assert analyze_proxy_usage.main(self._args(tmp_path)) == 0
+
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["discord_delivery"]["sent"] is False
+        assert summary["discord_delivery"]["parts"] >= 1
+        assert "429" in summary["discord_delivery"]["error"]
+        assert len(recorder.posted) >= 1
 
     def test_no_discord_flag_keeps_the_report_local(self, tmp_path, monkeypatch, capsys):
         recorder = Recorder()
@@ -431,6 +781,7 @@ class TestCliWiring:
         assert recorder.calls == []
         summary = json.loads(capsys.readouterr().out)
         assert summary["discord_delivery"]["sent"] is False
+        assert summary["discord_delivery"]["parts"] == 0
         assert summary["discord_delivery"]["note"] == "disabled (--no-discord)"
 
     def test_soft_failure_is_announced_and_the_exit_code_preserved(
