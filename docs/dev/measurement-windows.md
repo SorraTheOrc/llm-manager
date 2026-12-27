@@ -976,3 +976,5 @@ cache is deliberate; restart only via `/skill:start-proxy`.
 Measured on a fresh restart-free 24 h window (starting ≥ 24 h after the 2→4 slot change): within-budget ETA/deadline refusals
 **766 → 136** (bar: ≤ 429 baseline — **MET**, −82.2 %). Full record:
 `docs/dev/within-budget-refusals-window-2026-12-23-to-24.md`.
+
+| **LP-0MWM0CT2J006H0RX** (conservative unmeasured-residency pricing validation restart) | `2026-12-26T14:22:12Z` restart, build `0bd1cb460` (includes conservative pricing commit `5233dab02` batched at the 2026-12-19T22:05:00Z restart with the five warm-prompt admission-guard commits) | **Recorded** — deploy child `LP-0MXU99WT60079XBW` and validation child `LP-0MXU9A2RY006CGQS` closed; fresh window local share 39.1 % (4,172/10,679) vs 16.88 % floor; `resident_prefix_insufficient` 1,174, `local_concurrency_limit` 4,638 | → `LP-0MXU9A2RY006CGQS` closed |
