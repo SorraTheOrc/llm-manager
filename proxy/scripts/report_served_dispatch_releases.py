@@ -297,7 +297,14 @@ def analyse(paths: list[str], since: datetime | None = None,
             read_errors["total"] += 1
             turn = turns.get(session) or {}
             first_byte = turn.get("first_byte")
-            if first_byte is not None and first_byte <= stamp:
+            finished_ts = turn.get("finished_ts")
+            # Same rule as the release split: a ReadError stamped after the
+            # turn's stream finished cannot belong to that served turn.
+            if (
+                first_byte is not None
+                and first_byte <= stamp
+                and not (finished_ts is not None and finished_ts <= stamp)
+            ):
                 read_errors["served"] += 1
             else:
                 read_errors["unserved"] += 1

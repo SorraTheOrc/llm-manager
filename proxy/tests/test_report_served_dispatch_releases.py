@@ -178,6 +178,19 @@ def test_stale_first_byte_from_an_earlier_dispatch_is_not_counted(report_mod, tm
     assert releases2["served"]["prefill_family"] == 0
     assert "sess-fin" not in {e["session"] for e in releases2["events"]}
 
+    # A ReadError stamped after the turn finished is likewise not served.
+    path3 = tmp_path / "fin3.log"
+    path3.write_text(
+        "\n".join(_POST_FINISH_TURN + [
+            "2026-12-27 02:35:40,500 - WARNING - Stream error: session=sess-fin "
+            "provider=local model=Qwen error=ReadError turn=09bec3f3",
+        ]) + "\n"
+    )
+    read_errors = report_mod.analyse([str(path3)])["read_errors"]
+    assert read_errors["served"] == 0, (
+        "a ReadError after Stream finished does not belong to that served turn"
+    )
+
 
 def test_audit_tier_lease_events_are_not_dispatch_releases(report_mod, tmp_path):
     """``audit_lease_released`` shares a suffix but is a different lease."""
