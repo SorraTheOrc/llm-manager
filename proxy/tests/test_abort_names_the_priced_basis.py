@@ -75,3 +75,33 @@ def test_every_abort_emitter_carries_the_priced_basis():
             "a measured_cache_abort emitter does not carry priced_basis "
             f"(near offset {pos})"
         )
+
+
+def _residency_chain_module():
+    import importlib.util
+
+    script = REPO_ROOT / "scripts" / "validate_residency_chain.py"
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("validate_chain_join", script)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_recorded_prefix_ladder_rung_without_guard_credit_is_not_attributed(tmp_path):
+    """LP-0MXNW7LT6006YC2Q AC3: the ladder may still say `recorded_prefix`,
+    but an abort the guard priced without that credit (`priced_basis=unknown`)
+    must not be attributed to the rung by the validator's join."""
+    mod = _residency_chain_module()
+    (tmp_path / "proxy.log").write_text(
+        "2026-12-14 23:09:00,000 - INFO - routing_resident_prefix provider=local "
+        "model=Qwen decision=admit residency_source=recorded_prefix session=s1\n"
+        "2026-12-14 23:10:00,000 - WARNING - measured_cache_abort session=s1 "
+        "model=Qwen priced_basis=unknown\n",
+        encoding="utf-8",
+    )
+    data = mod.collect(tmp_path, "2026-12-14 00:00:00")
+
+    assert data["aborts_attributed_to_recorded_prefix"] == 0
+    assert data["measured_cache_abort_since_deploy"] == 1
