@@ -646,5 +646,7 @@ producer.
 **Item closure.** Neither closure path is satisfied, so the closure condition
 remains **unmet**. The verdict item's recording deliverable (verdict, successor
 links and rollback note) is complete, and it closes with AC3 recorded as
-**not met — ownership transferred** to the ETA-pricing chain. No parent AC4
-text, threshold or AC is changed by this addendum.
+**not met — ownership transferred** to the ETA-pricing chain. The disposition
+is recorded on the verdict item LP-0MVRMOV8K0007NFO and propagated to the
+parent-AC4 owner LP-0MVN3KMGI009BZ0D. No parent AC4 text, threshold or AC is
+changed by this addendum.
