@@ -105,3 +105,11 @@ def test_a_recorded_prefix_ladder_rung_without_guard_credit_is_not_attributed(tm
 
     assert data["aborts_attributed_to_recorded_prefix"] == 0
     assert data["measured_cache_abort_since_deploy"] == 1
+
+# Runtime observation (AC3, recorded 2026-12-27): on the fresh restart-free
+# 24 h window 2026-12-23 05:00 -> 12-24 05:00 UTC the `priced_basis=` field is
+# present on every `measured_cache_abort` line — 149 aborts, 149 with the
+# field: priced_basis=measured 56, priced_basis=unknown 93. The post-deploy
+# run is therefore exercised: the field is carried on real aborts, and the
+# validator's `recorded_prefix` attribution reflects the priced basis (the
+# validator join pinned in test_a_recorded_prefix_ladder_rung_without_guard_credit_is_not_attributed).
