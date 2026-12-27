@@ -113,3 +113,32 @@ def test_a_recorded_prefix_ladder_rung_without_guard_credit_is_not_attributed(tm
 # run is therefore exercised: the field is carried on real aborts, and the
 # validator's `recorded_prefix` attribution reflects the priced basis (the
 # validator join pinned in test_a_recorded_prefix_ladder_rung_without_guard_credit_is_not_attributed).
+
+
+def test_unknown_and_cold_priced_basis_are_never_attributed_to_the_rung(tmp_path):
+    """LP-0MXNW7LT6006YC2Q AC2: the join reads `priced_basis`, not the ladder."""
+    mod = _residency_chain_module()
+    for basis in ("unknown", "cold"):
+        (tmp_path / "proxy.log").write_text(
+            "2026-12-14 23:09:00,000 - INFO - routing_resident_prefix provider=local "
+            "model=Qwen decision=admit residency_source=recorded_prefix session=s1\n"
+            f"2026-12-14 23:10:00,000 - WARNING - measured_cache_abort session=s1 "
+            f"model=Qwen priced_basis={basis}\n",
+            encoding="utf-8",
+        )
+        data = mod.collect(tmp_path, "2026-12-14 00:00:00")
+        assert data["aborts_attributed_to_recorded_prefix"] == 0, basis
+
+
+def test_measured_basis_before_the_revert_stays_attributed(tmp_path):
+    """Control: a `priced_basis=measured` abort before the revert still counts."""
+    mod = _residency_chain_module()
+    (tmp_path / "proxy.log").write_text(
+        "2026-12-14 22:30:00,000 - INFO - routing_resident_prefix provider=local "
+        "model=Qwen decision=admit residency_source=recorded_prefix session=s1\n"
+        "2026-12-14 22:31:00,000 - WARNING - measured_cache_abort session=s1 "
+        "model=Qwen priced_basis=measured\n",
+        encoding="utf-8",
+    )
+    data = mod.collect(tmp_path, "2026-12-14 00:00:00")
+    assert data["aborts_attributed_to_recorded_prefix"] == 1

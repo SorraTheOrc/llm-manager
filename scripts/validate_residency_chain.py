@@ -310,12 +310,14 @@ def collect(log_dir: Path, since: str, until: str | None = None) -> dict:
                         abort_since_bound += 1
                         sess = kv.get("session")
                         # The PRICED basis wins when the line carries it
-                        # (LP-0MXNW7LT6006YC2Q): a `priced_basis=cold` abort had
-                        # no guard credit at all, so no rung can be blamed for
-                        # it however the ladder voted. Older lines without the
-                        # field keep the ladder-source join.
+                        # (LP-0MXNW7LT6006YC2Q): only `priced_basis=measured`
+                        # means the guard had a credit to price from. `cold`
+                        # (whole-prompt price) and `unknown` (no measurable
+                        # credit) can have no rung blamed for the abort however
+                        # the ladder voted. Older lines without the field keep
+                        # the ladder-source join.
                         priced = kv.get("priced_basis")
-                        if priced == "cold":
+                        if priced is not None and priced != "measured":
                             continue
                         hist = sources.get(sess, [])
                         for when, src in reversed(hist):
