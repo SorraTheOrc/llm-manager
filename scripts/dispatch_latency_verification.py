@@ -75,7 +75,7 @@ _CLIENT_QUEUE_TIMEOUT_RE = re.compile(
 )
 # AC2 local dispatch line, e.g.
 #   dispatch_first_byte_ms=742.2 dispatch_to_first_byte_ms=741.0
-#     cache_state=warm cached_ratio=0.999 queue_wait_ms=1.2 session=... model=Qwen3
+#     cache_state=warm cached_ratio=0.999 queue_wait_ms=1.2 session=... model=Qwen
 _DISPATCH_RE = re.compile(
     r"dispatch_first_byte_ms=(?P<fb>[0-9.]+) "
     r"dispatch_to_first_byte_ms=(?P<tfb>[0-9.]+) "

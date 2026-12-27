@@ -160,7 +160,7 @@ MIB = 1024 * 1024
 # ---------------------------------------------------------------------------
 #: Character heuristic for prompt sizing. The harness emits numeric content
 #: (comma-separated integers, like ``slot_benchmark.build_varied_content``), for
-#: which the production tokeniser (Qwen3.6-35B-A3B) consumes **~1.0 chars per
+#: which the production tokeniser (Qwen / Qwen4-35B-A3B) consumes **~1.0 chars per
 #: token**: every comma-separated integer is its own token. Measured on the
 #: production host 2026-10-28: a 40 125-character band prompt was 40 062 prompt
 #: tokens (``usage.prompt_tokens``), i.e. 1.0016 chars/token. Assuming 4.0
@@ -917,7 +917,7 @@ class LoadSpec:
             ),
         },
     )
-    model: str = "Qwen3"
+    model: str = "Qwen"
     max_tokens: int = 512
     id_slot: int | None = None
 
@@ -1485,7 +1485,7 @@ async def run_benchmark(
     slot_id: int = 0,
     session_id: str = "snapshot-benchmark",
     salt: str | None = None,
-    model: str = "Qwen3",
+    model: str = "Qwen",
     timeout_model: TimeoutModel = DEFAULT_TIMEOUT_MODEL,
     snapshot_dir: Path | None = None,
     dry_run: bool = False,
@@ -1718,7 +1718,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Prompt salt (default: a UTC run stamp, so bands stay cold)",
     )
-    parser.add_argument("--model", default="Qwen3", help="Model name for completions")
+    parser.add_argument("--model", default="Qwen", help="Model name for completions")
     parser.add_argument(
         "--snapshot-dir",
         default=None,

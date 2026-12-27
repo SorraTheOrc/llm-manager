@@ -1,0 +1,62 @@
+# Hermetic proxy-log slice for the by-class abandoned-drain split
+# (LP-0MXAZWCP80004FJN AC1/AC2/AC5) — PRE-change window.
+#
+# Window: 2026-04-01 00:00:00 -> 01:00:00 (synthetic).
+#
+# A pre-change log carries no ``class=`` on either the refusal or the recorded
+# entry, so the split must be derived. This slice pins every rung of the
+# evidence ladder and the reconciliation remainder:
+#
+#   user-a  genuine   exact      local_eviction_after_acceptance
+#                                progress_observed=yes llama_task_id=42
+#   user-b  starved   exact      local_eviction_after_acceptance
+#                                progress_observed=no  llama_task_id=unknown
+#   user-c  genuine   lease      lease_extended_during_prefill progress=4096
+#   user-d  starved   lease      lease_extended_during_prefill progress=None
+#   user-e  unknown   none       tenancy eviction only, no progress evidence
+#   user-f  --        --         endpoint_wide entry that never deferred
+#   user-g  unknown   no record  refusal with no entry for its session
+#   user-h  unknown   expired    ttl_s=60 entry, refusal 120 s later
+#
+# No /var/log, network, GPU or llama-server access: the analyser reads only
+# this file.
+
+# --- user-a: genuine, exact post-acceptance eviction evidence ---------------
+2026-04-01 00:00:00,000 - ERROR - local_eviction_after_acceptance session=user-a reason=prefill_deadline estimated_tokens=12000 new_tokens=12000 eta_prefill_s=12.0 elapsed_s=14.0 slot_id=0 llama_task_id=42 endpoint=http://localhost:8080 task_started=yes progress_observed=yes
+2026-04-01 00:00:00,000 - INFO - abandoned_slot_recorded session=user-a endpoint=http://localhost:8080 slot=0 slot_source=assignment reason=no_progress_watchdog ttl_s=900
+2026-04-01 00:00:10,000 - INFO - routing_skip_local session=user-a reason=abandoned_slot_drain cooldown_remaining=890s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+2026-04-01 00:00:20,000 - INFO - routing_skip_local session=user-a reason=abandoned_slot_drain cooldown_remaining=880s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-b: starved, exact post-acceptance eviction evidence ---------------
+2026-04-01 00:01:00,000 - ERROR - local_eviction_after_acceptance session=user-b reason=prefill_eta_exceeded estimated_tokens=9000 new_tokens=9000 eta_prefill_s=9.0 elapsed_s=16.6 slot_id=1 llama_task_id=unknown endpoint=http://localhost:8080 llama_task_id_reason=task_id_not_started task_started=no progress_observed=no
+2026-04-01 00:01:00,000 - INFO - abandoned_slot_recorded session=user-b endpoint=http://localhost:8080 slot=1 slot_source=assignment reason=no_progress_watchdog ttl_s=900
+2026-04-01 00:01:05,000 - INFO - routing_skip_local session=user-b reason=abandoned_slot_drain cooldown_remaining=895s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+2026-04-01 00:01:15,000 - INFO - routing_skip_local session=user-b reason=abandoned_slot_drain cooldown_remaining=885s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+2026-04-01 00:01:20,000 - INFO - routing_skip_local session=user-b reason=abandoned_slot_drain cooldown_remaining=4s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-c: genuine via the measured-progress lease evidence ---------------
+2026-04-01 00:02:00,000 - INFO - lease_extended_during_prefill session=user-c progress=4096 alive=True in_flight=True reason=measured_progress buffer=30s
+2026-04-01 00:02:05,000 - ERROR - local_eviction session=user-c reason=tenancy_lease_expired endpoint=http://localhost:8080 slot=2 slot_owner_session=user-c tenants=none snapshot_planned=True
+2026-04-01 00:02:05,000 - INFO - abandoned_slot_recorded session=user-c endpoint=http://localhost:8080 slot=2 slot_source=assignment reason=no_progress_watchdog ttl_s=900
+2026-04-01 00:02:10,000 - INFO - routing_skip_local session=user-c reason=abandoned_slot_drain cooldown_remaining=895s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-d: starved via the no-progress lease evidence ---------------------
+2026-04-01 00:03:00,000 - INFO - lease_extended_during_prefill session=user-d progress=None alive=False in_flight=True reason=in_flight buffer=30s
+2026-04-01 00:03:05,000 - ERROR - local_eviction session=user-d reason=tenancy_lease_expired endpoint=http://localhost:8080 slot=3 slot_owner_session=user-d tenants=none snapshot_planned=True
+2026-04-01 00:03:05,000 - INFO - abandoned_slot_recorded session=user-d endpoint=http://localhost:8080 slot=3 slot_source=assignment reason=no_progress_watchdog ttl_s=900
+2026-04-01 00:03:10,000 - INFO - routing_skip_local session=user-d reason=abandoned_slot_drain cooldown_remaining=895s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-e: evidence absent -> unclassified, but still reconciled ----------
+2026-04-01 00:04:00,000 - ERROR - local_eviction session=user-e reason=tenancy_lease_expired endpoint=http://localhost:8080 slot=4 slot_owner_session=user-e tenants=none snapshot_planned=True
+2026-04-01 00:04:00,000 - INFO - abandoned_slot_recorded session=user-e endpoint=http://localhost:8080 slot=4 slot_source=assignment reason=no_progress_watchdog ttl_s=900
+2026-04-01 00:04:05,000 - INFO - routing_skip_local session=user-e reason=abandoned_slot_drain cooldown_remaining=895s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-f: an entry that never deferred a retry ---------------------------
+2026-04-01 00:05:00,000 - INFO - abandoned_slot_recorded session=user-f endpoint=http://localhost:8080 slot=None slot_source=endpoint_wide reason=no_progress_watchdog ttl_s=900
+
+# --- user-g: a refusal with no recorded entry at all ------------------------
+2026-04-01 00:06:00,000 - INFO - routing_skip_local session=user-g reason=abandoned_slot_drain cooldown_remaining=300s entry=router_dispatch → refusing local dispatch, chain falls to next provider
+
+# --- user-h: an entry whose registry lifetime had already elapsed -----------
+2026-04-01 00:07:00,000 - INFO - abandoned_slot_recorded session=user-h endpoint=http://localhost:8080 slot=6 slot_source=assignment reason=no_progress_watchdog ttl_s=60
+2026-04-01 00:09:00,000 - INFO - routing_skip_local session=user-h reason=abandoned_slot_drain cooldown_remaining=840s entry=router_dispatch → refusing local dispatch, chain falls to next provider

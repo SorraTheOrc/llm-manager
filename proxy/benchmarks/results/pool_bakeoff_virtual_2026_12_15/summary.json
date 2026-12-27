@@ -1,0 +1,335 @@
+{
+  "arms": {
+    "control_busy_fixed": {
+      "calibrated": {
+        "aggregate_pct": 38.9,
+        "cold_of": [
+          21,
+          309
+        ],
+        "factors": {
+          "aggregate": 0.6918,
+          "cold": 0.4697,
+          "median_gt20k": 0.5489
+        },
+        "median_pct_gt20k": 34.47
+      },
+      "config": {
+        "clamp": 126976,
+        "comparable": false,
+        "live_slots": 2,
+        "retained_snapshot_pool": null,
+        "skip_when_busy": false
+      },
+      "counters": {
+        "attempts": 315,
+        "excluded_context_too_large": 687,
+        "excluded_cooldown": 0,
+        "excluded_slot_busy": 0,
+        "excluded_timeout": 0,
+        "pool_exhausted": 14,
+        "resident_hits": 195,
+        "restore_failed": 0,
+        "restore_failed_attempted": 0,
+        "restore_opportunities": 69,
+        "restore_success": 69,
+        "reuse": 177.1395,
+        "save_failed": 0,
+        "save_failed_attempted": 0,
+        "save_skipped_context_too_large": 0,
+        "save_skipped_cooldown": 0,
+        "save_skipped_slot_busy": 0,
+        "save_skipped_timeout": 0,
+        "save_success": 278,
+        "total_attempts": 1016
+      },
+      "delta_vs_baseline": {
+        "aggregate_pp": 12.8,
+        "cold_prompts": -7,
+        "disk_footprint_mib": 18765.44,
+        "local_serve_share": 0.0118,
+        "median_pp_gt20k": 18.87
+      },
+      "description": "Post-step-1 baseline: the busy gate no longer drops a snapshot, but retention is still one file per session bounded only by the disk cap.",
+      "exclusions": {
+        "context_too_large": 687,
+        "cooldown": 0,
+        "pool_exhausted": 14,
+        "slot_busy": 0,
+        "timeout_exceeded": 0,
+        "total": 687
+      },
+      "gates": {
+        "G1": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        },
+        "G2": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        },
+        "G3": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        },
+        "G4": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        },
+        "G5": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        },
+        "G6": {
+          "pass": "n/a",
+          "rationale": "informational control (not the candidate)"
+        }
+      },
+      "isolates": "the busy-gate fix without the bounded LRU pool",
+      "label": "Control - 2 live slots, per-session snapshots, busy gate fixed",
+      "name": "control_busy_fixed",
+      "raw": {
+        "aggregate_pct": 56.23,
+        "attempts": 315,
+        "disk_footprint_mib": 18765.44,
+        "exclusions": {
+          "context_too_large": 687,
+          "cooldown": 0,
+          "pool_exhausted": 14,
+          "slot_busy": 0,
+          "timeout_exceeded": 0,
+          "total": 687
+        },
+        "gt20k": {
+          "aggregate_pct": 57.33,
+          "cold_count": 45,
+          "cold_share": 0.1456,
+          "count": 309,
+          "median_pct": 62.8
+        },
+        "local_serve_share": 0.31,
+        "local_serves": 315,
+        "pool_exhausted": 14,
+        "resident_hits": 195,
+        "restore": {
+          "failed": 0,
+          "gated": 0,
+          "opportunities": 69,
+          "success": 69,
+          "success_rate": 1.0
+        },
+        "restore_success_rate": 1.0,
+        "retention_evictions": 0,
+        "save": {
+          "failed": 0,
+          "success": 278
+        },
+        "save_skips": {
+          "cooldown": 0,
+          "slot_busy": 0,
+          "timeout_exceeded": 0,
+          "total": 0
+        },
+        "total_attempts": 1016
+      },
+      "restore_success_rate": 1.0,
+      "save_skips": {
+        "cooldown": 0,
+        "slot_busy": 0,
+        "timeout_exceeded": 0,
+        "total": 0
+      }
+    },
+    "virtual_slots": {
+      "calibrated": {
+        "aggregate_pct": 38.52,
+        "cold_of": [
+          22,
+          309
+        ],
+        "factors": {
+          "aggregate": 0.6918,
+          "cold": 0.4697,
+          "median_gt20k": 0.5489
+        },
+        "median_pct_gt20k": 34.29
+      },
+      "config": {
+        "clamp": 126976,
+        "comparable": true,
+        "live_slots": 2,
+        "retained_snapshot_pool": 8,
+        "skip_when_busy": false
+      },
+      "counters": {
+        "attempts": 315,
+        "excluded_context_too_large": 687,
+        "excluded_cooldown": 0,
+        "excluded_slot_busy": 0,
+        "excluded_timeout": 0,
+        "pool_exhausted": 14,
+        "resident_hits": 195,
+        "restore_failed": 0,
+        "restore_failed_attempted": 0,
+        "restore_opportunities": 67,
+        "restore_success": 67,
+        "reuse": 175.3855,
+        "save_failed": 0,
+        "save_failed_attempted": 0,
+        "save_skipped_context_too_large": 0,
+        "save_skipped_cooldown": 0,
+        "save_skipped_slot_busy": 0,
+        "save_skipped_timeout": 0,
+        "save_success": 278,
+        "total_attempts": 1016
+      },
+      "delta_vs_baseline": {
+        "aggregate_pp": 12.42,
+        "cold_prompts": -6,
+        "disk_footprint_mib": 5220.27,
+        "local_serve_share": 0.0118,
+        "median_pp_gt20k": 18.69
+      },
+      "description": "The shipped per-turn virtual-slot scheduler: 2 physical slots, 8 logical session slots retained in a bounded LRU pool (entry cap 8, 20 GiB disk budget).",
+      "exclusions": {
+        "context_too_large": 687,
+        "cooldown": 0,
+        "pool_exhausted": 14,
+        "slot_busy": 0,
+        "timeout_exceeded": 0,
+        "total": 687
+      },
+      "gates": {
+        "G1": {
+          "pass": true,
+          "rationale": "median 34.29% >= 31.2%; aggregate 38.52% >= 36.1%; paired per-session median delta +0.002264 (requires > 0)"
+        },
+        "G2": {
+          "pass": true,
+          "rationale": "restore success rate 1.0 (>= 0.9); skip_when_busy+cooldown exclusion share 0.0000 (<= 0.2)"
+        },
+        "G3": {
+          "pass": true,
+          "rationale": "live slots 2, clamp 126976 (requires 2 / 126 976; 2 x 655 360 total geometry)"
+        },
+        "G4": {
+          "pass": true,
+          "rationale": "per-band restore cost within the adaptive timeout: 10k 0.04s <= 18.0s; 25k 0.052s <= 40.5s; 40k 0.07s <= 60.0s; 60k+ 0.09s <= 60.0s"
+        },
+        "G5": {
+          "pass": true,
+          "rationale": "modelled disk footprint 5220.27 MiB <= 20480 MiB cap; local-serve share 0.31 vs control 0.2982 (must not be lower); cold prompts 22/309 vs control 28/227"
+        },
+        "G6": {
+          "pass": true,
+          "rationale": "deterministic replay (same fixture/config => identical JSON); the baseline is calibrated to the measured 26.1 % / 15.6 % reference exactly as the C4 replay does"
+        }
+      },
+      "label": "Candidate - 2 live slots, bounded LRU snapshot pool of 8 (per-turn virtual slots), busy gate fixed",
+      "name": "virtual_slots",
+      "raw": {
+        "aggregate_pct": 55.68,
+        "attempts": 315,
+        "disk_footprint_mib": 5220.27,
+        "exclusions": {
+          "context_too_large": 687,
+          "cooldown": 0,
+          "pool_exhausted": 14,
+          "slot_busy": 0,
+          "timeout_exceeded": 0,
+          "total": 687
+        },
+        "gt20k": {
+          "aggregate_pct": 56.76,
+          "cold_count": 47,
+          "cold_share": 0.1521,
+          "count": 309,
+          "median_pct": 62.47
+        },
+        "local_serve_share": 0.31,
+        "local_serves": 315,
+        "pool_exhausted": 14,
+        "resident_hits": 195,
+        "restore": {
+          "failed": 0,
+          "gated": 0,
+          "opportunities": 67,
+          "success": 67,
+          "success_rate": 1.0
+        },
+        "restore_success_rate": 1.0,
+        "retention_evictions": 19,
+        "save": {
+          "failed": 0,
+          "success": 278
+        },
+        "save_skips": {
+          "cooldown": 0,
+          "slot_busy": 0,
+          "timeout_exceeded": 0,
+          "total": 0
+        },
+        "total_attempts": 1016
+      },
+      "restore_success_rate": 1.0,
+      "save_skips": {
+        "cooldown": 0,
+        "slot_busy": 0,
+        "timeout_exceeded": 0,
+        "total": 0
+      }
+    }
+  },
+  "baseline_ref": {
+    "aggregate_pct": 26.1,
+    "cold_of": [
+      28,
+      227
+    ],
+    "median_pct_gt20k": 15.6,
+    "percentile_definition": "scripts/analyse_slot_ratio_restore._percentiles",
+    "prior_busy_relaxed_diagnostic": {
+      "aggregate_pct": 32.06,
+      "arm": "candidate B, skip_when_busy relaxed (LP-0MVOG8U4D0026YCL)",
+      "median_pct_gt20k": 24.33
+    }
+  },
+  "busy_gate_fixed": true,
+  "calibration": {
+    "control_arm": "arm0 (2 live slots, per-session snapshots, skip_when_busy on) from pool_snapshot_bakeoff.ARMS",
+    "control_raw": {
+      "aggregate_pct": 37.73,
+      "local_serve_share": 0.2982,
+      "median_pct_gt20k": 28.42
+    },
+    "factors": {
+      "aggregate": 0.6918,
+      "cold": 0.4697,
+      "median_gt20k": 0.5489
+    }
+  },
+  "candidate": "virtual_slots",
+  "failed_gates": [],
+  "fixture": "proxy/tests/fixtures/prefill_thrash_2026_10_24.jsonl",
+  "generated_at": "deterministic replay of the committed fixture (regenerate with: python3 proxy/tests/virtual_slot_bakeoff.py --write)",
+  "parent": "LP-0MXNUFNZM003YTA9",
+  "protocol": "C2 \u00a74 protocol via pool_snapshot_bakeoff.SnapshotPoolSim: production slot registry, busy gate, circuit breaker, context cap; restore cost from the committed C3 measurement; percentiles from the usage report helper. Re-run with session_slot_skip_when_busy relaxed (step 1: a busy skip keeps its snapshot instead of dropping it).",
+  "schema_version": 1,
+  "scores": {
+    "G1": [
+      26.1,
+      15.6,
+      "measured baseline"
+    ],
+    "candidate_aggregate_pct": 38.52,
+    "candidate_median_pct_gt20k": 34.29
+  },
+  "sentinel": "LP-0MXNUGC3H006THEC-virtual-slot-bakeoff",
+  "unique_attempts": 1016,
+  "verdict": "go",
+  "window": {
+    "end": "2026-10-24 23:46:59",
+    "start": "2026-10-24 18:38:00"
+  },
+  "work_item": "LP-0MXNUGC3H006THEC"
+}

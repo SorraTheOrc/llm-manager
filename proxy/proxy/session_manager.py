@@ -10,6 +10,7 @@ and are evicted from memory by a background cleanup task.
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -37,6 +38,10 @@ class Session:
     messages: list[dict[str, Any]] = field(default_factory=list)
     # Tracks whether the session has been invalidated (e.g. due to message edit)
     invalidated: bool = False
+    # Why the session was invalidated (the ``history_mismatch`` /
+    # ``guardrail_*`` class), so the eviction release line can name it
+    # (LP-0MXKM6FHG003LJK1 AC3). ``None`` when unknown.
+    invalidation_reason: str | None = None
     # Set to True after explicit backend restore evidence is observed.
     restore_confirmed: bool = False
     # Number of client messages that made up the full history at the last
@@ -73,6 +78,29 @@ class Session:
     def is_expired(self, ttl: float) -> bool:
         """Return True if this session has been idle longer than ttl seconds."""
         return self.idle_seconds > ttl
+
+
+def _callback_accepts_reason(callback: Callable[..., Awaitable[None]]) -> bool:
+    """True when *callback* accepts a second positional ``reason`` argument.
+
+    Used to forward the invalidation class to eviction callbacks without
+    breaking one-argument callbacks (LP-0MXKM6FHG003LJK1 AC3). Fail-open: an
+    uninspectable callable is treated as one-argument.
+    """
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        param
+        for param in signature.parameters.values()
+        if param.kind
+        in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD, param.VAR_POSITIONAL)
+    ]
+    return len(positional) >= 2 or any(
+        param.kind is param.VAR_KEYWORD
+        for param in signature.parameters.values()
+    )
 
 
 def _role_content_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
@@ -183,31 +211,43 @@ class SessionManager:
         self._sessions_created: int = 0
         self._sessions_expired: int = 0
         # Optional callback fired when a session is evicted (expired/invalidated/removed)
-        # Signature: async def callback(session_id: str) -> None
-        self._eviction_callback: Callable[[str], Awaitable[None]] | None = None
+        # Signature: async def callback(session_id: str) -> None, or an optional
+        # second positional ``reason: str | None`` naming the invalidation class
+        # (LP-0MXKM6FHG003LJK1 AC3).
+        self._eviction_callback: Callable[..., Awaitable[None]] | None = None
 
     # ----------------------------------------------------------------
     # Session lifecycle
     # ----------------------------------------------------------------
 
-    def set_eviction_callback(self, callback: Callable[[str], Awaitable[None]]) -> None:
+    def set_eviction_callback(self, callback: Callable[..., Awaitable[None]]) -> None:
         """Register a callback invoked when a session is evicted (expired/removed).
 
-        The callback receives the evicted session_id and is fire-and-forget
-        (exceptions are logged but not propagated).
+        The callback receives the evicted session_id (plus the invalidation
+        ``reason`` when it declares a second positional parameter) and is
+        fire-and-forget (exceptions are logged but not propagated).
         """
         self._eviction_callback = callback
 
-    async def _fire_eviction_callback(self, session_id: str) -> None:
+    async def _fire_eviction_callback(
+        self, session_id: str, reason: str | None = None
+    ) -> None:
         """Fire the eviction callback for the given session_id (fire-and-forget).
 
-        Exceptions are caught and logged so they do not propagate to the caller.
+        *reason* is the invalidation class (``history_mismatch`` ...) when the
+        eviction follows an explicit invalidation; callbacks that accept only
+        the session id are called with that one argument so existing callers
+        stay compatible (LP-0MXKM6FHG003LJK1 AC3). Exceptions are caught and
+        logged so they do not propagate to the caller.
         """
         cb = self._eviction_callback
         if cb is None:
             return
         try:
-            await cb(session_id)
+            if reason is not None and _callback_accepts_reason(cb):
+                await cb(session_id, reason)
+            else:
+                await cb(session_id)
         except Exception:
             logger.exception(
                 "Eviction callback failed for session %s",
@@ -227,7 +267,7 @@ class SessionManager:
             A tuple ``(session, created)`` where *created* is True when
             a new session was created.
         """
-        evicted_id = None
+        evicted: tuple[str, str | None] | None = None
         async with self._lock:
             if session_id is not None:
                 existing = self._sessions.get(session_id)
@@ -236,7 +276,7 @@ class SessionManager:
                         # Session expired – evict and create fresh
                         del self._sessions[session_id]
                         self._sessions_expired += 1
-                        evicted_id = session_id
+                        evicted = (session_id, None)
                         logger.info(
                             f"Session {session_id} expired (idle "
                             f"{existing.idle_seconds:.0f}s), evicting"
@@ -246,7 +286,7 @@ class SessionManager:
                         # remove and create fresh
                         del self._sessions[session_id]
                         self._sessions_expired += 1
-                        evicted_id = session_id
+                        evicted = (session_id, existing.invalidation_reason)
                         logger.info(
                             f"Session {session_id} invalidated, creating new"
                         )
@@ -263,8 +303,8 @@ class SessionManager:
             logger.info(f"Created new session {new_id[:8]}...")
 
         # Fire callback after lock release
-        if evicted_id is not None:
-            await self._fire_eviction_callback(evicted_id)
+        if evicted is not None:
+            await self._fire_eviction_callback(evicted[0], evicted[1])
 
         return session, True
 
@@ -274,12 +314,16 @@ class SessionManager:
         Returns None if the session does not exist or has expired.
         Expired sessions are evicted.
         """
+        evicted_reason: str | None = None
         evicted = False
         async with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
                 return None
             if session.is_expired(self.ttl_seconds) or session.invalidated:
+                evicted_reason = (
+                    session.invalidation_reason if session.invalidated else None
+                )
                 del self._sessions[session_id]
                 self._sessions_expired += 1
                 evicted = True
@@ -289,12 +333,17 @@ class SessionManager:
 
         # Fire callback after lock release
         if evicted:
-            await self._fire_eviction_callback(session_id)
+            await self._fire_eviction_callback(session_id, evicted_reason)
 
         return session
 
-    async def invalidate(self, session_id: str) -> bool:
+    async def invalidate(self, session_id: str, reason: str | None = None) -> bool:
         """Mark a session as invalidated so the next request creates a fresh one.
+
+        *reason* is the invalidation class (``history_mismatch``, a
+        ``guardrail_*`` token, ...); it is carried to the eviction callback so
+        a later ``session_evicted`` release line can name why the session was
+        invalidated (LP-0MXKM6FHG003LJK1 AC3).
 
         Returns True if the session was found and invalidated, False otherwise.
         """
@@ -303,7 +352,9 @@ class SessionManager:
             if session is None:
                 return False
             session.invalidated = True
-            logger.info(f"Session {session_id[:8]}... invalidated")
+            session.invalidation_reason = reason
+            suffix = f" reason={reason}" if reason else ""
+            logger.info(f"Session {session_id[:8]}... invalidated{suffix}")
             return True
 
     async def remove(self, session_id: str) -> bool:
@@ -614,6 +665,10 @@ class SessionManager:
                 for sid, session in self._sessions.items()
                 if session.is_expired(self.ttl_seconds) or session.invalidated
             ]
+            reasons = {
+                sid: self._sessions[sid].invalidation_reason
+                for sid in expired_ids
+            }
             for sid in expired_ids:
                 del self._sessions[sid]
             self._sessions_expired += len(expired_ids)
@@ -621,12 +676,17 @@ class SessionManager:
                 logger.info(
                     f"Evicted {len(expired_ids)} expired/invalidated session(s)"
                 )
-            # Collect IDs to fire callbacks for (after lock release)
-            _to_notify = list(expired_ids) if self._eviction_callback else []
+            # Collect IDs (and invalidation reasons) to fire callbacks for
+            # after lock release.
+            _to_notify = (
+                [(sid, reasons.get(sid)) for sid in expired_ids]
+                if self._eviction_callback
+                else []
+            )
 
         # Fire callbacks outside the lock to avoid deadlocks
-        for sid in _to_notify:
-            await self._fire_eviction_callback(sid)
+        for sid, reason in _to_notify:
+            await self._fire_eviction_callback(sid, reason)
 
         return len(expired_ids)
 

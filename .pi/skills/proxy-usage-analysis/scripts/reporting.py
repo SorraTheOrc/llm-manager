@@ -1,4 +1,3 @@
-
 """CSV and Markdown report generation, plus the end-to-end analysis runner.
 
 Outputs (per acceptance criteria):
@@ -26,6 +25,7 @@ from itertools import chain
 from pathlib import Path
 
 import aggregation
+import attribute_residency_residuals as residency_attribution
 import bucketing
 import capacity_signals
 import config_loader
@@ -320,6 +320,93 @@ UNKNOWN_LABEL = "(unknown)"
 # proxy actually emitted.
 UNRECORDED_MEASUREMENT_LABEL = "unrecorded"
 
+#: The ``measurement=`` value of a decision that had no slot to measure. The
+#: per-cause breakdown (LP-0MXHNB0N2002WBOT) only reads these decisions.
+NO_SLOT_MEASUREMENT_LABEL = "unavailable:no_slot"
+
+
+def _no_slot_cause_breakdown(
+    summary: AnalysisResult,
+) -> tuple[int, Counter, int]:
+    """Return ``(no_slot_total, cause_counts, unrecorded)`` for residency.
+
+    The single source of truth behind both the rendered by-cause table and the
+    LP-0MXHML0OJ0045WL6 AC1 evidence: the additive keys below are the
+    usage-report surface for the per-cause classification (same names as
+    ``scripts/residency_effectiveness_verdict.py``).
+    machine-readable ``no_slot_causes`` / ``no_slot_cause_shares`` /
+    ``slot_pool_exhaustion_share`` keys (LP-0MXHNB0N2002WBOT AC1/AC3). Every
+    decision carrying ``measurement=unavailable:no_slot`` is counted; the
+    cause is the parsed ``no_slot_cause=`` value verbatim. A no-slot decision
+    whose line predates the field (or came from a producer that omitted it) is
+    *not* attributed — it is reported separately rather than folded into
+    ``first_dispatch``, so an old log is never reclassified. Never fabricates a
+    cause.
+    """
+    events = [
+        ev
+        for ev in (getattr(summary, "residency_events", []) or [])
+        if getattr(ev, "measurement", None) == NO_SLOT_MEASUREMENT_LABEL
+    ]
+    counts = Counter(
+        ev.no_slot_cause
+        for ev in events
+        if getattr(ev, "no_slot_cause", None)
+    )
+    unrecorded = sum(
+        1 for ev in events if not getattr(ev, "no_slot_cause", None)
+    )
+    return len(events), counts, unrecorded
+
+
+def _unmeasured_residency_events(summary: AnalysisResult):
+    """Yield ``(event, reason)`` for every unmeasured residency decision.
+
+    The single selection used by both ``_residency_measurement_breakdown`` and
+    the residual-attribution tables (LP-0MXBECOW0007Q1PJ), so the counts can
+    never drift between the per-reason table and the per-class attribution.
+    """
+    for ev in (getattr(summary, "residency_events", []) or []):
+        if ev.reuse_ratio is None:
+            yield ev, ev.measurement or UNRECORDED_MEASUREMENT_LABEL
+
+
+def _slot_pin_breakdown(
+    summary: AnalysisResult,
+) -> tuple[int | None, int | None, int | None]:
+    """Return ``(pinned, unpinned, unrecorded)`` over **measured** decisions.
+
+    The single source of truth behind both the rendered pinned/unpinned split
+    and the machine-readable ``slot_pinned_measured_decisions`` /
+    ``slot_unpinned_measured_decisions`` /
+    ``slot_pin_unrecorded_measured_decisions`` keys
+    (LP-0MXHNC12Y0028IQ7). The population is the measured-reuse decisions — a
+    decision with no numeric prefix has no reuse evidence to attribute a pin
+    to, so counting it here would dilute the share the re-measurement reads.
+
+    ``id_slot_pinned=`` is tri-state (LP-0MXHNBJYD008YTRO AC4): ``True`` when
+    the dispatch addressed the session's owned candidate slot, ``False`` when
+    it fell back to the unpinned dispatch. A line predating the field is
+    *unrecorded*, never folded into ``unpinned`` — a pre-deploy window must not
+    be described as "every measurement read an unowned slot".
+
+    All three values are ``None`` when the window has no measured decision at
+    all: a window with nothing to measure is not a zero verdict.
+    """
+    measured = [
+        ev
+        for ev in (getattr(summary, "residency_events", []) or [])
+        if getattr(ev, "reuse_ratio", None) is not None
+    ]
+    if not measured:
+        return None, None, None
+    pinned = sum(1 for ev in measured if getattr(ev, "id_slot_pinned", None) is True)
+    unpinned = sum(
+        1 for ev in measured if getattr(ev, "id_slot_pinned", None) is False
+    )
+    unrecorded = len(measured) - pinned - unpinned
+    return pinned, unpinned, unrecorded
+
 
 def _residency_measurement_breakdown(
     summary: AnalysisResult,
@@ -338,9 +425,7 @@ def _residency_measurement_breakdown(
     events = list(getattr(summary, "residency_events", []) or [])
     measured_count = sum(1 for ev in events if ev.reuse_ratio is not None)
     reasons = Counter(
-        ev.measurement or UNRECORDED_MEASUREMENT_LABEL
-        for ev in events
-        if ev.reuse_ratio is None
+        reason for _ev, reason in _unmeasured_residency_events(summary)
     )
     return measured_count, reasons
 
@@ -721,6 +806,10 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
     at fallback, mean final-turn new tokens with its ``n/a`` tally) and the
     per-band top-two fallback-reason shares with an ``other`` remainder, so the
     Markdown section and the ``--json`` key can never disagree.
+
+    The reason shares of a populated band are rounded to one decimal and the
+    ``other`` remainder absorbs the rounding, so the shares always sum to
+    exactly 100 % — a row is never reported as 99.9 %.
     """
     rows = local_turn_rows(summary.sessions)
     with_local = len(rows)
@@ -765,6 +854,23 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
         top = ordered[:CONTEXT_BAND_TOP_REASONS]
         other = len(band_rows) - sum(count for _, count in top)
         band_size = len(band_rows)
+        top_shares = [
+            (reason, count, round(count / band_size * 100.0, 1))
+            for reason, count in top
+        ]
+        # Shares are rounded to one decimal, so the ``other`` remainder is the
+        # rounded remainder of 100 % rather than an independently rounded
+        # share of its own: a three-way band would otherwise render
+        # 33.3 + 33.3 + 33.3 = 99.9 % and read as an accounting error. Every
+        # populated band row therefore sums to exactly 100 % on both surfaces
+        # (Markdown and ``--json``).
+        other_share = (
+            0.0
+            if not other
+            else max(
+                0.0, round(100.0 - sum(share for _, _, share in top_shares), 1)
+            )
+        )
         bands.append(
             {
                 "label": _band_label(lower, upper),
@@ -789,17 +895,13 @@ def context_at_fallback_by_percentile(summary: AnalysisResult) -> dict:
                     {
                         "reason": reason,
                         "sessions": count,
-                        "pct_of_band_sessions": round(
-                            count / band_size * 100.0, 1
-                        ),
+                        "pct_of_band_sessions": share,
                     }
-                    for reason, count in top
+                    for reason, count, share in top_shares
                 ],
                 "other": {
                     "sessions": other,
-                    "pct_of_band_sessions": (
-                        round(other / band_size * 100.0, 1) if band_size else 0.0
-                    ),
+                    "pct_of_band_sessions": other_share,
                 },
             }
         )
@@ -1099,8 +1201,9 @@ def _append_context_at_fallback_band_section(
         ap(f"| {cell} | {band['sessions']} | " + " | ".join(reason_cells) + " |")
     ap("")
     ap(
-        "Percentages are shares of that band's sessions and sum to 100 % with "
-        "the `other` remainder; ties break alphabetically. A reason is "
+        "Percentages are shares of that band's sessions, rounded to one "
+        "decimal and summed to exactly 100 % by the `other` remainder; ties "
+        "break alphabetically. A reason is "
         "categorical, so it is reported as counts and shares only — no "
         "percentiles. The reason is the session's own attribution "
         "(`no_remote_fallback` when it never used remote, `unattributed` when "
@@ -1330,6 +1433,34 @@ def _fmt_metric_tolerance(tolerance_pct: float) -> str:
     return f"±{float(tolerance_pct):g} %"
 
 
+def _prompt_cache_measurement_breakdown(
+    events: list[log_parser.LogEvent],
+) -> dict | None:
+    """The prompt-cache provenance shared by the report and ``--json``.
+
+    The single source of truth behind the scorecard's ``n/a`` reason, the
+    provenance line in the ``## Time to first token`` data section and the
+    additive ``prompt_cache`` ``summary_to_json`` block (LP-0MXHNB1IT005A0NU,
+    parent AC2/AC3), so the three can never disagree. Wraps
+    :func:`aggregation.prompt_cache_stats` — the measured-only computation the
+    scorecard actual already uses — and returns ``None`` when the window
+    carries no cache evidence, so "nothing logged" never reads as a measured
+    ``0``. ``median_na_reason`` is the stated absence reason (``None`` when a
+    measured median exists), and ``unmeasured_reasons`` names the basis split
+    (``predicted`` / ``unavailable`` / ``unrecorded``).
+    """
+    stats = aggregation.prompt_cache_stats(events)
+    if stats is None:
+        return None
+    return {
+        "measured_samples": stats.measured_samples,
+        "unmeasured_samples": stats.unmeasured_samples,
+        "unmeasured_reasons": dict(stats.unmeasured_reasons),
+        "median_cached_ratio": stats.median_cached_ratio,
+        "median_na_reason": stats.median_na_reason,
+    }
+
+
 def _append_performance_metrics_section(
     ap,
     summary: AnalysisResult,
@@ -1403,7 +1534,36 @@ def _append_performance_metrics_section(
             f"{_fmt_metric_value(row['actual'], metric.unit)} | {row['verdict']} |"
         )
 
+    _append_prompt_cache_na_reason(ap, summary, actuals)
     _append_cross_era_note(ap, state)
+
+
+def _append_prompt_cache_na_reason(
+    ap, summary: AnalysisResult, actuals: dict[str, float | None]
+) -> None:
+    """Explain an ``n/a`` prompt-cache row instead of leaving a bare absence.
+
+    The row already renders ``n/a`` for an unmeasured window; this sentence
+    names *why* (no measured ratio, with the measured/unmeasured dispatch
+    counts and the basis breakdown), so a ``n/a`` is never read as a cache
+    collapse (LP-0MXHNB1IT005A0NU, parent AC2). A measured window — including a
+    genuine measured ``0.0`` — renders nothing here, so existing consumers are
+    unaffected.
+    """
+    if actuals.get(aggregation.PROMPT_CACHE_METRIC_ID) is not None:
+        return
+    cache = _prompt_cache_measurement_breakdown(summary.ttft_events)
+    reason = (
+        cache["median_na_reason"]
+        if cache is not None
+        else "no prompt-cache evidence in the window (no measured ratio logged)"
+    )
+    ap("")
+    ap(
+        f"**Prompt cache hit ratio is `n/a`:** {reason}. A prediction is not a "
+        "measurement, so an absent ratio here is a missing measurement, not a "
+        "cache collapse."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1628,7 +1788,8 @@ def build_report(
     ap(f"- Sessions in window: **{len(sessions)}** | Requests: **{total}** "
        f"(local {summary.local_requests} / remote {summary.remote_requests})")
     ap(f"- Fallback events: **{len(summary.fallback_events)}** "
-       f"({fallback_rate * 100:.1f}% of requests) | dispatch denied: {summary.dispatch_denied_count}")
+       f"({fallback_rate * 100:.1f}% of requests) | dispatch denied: {summary.dispatch_denied_count}"
+       f" | reserve refusals: {len(getattr(summary, 'local_admission_reserve_refusals', []) or [])}")
     ap(f"- Local-skip events: **{len(summary.routing_skip_events)}** | "
        f"hold-cycle re-emissions (excluded from demand): **{summary.hold_cycle_reemission_count}**")
     ap(f"- Provider context-ceiling skips: **{len(summary.provider_context_skip_events)}** "
@@ -1838,6 +1999,7 @@ def build_report(
     _append_prefill_vs_decode_section(ap, summary)
     _append_engine_cross_check_section(ap, summary, config)
     _append_contention_prediction_section(ap, summary, speed)
+    _append_reserve_refusal_section(ap, summary)
     # Local capacity signals (LP-0MVU8O4EL005IYP9 AC1.4): the stale-poll rate
     # against its configurable target, immediately after the contention
     # prediction it explains. Omitted when the window has no status polls.
@@ -1917,14 +2079,14 @@ def build_report(
     )
     ap(
         "- Decode/prompt-eval speeds come from llama-server eval-timing lines, "
-        "filtered to the Qwen3 child port (discovered per log file from the "
-        "router's `name=Qwen3 on port` spawn line, or inferred when rotation "
+        "filtered to the Qwen child port (discovered per log file from the "
+        "router's `name=Qwen on port` spawn line, or inferred when rotation "
         "split the spawn line away and the file's eval lines carry a single "
         "unambiguous port). llama-server.log lines carry no timestamps, so the "
         "fast/cheap split and window filtering are approximate: each sample is "
         "bucketed by its log file's last-write time. Rotated files follow both "
         "the numbered (`llama-server.N.log`) and daily "
-        "(`llama-server.log-YYYY-MM-DD[.gz]`) naming schemes. Files whose Qwen3 "
+        "(`llama-server.log-YYYY-MM-DD[.gz]`) naming schemes. Files whose Qwen "
         "port cannot be determined are skipped, and a window with no samples "
         "prints a named reason (log path, files scanned, lines matched) instead "
         "of an unattributed blank (LP-0MVJNIZRO008S031)."
@@ -2594,6 +2756,29 @@ def _append_residency_section(ap, summary: AnalysisResult) -> None:
                f"{int(_percentile(estimates, 50)) if estimates else '-'} | "
                f"{int(_percentile(new_tokens, 50)) if new_tokens else '-'} |")
 
+    # Slot-pin provenance (LP-0MXHNC12Y0028IQ7): the field LP-0MXHNBJYD008YTRO
+    # added so a window can say whether the measurement read a slot the request
+    # actually owns. Reported over the measured population, and stated as
+    # *absent* — not as zero — when the window came from a process predating
+    # the field.
+    if measured:
+        pinned, unpinned, unrecorded = _slot_pin_breakdown(summary)
+        ap("")
+        if pinned or unpinned:
+            suffix = "" if not unrecorded else f" / {unrecorded} unrecorded"
+            ap(f"- Slot pin (`id_slot_pinned=`) on measured decisions: "
+               f"**{pinned}** pinned / **{unpinned}** unpinned{suffix}")
+            ap("  A pinned decision addressed the session's owned candidate "
+               "slot; an unpinned one fell back to the unpinned dispatch, so "
+               "its `n_past_actual` describes a slot the request did not own.")
+        else:
+            ap("- Slot pin (`id_slot_pinned=`) not recorded on any measured "
+               f"decision in this window ({len(measured)} measured). The "
+               "field is emitted by the pinning fix (LP-0MXHNBJYD008YTRO); a "
+               "window from a process started before that deploy cannot "
+               "separate pinned from unpinned reuse, so it is unrecorded "
+               "here rather than reported as zero pinned.")
+
     # Slot-owner churn per session: distinct owners seen across decisions.
     owners_by_session: dict[str, set] = {}
     decisions_by_session: Counter = Counter()
@@ -2671,24 +2856,311 @@ WITHIN_BUDGET_ETA_DEADLINE_REASONS = frozenset(
 )
 
 
-def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
-    """Within-budget ETA/deadline admission-guard refusals in the window.
+def _within_budget_refusal_events(summary: AnalysisResult) -> list:
+    """The within-budget ETA/deadline refusal population, as events.
 
-    Counts ``local_admission_guard decision=reject`` records whose reason is
-    one of :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval
-    ETA/deadline checks (``eta_exceeds_budget``,
-    ``prefill_eta_exceeds_deadline``, ``eta_exceeds_budget_direct``,
-    ``prefill_eta_exceeds_safety_budget``) — sourced from the existing guard
-    fields, never a re-derivation. Token-budget refusals
+    ``local_admission_guard decision=reject`` records whose reason is in
+    :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` — the prompt-eval ETA/deadline
+    checks (``eta_exceeds_budget``, ``prefill_eta_exceeds_deadline``,
+    ``eta_exceeds_budget_direct``, ``prefill_eta_exceeds_safety_budget``) —
+    sourced from the existing guard fields. Token-budget refusals
     (``prefill_budget_exceeded``) are excluded, and ``tenant_limit`` /
-    ``large_context_bypass`` are different counters entirely.
+    ``large_context_bypass`` are different counters entirely. The single
+    population every within-budget figure (total, decomposition, correlation)
+    reads, so none can drift from the published total.
     """
-    return sum(
-        1
+    return [
+        e
         for e in getattr(summary, "local_admission_events", []) or []
         if getattr(e, "decision", None) == "reject"
         and (getattr(e, "reason", None) or "") in WITHIN_BUDGET_ETA_DEADLINE_REASONS
-    )
+    ]
+
+
+def _within_budget_eta_deadline_refusals(summary: AnalysisResult) -> int:
+    """Within-budget ETA/deadline admission-guard refusals in the window.
+
+    The population is :func:`_within_budget_refusal_events`; the decomposition
+    and correlation read the same events, never a re-derivation.
+    """
+    return len(_within_budget_refusal_events(summary))
+
+
+#: Closed vocabulary of driving terms the within-budget correlation finding
+#: must choose from (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC2): the
+#: rise is driven by either the prompt's own prefill ETA, the occupancy hold of
+#: an in-flight prefill, or the predicted-vs-measured pricing ratio. The order
+#: is also the tie-break priority — the occupancy hold first (the term the
+#: parent's evidence identifies as binding on the direct free-slot path), the
+#: own prefill ETA second (the other projection component), and the pricing
+#: ratio last (a pricing-basis property rather than a projection component).
+WITHIN_BUDGET_DRIVING_TERMS: tuple[str, ...] = (
+    "occupancy_hold",
+    "own_prefill_eta",
+    "predicted_vs_measured_ratio",
+)
+
+
+def _guard_field_float(event, field: str) -> float | None:
+    """A numeric guard field as ``float``, ``None`` when absent/unparseable.
+
+    The guard's numeric fields are stored as strings by the parser (they stay
+    ``None`` on pre-change lines); this is the single conversion point for the
+    decomposition/correlation, never a fabricated default.
+    """
+    raw = getattr(event, field, None)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _within_budget_eta_deadline_decomposition(
+    summary: AnalysisResult,
+) -> dict[str, int]:
+    """Per-reason counts of the within-budget ETA/deadline refusal population.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC1): every member of
+    :data:`WITHIN_BUDGET_ETA_DEADLINE_REASONS` is keyed — an explicit ``0`` on
+    a quiet window, never a missing key — derived from
+    ``summary.local_admission_events``, never hard-coded, and
+    ``sum(decomposition.values())`` equals
+    :func:`_within_budget_eta_deadline_refusals` for every population.
+    """
+    counts = {reason: 0 for reason in sorted(WITHIN_BUDGET_ETA_DEADLINE_REASONS)}
+    for event in _within_budget_refusal_events(summary):
+        counts[getattr(event, "reason", None) or ""] += 1
+    return counts
+
+
+def _within_budget_correlation(
+    summary: AnalysisResult,
+    *,
+    measured_ratio_share: float | None,
+    measured_ratio_share_measurable: float | None,
+) -> dict:
+    """Window-vs-baseline correlation of the within-budget refusal rise.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC2): compares the window
+    with the frozen baseline on the decision path (``free_slot``), the
+    occupancy term (``eta_occupancy_s`` / ``occupant_hold_s``), the governing
+    bound (``bound_s`` vs ``deadline_budget_s``) and the pricing basis
+    (``predicted`` vs ``measured``, ``eta_pricing_ratio``), and names the
+    driving term — one of :data:`WITHIN_BUDGET_DRIVING_TERMS` — in a finding
+    sentence. The measured-basis shares are the explicit limitation of any
+    conclusion drawn from the pricing-basis dimension (parent AC4's 1.84 % /
+    8.58 % figures are the post-deploy window's values of these two shares).
+    The baseline side is the frozen
+    :data:`residency_baseline.WITHIN_BUDGET_CORRELATION_BASELINE`; dimensions
+    the baseline window never recorded stay ``recorded: False`` rather than
+    being fabricated into a comparison.
+    """
+    events = _within_budget_refusal_events(summary)
+    total = len(events)
+
+    def _share(predicate) -> float | None:
+        if not total:
+            return None
+        return sum(1 for e in events if predicate(e)) / total
+
+    def _mean(values: list) -> float | None:
+        present = [v for v in values if v is not None]
+        return (sum(present) / len(present)) if present else None
+
+    etas = [_guard_field_float(e, "eta_prefill_s") for e in events]
+    occupancies = [_guard_field_float(e, "eta_occupancy_s") for e in events]
+    holds = [_guard_field_float(e, "occupant_hold_s") for e in events]
+    bounds = [_guard_field_float(e, "bound_s") for e in events]
+    deadline_budgets = [
+        _guard_field_float(e, "deadline_budget_s") for e in events
+    ]
+    ratios = [_guard_field_float(e, "eta_pricing_ratio") for e in events]
+
+    def _occupancy_dominant(index: int) -> bool:
+        occ, eta = occupancies[index], etas[index]
+        return occ is not None and eta is not None and occ > eta
+
+    def _own_prefill_dominant(index: int) -> bool:
+        occ, eta = occupancies[index], etas[index]
+        return occ is not None and eta is not None and eta > occ and eta > 0.0
+
+    def _fully_cold_predicted(index: int) -> bool:
+        return (
+            getattr(events[index], "eta_pricing_basis", None) == "predicted"
+            and ratios[index] is not None
+            and ratios[index] == 0.0
+        )
+
+    def _count(predicate) -> int:
+        return sum(1 for i in range(total) if predicate(i))
+
+    decision_path = {
+        "free_slot_share": _share(
+            lambda e: getattr(e, "free_slot", None) == "true"
+        ),
+        "queued_share": _share(
+            lambda e: getattr(e, "free_slot", None) == "false"
+        ),
+        "unknown_share": _share(
+            lambda e: getattr(e, "free_slot", None) not in ("true", "false")
+        ),
+    }
+    occupancy_term = {
+        "eta_occupancy_s_mean": _mean(occupancies),
+        "occupant_hold_s_mean": _mean(holds),
+        "occupancy_dominant_share": (
+            (_count(_occupancy_dominant) / total) if total else None
+        ),
+        "own_prefill_dominant_share": (
+            (_count(_own_prefill_dominant) / total) if total else None
+        ),
+        "zero_occupancy_share": _share(
+            lambda e: _guard_field_float(e, "eta_occupancy_s") == 0.0
+        ),
+    }
+    governing_bound = {
+        "queue_bound_governs_share": (
+            (_count(lambda i: (
+                bounds[i] is not None
+                and deadline_budgets[i] is not None
+                and bounds[i] < deadline_budgets[i]
+            )) / total) if total else None
+        ),
+        "bound_s_mean": _mean(bounds),
+        "deadline_budget_s_mean": _mean(deadline_budgets),
+        "gate_occupancy_zero_share": _share(
+            lambda e: getattr(e, "gate_occupancy", None) == 0
+        ),
+    }
+    pricing_basis = {
+        "predicted_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None) == "predicted"
+        ),
+        "measured_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None) == "measured"
+        ),
+        "unknown_share": _share(
+            lambda e: getattr(e, "eta_pricing_basis", None)
+            not in ("predicted", "measured")
+        ),
+    }
+    pricing_ratio = {
+        "eta_pricing_ratio_mean": _mean(ratios),
+        "fully_cold_predicted_share": (
+            (_count(_fully_cold_predicted) / total) if total else None
+        ),
+    }
+
+    window_side = {
+        "decision_path": decision_path,
+        "occupancy_term": occupancy_term,
+        "governing_bound": governing_bound,
+        "pricing_basis": pricing_basis,
+        "pricing_ratio": pricing_ratio,
+    }
+    baseline_side = residency_baseline.WITHIN_BUDGET_CORRELATION_BASELINE
+    correlation = {
+        dimension: {
+            "window": window_side[dimension],
+            "baseline": baseline_side[dimension],
+        }
+        for dimension in (
+            "decision_path",
+            "occupancy_term",
+            "governing_bound",
+            "pricing_basis",
+            "pricing_ratio",
+        )
+    }
+
+    # The driving term: the candidate term with the largest share of refusals,
+    # ties broken by :data:`WITHIN_BUDGET_DRIVING_TERMS` priority. A term with
+    # no measurable evidence (``None``) or no refusals at all never drives.
+    term_shares = {
+        "occupancy_hold": occupancy_term["occupancy_dominant_share"],
+        "own_prefill_eta": occupancy_term["own_prefill_dominant_share"],
+        "predicted_vs_measured_ratio": pricing_ratio[
+            "fully_cold_predicted_share"
+        ],
+    }
+    driving_term = None
+    if total:
+        ranked = sorted(
+            (
+                (term, term_shares[term])
+                for term in WITHIN_BUDGET_DRIVING_TERMS
+                if term_shares[term] is not None
+            ),
+            key=lambda item: (-item[1], WITHIN_BUDGET_DRIVING_TERMS.index(item[0])),
+        )
+        if ranked and ranked[0][1] > 0.0:
+            driving_term = ranked[0][0]
+
+    def _pct(share: float | None) -> str:
+        return "n/a" if share is None else f"{share * 100:.1f} %"
+
+    if driving_term == "occupancy_hold":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "occupancy hold: "
+            f"{_pct(occupancy_term['occupancy_dominant_share'])} of refusals "
+            "carry an occupancy term above the prompt's own prefill ETA "
+            f"(mean occupant hold "
+            f"{_wc_seconds(occupancy_term['occupant_hold_s_mean'])}), on a "
+            f"decision path that is "
+            f"{_pct(decision_path['free_slot_share'])} free-slot and "
+            f"{_pct(pricing_basis['predicted_share'])} predicted-priced."
+        )
+    elif driving_term == "own_prefill_eta":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "prompt's own prefill ETA: "
+            f"{_pct(occupancy_term['own_prefill_dominant_share'])} of refusals "
+            "carry an own-prefill ETA above the occupancy term (mean own "
+            f"prefill ETA "
+            f"{_wc_seconds(_mean(etas))})."
+        )
+    elif driving_term == "predicted_vs_measured_ratio":
+        finding = (
+            "The rise in within-budget ETA/deadline refusals is driven by the "
+            "predicted-vs-measured pricing ratio: "
+            f"{_pct(pricing_ratio['fully_cold_predicted_share'])} of refusals "
+            "were priced from the predicted basis at a fully cold ratio "
+            "(0.0000), so the ETA overprices work a measured resident prefix "
+            "would have admitted."
+        )
+    else:
+        finding = (
+            "No driving term could be attributed: the window has no "
+            "within-budget ETA/deadline refusals, or no refusal carries the "
+            "occupancy / pricing evidence the correlation needs."
+        )
+    correlation["driving_term"] = driving_term
+    correlation["finding"] = finding
+
+    # Parent AC4's limitation: the pricing-basis comparison is only as good as
+    # the measured-basis share of residency decisions — reported as an explicit
+    # limitation of the conclusion, never folded silently into the finding.
+    if measured_ratio_share is None or measured_ratio_share_measurable is None:
+        limitation = (
+            "No residency decisions in this window carried a measurable reuse "
+            "ratio, so the pricing-basis dimension cannot be corroborated "
+            "against measured residency at all."
+        )
+    else:
+        limitation = (
+            f"Only {measured_ratio_share * 100:.2f}% of residency "
+            f"decisions in this window carried a measured reuse ratio "
+            f"({measured_ratio_share_measurable * 100:.2f}% of "
+            "measurable ones), so the pricing-basis comparison rests "
+            "overwhelmingly on predicted pricing — any conclusion about "
+            "predicted-vs-measured mispricing is bounded by this measurement "
+            "coverage."
+        )
+    correlation["limitation"] = limitation
+    return correlation
 
 
 def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
@@ -2708,6 +3180,209 @@ def _local_tokens_processed(summary: AnalysisResult) -> tuple[int, int]:
     return inp, out
 
 
+def _dominant_cause_sentence(dominant: dict | None) -> str:
+    """Render the one-sentence dominant-cause + disposition summary."""
+    if not dominant:
+        return ""
+    residual_label = {
+        "stale_view": "`stale_view`",
+        "no_prior_measurement": "`no_prior_measurement`",
+        "no_slot": "`no_slot`",
+    }.get(dominant["residual"], dominant["residual"])
+    share = dominant.get("share")
+    share_text = (
+        f", {share * 100:.1f} % of unmeasured decisions"
+        if share is not None
+        else ""
+    )
+    status = dominant["disposition"]
+    linked = dominant.get("linked_work_item")
+    detail = dominant.get("disposition_detail") or ""
+    if status == "fixed":
+        disposition = "**fixed**"
+        if linked:
+            disposition += f" in {linked}"
+    elif status == "accepted":
+        disposition = "**accepted**"
+    else:
+        disposition = f"**linked work item** {linked}"
+    if detail:
+        disposition += f" — {detail}"
+    return (
+        f"**Dominant residual cause:** `{dominant['cause']}` in "
+        f"{residual_label} ({dominant['decisions']:,} "
+        f"decision(s){share_text}) — {disposition}."
+    )
+
+
+def _residency_attribution_metrics(summary: AnalysisResult) -> dict:
+    """Attribution breakdowns built from the classifier over the window.
+
+    LP-0MXBECOW0007Q1PJ: every figure reuses the existing computation path —
+    the observations come from the same unmeasured-event selection
+    ``_residency_measurement_breakdown`` counts, the classes and age bands
+    come from :mod:`attribute_residency_residuals`, and the no-slot causes
+    from ``_no_slot_cause_breakdown``. Never a second, divergent definition.
+    """
+    _measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
+    unmeasured_pairs = list(_unmeasured_residency_events(summary))
+    raw_lines = list(
+        getattr(summary, "residency_attribution_lines", None) or []
+    )
+    evidence = (
+        residency_attribution.collect_evidence(raw_lines)
+        if raw_lines
+        else residency_attribution.empty_evidence()
+    )
+    # The observations are exactly the events the per-reason breakdown counts,
+    # so the per-class counts always reconcile with it (and a summary built
+    # without raw lines still classifies its decisions, never dropping them).
+    evidence["stale_observations"] = [
+        residency_attribution.stale_observation(
+            ev.ts, ev.session or "", getattr(ev, "raw", None)
+        )
+        for ev, reason in unmeasured_pairs
+        if reason == "unavailable:stale_view"
+    ]
+    evidence["no_prior_observations"] = [
+        residency_attribution.no_prior_observation(ev.ts, ev.session or "")
+        for ev, reason in unmeasured_pairs
+        if reason == "unavailable:no_prior_measurement"
+    ]
+    attributed = residency_attribution.attribute_evidence(
+        evidence, summary.window_start, summary.window_end
+    )
+
+    stale_total = int(unmeasured_reasons.get("unavailable:stale_view", 0))
+    no_prior_total = int(
+        unmeasured_reasons.get("unavailable:no_prior_measurement", 0)
+    )
+
+    stale_by_class = {
+        cls: {
+            "decisions": int(
+                attributed["stale_view"]["by_class"].get(cls, 0)
+            ),
+            "share": (
+                attributed["stale_view"]["by_class"].get(cls, 0) / stale_total
+                if stale_total
+                else None
+            ),
+        }
+        for cls in residency_attribution.STALE_VIEW_CLASSES
+    }
+    stale_by_age_band = {
+        band: int(attributed["stale_view"]["by_age_band"].get(band, 0))
+        for band in residency_attribution.STALE_VIEW_AGE_BANDS
+    }
+    stale_by_refresh_outcome = {
+        outcome: int(
+            attributed["stale_view"]["by_refresh_outcome"].get(outcome, 0)
+        )
+        for outcome in residency_attribution.STALE_VIEW_REFRESH_OUTCOMES
+    }
+    by_session = attributed["no_prior"].get("by_session", {})
+    no_prior_by_class = {}
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        decisions = int(attributed["no_prior"]["by_class"].get(cls, 0))
+        sessions = sum(
+            1
+            for class_counts in by_session.values()
+            if class_counts.get(cls, 0) > 0
+        )
+        no_prior_by_class[cls] = {
+            "sessions": sessions,
+            "decisions": decisions,
+            "share": (
+                decisions / no_prior_total if no_prior_total else None
+            ),
+        }
+
+    stale_attribution = {
+        "decisions": stale_total,
+        "zero": stale_total == 0,
+        "by_class": stale_by_class,
+        "by_age_band": stale_by_age_band,
+        "by_refresh_outcome": stale_by_refresh_outcome,
+    }
+    no_prior_attribution = {
+        "decisions": no_prior_total,
+        "sessions": int(attributed["no_prior"].get("sessions", 0)),
+        "zero": no_prior_total == 0,
+        "by_class": no_prior_by_class,
+    }
+
+    # Dominant residual cause across the three residual targets: stale_view
+    # classes, no_prior classes and the no_slot cause split. Every candidate
+    # count comes from its single existing computation.
+    _, no_slot_counts, no_slot_unrecorded = _no_slot_cause_breakdown(summary)
+    candidates: list[tuple[int, str, str, residency_baseline.CauseDisposition]] = []
+    for cls in residency_attribution.STALE_VIEW_CLASSES:
+        count = stale_by_class[cls]["decisions"]
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "stale_view",
+                    cls,
+                    residency_baseline.STALE_VIEW_DISPOSITIONS[cls],
+                )
+            )
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        count = no_prior_by_class[cls]["decisions"]
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "no_prior_measurement",
+                    cls,
+                    residency_baseline.NO_PRIOR_DISPOSITIONS[cls],
+                )
+            )
+    for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY:
+        count = int(no_slot_counts.get(cause, 0))
+        if count:
+            candidates.append(
+                (
+                    count,
+                    "no_slot",
+                    cause,
+                    residency_baseline.NO_SLOT_DISPOSITIONS[cause],
+                )
+            )
+    if no_slot_unrecorded:
+        candidates.append(
+            (
+                no_slot_unrecorded,
+                "no_slot",
+                "unrecorded",
+                residency_baseline.NO_SLOT_DISPOSITIONS["unrecorded"],
+            )
+        )
+
+    total_unmeasured = sum(unmeasured_reasons.values())
+    dominant = None
+    if candidates:
+        count, residual, cause, disposition = max(
+            candidates, key=lambda item: item[0]
+        )
+        dominant = {
+            "residual": residual,
+            "cause": cause,
+            "decisions": count,
+            "share": (count / total_unmeasured) if total_unmeasured else None,
+            "disposition": disposition.status,
+            "disposition_detail": disposition.detail,
+            "linked_work_item": disposition.work_item,
+        }
+        dominant["sentence"] = _dominant_cause_sentence(dominant)
+    return {
+        "stale_view_attribution": stale_attribution,
+        "no_prior_attribution": no_prior_attribution,
+        "dominant_residual_cause": dominant,
+    }
+
+
 def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     """Window-side values for every AC9 retention field.
 
@@ -2723,6 +3398,29 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     residency_events = list(getattr(summary, "residency_events", []) or [])
     measured, unmeasured_reasons = _residency_measurement_breakdown(summary)
     total_decisions = len(residency_events)
+    # No-slot attribution (LP-0MXHNB0N2002WBOT AC1/AC3): how many decisions
+    # could not be measured because the session held no slot, split by the
+    # acquisition outcome. Shares are over the *attributed* decisions (every
+    # new line carries a cause); a legacy line without the field is reported
+    # separately by the renderer and never fabricates a cause.
+    _, no_slot_counts, _ = _no_slot_cause_breakdown(summary)
+    no_slot_causes = {
+        cause: int(no_slot_counts.get(cause, 0))
+        for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY
+    }
+    no_slot_attributed = sum(no_slot_causes.values())
+    if no_slot_attributed:
+        no_slot_cause_shares = {
+            cause: no_slot_causes[cause] / no_slot_attributed
+            for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY
+        }
+        slot_pool_exhaustion_share = no_slot_cause_shares["pool_exhausted"]
+    else:
+        # A window with no attributed no-slot decision reports ``none`` rather
+        # than omitting the keys, so a quiet window stays auditable.
+        no_slot_causes = None
+        no_slot_cause_shares = None
+        slot_pool_exhaustion_share = None
     # AC4(a) gate denominator (LP-0MVZ9U8E7007AXPL, producer decision
     # 2026-12-02): decisions with nothing to measure are excluded — no slot, or
     # no prior measurement to reuse. Every other unmeasured reason is a defect
@@ -2736,6 +3434,20 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
     measured_share_measurable = (measured / measurable) if measurable else None
     evictions = list(
         getattr(summary, "eviction_after_acceptance_events", []) or []
+    )
+    # Slot-pin split of the measured population (LP-0MXHNC12Y0028IQ7).
+    slot_pin = _slot_pin_breakdown(summary)
+    slot_pinned_admits = sum(
+        1
+        for e in residency_events
+        if getattr(e, "decision", None) == "admit"
+        and getattr(e, "id_slot_pinned", None) is True
+    )
+    slot_unpinned_admits = sum(
+        1
+        for e in residency_events
+        if getattr(e, "decision", None) == "admit"
+        and getattr(e, "id_slot_pinned", None) is False
     )
     local_in, local_out = _local_tokens_processed(summary)
     return {
@@ -2767,6 +3479,20 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
             Counter(ev.reason or UNKNOWN_LABEL for ev in evictions)
         ),
         "within_budget_refusals": _within_budget_eta_deadline_refusals(summary),
+        # Per-reason decomposition and window-vs-baseline correlation
+        # (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4):
+        # additive keys, derived from the same refusal population as
+        # ``within_budget_refusals`` above; no existing key changes.
+        "within_budget_decomposition_by_reason": (
+            _within_budget_eta_deadline_decomposition(summary)
+        ),
+        "within_budget_correlation": _within_budget_correlation(
+            summary,
+            measured_ratio_share=(
+                (measured / total_decisions) if total_decisions else None
+            ),
+            measured_ratio_share_measurable=measured_share_measurable,
+        ),
         "resident_prefix_insufficient_skips": int(
             summary.routing_skip_reason_counts.get(
                 "resident_prefix_insufficient", 0
@@ -2777,6 +3503,29 @@ def _residency_effectiveness_metrics(summary: AnalysisResult) -> dict:
         "local_input_tokens": local_in,
         "local_output_tokens": local_out,
         "gpu_busy_share": aggregation.gpu_busy_pct(summary.gpu_busy),
+        # No-slot acquisition-outcome attribution (LP-0MXHNB0N2002WBOT AC1/AC3):
+        # additive keys, absent-before-the-field is ``None`` rather than a
+        # missing key or a fabricated cause. No existing key changes.
+        "no_slot_causes": no_slot_causes,
+        "no_slot_cause_shares": no_slot_cause_shares,
+        "slot_pool_exhaustion_share": slot_pool_exhaustion_share,
+        # Residual attribution (LP-0MXBECOW0007Q1PJ): additive keys carrying
+        # the classifier's per-class breakdowns and the dominant-cause
+        # disposition; the renderer reads the same dict.
+        **_residency_attribution_metrics(summary),
+        # Slot-pin provenance (LP-0MXHNC12Y0028IQ7, field emitted by
+        # LP-0MXHNBJYD008YTRO AC4): additive keys splitting the *measured*
+        # reuse population by whether the dispatch addressed the session's
+        # owned slot. ``None`` when the window has no measured decision; a
+        # pre-deploy window therefore reads ``None`` (unrecorded) rather than
+        # a fabricated ``0 pinned``. Admits are split too because the
+        # re-measurement turns on whether admitted reuse came from a pinned
+        # measurement. No existing key changes.
+        "slot_pinned_measured_decisions": slot_pin[0],
+        "slot_unpinned_measured_decisions": slot_pin[1],
+        "slot_pin_unrecorded_measured_decisions": slot_pin[2],
+        "slot_pinned_admits": slot_pinned_admits,
+        "slot_unpinned_admits": slot_unpinned_admits,
     }
 
 
@@ -2843,6 +3592,88 @@ def _measured_ratio_gate_block(metrics: dict) -> str:
     )
 
 
+def _append_residual_attribution_block(ap, metrics: dict) -> None:
+    """Render the residual-attribution tables and dominant-cause sentence.
+
+    LP-0MXBECOW0007Q1PJ: the ``stale_view`` class table, the
+    ``no_prior_measurement`` session-class table and the dominant-cause
+    disposition sentence sit beside the ``no_slot`` cause split. Every closed-
+    vocabulary class is named with an explicit ``none`` on a quiet window, and
+    a window with zero residuals prints an explicit ``no residual`` line.
+    """
+    stale = metrics["stale_view_attribution"]
+    no_prior = metrics["no_prior_attribution"]
+    no_slot_total = int(
+        (metrics.get("unmeasured_reasons") or {}).get("unavailable:no_slot", 0)
+    )
+    total_residual = stale["decisions"] + no_prior["decisions"] + no_slot_total
+
+    ap("")
+    ap(
+        "**Residual attribution** — why unmeasured residency decisions could "
+        "not be measured, from the classifier "
+        "(`attribute_residency_residuals`) over the same decisions the "
+        "measurement breakdown counts."
+    )
+    ap("")
+    if total_residual == 0:
+        ap(
+            "This window has no residual unmeasured residency decisions "
+            "(`stale_view`, `no_prior_measurement` and `no_slot` all zero)."
+        )
+    else:
+        ap(_dominant_cause_sentence(metrics.get("dominant_residual_cause")))
+    ap("")
+    if no_prior["decisions"] == 0:
+        ap(
+            "`no_prior_measurement` residual: **zero** (0 decisions) in this "
+            "window."
+        )
+        ap("")
+
+    ap(
+        "| `stale_view` class | Decisions | Share |"
+    )
+    ap("|---|---|---|")
+    for cls in residency_attribution.STALE_VIEW_CLASSES:
+        row = stale["by_class"][cls]
+        count = row["decisions"]
+        share = row["share"]
+        ap(
+            f"| `{cls}` | {'none' if not count else f'{count:,}'} | "
+            f"{'none' if share is None else f'{share * 100:.1f}%'} |"
+        )
+    ap("")
+    age_parts = [
+        f"`{band}` "
+        + ("none" if not count else f"{count:,}")
+        for band, count in stale["by_age_band"].items()
+    ]
+    ap("`stale_view` age bands: " + " | ".join(age_parts))
+    ap("")
+    outcome_parts = [
+        f"`{outcome}` "
+        + ("none" if not count else f"{count:,}")
+        for outcome, count in stale["by_refresh_outcome"].items()
+    ]
+    ap("`stale_view` refresh outcomes: " + " | ".join(outcome_parts))
+    ap("")
+    ap(
+        "| `no_prior_measurement` class | Sessions | Decisions | Share |"
+    )
+    ap("|---|---|---|---|")
+    for cls in residency_attribution.NO_PRIOR_CLASSES:
+        row = no_prior["by_class"][cls]
+        decisions = row["decisions"]
+        sessions = row["sessions"]
+        share = row["share"]
+        ap(
+            f"| `{cls}` | {'none' if not sessions else f'{sessions:,}'} | "
+            f"{'none' if not decisions else f'{decisions:,}'} | "
+            f"{'none' if share is None else f'{share * 100:.1f}%'} |"
+        )
+
+
 def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None:
     """Append the ``## Residency retention effectiveness`` section (parent AC9).
 
@@ -2894,6 +3725,41 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
     ap("")
     ap(_measured_ratio_gate_block(metrics))
 
+    # No-slot attribution by acquisition outcome (LP-0MXHNB0N2002WBOT AC1/AC4).
+    # Every closed-vocabulary cause is named even when the window has none of
+    # it (an explicit ``none`` rather than a missing row), so a quiet window
+    # stays auditable and a cause can never silently disappear from the report.
+    ap("")
+    ap("**`no_slot` decisions by cause** — why a residency decision had no slot "
+       "to measure (`measurement=unavailable:no_slot`, from the acquisition "
+       "outcome). `pool_exhausted` is the starvation/leak signal: every slot "
+       "was registered as held by another session.")
+    ap("")
+    ap("| Cause | Meaning | Decisions | Share |")
+    ap("|---|---|---|---|")
+    window_causes = metrics["no_slot_causes"] or {}
+    window_shares = metrics["no_slot_cause_shares"] or {}
+    for cause in residency_baseline.NO_SLOT_CAUSE_VOCABULARY:
+        count = window_causes.get(cause)
+        share = window_shares.get(cause)
+        label = residency_baseline.NO_SLOT_CAUSE_LABELS.get(cause, cause)
+        ap(
+            f"| `{cause}` | {label} | "
+            f"{'none' if not count else f'{count:,}'} | "
+            f"{'none' if not share else f'{share * 100:.1f}%'} |"
+        )
+    no_slot_total, _no_slot_counts, no_slot_unrecorded = (
+        _no_slot_cause_breakdown(summary)
+    )
+    if no_slot_unrecorded:
+        ap("")
+        ap(
+            f"{no_slot_unrecorded:,} of {no_slot_total:,} no-slot decision(s) "
+            "predate the `no_slot_cause=` field and are not attributed."
+        )
+
+    _append_residual_attribution_block(ap, metrics)
+
     ap("")
     ap("Post-acceptance evictions by cause (`local_eviction_after_acceptance` "
        "is a defect signal — any accepted local dispatch evicted before its "
@@ -2909,6 +3775,148 @@ def _append_residency_effectiveness_section(ap, summary: AnalysisResult) -> None
             f"| {reason} | {window_causes.get(reason, 0) or 'none'} | "
             f"{baseline_count} |"
         )
+
+    _append_within_budget_decomposition_block(ap, metrics)
+
+
+def _append_within_budget_decomposition_block(ap, metrics: dict) -> None:
+    """Render the within-budget refusal decomposition and its correlation.
+
+    LP-0MXBETWJE003WR8U (parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4): the per-reason
+    decomposition beside the frozen 429 baseline split (baseline vs window,
+    delta), the window-vs-baseline correlation on the decision path, occupancy
+    term, governing bound and pricing basis, the named driving term and the
+    measured-basis limitation. Reads the same metrics dict the JSON block
+    publishes, so the rendered section and the JSON can never disagree.
+    """
+    decomposition = metrics["within_budget_decomposition_by_reason"]
+    correlation = metrics["within_budget_correlation"]
+    total = metrics["within_budget_refusals"]
+    baseline_split = residency_baseline.WITHIN_BUDGET_REFUSALS_BY_REASON
+    baseline_total = residency_baseline.BASELINE_VALUES["within_budget_refusals"]
+
+    ap("")
+    ap(
+        "**Within-budget ETA/deadline refusals by guard reason** — the "
+        "window's refusals decomposed by guard reason beside the frozen "
+        f"{baseline_total} baseline split. The decomposition is derived from "
+        "`local_admission_events` (never hard-coded) and sums to the "
+        "published within-budget total in both windows."
+    )
+    ap("")
+    ap("| Guard reason | Baseline | This window | \u0394 |")
+    ap("|---|---:|---:|---:|")
+    for reason in sorted(baseline_split):
+        base = baseline_split[reason]
+        window = int(decomposition.get(reason, 0))
+        ap(f"| `{reason}` | {base} | {window} | {window - base:+,} |")
+    delta_total = total - baseline_total
+    pct = (
+        f" ({delta_total / baseline_total * 100:+.1f} %)"
+        if baseline_total
+        else ""
+    )
+    ap(
+        f"| **Within-budget total** | **{baseline_total}** | **{total}** | "
+        f"**{delta_total:+,}{pct}** |"
+    )
+
+    ap("")
+    ap(
+        "**Correlation with the residency hold** — the window compared with "
+        "the frozen baseline on the decision path (`free_slot`), the "
+        "occupancy term (`eta_occupancy_s` / `occupant_hold_s`), the "
+        "governing bound (`bound_s` vs `deadline_budget_s`) and the pricing "
+        "basis (`predicted` vs `measured`, `eta_pricing_ratio`)."
+    )
+    ap("")
+    ap("| Dimension | This window | Frozen baseline |")
+    ap("|---|---|---|")
+    dimension_labels = (
+        ("decision_path", "Decision path (`free_slot`)"),
+        ("occupancy_term", "Occupancy term (`eta_occupancy_s` / `occupant_hold_s`)"),
+        ("governing_bound", "Governing bound (`bound_s` vs `deadline_budget_s`)"),
+        ("pricing_basis", "Pricing basis (`predicted` vs `measured`)"),
+        ("pricing_ratio", "Pricing ratio (`eta_pricing_ratio`)"),
+    )
+    for key, label in dimension_labels:
+        entry = correlation[key]
+        ap(
+            f"| {label} | "
+            f"{_format_correlation_dimension(key, entry['window'])} | "
+            f"{_format_correlation_baseline(entry['baseline'])} |"
+        )
+
+    ap("")
+    driving_term = correlation["driving_term"]
+    if driving_term:
+        ap(f"**Driving term:** `{driving_term}`")
+    else:
+        ap(
+            "**Driving term:** none — no within-budget refusal carries the "
+            "occupancy or pricing evidence to attribute one."
+        )
+    ap("")
+    ap(correlation["finding"])
+    ap("")
+    ap(f"**Limitation.** {correlation['limitation']}")
+
+
+def _format_correlation_baseline(entry: dict) -> str:
+    """Render one dimension's frozen-baseline side (or 'not recorded')."""
+    if not entry.get("recorded", True):
+        return "not recorded (pre-change guard lines)"
+    if "direct_free_slot_refusals" in entry:
+        return (
+            f"direct free-slot {entry['direct_free_slot_refusals']:,} / "
+            f"queued {entry['queued_path_refusals']:,} / deadline-reason "
+            f"{entry['deadline_reason_refusals']:,} "
+            f"({entry['direct_free_slot_share'] * 100:.1f} % direct)"
+        )
+    return "see baseline block"
+
+
+def _format_correlation_dimension(key: str, window: dict) -> str:
+    """Render one dimension's window side from the metrics dict."""
+    def _pct(value: float | None) -> str:
+        return "n/a" if value is None else f"{value * 100:.1f} %"
+
+    if key == "decision_path":
+        return (
+            f"free-slot {_pct(window.get('free_slot_share'))} / queued "
+            f"{_pct(window.get('queued_share'))} / unknown "
+            f"{_pct(window.get('unknown_share'))}"
+        )
+    if key == "occupancy_term":
+        return (
+            f"mean occupancy {_wc_seconds(window.get('eta_occupancy_s_mean'))}, "
+            f"mean occupant hold {_wc_seconds(window.get('occupant_hold_s_mean'))}; "
+            f"occupancy above own prefill ETA on "
+            f"{_pct(window.get('occupancy_dominant_share'))} of refusals"
+        )
+    if key == "governing_bound":
+        return (
+            f"queue bound governs on "
+            f"{_pct(window.get('queue_bound_governs_share'))} (mean "
+            f"`bound_s` {_wc_seconds(window.get('bound_s_mean'))} vs "
+            f"`deadline_budget_s` "
+            f"{_wc_seconds(window.get('deadline_budget_s_mean'))})"
+        )
+    if key == "pricing_basis":
+        return (
+            f"predicted {_pct(window.get('predicted_share'))} / measured "
+            f"{_pct(window.get('measured_share'))} / unknown "
+            f"{_pct(window.get('unknown_share'))}"
+        )
+    if key == "pricing_ratio":
+        ratio = window.get("eta_pricing_ratio_mean")
+        return (
+            f"mean ratio "
+            f"{'n/a' if ratio is None else f'{ratio:.4f}'}; fully cold "
+            f"predicted on {_pct(window.get('fully_cold_predicted_share'))} "
+            "of refusals"
+        )
+    return "n/a"
 
 
 def _wc_verdict_label(value: str) -> str:
@@ -4243,7 +5251,7 @@ def _append_engine_cross_check_section(
     compared against llama-server's own summed per-task eval durations
     (``prompt eval time`` for prefill, ``eval time`` for decode), with the
     absolute delta and the percentage delta of the engine figure. The engine
-    totals come from the same Qwen3-attributed, in-window eval lines that feed
+    totals come from the same Qwen-attributed, in-window eval lines that feed
     the speed sections, so the port-attribution rules are reused unchanged.
 
     The section states explicitly that engine figures are **sums of per-task
@@ -4261,7 +5269,7 @@ def _append_engine_cross_check_section(
     ap(
         "Independent validation of the local phase slot-time above: the "
         "proxy-inferred prefill/decode slot-seconds compared against "
-        "llama-server's own per-task eval timings, from the same Qwen3-port "
+        "llama-server's own per-task eval timings, from the same Qwen-port "
         "attributed eval lines that feed `## Decode speed` / `## Prompt eval "
         "speed`."
     )
@@ -4322,6 +5330,53 @@ def _append_engine_cross_check_section(
             + f" — above the {check['threshold_pct']:.1f}% threshold."
             " See the recommendation in `## Recommendations`._"
         )
+
+
+def _append_reserve_refusal_section(ap, summary: AnalysisResult) -> None:
+    """Append the ``## Reserve-endpoint refusals`` section (LP-0MXHMXRI0009E2QK AC4).
+
+    ``local_admission_reserve admit=false`` lines are the pre-dispatch reserve
+    endpoint's refusals — separate from the guard's ``local_dispatch_denied``
+    stream, so a window of reserve refusals could otherwise read as a small
+    denial count. Renders each refusal's reason, count, per-hour rate and
+    pricing basis. Omitted entirely when there are no reserve refusals.
+    """
+    events = getattr(summary, "local_admission_reserve_refusals", []) or []
+    if not events:
+        return
+    hours = max(
+        (summary.window_end - summary.window_start).total_seconds() / 3600.0, 1e-9
+    )
+    total = len(events)
+    by_reason = Counter(getattr(e, "reason", None) or "unknown" for e in events)
+    by_basis = Counter(
+        getattr(e, "pricing_basis", None) or "unspecified" for e in events
+    )
+    ap("")
+    ap("## Reserve-endpoint refusals (`local_admission_reserve admit=false`)")
+    ap("")
+    ap(
+        f"Reserve refusals in window: **{total}** ({total / hours:.2f}/h); "
+        f"dispatch denials: **{summary.dispatch_denied_count}**."
+    )
+    ap("")
+    ap("| Reason | Count | Per hour | Pricing basis |")
+    ap("|---|---:|---:|---|")
+    for reason in sorted(by_reason, key=lambda k: (-by_reason[k], k)):
+        bases = Counter(
+            getattr(e, "pricing_basis", None) or "unspecified"
+            for e in events
+            if (getattr(e, "reason", None) or "unknown") == reason
+        )
+        basis_txt = ", ".join(f"{b} {n}" for b, n in sorted(bases.items()))
+        n = by_reason[reason]
+        ap(f"| {reason} | {n} | {n / hours:.2f} | {basis_txt} |")
+    ap("")
+    ap(
+        "**Pricing basis split:** "
+        + ", ".join(f"{b} {n}" for b, n in sorted(by_basis.items()))
+        + "."
+    )
 
 
 def _append_contention_prediction_section(
@@ -4548,11 +5603,14 @@ def _append_contention_prediction_section(
     )
     ap("| Metric | Value |")
     ap("|---|---:|")
-    ap(f"| ETA pricing basis (measured / predicted / unknown) | "
+    ap(f"| ETA pricing basis (measured / predicted / credited / unknown) | "
        f"{basis.get('measured', 0)} / {basis.get('predicted', 0)} / "
-       f"{basis.get('unknown', 0)} |")
+       f"{basis.get('credited', 0)} / {basis.get('unknown', 0)} |")
     ap(f"| Measured-basis share | {basis_share_label} "
        "(2026-11-21 baseline: 2.3 % ladder-gated) |")
+    credited_share = basis.get("credited_share_pct")
+    ap(f"| Credited share (cross-session measured prefix) | "
+       f"{f'{credited_share}%' if credited_share is not None else 'n/a'} |")
     ap(f"| Absolute relative error p50 / p90 | "
        f"{eta['accuracy']['p50_pct'] if eta['accuracy']['p50_pct'] is not None else '-'}% / "
        f"{eta['accuracy']['p90_pct'] if eta['accuracy']['p90_pct'] is not None else '-'}% "
@@ -5051,6 +6109,7 @@ def _append_ttft_section(
     buckets = _ttft_buckets(ttft_events, sessions)
     if not buckets["total"]:
         ap("_No TTFT data in window._")
+        _append_prompt_cache_provenance(ap, ttft_events)
         return
     ap("Percentiles of time from dispatch to first token (ms), from local")
     ap("``dispatch_first_byte_ms=`` and remote ``ttft_seconds=`` log lines.")
@@ -5064,6 +6123,38 @@ def _append_ttft_section(
            f"{_ttft_cell(_percentile(values, 50))} | "
            f"{_ttft_cell(_percentile(values, 90))} |")
     ap("")
+
+    _append_prompt_cache_provenance(ap, ttft_events)
+
+
+def _append_prompt_cache_provenance(
+    ap, events: list[log_parser.LogEvent]
+) -> None:
+    """State the measured/unmeasured prompt-cache split and its reasons.
+
+    The same breakdown the scorecard reason and the ``prompt_cache``
+    ``--json`` block read (LP-0MXHNB1IT005A0NU, parent AC3), so the views can
+    never disagree. Rendered in the prompt-cache data section (Time to first
+    token) exactly when the window logged cache evidence; a window with none
+    states nothing rather than a measured ``0``.
+    """
+    cache = _prompt_cache_measurement_breakdown(events)
+    if cache is None:
+        return
+    dispatches = cache["measured_samples"] + cache["unmeasured_samples"]
+    reasons = ", ".join(
+        f"{reason} {count}"
+        for reason, count in cache["unmeasured_reasons"].items()
+    )
+    ap(
+        "**Prompt-cache measurement:** "
+        f"{cache['measured_samples']} of {dispatches} local dispatches "
+        "measured a prompt-cache ratio; "
+        f"{cache['unmeasured_samples']} were unmeasured"
+        + (f" ({reasons})" if reasons else "")
+        + ". The scorecard hit ratio is the median of the measured "
+        "dispatches only, so an unmeasured window reads `n/a`."
+    )
 
 
 def _append_ttc_section(
@@ -5130,7 +6221,7 @@ def _append_speed_diagnostic(ap, speed: llama_log_parser.SpeedStats) -> None:
         f"{len(speed.outside_window_files)} | unrecognised rotation names: "
         f"{len(speed.ignored_logs)}"
     )
-    ap(f"- Eval-timing lines found: {total_eval} | matched to Qwen3: {matched}")
+    ap(f"- Eval-timing lines found: {total_eval} | matched to Qwen: {matched}")
     ap("")
     for reason in llama_log_parser.empty_window_reasons(speed):
         ap(f"- {reason}")
@@ -5138,7 +6229,7 @@ def _append_speed_diagnostic(ap, speed: llama_log_parser.SpeedStats) -> None:
         rows = [d for d in speed.file_diagnostics if d.status != llama_log_parser.STATUS_OUTSIDE_WINDOW]
         if rows:
             ap("")
-            ap("| File | Status | Qwen3 port (source) | Lines | Eval lines (matched/total) | Samples |")
+            ap("| File | Status | Qwen port (source) | Lines | Eval lines (matched/total) | Samples |")
             ap("|---|---|---|---|---|---|")
             for d in rows:
                 port = f"{d.port} ({d.port_source})" if d.port is not None else "-"
@@ -5181,15 +6272,15 @@ def _append_speed_section(
         b = buckets[bucket_key]
         if b.count == 0:
             continue
-        # All samples are from the single local model (Qwen3); keep the model
+        # All samples are from the single local model (Qwen); keep the model
         # name generic so a future second local model renders per-model rows.
         label = {"total": "Total", "fast": "Fast", "cheap": "Cheap"}[bucket_key]
-        ap(f"| Qwen3 | {label} | {b.count} | {_speed_cell(b.median)} | "
+        ap(f"| Qwen | {label} | {b.count} | {_speed_cell(b.median)} | "
            f"{_speed_cell(b.p90)} | {_speed_cell(b.p10)} |")
     if speed.files_skipped:
         ap("")
         ap(f"_Note: {speed.files_skipped} llama-server log file(s) skipped "
-           "(Qwen3 child port not found)._", )
+           "(Qwen child port not found)._", )
 
 
 def _bucket_key(bucket: str | None) -> str:
@@ -5437,6 +6528,77 @@ def provider_context_skips_json(
     }
 
 
+#: A warm routing-gate request is "cheap" for the warm→remote fallback metric
+#: when the gate priced fewer new (uncached) tokens than this (the recorded
+#: regression case had new_tokens=4 on a ~34k prompt).
+WARM_REMOTE_NEW_TOKENS_THRESHOLD = 5_000
+
+
+def warm_to_remote_fallback_json(
+    summary: AnalysisResult,
+    *,
+    new_tokens_threshold: int = WARM_REMOTE_NEW_TOKENS_THRESHOLD,
+) -> dict:
+    """Sessions that started local then went remote on a warm, cheap request.
+
+    LP-0MXUB6XBL009R0HK. A session is counted once when it fell back (started
+    local and moved to remote — ``SessionStats.fell_back``) and, at or before
+    its remote-move timestamp, either:
+
+    - logged a ``routing_check`` with ``cache_state=warm`` and
+      ``0 <= new_tokens < new_tokens_threshold``; or
+    - logged a ``local_admission_guard decision=reject`` with
+      ``reason=prefill_budget_exceeded`` (the flat cold-prefill cap that
+      bounced the recorded warm prompt).
+
+    ``sessions`` is the union of the two causes; the split counts are reported
+    alongside and a session matching both appears once in each.
+    """
+    routing_checks: dict[str, list] = {}
+    for ev in getattr(summary, "routing_check_events", []) or []:
+        if ev.session:
+            routing_checks.setdefault(ev.session, []).append(ev)
+    budget_rejects: dict[str, list] = {}
+    for ev in getattr(summary, "local_admission_events", []) or []:
+        if (
+            ev.session
+            and getattr(ev, "decision", None) == "reject"
+            and (getattr(ev, "reason", None) or "") == "prefill_budget_exceeded"
+        ):
+            budget_rejects.setdefault(ev.session, []).append(ev)
+
+    warm_small: set[str] = set()
+    budget: set[str] = set()
+    for session_id, stats in summary.sessions.items():
+        if not getattr(stats, "fell_back", False):
+            continue
+        cutoff = getattr(stats, "remote_move_time", None)
+        for ev in routing_checks.get(session_id, []):
+            if cutoff is not None and ev.ts > cutoff:
+                continue
+            if (
+                getattr(ev, "cache_state", None) == "warm"
+                and ev.new_tokens is not None
+                and 0 <= ev.new_tokens < new_tokens_threshold
+            ):
+                warm_small.add(session_id)
+                break
+        for ev in budget_rejects.get(session_id, []):
+            if cutoff is not None and ev.ts > cutoff:
+                continue
+            budget.add(session_id)
+            break
+
+    matched = warm_small | budget
+    return {
+        "sessions": len(matched),
+        "warm_small_new_tokens_sessions": len(warm_small),
+        "prefill_budget_exceeded_sessions": len(budget),
+        "new_tokens_threshold": new_tokens_threshold,
+        "session_ids": sorted(matched),
+    }
+
+
 def summary_to_json(
     summary: AnalysisResult,
     mode_map: bucketing.ModeScheduleMap | None = None,
@@ -5479,6 +6641,17 @@ def summary_to_json(
     _measured_decisions, _unmeasured_reasons = _residency_measurement_breakdown(
         summary
     )
+    _warmth_declines = Counter(
+        getattr(e, "warmth_decline", None)
+        for e in (getattr(summary, "residency_events", []) or [])
+        if getattr(e, "warmth_decline", None)
+    )
+    # The residency_source mix sits beside the decline counts (AC5).
+    _residency_sources = Counter(
+        getattr(e, "residency_source", None)
+        for e in (getattr(summary, "residency_events", []) or [])
+        if getattr(e, "residency_source", None)
+    )
     # Performance scorecard (LP-0MW1BUAQD001WL8X AC3): the per-metric
     # baseline/target/actual/verdict block plus its verdict counts, derived by
     # the same helpers the rendered table uses.
@@ -5511,6 +6684,11 @@ def summary_to_json(
         # at the contention-queue point, and how many of the refusals were
         # actually enforced (``enforced=false`` rows are an ``observe``
         # rollout, i.e. would-be refusals).
+        # Warm→remote fallback metric (LP-0MXUB6XBL009R0HK): ADDITIVE — the
+        # count of sessions that started local then went remote on warm,
+        # cheap-token evidence and/or a prefill_budget_exceeded refusal. No
+        # pre-existing key changes value or meaning.
+        "warm_to_remote_fallback": warm_to_remote_fallback_json(summary),
         "local_admission_reject": sum(
             1
             for e in getattr(summary, "local_admission_events", []) or []
@@ -5574,6 +6752,25 @@ def summary_to_json(
         # values; ``unrecorded`` covers lines predating the field.
         "residency_measured_decisions": _measured_decisions,
         "residency_unmeasured_reasons": dict(_unmeasured_reasons),
+        # Cross-session warmth decline attribution (LP-0MXM4UGM6004UVXZ AC5):
+        # per-window counts of each `warmth_decline=` reason, beside the
+        # residency_source mix.
+        "residency_source_counts": dict(_residency_sources),
+        "residency_warmth_decline_counts": dict(_warmth_declines),
+        # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the number
+        # of pool-state changes the proxy logged (``slot_pool_exhausted``,
+        # once per onset/change of holders) and the per-endpoint breakdown, so
+        # starvation is countable from the report. ADDITIVE — no key above
+        # changes meaning or value.
+        "residency_pool_exhausted_events": len(
+            getattr(summary, "pool_exhausted_events", []) or []
+        ),
+        "residency_pool_exhausted_by_endpoint": dict(
+            Counter(
+                ev.endpoint or "none"
+                for ev in (getattr(summary, "pool_exhausted_events", []) or [])
+            )
+        ),
         # Residency-retention effectiveness (parent AC9, LP-0MW3GL0HY000SOMZ):
         # the same nine fields the rendered
         # ``## Residency retention effectiveness`` section shows, plus the
@@ -5674,6 +6871,13 @@ def summary_to_json(
         "decode_speed": _speed_json(summary.speed) if summary.speed else None,
         "prompt_eval_speed": _speed_json(summary.speed, "prompt_eval") if summary.speed else None,
         "ttft": _ttft_json(summary.ttft_events, summary.sessions),
+        # Prompt-cache measurement provenance (LP-0MXHNB1IT005A0NU): the same
+        # counts the rendered data section states, from the one breakdown
+        # helper, so `--json` and the Markdown can never disagree. ADDITIVE —
+        # `null` when the window logged no cache evidence, never a fabricated
+        # 0. `median_cached_ratio` is measured-only and `median_na_reason`
+        # states the absence when it is `null`.
+        "prompt_cache": _prompt_cache_measurement_breakdown(summary.ttft_events),
         # Local-turn coverage (LP-0MVM93DE6009JGBU): the same derivation the
         # Markdown section renders, so `--json` consumers need not scrape it.
         "local_turn_coverage": local_turn_coverage(summary),
@@ -6378,6 +7582,8 @@ def _speed_json(speed: llama_log_parser.SpeedStats, kind: str = "decode") -> dic
             "eval_lines_matched": d.eval_lines_matched,
             "samples_in_window": d.samples_in_window,
             "ports_seen": d.ports_seen,
+            "unparsed_timing_lines": d.unparsed_timing_lines,
+            "unparsed_timing_sample": d.unparsed_timing_sample,
         }
         for d in speed.file_diagnostics
     ]

@@ -145,6 +145,59 @@ POST_ACCEPTANCE_EVICTIONS_BY_REASON: dict[str, int] = {
     "lease_evicted": 2,
 }
 
+#: Per-reason split of the frozen 429 within-budget ETA/deadline refusals
+#: (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1). Source: the archived
+#: reference report's "Guard reason split (attributed denials)" line
+#: (``REFERENCE_REPORT``) — eta_exceeds_budget 142, prefill_eta_exceeds_deadline
+#: 139, eta_exceeds_budget_direct 106, prefill_eta_exceeds_safety_budget 42 —
+#: summing to ``BASELINE_VALUES["within_budget_refusals"]`` (429) exactly, so
+#: the decomposition is always compared against the same population it totals
+#: against. The keys are exactly ``reporting.WITHIN_BUDGET_ETA_DEADLINE_REASONS``.
+WITHIN_BUDGET_REFUSALS_BY_REASON: dict[str, int] = {
+    "eta_exceeds_budget": 142,
+    "prefill_eta_exceeds_deadline": 139,
+    "eta_exceeds_budget_direct": 106,
+    "prefill_eta_exceeds_safety_budget": 42,
+}
+
+#: Frozen window-vs-baseline correlation fields for the within-budget refusal
+#: decomposition (LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC2). The
+#: baseline window's guard lines predate the occupancy / bound / pricing-ratio
+#: fields, so only the decision path is recoverable from the archived report:
+#: the reason-family mapping (``eta_exceeds_budget_direct`` is emitted on the
+#: direct free-slot path, ``eta_exceeds_budget`` on the contention-queue path —
+#: the parent's intake evidence) gives the frozen path split; every other
+#: dimension is recorded as **not recorded** rather than fabricated, so the
+#: report can state that the correlation fields post-date the baseline window.
+WITHIN_BUDGET_CORRELATION_BASELINE: dict[str, dict] = {
+    "decision_path": {
+        "direct_free_slot_refusals": 106,
+        "queued_path_refusals": 142,
+        "deadline_reason_refusals": 181,
+        "direct_free_slot_share": 106 / 429,
+    },
+    "occupancy_term": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_occupancy_s / "
+        "occupant_hold_s; the window carries no occupancy evidence",
+    },
+    "governing_bound": {
+        "recorded": False,
+        "detail": "baseline guard lines predate bound_s / "
+        "deadline_budget_s; the window carries no bound evidence",
+    },
+    "pricing_basis": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_pricing_basis; the "
+        "window carries no pricing-basis evidence",
+    },
+    "pricing_ratio": {
+        "recorded": False,
+        "detail": "baseline guard lines predate eta_pricing_ratio; the "
+        "window carries no pricing-ratio evidence",
+    },
+}
+
 #: Raw pre-change values for the machine-readable ``baseline`` block, keyed by
 #: the field keys above. Units match the window-side figures: ratios where the
 #: section renders a share (``measured_ratio_share``) and a percentage point
@@ -165,6 +218,22 @@ MEASURED_RATIO_GATE = 0.05
 UNMEASURABLE_DECISION_REASONS: tuple[str, ...] = (
     "unavailable:no_slot",
     "unavailable:no_prior_measurement",
+)
+
+#: ``no_slot_cause=`` closed vocabulary (LP-0MXHNB0N2002WBOT AC2), in report
+#: order. The three causes are the acquisition outcomes behind an
+#: ``unavailable:no_slot`` residency decision, so the by-cause table can name
+#: every one of them even on a window that has none of it:
+#:
+#: - ``first_dispatch`` — the session held no slot and the pool was not full;
+#: - ``pool_exhausted`` — every slot of the configured pool was registered as
+#:   held by another session (starvation/leak);
+#: - ``reassigned_in_turn`` — a candidate was acquired then lost within the
+#:   same admission.
+NO_SLOT_CAUSE_VOCABULARY: tuple[str, ...] = (
+    "first_dispatch",
+    "pool_exhausted",
+    "reassigned_in_turn",
 )
 
 #: Pre-change counts behind the measurable denominator, from the same archived
@@ -189,10 +258,121 @@ BASELINE_VALUES: dict[str, object] = {
     "post_acceptance_evictions": 254,
     "post_acceptance_evictions_by_reason": dict(POST_ACCEPTANCE_EVICTIONS_BY_REASON),
     "within_budget_refusals": 429,
+    "within_budget_decomposition_by_reason": dict(WITHIN_BUDGET_REFUSALS_BY_REASON),
     "resident_prefix_insufficient_skips": 7_764,
     "wasted_prefill_tokens": 796_993,
     "local_tokens_processed": 37_954_924,
     "local_input_tokens": 37_517_955,
     "local_output_tokens": 436_969,
     "gpu_busy_share": 66.4,
+}
+
+#: Human label for each ``no_slot_cause=`` value, rendered beside the code so
+#: the cause-split table reads as the mechanism (LP-0MXBECOW0007Q1PJ scope
+#: update, parent comment LP-C0MXHMMR5U004SFP8).
+NO_SLOT_CAUSE_LABELS: dict[str, str] = {
+    "first_dispatch": "not yet assigned a slot",
+    "pool_exhausted": "slot owned by another session",
+    "reassigned_in_turn": "slot re-assigned within the turn",
+}
+
+
+class CauseDisposition(NamedTuple):
+    """How a residual-attribution cause is dispositioned.
+
+    ``status`` is one of ``"fixed"``, ``"accepted"`` or ``"linked"`` (a linked
+    work item carries its id in ``work_item``). ``detail`` is the short reason
+    rendered in the dominant-cause sentence.
+    """
+
+    status: str
+    detail: str
+    work_item: str | None = None
+
+
+#: Dispositions for the ``stale_view`` classifier classes. ``refresh_stalled``
+#: is fixed by the refresh-path hardening (LP-0MXBECO6U003HK6O); the deliberate
+#: 5 s ceiling, the fail-open absent snapshot and the unclassified follow-up
+#: are recorded explicitly (LP-0MXBECOW0007Q1PJ AC2).
+STALE_VIEW_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "no_snapshot": CauseDisposition(
+        "accepted",
+        "fail-open until the first `/slots` sample; an absent snapshot is "
+        "never fabricated into a measurement",
+    ),
+    "ttl_ceiling": CauseDisposition(
+        "accepted",
+        "deliberate `RESIDENCY_SNAPSHOT_MAX_AGE_SECONDS` (5.0 s) freshness "
+        "ceiling, not a refresh failure",
+    ),
+    "refresh_stalled": CauseDisposition(
+        "fixed",
+        "`/slots` poll-attempt timeout is bounded by the remaining freshness "
+        "budget",
+        "LP-0MXBECO6U003HK6O",
+    ),
+    "child_port_fallback": CauseDisposition(
+        "linked",
+        "tracked by the router-proxied `/slots` direct child-port work item",
+        "LP-0MVP7525P008RXMF",
+    ),
+    "unclassified": CauseDisposition(
+        "linked",
+        "unmatched stale-view decisions still to be attributed",
+        "LP-0MX5CMQY1005FDLM",
+    ),
+}
+
+#: Dispositions for the per-session ``no_prior_measurement`` classes. Every
+#: class is accepted except the unclassified remainder, which links the
+#: parent attribution item (LP-0MXBECOW0007Q1PJ AC2).
+NO_PRIOR_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "capture_disabled": CauseDisposition(
+        "accepted", "the `local_measured_cache_abort_enabled` switch is off"
+    ),
+    "cleared_by_reclaim": CauseDisposition(
+        "accepted", "the measurement is cleared by design on every reclaim"
+    ),
+    "no_progress_event": CauseDisposition(
+        "accepted", "a fully-warm prefix emits no progress event to capture"
+    ),
+    "never_streamed": CauseDisposition(
+        "accepted", "non-streaming local dispatches never arm progress capture"
+    ),
+    "first_turn_only": CauseDisposition(
+        "accepted", "genuinely first local turn: no prior measurement exists"
+    ),
+    "unclassified": CauseDisposition(
+        "linked",
+        "unmatched no-prior decisions still to be attributed",
+        "LP-0MX5CMQY1005FDLM",
+    ),
+}
+
+#: Dispositions for the ``no_slot_cause=`` acquisition outcomes. A first
+#: dispatch is expected; pool exhaustion and in-turn re-assignment link the
+#: slot-ownership follow-up item.
+NO_SLOT_DISPOSITIONS: dict[str, CauseDisposition] = {
+    "first_dispatch": CauseDisposition(
+        "accepted",
+        "the session has not yet been assigned a slot; expected on first "
+        "dispatch",
+    ),
+    "pool_exhausted": CauseDisposition(
+        "linked",
+        "every slot was held by another session; tracked by the slot-ownership "
+        "item",
+        "LP-0MXHML0OJ0045WL6",
+    ),
+    "reassigned_in_turn": CauseDisposition(
+        "linked",
+        "a candidate slot was re-assigned within the turn; tracked by the "
+        "slot-ownership item",
+        "LP-0MXHML0OJ0045WL6",
+    ),
+    "unrecorded": CauseDisposition(
+        "linked",
+        "no-slot decisions predating the `no_slot_cause=` field",
+        "LP-0MX5CMQY1005FDLM",
+    ),
 }

@@ -83,7 +83,7 @@ DEFAULT_MAX_GAP_SECONDS = 3600.0
 _RECOVERY_RE = re.compile(
     r"local_active_queries counter recovered: reset from (\d+) to (\d+)"
 )
-# 2026-10-31 00:42:05,127 - INFO - Stream finished: reason=tool_calls tokens=... session=... provider=local model=Qwen3 ...
+# 2026-10-31 00:42:05,127 - INFO - Stream finished: reason=tool_calls tokens=... session=... provider=local model=Qwen ...
 _STREAM_FINISHED_RE = re.compile(r"Stream finished:.*?\bprovider=(\S+)")
 
 

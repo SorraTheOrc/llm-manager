@@ -553,6 +553,7 @@ coalescing, failure backoff), so sampling from there costs no second poller.
 | `llama_slot_busy{slot="<id>"}` | gauge, 1/0 | per-slot state, so a single stuck slot is visible |
 | `llama_slots_in_flight_tasks` | gauge | slots processing a task with an assigned `id_task` (falls back to the busy count on builds that publish no `id_task`) |
 | `llama_slots_sample_timestamp_seconds` | gauge | heartbeat: the *age* of the last successful sample |
+| `llama_slots_stale` | gauge, 1/0 | age-derived `slots_stale` flag from `/llama/local/status` and `/health` (stale past the snapshot ceiling or a failed poll) |
 
 Cadence: the proxy samples every 10 s
 (`server.llama_slot_metrics_interval_seconds`, default 10, deliberately below
@@ -1210,6 +1211,8 @@ would:
 | `ProxyHttpErrorsHigh` | critical | `rate(proxy_http_errors_total{endpoint="/v1/chat/completions",status="5xx"}[5m]) > 5` | 5m | [proxy_5xx_alerts.yaml](proxy_5xx_alerts.yaml) |
 | `LlamaSlotsQueryFailuresHigh` | warning | `rate(llama_slots_query_failures_total[5m]) > 1` | 5m | [slots_query_alerts.yaml](slots_query_alerts.yaml) |
 | `LlamaSlotsQueryFailuresCritical` | critical | `rate(llama_slots_query_failures_total[5m]) > 10` | 10m | [slots_query_alerts.yaml](slots_query_alerts.yaml) |
+| `LlamaSlotsConnectionErrorSustained` | warning | `rate(llama_slots_query_failures_total{reason="connection_error"}[5m]) > 0.05` | 5m | [slots_query_alerts.yaml](slots_query_alerts.yaml) |
+| `LlamaSlotsStalePastCeiling` | warning | `llama_slots_stale == 1` | 10m | [slots_query_alerts.yaml](slots_query_alerts.yaml) |
 | `RemoteStreamWatchdogTerminated` | warning | `rate(llama_remote_stream_terminated_total[5m]) > 0` | 5m | [remote_stream_alerts.yaml](remote_stream_alerts.yaml) |
 
 There are also four **recording** rules in `gpu_compute_rules.yaml`:

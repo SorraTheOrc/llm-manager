@@ -62,6 +62,10 @@ SERVER_CONFIG = {
         "local_dispatch_no_progress_timeout_seconds": 180,
         "local_dispatch_max_prefill_seconds": 900,
         "local_prefill_deadline_seconds": 0.05,
+        # Isolate the truthfulness/watchdog semantics from the AC1
+        # no-first-byte hold cap (LP-0MVOJ6KAW004EBV0, covered by
+        # test_lease_fairness.py); these tests use old started_at values.
+        "local_dispatch_no_first_byte_hold_seconds": 0,
         "local_dispatch_first_byte_timeout_seconds": 840,
         "local_dispatch_prefill_observability_warn_seconds": 0,
         "session_single_flight_mode": "bypass",

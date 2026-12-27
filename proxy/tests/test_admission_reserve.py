@@ -220,6 +220,66 @@ async def test_follow_up_with_ticket_dispatches_local_without_queueing(caplog):
     assert admission_reserve.peek(payload["reservation_id"]) is None
 
 
+@pytest.mark.asyncio
+async def test_three_dispatched_panes_each_claim_their_ticket_once(caplog):
+    """AC2/AC4 (LP-0MXRHA6FE004T3X6): ≥3 dispatches, one claim per ticket.
+
+    Each dispatch reserves a ticket from the same dispatcher client (so the
+    previous ticket is consumed before the next is minted) and the pane's
+    first request carries it. The proxy must log exactly one
+    ``local_admission_reserve_claimed`` per pane.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_calibration()
+    claimed_tickets: list[str] = []
+    with (
+        patch("proxy.provider._get_local_concurrency_info", _MutableConcurrency(1, 1)),
+        patch("proxy.provider.request_priority", return_value="low"),
+        _estimate_patches(),
+    ):
+        for index in range(3):
+            status, payload = admission_reserve.reserve(
+                {"estimated_tokens": _TOKENS, "priority": "medium"},
+                _cfg(),
+                model="Qwen3",
+                busy_slots=0,
+                client_key="192.168.0.191",
+            )
+            assert status == 200, payload
+            ticket = payload["reservation_id"]
+            assert "reused" not in payload, "a consumed ticket must not be reused"
+            session_id = f"pane-{index}"
+            request = _DummyRequest(
+                headers={
+                    "X-Local-Reservation": ticket,
+                    "X-Local-Preference": "local-preferred",
+                }
+            )
+            action, reason, elapsed = await provider._maybe_queue_for_local_slot(
+                _cfg(),
+                1,
+                1,
+                request,
+                {},
+                {},
+                {"name": "local-llama", "llama_model": "Qwen3"},
+                session_id,
+                priority="low",
+            )
+            assert (action, reason, elapsed) == ("dispatch", "reserved", 0.0)
+            claimed_tickets.append(ticket)
+
+    assert len(set(claimed_tickets)) == 3
+    claimed_lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "local_admission_reserve_claimed" in r.getMessage()
+    ]
+    assert len(claimed_lines) == 3
+    assert len({line.split("ticket=")[1].split()[0] for line in claimed_lines}) == 3
+    assert admission_reserve.stats()["reserved_used"] == 3
+
+
 # ---------------------------------------------------------------------------
 # AC2 — reserve refusal (429 with reasons; never enters the queue)
 # ---------------------------------------------------------------------------
@@ -423,6 +483,164 @@ def test_cancel_unknown_ticket_returns_404():
     status, payload = admission_reserve.cancel("does-not-exist")
     assert status == 404
     assert payload["cancelled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Reserve-ticket retry storm (LP-0MXRHA6FE004T3X6): pending-ticket idempotency
+#
+# The dispatcher retried reserve every tick while its previous ticket was
+# unused, minting hundreds of 10 s tickets per hour that no pane ever claimed.
+# A repeated reserve for the SAME caller and request signature must return the
+# outstanding pending ticket instead of minting another, and a consumed /
+# cancelled ticket must release the key so the next real dispatch gets a fresh
+# ticket.
+# ---------------------------------------------------------------------------
+
+def test_repeated_reserve_from_same_client_reuses_pending_ticket(caplog):
+    """AC3 (LP-0MXRHA6FE004T3X6): no new grant while a ticket is pending."""
+    caplog.set_level(logging.INFO, logger="llama-proxy")
+    _seed_calibration()
+    body = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    first_status, first = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    assert first_status == 200, first
+    issued_after_first = admission_reserve.stats()["reserved_issued"]
+
+    second_status, second = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+
+    assert second_status == 200, second
+    assert second["admit"] is True
+    assert second["reservation_id"] == first["reservation_id"]
+    assert second["reused"] is True
+    # A reuse is not a new grant: the issued counter and the grant log line
+    # must not grow, so ticket grants/h track real dispatches.
+    assert admission_reserve.stats()["reserved_issued"] == issued_after_first
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("local_admission_reserve admit=true" in m for m in messages) == 1
+    assert any("local_admission_reserve reused=true" in m for m in messages)
+
+
+def test_repeated_reserve_after_ttl_refreshes_pending_ticket(monkeypatch):
+    """A slow retry after the 10 s TTL revives the SAME pending ticket."""
+    import proxy.admission_reserve as ar_mod
+
+    _seed_calibration()
+    clock = [1_000.0]
+    monkeypatch.setattr(ar_mod.time, "monotonic", lambda: clock[0])
+    body = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    first_status, first = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    assert first_status == 200, first
+    issued_after_first = admission_reserve.stats()["reserved_issued"]
+
+    clock[0] += admission_reserve.DEFAULT_RESERVE_TTL_SECONDS + 1.0
+    second_status, second = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+
+    assert second_status == 200, second
+    assert second["reservation_id"] == first["reservation_id"]
+    assert second["reused"] is True
+    assert admission_reserve.stats()["reserved_issued"] == issued_after_first
+    assert admission_reserve.stats()["reserved_expired"] == 0
+    # The revived ticket is live again under the same id and is single-use.
+    claimed = admission_reserve.claim(first["reservation_id"])
+    assert claimed is not None
+    assert claimed.ticket_id == first["reservation_id"]
+
+
+def test_reserve_after_claim_mints_a_new_ticket():
+    """A consumed ticket releases the idempotency key for the next dispatch."""
+    _seed_calibration()
+    body = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    _, first = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    assert admission_reserve.claim(first["reservation_id"]) is not None
+
+    status, second = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+
+    assert status == 200, second
+    assert second["reservation_id"] != first["reservation_id"]
+    assert "reused" not in second
+    assert admission_reserve.stats()["reserved_issued"] == 2
+
+
+def test_reserve_after_cancel_mints_a_new_ticket():
+    """A cancelled ticket must not be handed back to a later real dispatch."""
+    _seed_calibration()
+    body = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    _, first = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    cancel_status, _ = admission_reserve.cancel(first["reservation_id"])
+    assert cancel_status == 200
+
+    status, second = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+
+    assert status == 200, second
+    assert second["reservation_id"] != first["reservation_id"]
+    assert "reused" not in second
+    assert admission_reserve.stats()["reserved_issued"] == 2
+
+
+def test_reserve_distinct_request_signature_or_client_is_not_reused():
+    """Different callers or request signatures still get their own tickets."""
+    _seed_calibration()
+    base = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    _, first = admission_reserve.reserve(
+        base, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    _, other_client = admission_reserve.reserve(
+        base, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.200"
+    )
+    _, other_size = admission_reserve.reserve(
+        {"estimated_tokens": _TOKENS + 100, "priority": "medium"},
+        _cfg(),
+        model="Qwen3",
+        busy_slots=0,
+        client_key="192.168.0.191",
+    )
+
+    assert other_client["reservation_id"] != first["reservation_id"]
+    assert other_size["reservation_id"] != first["reservation_id"]
+    assert admission_reserve.stats()["reserved_issued"] == 3
+
+
+def test_pending_ticket_is_reissued_after_the_reuse_window(monkeypatch):
+    """A long-idle pending key lapses instead of pinning one ticket forever."""
+    import proxy.admission_reserve as ar_mod
+
+    _seed_calibration()
+    clock = [1_000.0]
+    monkeypatch.setattr(ar_mod.time, "monotonic", lambda: clock[0])
+    body = {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    _, first = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+    clock[0] += admission_reserve.PENDING_REUSE_WINDOW_SECONDS + 1.0
+    status, second = admission_reserve.reserve(
+        body, _cfg(), model="Qwen3", busy_slots=0, client_key="192.168.0.191"
+    )
+
+    assert status == 200, second
+    assert second["reservation_id"] != first["reservation_id"]
+    assert "reused" not in second
+    assert admission_reserve.stats()["reserved_issued"] == 2
 
 
 def test_missing_ticket_header_takes_the_ordinary_path():
@@ -1983,3 +2201,48 @@ async def test_reserve_endpoint_forwards_pool_size_and_applies_floor(monkeypatch
     assert body["free_slots"] == 0
     assert body["min_free_slots_applied"] == 2
     assert body["kind_applied"] == "audit"
+
+
+@pytest.mark.asyncio
+async def test_reserve_endpoint_reuses_pending_ticket_for_same_client(monkeypatch):
+    """AC3/AC4: the HTTP endpoint forwards client identity so retries reuse."""
+    import proxy.server as server
+
+    from proxy import handlers
+
+    _seed_calibration()
+    config = _cfg(**_ROOMY_CFG)
+    monkeypatch.setattr(server, "config", config, raising=False)
+    monkeypatch.setattr(server, "current_model", "Qwen3", raising=False)
+    monkeypatch.setattr(
+        provider, "_local_concurrency_info", lambda *a, **k: (1, 2), raising=False
+    )
+    monkeypatch.setattr(
+        provider, "_local_gate_occupancy", lambda *a, **k: (1, 0), raising=False
+    )
+    monkeypatch.setattr(
+        provider,
+        "_local_occupant_prefill_seconds",
+        lambda *a, **k: 0.0,
+        raising=False,
+    )
+
+    class _Client:
+        host = "192.168.0.191"
+
+    class _Req:
+        client = _Client()
+
+        async def json(self):
+            return {"estimated_tokens": _TOKENS, "priority": "medium"}
+
+    first = await handlers.reserve_local_slot(_Req())
+    first_body = json.loads(first.body)
+    second = await handlers.reserve_local_slot(_Req())
+    second_body = json.loads(second.body)
+
+    assert first.status_code == 200, first_body
+    assert second.status_code == 200, second_body
+    assert second_body["reservation_id"] == first_body["reservation_id"]
+    assert second_body["reused"] is True
+    assert admission_reserve.stats()["reserved_issued"] == 1

@@ -89,39 +89,39 @@ def _status_line(**overrides: object) -> str:
 class TestChildPortResolution:
     def test_last_proxying_line_for_the_model_wins(self):
         text = (
-            "2026-11-17 15:00:00 - spawning server instance with name=Qwen3 on port 40000\n"
+            "2026-11-17 15:00:00 - spawning server instance with name=Qwen on port 40000\n"
             "2026-11-17 15:01:00 - proxying request to model mxbai-embed on port 53437\n"
-            "2026-11-17 15:02:00 - proxying request to model Qwen3 on port 44409\n"
+            "2026-11-17 15:02:00 - proxying request to model Qwen on port 44409\n"
             "2026-11-17 15:03:00 - proxying request to model mxbai-embed on port 53437\n"
-            "2026-11-17 15:04:00 - proxying request to model Qwen3 on port 44410\n"
+            "2026-11-17 15:04:00 - proxying request to model Qwen on port 44410\n"
         )
-        assert probe.resolve_child_port_from_text(text, "Qwen3") == 44410
+        assert probe.resolve_child_port_from_text(text, "Qwen") == 44410
 
     def test_other_model_lines_are_ignored(self):
         text = "proxying request to model mxbai-embed on port 53437\n"
-        assert probe.resolve_child_port_from_text(text, "Qwen3") is None
+        assert probe.resolve_child_port_from_text(text, "Qwen") is None
 
     def test_spawn_line_is_the_fallback_when_no_request_line_exists(self):
-        text = "spawning server instance with name=Qwen3 on port 58113\n"
-        assert probe.resolve_child_port_from_text(text, "Qwen3") == 58113
+        text = "spawning server instance with name=Qwen on port 58113\n"
+        assert probe.resolve_child_port_from_text(text, "Qwen") == 58113
 
     def test_proxying_line_prefers_over_an_older_spawn_line(self):
         text = (
-            "spawning server instance with name=Qwen3 on port 40000\n"
-            "proxying request to model Qwen3 on port 44409\n"
+            "spawning server instance with name=Qwen on port 40000\n"
+            "proxying request to model Qwen on port 44409\n"
         )
-        assert probe.resolve_child_port_from_text(text, "Qwen3") == 44409
+        assert probe.resolve_child_port_from_text(text, "Qwen") == 44409
 
     def test_unknown_model_resolves_to_none(self):
-        assert probe.resolve_child_port_from_text("some unrelated log line\n", "Qwen3") is None
+        assert probe.resolve_child_port_from_text("some unrelated log line\n", "Qwen") is None
 
     def test_resolution_reads_the_log_tail(self, tmp_path):
         log = tmp_path / "llama-server.log"
-        log.write_text("x" * 100 + "\nproxying request to model Qwen3 on port 44409\n", encoding="utf-8")
-        assert probe.resolve_child_port(log, "Qwen3") == 44409
+        log.write_text("x" * 100 + "\nproxying request to model Qwen on port 44409\n", encoding="utf-8")
+        assert probe.resolve_child_port(log, "Qwen") == 44409
 
     def test_missing_log_file_resolves_to_none_rather_than_raising(self, tmp_path):
-        assert probe.resolve_child_port(tmp_path / "absent.log", "Qwen3") is None
+        assert probe.resolve_child_port(tmp_path / "absent.log", "Qwen") is None
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +131,7 @@ class TestChildPortResolution:
 
 class TestSampling:
     def test_successful_sample_counts_processing_slots(self):
-        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen3", 5.0, opener=_processed_opener(1))
+        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen", 5.0, opener=_processed_opener(1))
         assert sample.ok is True
         assert sample.timed_out is False
         assert sample.http_status == 200
@@ -140,7 +140,7 @@ class TestSampling:
         assert sample.latency_ms is not None
 
     def test_timeout_is_recorded_as_a_timeout_not_a_latency(self):
-        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen3", 35.0, opener=_timeout_opener)
+        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen", 35.0, opener=_timeout_opener)
         assert sample.ok is False
         assert sample.timed_out is True
         assert "timeout after 35s" == sample.error
@@ -151,14 +151,14 @@ class TestSampling:
         def opener(url: str, timeout: float | None = None):
             raise urllib.error.HTTPError(url, 500, "boom", None, None)
 
-        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen3", 5.0, opener=opener)
+        sample = probe.fetch_sample(0, "http://127.0.0.1:44409/slots?model=Qwen", 5.0, opener=opener)
         assert sample.ok is False
         assert sample.timed_out is False
         assert sample.http_status == 500
 
     def test_run_probe_takes_the_requested_number_of_samples(self):
         samples = probe.run_probe(
-            "http://127.0.0.1:44409/slots?model=Qwen3",
+            "http://127.0.0.1:44409/slots?model=Qwen",
             samples=4,
             interval=0.0,
             timeout=1.0,
@@ -267,7 +267,7 @@ class TestCli:
         assert report["meta"]["work_item"] == "LP-0MVVXGI490089OX5"
         assert report["summary"]["n"] == 3
         assert report["summary"]["busy_samples"] == 3
-        assert report["meta"]["url"].endswith("/slots?model=Qwen3")
+        assert report["meta"]["url"].endswith("/slots?model=Qwen")
         written = sorted(path.name for path in artifact_dir.iterdir())
         assert written == ["probe.json", "probe.txt"]
 
@@ -285,9 +285,9 @@ class TestCli:
             probe.Sample(1, "t", 35000.0, ok=False, timed_out=True, error="timeout after 35s"),
         ]
         report = probe.build_report(
-            model="Qwen3",
+            model="Qwen",
             port=44409,
-            url="http://127.0.0.1:44409/slots?model=Qwen3",
+            url="http://127.0.0.1:44409/slots?model=Qwen",
             samples=samples,
             summary=probe.summarise(samples),
             before=probe.status_facts(_status_line()),

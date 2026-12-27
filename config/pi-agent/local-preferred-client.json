@@ -1,0 +1,30 @@
+{
+  "pi_models": {
+    "providers": {
+      "Local Proxy": {
+        "headers": {
+          "X-Local-Preference": "local-preferred"
+        }
+      }
+    }
+  },
+  "pi_settings": {
+    "retry": {
+      "provider": {
+        "maxRetries": 3,
+        "maxRetryDelayMs": 3600000
+      }
+    }
+  },
+  "opencode": {
+    "provider": {
+      "llama-local": {
+        "options": {
+          "headers": {
+            "X-Local-Preference": "local-preferred"
+          }
+        }
+      }
+    }
+  }
+}

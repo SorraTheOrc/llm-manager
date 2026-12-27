@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Cache geometry sync test (LP-0MW3GKXQS004F3CC, parent LP-0MVZ9TQX4000DPTS).
 
-Keeps the documented per-prompt cache geometry in ``models.ini`` ``[Qwen3]``
+Keeps the documented per-prompt cache geometry in ``models.ini`` ``[Qwen]``
 and the configured ``cache-ram`` in sync, so the number can never drift from
 its derivation again (parent AC3: "Cache headroom sized from evidence").
 
-The documented derivation (models.ini ``[Qwen3]`` comment block +
+The documented derivation (models.ini ``[Qwen]`` comment block +
 docs/dev/prompt-cache-tuning.md):
 
     32 checkpoints x ~62.8 MiB ~= 2.0 GiB per prompt
@@ -96,20 +96,20 @@ def _geometry_summary(
 
 
 def _q3_config(models_ini: Path) -> dict:
-    """Read ``cache-ram`` and ``ctx-checkpoints`` from ``models.ini`` ``[Qwen3]``."""
+    """Read ``cache-ram`` and ``ctx-checkpoints`` from ``models.ini`` ``[Qwen]``."""
     parser = configparser.ConfigParser(interpolation=None)
     with open(models_ini, encoding="utf-8") as fh:
         parser.read_file(fh)
-    if "Qwen3" not in parser.sections():
-        raise AssertionError(f"{models_ini} has no [Qwen3] section to sync")
-    cfg = {k.strip(): v.strip() for k, v in parser["Qwen3"].items()}
+    if "Qwen" not in parser.sections():
+        raise AssertionError(f"{models_ini} has no [Qwen] section to sync")
+    cfg = {k.strip(): v.strip() for k, v in parser["Qwen"].items()}
     try:
         return {
             "cache_ram_mib": int(cfg["cache-ram"]),
             "ctx_checkpoints": int(cfg["ctx-checkpoints"]),
         }
     except KeyError as exc:  # practical: no silent pass on a dangling section
-        raise AssertionError(f"{models_ini} [Qwen3] is missing {exc.args[0]}") from exc
+        raise AssertionError(f"{models_ini} [Qwen] is missing {exc.args[0]}") from exc
 
 
 def _models_ini_path() -> Path:

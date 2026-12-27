@@ -188,7 +188,9 @@ def test_request_above_capacity_is_refused_with_its_own_reason():
     """A prompt whose cold basis exceeds the capacity is refused with the
     distinct capacity reason (never relabelled as a deadline miss)."""
     _seed_cold()
-    _seed_solitary()
+    # Faster non-cold window: the cold capacity binds before the deadline/ETA
+    # bound, so the distinct capacity reason is the one that fires.
+    _seed_solitary(ms_per_token=1.0)
     cfg = _cfg()
     capacity_tokens = _expected_tokens(cfg)
 
@@ -212,8 +214,17 @@ def test_request_at_capacity_is_admitted():
     cfg = _cfg()
     capacity_tokens = _expected_tokens(cfg)
 
+    # A measured warm prefix (95 % resident) keeps the capacity boundary test
+    # independent of the conservative unmeasured pricing rule
+    # (LP-0MWM0CT2J006H0RX).
     decision = prefill_eta.evaluate_admission(
-        cfg, _MODEL, capacity_tokens, 0.95, "low", residency_measured=False
+        cfg,
+        _MODEL,
+        capacity_tokens,
+        0.95,
+        "low",
+        residency_measured=True,
+        measured_n_past=int(round(capacity_tokens * 0.95)),
     )
 
     assert decision.admit is True
@@ -255,7 +266,11 @@ def test_unmeasured_residency_prices_the_whole_prompt_cold():
     )
 
     assert decision.admit is False
-    assert decision.reason == prefill_eta.REASON_DEADLINE_CAPACITY
+    # With residency unmeasured the prompt is now priced whole cold for the ETA
+    # as well, so the deadline bound fires on the same cold price the capacity
+    # derives from and the deadline reason is the truthful attribution
+    # (LP-0MWM0CT2J006H0RX). The cold capacity basis is still reported.
+    assert decision.reason == "prefill_eta_exceeds_deadline"
     assert decision.capacity_basis == "cold"
     assert decision.capacity_priced_tokens == prompt
 
@@ -306,7 +321,7 @@ def test_observe_policy_logs_and_admits():
     """``local_admission_guard_policy: observe`` records the would-be capacity
     refusal but never refuses."""
     _seed_cold()
-    _seed_solitary()
+    _seed_solitary(ms_per_token=1.0)
     cfg = _cfg(local_admission_guard_policy="observe")
     decision = prefill_eta.evaluate_admission(
         cfg, _MODEL, 25_000, 0.95, "low", residency_measured=False

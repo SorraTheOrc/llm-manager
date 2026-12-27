@@ -855,9 +855,11 @@ def derive(inputs: dict[str, Any]) -> dict[str, Any]:
                 ],
                 "note": (
                     "Weight bytes are shared across slots and are weight-independent of "
-                    "ctx, KV (q8_0) and the ~2.0 GiB/prompt checkpoint term. One slot buys "
-                    "a 258 048-token clamp only with three co-changed knobs, at a 95 % "
-                    "steal rate and up to 11.5 M tokens/day of extra re-prefill."
+                    "ctx, KV (q8_0) and the per-prompt checkpoint term, which itself "
+                    "scales with the per-slot context. One slot buys a "
+                    f"{int(geometry['warm_ceiling_one_slot_with_cochange']):,}-token clamp "
+                    "only with three co-changed knobs, at a 95 % steal rate and up to "
+                    "11.5 M tokens/day of extra re-prefill."
                 ),
             },
             "local_share": {

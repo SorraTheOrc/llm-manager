@@ -1,0 +1,79 @@
+{
+  "config": {
+    "run_type": "baseline",
+    "model": "Qwen",
+    "prompts": [
+      "fixture prompt omitted from committed artefact (chars=90930); regenerate per the measurement record",
+      "fixture prompt omitted from committed artefact (chars=181430); regenerate per the measurement record",
+      "fixture prompt omitted from committed artefact (chars=271902); regenerate per the measurement record",
+      "fixture prompt omitted from committed artefact (chars=362598); regenerate per the measurement record"
+    ],
+    "num_requests": 3,
+    "quantization": "UD-Q8_K_XL",
+    "ctx_size": 262144,
+    "base_url": "http://127.0.0.1:49563",
+    "concurrency": 1,
+    "max_tokens": 64,
+    "timeout": 60.0,
+    "snapshot_script": null,
+    "proxy_restart_time": null,
+    "llama_ready_time": null,
+    "stream_ttft": true
+  },
+  "requests": [
+    {
+      "request_index": 0,
+      "prompt": "fixture prompt omitted (chars=90930)",
+      "status": "completed",
+      "total_duration_seconds": 50.0985,
+      "prompt_tokens": 38541,
+      "completion_tokens": 64,
+      "tokens_per_second": 1.28,
+      "time_to_first_token_seconds": 47.4379,
+      "ttft_mode": "stream",
+      "error": null
+    },
+    {
+      "request_index": 1,
+      "prompt": "fixture prompt omitted (chars=181430)",
+      "status": "completed",
+      "total_duration_seconds": 75.9858,
+      "prompt_tokens": 77072,
+      "completion_tokens": 64,
+      "tokens_per_second": 0.84,
+      "time_to_first_token_seconds": 73.156,
+      "ttft_mode": "stream",
+      "error": null
+    },
+    {
+      "request_index": 2,
+      "prompt": "fixture prompt omitted (chars=271902)",
+      "status": "completed",
+      "total_duration_seconds": 100.8467,
+      "prompt_tokens": 115326,
+      "completion_tokens": 64,
+      "tokens_per_second": 0.63,
+      "time_to_first_token_seconds": 97.707,
+      "ttft_mode": "stream",
+      "error": null
+    }
+  ],
+  "summary": {
+    "ttft_source": "stream",
+    "total_requests": 3,
+    "completed": 3,
+    "errors": 0,
+    "avg_total_duration_seconds": 75.6437,
+    "avg_tokens_per_second": 0.92,
+    "avg_time_to_first_token_seconds": 72.767,
+    "total_prompt_tokens": 230939,
+    "total_completion_tokens": 192,
+    "p95_total_duration_seconds": 100.8467,
+    "p95_time_to_first_token_seconds": 97.707,
+    "p95_tokens_per_second": 1.28,
+    "memory_snapshot_bytes": null,
+    "gpu_memory_used_bytes": null,
+    "gpu_memory_total_bytes": null
+  },
+  "timestamp": "2026-12-09T17:03:43.034180Z"
+}

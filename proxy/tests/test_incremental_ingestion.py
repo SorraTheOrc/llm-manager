@@ -997,7 +997,7 @@ class TestSlotPersistenceHelpers:
 
         server.config = server.load_config()
         resolved = server._resolve_slot_model_name("plan", None, {"llama_router_mode": True})
-        assert resolved == "Qwen3"
+        assert resolved == "Qwen"
 
     def test_resolve_slot_model_name_uses_current_model_when_missing(self):
         from proxy import server

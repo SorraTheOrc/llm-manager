@@ -10,6 +10,11 @@
 > per-mode counts are now default/fast **1 slot**, cheap **3 slots**
 > (LP-0MU03AL730000B5W). The `slot_schedule`/3-slot/2-slot references below
 > reflect the 2026-08-27 configuration at analysis time.
+>
+> **NOTE (2026-12-10):** the local window has since been raised from 262,144 to
+> **655,360** tokens by measurement (LP-0MXGHV50F002J7BU,
+> `docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`). The `262144`
+> figures below are the 2026-08-27 configuration and are left intact.
 
 ---
 

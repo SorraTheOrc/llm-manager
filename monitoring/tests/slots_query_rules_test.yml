@@ -1,0 +1,99 @@
+# promtool unit tests for the /slots query failure and stale-surface alerts
+# (LP-0MXVV1OMS007LDKR).
+#
+# Run from the repository root:
+#   promtool test rules monitoring/tests/slots_query_rules_test.yml
+#
+# Behavioural checks:
+#   * sustained low-rate connection_error (~0.3/s, the 2026-12-20 blackout)
+#     fires LlamaSlotsConnectionErrorSustained even though the legacy >1/s
+#     LlamaSlotsQueryFailuresHigh rule stays silent;
+#   * a trickle below the low-rate threshold does not fire;
+#   * a sustained stale slot surface fires LlamaSlotsStalePastCeiling.
+
+rule_files:
+  - ../slots_query_alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # 2026-12-20 shape: ~0.3/s connection_error (18 failures/min)
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'llama_slots_query_failures_total{reason="connection_error",instance="localhost:8000",job="llama-proxy"}'
+        values: '0+18x20'
+
+    alert_rule_test:
+      # Early in the window: not yet sustained.
+      - eval_time: 4m
+        alertname: LlamaSlotsConnectionErrorSustained
+        exp_alerts: []
+      # Sustained past the 5m rate window and 5m `for`: firing.
+      - eval_time: 12m
+        alertname: LlamaSlotsConnectionErrorSustained
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: localhost:8000
+              job: llama-proxy
+              reason: connection_error
+            exp_annotations:
+              summary: "llama-server /slots connection_error sustained at low rate"
+              description: "The proxy has failed to connect to llama-server /slots at 0.3 connection errors/sec over 5 minutes on localhost:8000. The 2026-12-20 blackout ran at ~0.3/s; this low-rate rule catches a sustained connection_error that the >1/s rule never fired on. The proxy invalidates the cached child port and forces re-discovery; if the alert persists, check the llama-server child port and log rotation state."
+      # The legacy high-rate rule must stay silent at 0.3/s (the gap this fixes).
+      - eval_time: 12m
+        alertname: LlamaSlotsQueryFailuresHigh
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # A trickle below the low-rate threshold (~0.033/s) must not fire.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'llama_slots_query_failures_total{reason="connection_error",instance="localhost:8000",job="llama-proxy"}'
+        values: '0+2x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LlamaSlotsConnectionErrorSustained
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Slots surface stays stale past the default 300 s ceiling.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'llama_slots_stale{instance="localhost:8000",job="llama-proxy"}'
+        values: '1x20'
+
+    alert_rule_test:
+      # 9 minutes: below the 10m `for` (ceiling plus grace).
+      - eval_time: 9m
+        alertname: LlamaSlotsStalePastCeiling
+        exp_alerts: []
+      # 11 minutes: firing.
+      - eval_time: 11m
+        alertname: LlamaSlotsStalePastCeiling
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: localhost:8000
+              job: llama-proxy
+            exp_annotations:
+              summary: "llama-server slot snapshot stale past the freshness ceiling"
+              description: "The proxy has reported slots_stale=true on localhost:8000 for more than the 10 minute alert window (the default snapshot ceiling is 300 s). The status endpoint is serving a stale slot snapshot, so dispatchers fail closed on stale capacity. Check /llama/local/status for slots_stale_reason, proxy.log for slots_connection_error_sustained, and the child-port discovery state."
+
+  # ---------------------------------------------------------------------------
+  # Healthy surface resets the rule.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'llama_slots_stale{instance="localhost:8000",job="llama-proxy"}'
+        values: '0x20'
+
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LlamaSlotsStalePastCeiling
+        exp_alerts: []

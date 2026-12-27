@@ -100,7 +100,7 @@ def normalize_provider_name(name: str | None) -> str | None:
 def _extract_tool_call_from_reasoning(reasoning_content: str | None) -> str | None:
     """Extract a tool call XML pattern from reasoning_content.
 
-    When a model with thinking mode enabled (like Qwen3) generates tool calls
+    When a model with thinking mode enabled (like Qwen) generates tool calls
     during its thinking phase, they appear in reasoning_content rather than
     content. This function extracts well-formed <function=...>...</function>
     patterns from reasoning content.

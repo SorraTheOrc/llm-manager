@@ -2,7 +2,7 @@
 Config-consistency validation for ctx-size / slot-count routing clamp.
 
 Regression for LP-0MSCABA5K0010LW2 (and the original failure LP-0MSAOQTJS000FFVM):
-setting [Qwen3] ctx-size = 65536 while the slot schedule remained at 6 slots
+setting [Qwen] ctx-size = 65536 while the slot schedule remained at 6 slots
 silently collapsed the large-context routing threshold to 6826 tokens (65536//6
 - 4096 headroom). Every agent session (17K-62K estimated tokens) exceeded the
 clamp, so ALL traffic was bypassed to remote providers.
@@ -295,15 +295,17 @@ class TestLiveConfigsValidate:
         assert problems == [], f"{config_file}: {problems}"
 
     def test_unified_profile_cold_below_warm(self):
-        """Unified profile (config.yaml, 2 slots): cold 38000 < effective
-        warm min(120000 economic, per-slot clamp 262144//2 - 4096 = 126976)
-        = 120000 (LP-0MVHSET0A008VU95 raised the cap from 100000). The
-        fast/cheap mode profiles no longer exist (LP-0MVDT94F0003VHUA AC4)."""
+        """Unified profile (config.yaml, 4 slots): cold 38000 < effective
+        warm min(300000 economic, per-slot clamp 655360//4 - 4096 = 159744)
+        = 159744 at the 655,360 window (LP-0MXXWGOKK004NA6U; the cap was
+        300000 at 2 slots, 120000 at the previous 262,144 window;
+        LP-0MVHSET0A008VU95 raised it from 100000). The fast/cheap mode
+        profiles no longer exist (LP-0MVDT94F0003VHUA AC4)."""
         from proxy.provider import _effective_large_context_thresholds
 
         cold, warm = _effective_large_context_thresholds(self._load("config.yaml"))
         assert cold == 38000
-        assert warm == 120000
+        assert warm == 159744
         assert cold < warm
 
 
@@ -444,9 +446,10 @@ class TestShippedGeometryMatchesPinnedFixture:
         assert shipped == expected, (
             f"server.{key} drifted: proxy/config.yaml has {shipped!r}, the "
             f"pinned routing-geometry fixture has {expected!r}. The single-slot "
-            "threshold derivations (physical clamp 258048/126976, effective "
-            "warm 120000, cold 38000) and docs/dev/single-slot-impact.md must "
-            "be re-derived together (LP-0MVTV6F65005HKQZ)."
+            "threshold derivations (physical clamp 655360//slots - 4096, "
+            "effective warm min(clamp, 300000), cold 38000) and "
+            "docs/dev/single-slot-impact.md must be re-derived together "
+            "(LP-0MVTV6F65005HKQZ)."
         )
 
     @pytest.mark.parametrize("mode", ["fast", "cheap"])

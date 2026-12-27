@@ -76,6 +76,14 @@ RE_DISPATCH_TO_FIRST_BYTE = re.compile(r"dispatch_to_first_byte_ms=([\d.]+)")
 RE_QUEUE_WAIT_MS = re.compile(r"queue_wait_ms=([\d.]+)")
 RE_CACHE_STATE = re.compile(r"\bcache_state=(\w+)")
 RE_CACHED_RATIO = re.compile(r"\bcached_ratio=([\d.]+)")
+# Provenance of the two fields above (LP-0MXHNAX6N000XIZ7, parent AC2): the
+# dispatch line states whether its cache figures are a measurement or a
+# prediction, so the metric never reads a predicted placeholder as evidence.
+# The ``\b`` anchors keep ``cached_ratio=`` from matching inside
+# ``window_cached_ratio=`` (``_`` is a word character, so it does not).
+RE_WINDOW_CACHED_RATIO = re.compile(r"\bwindow_cached_ratio=([\d.]+)")
+RE_WINDOW_RATIO_BASIS = re.compile(r"\bwindow_ratio_basis=(\w+)")
+RE_CACHE_RATIO_BASIS = re.compile(r"\bcache_ratio_basis=(\w+)")
 RE_TTFT_SECONDS = re.compile(
     r"ttft_seconds=([\d.]+)"
 )
@@ -108,6 +116,13 @@ RE_FALLBACK_ATTEMPT = re.compile(r"\battempt=(\d+)")
 RE_FALLBACK_BUDGET_LIMIT = re.compile(r"\blimit=(\d+)")
 RE_FALLBACK_BUDGET_REMAINING = re.compile(r"\bremaining=(\d+)")
 RE_FALLBACK_BUDGET_WAITED = re.compile(r"\bwaited=([\d.]+)")
+# Additive local-refusal evidence on a ``Fallback triggered`` line (new fields
+# are appended after ``reason=``/``session=``/``attempt=``, so older logs and
+# end-anchored consumer regexes keep working): ``governing_reason=`` names the
+# precise token behind the coarse fallback reason, and ``budget_tokens=`` the
+# bound the refusal compared. Absent on pre-change lines → ``None``.
+RE_FALLBACK_GOVERNING_REASON = re.compile(r"\bgoverning_reason=([\w_]+)")
+RE_FALLBACK_BUDGET_TOKENS = re.compile(r"\bbudget_tokens=(\d+)")
 # routing_skip_local reason sits between "reason=" and the "→" arrow.
 RE_ROUTING_SKIP_REASON = re.compile(r"\breason=([\w_]+)\s*→")
 # Provider context-ceiling skip fields (LP-0MVMBM1Y3001TPRT):
@@ -192,6 +207,11 @@ RE_LOCAL_ADMISSION_ENFORCED = re.compile(r"\benforced=(true|false)\b")
 RE_LOCAL_ADMISSION_ETA = re.compile(r"\beta_prefill_s=([\d.]+)")
 RE_LOCAL_ADMISSION_BUDGET = re.compile(r"\bbudget_s=([\d.]+)")
 RE_LOCAL_ADMISSION_REASON = re.compile(r"\breason=([A-Za-z_]+)")
+#: Pre-dispatch reserve-endpoint refusals (LP-0MXHMXRI0009E2QK AC4): the
+#: ``pricing_basis=`` token and ``projected_wait_s=`` field on
+#: ``local_admission_reserve admit=false`` lines.
+RE_RESERVE_PRICING_BASIS = re.compile(r"\bpricing_basis=([A-Za-z_]+)")
+RE_RESERVE_PROJECTED_WAIT = re.compile(r"\bprojected_wait_s=([\d.]+)")
 #: The underlying inert reason on an inert admit (LP-0MVZF4SU10032OZH): the
 #: line is ``decision=admit reason=inert_admit reason_inert=<reason>``, so the
 #: report can tell a priced admit from an inert (non-adjudicating) one instead
@@ -233,6 +253,22 @@ RE_GUARD_NEW_TOKENS = re.compile(r"\bnew_tokens=(\d+)")
 #: lines, where it stays ``None`` so the report can report them as ``unknown``
 #: rather than silently re-labelling them.
 RE_GUARD_ETA_PRICING_BASIS = re.compile(r"\beta_pricing_basis=([A-Za-z_]+)")
+#: Ratio source on the guard record (LP-0MWRWBPFV00339XP AC1): ``measured_prefix``
+#: when cross-session warmth credit set the ratio. Additive, ``None`` on
+#: pre-change lines.
+RE_GUARD_CACHE_RATIO_SOURCE = re.compile(r"\bcache_ratio_source=([A-Za-z_0-9]+)")
+#: Governing-bound and pricing-ratio fields on the guard record
+#: (LP-0MXBETWJE003WR8U): ``bound_s`` is the effective bound the projected
+#: wait was measured against (the queue budget, uplifted to
+#: ``deadline_budget_s`` only when ``gate_occupancy == 0``),
+#: ``eta_pricing_ratio`` the predicted-vs-measured cache ratio the ETA was
+#: priced from (``0.0`` = fully cold) and ``gate_occupancy`` the in-flight
+#: prefill occupancy of the gate at decision time. Additive — absent on
+#: pre-change lines, where they stay ``None`` (never a fabricated default).
+RE_GUARD_BOUND_S = re.compile(r"\bbound_s=([\d.]+)")
+RE_GUARD_DEADLINE_BUDGET_S = re.compile(r"\bdeadline_budget_s=([\d.]+)")
+RE_GUARD_ETA_PRICING_RATIO = re.compile(r"\beta_pricing_ratio=([\d.]+)")
+RE_GUARD_GATE_OCCUPANCY = re.compile(r"\bgate_occupancy=(\d+)")
 
 # Status-poll payload (LP-0MVGR2OXT0096OGK M3): ``status_request`` lines carry
 # the calibrated ``prefill_eta_seconds`` prediction and the truthful
@@ -302,6 +338,9 @@ RE_N_PAST_ACTUAL = re.compile(r"\bn_past_actual=(\d+|none)\b")
 RE_REUSE_RATIO = re.compile(r"\breuse_ratio=([\d.]+|none)\b")
 RE_SLOT_OWNER_SESSION = re.compile(r"\bslot_owner_session=(\S+)")
 RE_RESIDENCY_SOURCE = re.compile(r"\bresidency_source=([A-Za-z_]+)")
+#: Cross-session warmth decline attribution tail (LP-0MXM4UGM6004UVXZ AC5).
+RE_WARMTH_DECLINE = re.compile(r"\bwarmth_decline=([A-Za-z_]+)")
+RE_WARMTH_CREDIT = re.compile(r"\bwarmth_credit=([0-9.]+|none)")
 # Measurement provenance (LP-0MVT2PY3J00077W6 grammar, LP-0MVT2Q1SD009JLKD
 # vocabulary, LP-0MVT2QHMU0008F2V parsing): additive field emitted immediately
 # after ``residency_source=``. Exactly one closed-vocabulary value per line:
@@ -310,6 +349,23 @@ RE_RESIDENCY_SOURCE = re.compile(r"\bresidency_source=([A-Za-z_]+)")
 # parsed verbatim — never collapsed to the old ambiguous ``none`` — and is
 # ``None`` on lines predating the field (old log files).
 RE_MEASUREMENT = re.compile(r"\bmeasurement=([A-Za-z_:]+)")
+# No-slot cause (LP-0MXHNB0N2002WBOT AC5): the additive ``no_slot_cause=``
+# field carried on every ``measurement=unavailable:no_slot`` line, from the
+# closed vocabulary ``first_dispatch`` / ``pool_exhausted`` /
+# ``reassigned_in_turn``. Parsed verbatim (never normalised here) and ``None``
+# on lines predating the field, so old logs are not reclassified. A
+# ``pool_exhausted`` line also names ``no_slot_holders=``; the report aggregates
+# the cause, so the holder list is deliberately left unparsed.
+RE_NO_SLOT_CAUSE = re.compile(r"\bno_slot_cause=([A-Za-z_]+)")
+# Slot-pin provenance (LP-0MXHNBJYD008YTRO AC4, consumed by
+# LP-0MXHNC12Y0028IQ7): every ``routing_resident_prefix`` decision line ends
+# with the additive ``id_slot_pinned=true|false`` field once the pinning fix is
+# deployed — ``true`` when the dispatch addressed the session's owned candidate
+# slot, ``false`` when it fell back to the previous unpinned dispatch and the
+# measurement therefore read a slot the request did not own. Tri-state on
+# purpose: ``None`` on lines predating the field (a pre-deploy process), so a
+# window is never reclassified as "unpinned".
+RE_ID_SLOT_PINNED = re.compile(r"\bid_slot_pinned=(true|false)\b")
 RE_TENANT_LIMIT = re.compile(r"\btenants=(\d+|none)\b")
 RE_TENANT_OCCUPANTS = re.compile(r"\boccupants=(\d+)")
 RE_EVICTION_REASON = re.compile(r"\breason=([A-Za-z_]+)")
@@ -370,12 +426,14 @@ LOCAL_POST = "[local] POST"
 CONTENTION_DISPATCH = "contention_queue_dispatch"
 CONTENTION_FALLBACK_AFTER_QUEUE = "contention_queue_fallback_after_queue"
 LOCAL_ADMISSION_GUARD = "local_admission_guard"
+LOCAL_ADMISSION_RESERVE = "local_admission_reserve"
 ROUTING_IDLE_ADMIT = "routing_idle_admit"
 # Residency-aware admission decision (LP-0MVN1IQTF0037WTG AC5): the proxy emits
 # ``routing_resident_prefix provider=local model=... decision=<verdict>
 # n_past_actual=<n|none> estimated_tokens=<n> reuse_ratio=<f|none>
 # slot_owner_session=<id|none> residency_source=<measured|measured_last_dispatch|
-# session_slot|non_resident|unknown> measurement=<measured|unavailable:<reason>>
+# recorded_prefix|routing_credit|session_slot|non_resident|unknown>
+# measurement=<measured|unavailable:<reason>>
 # min_ratio=<f> tenants=<n> occupants=<n> session=<id>
 # threshold_applied=<cold|warm|none> threshold_value=<n|none>``
 # once per admission decision. ``decision`` is one of ``admit``,
@@ -389,6 +447,13 @@ ROUTING_IDLE_ADMIT = "routing_idle_admit"
 # meaning, and they reappear verbatim when the documented rollback
 # (``local_unmeasured_residency_cold_enabled: false``) is in force.
 ROUTING_RESIDENT_PREFIX = "routing_resident_prefix"
+# Local routing gate decision (LP-0MXUB6XBL009R0HK): the proxy logs one
+# ``routing_check provider=... model=... estimated_tokens=<n> ... new_tokens=<n>
+# cached_ratio=<f> cache_state=<warm|cold|restored|unknown> ... session=<id>``
+# per local routing decision. Parsed into its own kind so the warm→remote
+# fallback metric can join the gate's warm evidence to a session's local→remote
+# move; it feeds no existing counter (existing output fields stay unchanged).
+ROUTING_CHECK = "routing_check"
 # Shared post-acceptance eviction event (LP-0MVN1IQTF0037WTG AC6,
 # LP-0MVN3KMGI009BZ0D AC7): ``local_eviction session=... reason=<vocab>
 # endpoint=... slot=<n|none> slot_owner_session=... tenants=...
@@ -429,6 +494,17 @@ PROVIDER_EXHAUSTED = "All providers exhausted"
 RE_PROVIDER_EXHAUSTED_MODEL = re.compile(
     r"All providers exhausted for model=(\S+?);"
 )
+# Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4): the proxy emits
+# ``slot_pool_exhausted endpoint=<url|none> pool_size=<n> holder_count=<n>
+# holders=<session>@slot<id>:<age>s,...`` once per pool-state change (the
+# onset of exhaustion, and any change of holders) when every slot of a local
+# backend's pool is bound. Counted by the report so starvation is attributable
+# per window instead of inferred from a raw log scan.
+SLOT_POOL_EXHAUSTED = "slot_pool_exhausted"
+RE_SLOT_POOL_ENDPOINT = re.compile(r"\bendpoint=(\S+)")
+RE_SLOT_POOL_SIZE = re.compile(r"\bpool_size=(\d+)")
+RE_SLOT_POOL_HOLDER_COUNT = re.compile(r"\bholder_count=(\d+)")
+RE_SLOT_POOL_HOLDERS = re.compile(r"\bholders=(\S+)")
 COMPACTION_EVENT = "compaction_event"
 COMPACTION_BACKSTOP = "compaction_backstop"
 COMPACTION_CHURN = "compaction_churn"
@@ -631,7 +707,7 @@ class LogEvent:
     ``chain_hold``, ``chain_planned_unavailable``,
     ``local_dispatch``, ``contention_dispatch``,
     ``contention_fallback_after_queue``, ``idle_admit``, ``mode_switch``,
-    ``restart``,
+    ``restart``, ``slot_pool_exhausted``,
     ``compaction_event``, ``compaction_backstop``, ``compaction_churn``, or an
     error kind (``stream_error``, ``stream_finish_error``, ``slot_save_error``,
     ``backend_retry``, ``upstream_http_error``,
@@ -697,6 +773,13 @@ class LogEvent:
     budget_limit: int | None = None
     budget_remaining: int | None = None
     budget_waited: float | None = None
+    #: Precise governing reason behind a coarse fallback reason (``fallback``
+    #: kind only, additive). ``None`` on pre-change lines and non-refusal
+    #: fallbacks, never fabricated.
+    governing_reason: str | None = None
+    #: The token-bound the refusal compared (``fallback`` / guard kinds,
+    #: additive); ``None`` when the line predates it or no bound applies.
+    budget_tokens: int | None = None
     signal: str | None = None
     src_file: str | None = None
     # 1-based line number inside ``src_file`` (set by ``iter_events``); with
@@ -763,6 +846,14 @@ class LogEvent:
     queue_wait_ms: float | None = None
     cache_state: str | None = None
     cached_ratio: float | None = None
+    #: Provenance of the cache figures above (LP-0MXHNAX6N000XIZ7): the
+    #: dispatch's resolved window ratio and the basis of each cache field —
+    #: ``measured`` / ``predicted`` / ``unavailable``. All three are ``None``
+    #: on lines predating the stamp (never ``0``), which is exactly how a
+    #: legacy placeholder is kept out of the measured median.
+    window_cached_ratio: float | None = None
+    window_ratio_basis: str | None = None
+    cache_ratio_basis: str | None = None
     # Chain-hold cycle stamp (LP-0MU5AIAAY003KVM0): 0 = first (pre-hold)
     # cycle, incremented on every hold restart; ``None`` when the line does
     # not carry the token (pre-chain-hold logs). Populated on
@@ -777,6 +868,11 @@ class LogEvent:
     enforced: str | None = None
     eta_prefill_s: str | None = None
     budget_s: str | None = None
+    #: Pre-dispatch reserve-endpoint refusal fields (LP-0MXHMXRI0009E2QK AC4,
+    #: ``local_admission_reserve_refusal`` kind): the pricing-basis token and
+    #: the projected wait. ``None`` on lines that predate the fields.
+    pricing_basis: str | None = None
+    projected_wait_s: str | None = None
     #: The underlying inert reason on an inert admit (LP-0MVZF4SU10032OZH):
     #: ``no_budget`` / ``insufficient_samples`` / ``policy_off``. ``None`` on
     #: a priced decision and on lines that predate the field.
@@ -793,9 +889,25 @@ class LogEvent:
     #: ``measured`` when a measured resident prefix priced ``new_tokens``,
     #: ``predicted`` otherwise. ``None`` on pre-change lines.
     eta_pricing_basis: str | None = None
+    #: Ratio source on the guard record (LP-0MWRWBPFV00339XP AC1). Additive.
+    cache_ratio_source: str | None = None
     #: The measured occupant hold taken into the occupancy term
     #: (LP-0MVV29YDQ00437N6). ``None`` on lines that predate the field.
     occupant_hold_s: str | None = None
+    # Governing-bound fields on the guard record (LP-0MXBETWJE003WR8U):
+    # ``bound_s`` is the bound the projected wait was measured against and
+    # ``deadline_budget_s`` the deadline budget the free-slot uplift raises it
+    # to (only when ``gate_occupancy == 0``). ``None`` on lines that predate
+    # the fields.
+    bound_s: str | None = None
+    deadline_budget_s: str | None = None
+    #: The predicted-vs-measured cache ratio the ETA was priced from
+    #: (``0.0`` = fully cold; LP-0MXBETWJE003WR8U). ``None`` on lines that
+    #: predate the field.
+    eta_pricing_ratio: str | None = None
+    #: In-flight prefill occupancy of the gate at decision time
+    #: (LP-0MXBETWJE003WR8U). ``None`` on lines that predate the field.
+    gate_occupancy: int | None = None
     # Measured pool state on the ``local_admission_guard`` record
     # (LP-0MVGR2OXT0096OGK M1, ``local_admission_guard`` kind): the number of
     # slots decoding, the number of prefills in flight, and whether a slot was
@@ -857,11 +969,23 @@ class LogEvent:
     reuse_ratio: float | None = None
     slot_owner_session: str | None = None
     residency_source: str | None = None
+    #: Cross-session warmth decline reason and credit (LP-0MXM4UGM6004UVXZ).
+    warmth_decline: str | None = None
+    warmth_credit: str | None = None
     # Measurement provenance (LP-0MVT2QHMU0008F2V AC4/AC2): the additive
     # ``measurement=`` value in its closed vocabulary (``measured`` or
     # ``unavailable:<reason>``), parsed verbatim. ``None`` when the line
     # predates the field — old logs are never reclassified.
     measurement: str | None = None
+    # No-slot acquisition outcome (LP-0MXHNB0N2002WBOT AC5): ``first_dispatch`` /
+    # ``pool_exhausted`` / ``reassigned_in_turn`` on a
+    # ``measurement=unavailable:no_slot`` line. ``None`` when absent (a legacy
+    # line or a decision that was measured), never a fabricated cause.
+    no_slot_cause: str | None = None
+    # Slot-pin provenance (LP-0MXHNBSR0001E88G-era routing, emitted by
+    # LP-0MXHNBJYD008YTRO AC4): whether the dispatch addressed the session's
+    # owned candidate slot. ``None`` when the line predates the field.
+    id_slot_pinned: bool | None = None
     tenant_limit: int | None = None
     tenant_occupants: int | None = None
     # Eviction evidence (LP-0MVN1IQTF0037WTG AC6, ``local_eviction`` kind): the
@@ -880,6 +1004,15 @@ class LogEvent:
     # Prefill-deadline overrun (``prefill_deadline_exceeded`` kind): the
     # configured deadline that was exceeded, in seconds.
     deadline_seconds: float | None = None
+    # Slot-ownership pool exhaustion (LP-0MXHNBSR0001E88G AC4,
+    # ``slot_pool_exhausted`` kind): the local backend whose pool was fully
+    # bound, its pool size, how many holders it had and their
+    # ``<session>@slot<id>:<age>s`` list. Counted as a pool-state change, not a
+    # per-request denial.
+    endpoint: str | None = None
+    pool_size: int | None = None
+    holder_count: int | None = None
+    holders: str | None = None
     # Buffered-reply marker on ``stream_finished`` events
     # (LP-0MVMHNVKT003PRIK AC1 non-streaming path): ``False`` when the line
     # carried ``stream=false`` (a single JSON reply, not a chunked stream), so
@@ -1139,7 +1272,7 @@ def _attribution_from(msg: str) -> tuple[str | None, str | None, str | None]:
     )
 
 
-def parse_log_line(line: str) -> LogEvent | None:
+def _parse_log_line(line: str) -> LogEvent | None:
     """Parse one log line into a :class:`LogEvent`, or ``None`` if the line
     carries no relevant signal (or cannot be parsed).
 
@@ -1215,6 +1348,20 @@ def parse_log_line(line: str) -> LogEvent | None:
             ),
             turn=_turn_from(msg),
         )
+    if msg.startswith(ROUTING_CHECK + " "):
+        return LogEvent(
+            "routing_check",
+            ts,
+            provider=_first(RE_PROVIDER, msg),
+            model=_first(RE_MODEL, msg),
+            session=_session_from(msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            cached_ratio=_float(RE_CACHED_RATIO, msg),
+            cache_state=_first(RE_CACHE_STATE, msg),
+            turn=_turn_from(msg),
+            raw=line,
+        )
     if msg.startswith(FALLBACK):
         m2 = RE_FALLBACK.search(msg)
         if m2 is None:
@@ -1233,6 +1380,12 @@ def parse_log_line(line: str) -> LogEvent | None:
             budget_limit=_int(RE_FALLBACK_BUDGET_LIMIT, msg),
             budget_remaining=_int(RE_FALLBACK_BUDGET_REMAINING, msg),
             budget_waited=_float(RE_FALLBACK_BUDGET_WAITED, msg),
+            # Additive local-refusal evidence (governing reason + the token
+            # counts the refusal compared); ``None`` on pre-change lines.
+            governing_reason=_first(RE_FALLBACK_GOVERNING_REASON, msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            budget_tokens=_int(RE_FALLBACK_BUDGET_TOKENS, msg),
             turn=_turn_from(msg),
         )
     if msg.startswith(ROUTING_SKIP_PROVIDER_CONTEXT):
@@ -1320,7 +1473,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             reason=_normalize_reason(_first(RE_REASON_KV, msg)),
         )
     if msg.startswith(ROUTING_IDLE_ADMIT):
-        # "routing_idle_admit provider=local model=Qwen3
+        # "routing_idle_admit provider=local model=Qwen
         #  reason=economic_bypass_idle idle_seconds=412.3 threshold_seconds=60.0
         #  estimated_tokens=64000 new_tokens=61000 cached_ratio=0.05
         #  cache_state=cold session=<id>"
@@ -1333,6 +1486,26 @@ def parse_log_line(line: str) -> LogEvent | None:
             reason=_normalize_reason(_first(RE_LOCAL_ADMISSION_REASON, msg)),
             idle_seconds=_first(RE_ROUTING_IDLE_SECONDS, msg),
             threshold_seconds=_first(RE_IDLE_ADMIT_THRESHOLD, msg),
+        )
+    if msg.startswith(LOCAL_ADMISSION_RESERVE):
+        # "local_admission_reserve admit=false reason=<token> projected_wait_s=<f>
+        #  budget_s=<f> retry_after_s=<n> busy_slots=<n> session=<id>
+        #  pricing_basis=<token> ..." — or the pool-floor variant with
+        #  ``kind=`` in place of ``projected_wait_s=`` (LP-0MXHMXRI0009E2QK
+        #  AC4). Only refusals (``admit=false``) are collected; admits,
+        #  reuses and cancellations stay out of the refusal figures.
+        if "admit=false" not in msg:
+            return None
+        return LogEvent(
+            "local_admission_reserve_refusal",
+            ts,
+            provider=_first(RE_PROVIDER, msg),
+            model=_first(RE_MODEL, msg),
+            session=_session_from(msg),
+            reason=_normalize_reason(_first(RE_LOCAL_ADMISSION_REASON, msg)),
+            budget_s=_first(RE_LOCAL_ADMISSION_BUDGET, msg),
+            pricing_basis=_first(RE_RESERVE_PRICING_BASIS, msg),
+            projected_wait_s=_first(RE_RESERVE_PROJECTED_WAIT, msg),
         )
     if msg.startswith(LOCAL_ADMISSION_GUARD):
         # "local_admission_guard decision=reject reason=eta_exceeds_budget
@@ -1368,12 +1541,21 @@ def parse_log_line(line: str) -> LogEvent | None:
             # ETA pricing basis (LP-0MWRQ6LSV009DVP4 AC1/AC3): additive and
             # absent on pre-change lines, where it stays ``None``.
             eta_pricing_basis=_first(RE_GUARD_ETA_PRICING_BASIS, msg),
+            cache_ratio_source=_first(RE_GUARD_CACHE_RATIO_SOURCE, msg),
             # Measured blocker evidence (LP-0MVV29YDQ00437N6 AC5): additive and
             # absent on earlier lines, so a refusal can be attributed to the
             # measured occupant hold instead of inferred from the aggregate
             # ``eta_occupancy_s``.
             occupant_hold_s=_first(RE_GUARD_OCCUPANT_HOLD, msg),
+            # Governing-bound and pricing-ratio fields (LP-0MXBETWJE003WR8U):
+            # additive and absent on earlier lines, where they stay ``None``.
+            bound_s=_first(RE_GUARD_BOUND_S, msg),
+            deadline_budget_s=_first(RE_GUARD_DEADLINE_BUDGET_S, msg),
+            eta_pricing_ratio=_first(RE_GUARD_ETA_PRICING_RATIO, msg),
+            gate_occupancy=_int(RE_GUARD_GATE_OCCUPANCY, msg),
             new_tokens=_int(RE_GUARD_NEW_TOKENS, msg),
+            estimated_tokens=_int(RE_SKIP_ESTIMATED_TOKENS, msg),
+            budget_tokens=_int(RE_FALLBACK_BUDGET_TOKENS, msg),
             # The pricing policy on the decision line (``reject`` / ``observe``
             # / ``off``): the matched prefill-ETA accuracy splits a rollout
             # window by it (LP-0MVSD5RJW008F1IB AC1).
@@ -1425,7 +1607,7 @@ def parse_log_line(line: str) -> LogEvent | None:
             active_query=_bool(RE_STATUS_ACTIVE_QUERY, msg),
         )
     if msg.startswith(ROUTING_RESIDENT_PREFIX):
-        # "routing_resident_prefix provider=local model=Qwen3 decision=admit
+        # "routing_resident_prefix provider=local model=Qwen decision=admit
         #  n_past_actual=49103 estimated_tokens=49103 reuse_ratio=1.0000
         #  slot_owner_session=<id> residency_source=measured min_ratio=0.50
         #  tenants=2 occupants=1 session=<id>"
@@ -1451,7 +1633,11 @@ def parse_log_line(line: str) -> LogEvent | None:
             ),
             slot_owner_session=None if not owner or owner == "none" else owner,
             residency_source=_first(RE_RESIDENCY_SOURCE, msg),
+            warmth_decline=_first(RE_WARMTH_DECLINE, msg),
+            warmth_credit=_first(RE_WARMTH_CREDIT, msg),
             measurement=_first(RE_MEASUREMENT, msg),
+            no_slot_cause=_first(RE_NO_SLOT_CAUSE, msg),
+            id_slot_pinned=_bool(RE_ID_SLOT_PINNED, msg),
             tenant_limit=(
                 int(_first(RE_TENANT_LIMIT, msg))
                 if _first(RE_TENANT_LIMIT, msg)
@@ -1502,9 +1688,31 @@ def parse_log_line(line: str) -> LogEvent | None:
             turn=_turn_from(msg),
             raw=line,
         )
+    if msg.startswith(SLOT_POOL_EXHAUSTED):
+        # "slot_pool_exhausted endpoint=http://... pool_size=2 holder_count=2
+        #  holders=<session>@slot0:12.3s,<session>@slot1:250.0s"
+        # A pool-state change, not a per-request denial: ``holder_count`` is
+        # the number of bindings at the change, and ``holders`` keeps the
+        # session/age detail for attribution. Both stay ``None`` on a
+        # truncated line rather than being guessed.
+        endpoint = _first(RE_SLOT_POOL_ENDPOINT, msg)
+        if endpoint == "none":
+            endpoint = None
+        holders = _first(RE_SLOT_POOL_HOLDERS, msg)
+        if holders == "none":
+            holders = None
+        return LogEvent(
+            "slot_pool_exhausted",
+            ts,
+            endpoint=endpoint,
+            pool_size=_int(RE_SLOT_POOL_SIZE, msg),
+            holder_count=_int(RE_SLOT_POOL_HOLDER_COUNT, msg),
+            holders=holders,
+            raw=line,
+        )
     if msg.startswith(PROVIDER_EXHAUSTED):
         # "All providers exhausted for model=v1/chat/completions;
-        #  unavailable={'local-qwen3': 59}; usage_limit_reset=None"
+        #  unavailable={'local-qwen': 59}; usage_limit_reset=None"
         return LogEvent(
             "provider_exhausted",
             ts,
@@ -1825,11 +2033,49 @@ def parse_log_line(line: str) -> LogEvent | None:
                 queue_wait_ms=_float(RE_QUEUE_WAIT_MS, msg),
                 cache_state=_first(RE_CACHE_STATE, msg),
                 cached_ratio=_float(RE_CACHED_RATIO, msg),
+                window_cached_ratio=_float(RE_WINDOW_CACHED_RATIO, msg),
+                window_ratio_basis=_first(RE_WINDOW_RATIO_BASIS, msg),
+                cache_ratio_basis=_first(RE_CACHE_RATIO_BASIS, msg),
                 turn=_turn_from(msg),
                 raw=line,
             )
 
     return None
+
+
+def parse_log_line(line: str) -> LogEvent | None:
+    """Parse one log line, preserving the raw line for evidence joins.
+
+    Parsed events carry their verbatim ``raw`` line so the usage report can
+    reuse the residency-residual classifier on the same evidence stream. A
+    line the primary parser ignores but the classifier joins on (for example
+    a ``status_request`` / progress-evidence line) is yielded as an inert
+    ``residency_attribution_evidence`` event carrying only its timestamp and
+    raw text; aggregation collects it without affecting any counter.
+    """
+    ev = _parse_log_line(line)
+    if ev is not None:
+        if ev.raw is None:
+            ev.raw = line
+        return ev
+    import attribute_residency_residuals
+
+    if not attribute_residency_residuals.is_evidence_line(line):
+        return None
+    m = LINE_RE.match(line)
+    if m is None:
+        return None
+    try:
+        ts = datetime.strptime(
+            f"{m.group(1)},{m.group(2)}", "%Y-%m-%d %H:%M:%S,%f"
+        )
+    except ValueError:
+        return None
+    return LogEvent(
+        "residency_attribution_evidence",
+        ts,
+        raw=line,
+    )
 
 
 def open_log_text(path: Path):

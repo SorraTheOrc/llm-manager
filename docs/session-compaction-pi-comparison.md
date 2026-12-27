@@ -13,7 +13,7 @@ Both Pi (the coding agent, `@earendil-works/pi-coding-agent`) and the proxy (`pr
 |---|---|---|
 | **Trigger** | Threshold-based: `tokens > contextWindow - reserveTokens` (default reserve 16384) | Ratio-based: `tokens > trigger_ratio × effective_per_slot_threshold` (default 0.70) |
 | **Strategy** | Single: summarize oldest + keep recent N tokens | Dual: fast=truncate, cheap=summarize+truncate |
-| **Summarizer** | Built-in structured prompt via LLM call | Optional local llama-server (Qwen3) or none |
+| **Summarizer** | Built-in structured prompt via LLM call | Optional local llama-server (Qwen) or none |
 | **Retention invariant** | First K entries preserved (by UUID pointer to firstKeptEntryId) | System prompt + first user prompt preserved verbatim |
 | **Backstop** | None (compaction throws on failure) | `truncate_backstop()` — drops oldest turns if summary alone over budget |
 | **File operations** | Tracked and embedded in summary (`<read-files>`, `<modified-files>`) | Not tracked |
@@ -234,11 +234,11 @@ The trigger is computed at **prompt assembly time** in the routing layer, not at
 
 **Code:** `build_local_summarizer(config, llama_port, timeout_seconds)`
 
-The proxy's summarizer is a callable backed by a local llama-server (Qwen3):
+The proxy's summarizer is a callable backed by a local llama-server (Qwen):
 
 ```python
 body = {
-    "model": model_name,          # From config (default "Qwen3")
+    "model": model_name,          # From config (default "Qwen")
     "messages": [
         {"role": "system", "content": _SUMMARIZER_SYSTEM_PROMPT},
         {"role": "user", "content": transcript},

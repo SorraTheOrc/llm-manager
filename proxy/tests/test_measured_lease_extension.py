@@ -35,6 +35,9 @@ def _srv_with(records, **server_overrides):
             "local_prefill_eta_factor": 2.0,
             "local_dispatch_lease_prefill_poll_seconds": 0.05,
             "local_dispatch_lease_prefill_buffer_seconds": 0.5,
+            # Isolate measured-extension semantics from the AC1 no-first-byte
+            # hold cap (LP-0MVOJ6KAW004EBV0, covered by test_lease_fairness.py).
+            "local_dispatch_no_first_byte_hold_seconds": 0,
             "llama_server_port": 8080,
             "session_slot_pool_size": 2,
         }

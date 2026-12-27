@@ -118,10 +118,10 @@ def _first_opencode_index(providers: list[dict]) -> int:
 
 
 @pytest.mark.parametrize("model", FREE_TIER_DIRECTLY_AFTER_LOCAL)
-def test_base_chain_places_munitoai_free_after_local_qwen3(model):
-    """author/code: config.yaml lists munitoai-free directly after local Qwen3."""
+def test_base_chain_places_munitoai_free_after_local_qwen(model):
+    """author/code: config.yaml lists munitoai-free directly after local Qwen."""
     providers = _providers(load_profile("config.yaml"), model)
-    assert providers[0]["name"] == "local-qwen3"
+    assert providers[0]["name"] == "local-qwen"
     assert providers[1] == MUNITOAI_FREE_ENTRY
 
 
@@ -132,7 +132,7 @@ def test_plan_chain_places_munitoai_free_after_the_opencode_tiers():
     property drift is caught here as well as in the author/code case.
     """
     providers = _providers(load_profile("config.yaml"), "plan")
-    assert providers[0]["name"] == "local-qwen3"
+    assert providers[0]["name"] == "local-qwen"
     free_index = _free_index(providers)
     assert providers[free_index] == MUNITOAI_FREE_ENTRY
     assert free_index > max(_names(providers).index(name) for name in OPENCODE_NAMES)
@@ -169,10 +169,10 @@ def test_deepseek_flash_is_the_final_tier(model):
 
 @pytest.mark.parametrize("mode", ["fast", "cheap"])
 @pytest.mark.parametrize("model", CHAINS)
-def test_merged_profile_places_munitoai_free_after_local_qwen3(mode, model):
+def test_merged_profile_places_munitoai_free_after_local_qwen(mode, model):
     """The position survives the mode merge (fast overlay + base inheritance)."""
     providers = _providers(get_merged_config(mode), model)
-    assert providers[0]["name"] == "local-qwen3"
+    assert providers[0]["name"] == "local-qwen"
     # Position is model-dependent: plan trails the opencode tiers, author and
     # code lead with the free tier (LP-0MVWG4U7F0009LTH).
     expected_free_index = 4 if model == "plan" else 1

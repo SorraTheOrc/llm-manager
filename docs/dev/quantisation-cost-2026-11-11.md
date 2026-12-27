@@ -322,8 +322,12 @@ slot count is chosen (its per-slot share doubles at one slot — see §4).
 ## 7. AC5 — the ctx-size axis is not widened
 
 Context size is out of scope: LP-0MSAOQTJS000FFVM evaluated it and closed
-(`completed`/`done`), and the shipped `local_model_ctx_size: 262144` equals the
-GGUF's own `qwen35moe.context_length`, so there is no headroom to widen into.
+(`completed`/`done`), and the then-shipped `local_model_ctx_size: 262144` equalled
+the GGUF's own `qwen35moe.context_length`, so there was no headroom to widen
+into at the time. **Superseded 2026-12-10 (LP-0MXGHV50F002J7BU):** the live
+window is 655,360 tokens, adopted by measurement
+(`docs/dev/ctx-ladder-measurement-LP-0MXGHV4620098YTL.md`); this record keeps
+its 2026-11-11 figures.
 This item changes no ctx value; §4's per-slot context column only follows the
 slot **count** (262 144 / slots), exactly as `models.ini` documents.
 

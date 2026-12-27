@@ -357,10 +357,14 @@ class TestChildPortPreference:
             reason="no_child_port_router_mode"
         )._value.get()
 
+        # Synthetic child port: default the bounded validation probe to
+        # accepting so discovery never opens a real socket in this fence
+        # (LP-0MXVV1NUF008AZY3).
         with patch.object(rh, "is_model_known_unloaded", lambda *a, **k: None):
-            endpoint, port = rh._resolve_local_slots_target(
-                self._srv(tmp_path), model="Qwen3", router_port=ROUTER_PORT
-            )
+            with patch.object(rh, "_validate_child_port", lambda *a, **k: True):
+                endpoint, port = rh._resolve_local_slots_target(
+                    self._srv(tmp_path), model="Qwen3", router_port=ROUTER_PORT
+                )
 
         after = metrics.llama_slots_child_port_fallbacks_total.labels(
             reason="no_child_port_router_mode"

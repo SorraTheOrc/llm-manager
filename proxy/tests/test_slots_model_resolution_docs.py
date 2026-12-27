@@ -132,7 +132,7 @@ def _observed_sources(tmp_path) -> list[str]:
         (
             (
                 dict(
-                    current_model="Qwen2.5-7B",
+                    current_model="Qwen3",
                     models=("Qwen3-32B", "mxbai-embed"),
                     log="srv  proxy_reques: proxying request to model Qwen3 on port 41395\n",
                 ),
@@ -140,7 +140,7 @@ def _observed_sources(tmp_path) -> list[str]:
             ),
             (
                 dict(
-                    current_model="Qwen2.5-7B",
+                    current_model="Qwen3",
                     models=("Qwen3-32B", "mxbai-embed"),
                     log="srv  proxy_reques: proxying request to model Qwen3 on port 41395\n",
                 ),
@@ -150,7 +150,7 @@ def _observed_sources(tmp_path) -> list[str]:
             (
                 dict(
                     current_model=None,
-                    models=("Qwen3-32B", "Qwen2.5-7B"),
+                    models=("Qwen3-32B", "Qwen3"),
                     log="srv  proxy_reques: proxying request to model Qwen3 on port 41395\n",
                 ),
                 None,

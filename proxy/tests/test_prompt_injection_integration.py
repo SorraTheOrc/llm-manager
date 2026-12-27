@@ -436,7 +436,7 @@ async def test_real_author_config_injects_author_txt(monkeypatch):
     fake_proc.poll.return_value = None
     monkeypatch.setattr(server, 'llama_process', fake_proc)
     monkeypatch.setattr(server, 'backend_ready', True)
-    server.current_model = "Qwen3"
+    server.current_model = "Qwen"
 
     captured_body = {}
 

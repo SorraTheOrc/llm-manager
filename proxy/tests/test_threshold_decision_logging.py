@@ -88,6 +88,9 @@ def _slot(slot_id: int, context_tokens: int | None) -> dict:
         "is_processing": True,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
 
 
@@ -359,9 +362,10 @@ def test_existing_keys_keep_their_order_and_new_keys_are_appended(
     Four additive groups are appended, in order: the threshold pair
     (``LP-0MW81DHPH00650NY``), the per-admission latency figure
     (``LP-0MW959R5S009WDM8``), the slot candidate the verdict was measured
-    against (``LP-0MW959RRO008AAH9``) and the priced ``new_tokens`` the cold cap
-    compared (``LP-0MW959SE30012HJJ``). Nothing may be interleaved into the
-    pre-change keys, which is what this pin is for.
+    against (``LP-0MW959RRO008AAH9``), the priced ``new_tokens`` the cold cap
+    compared (``LP-0MW959SE30012HJJ``) and the slot-affinity field
+    (``LP-0MXHNBJYD008YTRO``). Nothing may be interleaved into the pre-change
+    keys, which is what this pin is for.
     """
     _arrange("measured")
 
@@ -377,6 +381,15 @@ def test_existing_keys_keep_their_order_and_new_keys_are_appended(
         "admission_overhead_ms",
         "slot_candidate",
         "new_tokens",
+        "id_slot_pinned",
+        # LP-0MXI6I6WP007C1XD AC2: the priced size and its basis, appended
+        # after the slot-affinity field.
+        "dispatch_estimated_tokens",
+        "pricing_basis",
+        # LP-0MXBECMTA006JU7R: decision-time residency provenance appended
+        # last, after every pre-existing suffix key.
+        "residency_snapshot_age_s",
+        "residency_refresh_outcome",
     ], line
 
 

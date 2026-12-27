@@ -97,7 +97,7 @@ def test_spawn_redirects_stdout_directly_to_log_file(tmp_path):
             env={},
             log_file=log_file,
             logger=MagicMock(),
-            model_name="Qwen3",
+            model_name="Qwen",
         )
         assert proc is not None, "long-running backend must be returned"
         assert captured is None
@@ -139,7 +139,7 @@ def test_spawn_reads_startup_diagnostics_from_log_on_quick_exit(tmp_path):
             env={},
             log_file=log_file,
             logger=MagicMock(),
-            model_name="Qwen3",
+            model_name="Qwen",
         )
         assert proc is None
         assert captured is not None
@@ -155,7 +155,7 @@ def test_spawn_without_log_file_still_uses_pipe_relay():
         env={},
         log_file=subprocess.DEVNULL,
         logger=MagicMock(),
-        model_name="Qwen3",
+        model_name="Qwen",
     )
     assert proc is None
     assert captured is not None and "quick" in captured
@@ -211,7 +211,7 @@ def test_adoption_warns_and_marks_unhealthy_when_relay_broken(sig_path, tmp_path
     log_path = tmp_path / "llama-server.log"
     log_path.write_text("frozen\n", encoding="utf-8")  # exists, nobody holds it
 
-    lifecycle._write_llama_server_signature("Qwen3", 1, router_mode=False)
+    lifecycle._write_llama_server_signature("Qwen", 1, router_mode=False)
     sig = json.loads(sig_path.read_text(encoding="utf-8"))
     sig["config_sha256"] = "hash"
     sig_path.write_text(json.dumps(sig), encoding="utf-8")
@@ -222,7 +222,7 @@ def test_adoption_warns_and_marks_unhealthy_when_relay_broken(sig_path, tmp_path
     monkeypatch.setattr(lifecycle, "start_llama_log_tailer", lambda *_a, **_k: None)
 
     srv = _make_srv(log_dir=tmp_path, config={"server": {"llama_server_port": 8080}})
-    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen3", router_mode=False)) is True
+    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen", router_mode=False)) is True
 
     # AC2: loud, not silent.
     warnings = [str(c.args[0]) for c in srv.logger.warning.call_args_list]
@@ -237,7 +237,7 @@ def test_adoption_reports_attached_when_live_writer_present(sig_path, tmp_path, 
     log_path = tmp_path / "llama-server.log"
     log_path.write_text("flowing\n", encoding="utf-8")
 
-    lifecycle._write_llama_server_signature("Qwen3", 1, router_mode=False)
+    lifecycle._write_llama_server_signature("Qwen", 1, router_mode=False)
     sig = json.loads(sig_path.read_text(encoding="utf-8"))
     sig["config_sha256"] = "hash"
     sig_path.write_text(json.dumps(sig), encoding="utf-8")
@@ -247,7 +247,7 @@ def test_adoption_reports_attached_when_live_writer_present(sig_path, tmp_path, 
     monkeypatch.setattr(lifecycle, "start_llama_log_tailer", lambda *_a, **_k: None)
 
     srv = _make_srv(log_dir=tmp_path, config={"server": {"llama_server_port": 8080}})
-    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen3", router_mode=False)) is True
+    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen", router_mode=False)) is True
 
     assert not getattr(srv, "llama_log_source_unhealthy", False)
     infos = [str(c.args[0]) for c in srv.logger.info.call_args_list]
@@ -264,7 +264,7 @@ def test_adoption_restarts_progress_tailer(sig_path, tmp_path, monkeypatch):
     log_path = tmp_path / "llama-server.log"
     log_path.write_text("", encoding="utf-8")
 
-    lifecycle._write_llama_server_signature("Qwen3", 1, router_mode=False)
+    lifecycle._write_llama_server_signature("Qwen", 1, router_mode=False)
     sig = json.loads(sig_path.read_text(encoding="utf-8"))
     sig["config_sha256"] = "hash"
     sig_path.write_text(json.dumps(sig), encoding="utf-8")
@@ -280,8 +280,8 @@ def test_adoption_restarts_progress_tailer(sig_path, tmp_path, monkeypatch):
     )
 
     srv = _make_srv(log_dir=tmp_path, config={"server": {"llama_server_port": 8080}})
-    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen3", router_mode=False)) is True
-    assert started == ["Qwen3"], "adoption must re-attach the log tailer"
+    assert asyncio.run(lifecycle._try_adopt_running_llama_server(srv, "Qwen", router_mode=False)) is True
+    assert started == ["Qwen"], "adoption must re-attach the log tailer"
 
 
 def _progress_line(slot_id: int, n_tokens: int, progress: float) -> str:
@@ -297,7 +297,7 @@ def test_tailer_logs_progress_from_appended_lines(tmp_path):
     stop = threading.Event()
     thread = threading.Thread(
         target=lifecycle._llama_log_progress_tailer,
-        args=(log_path, "Qwen3", logger, stop),
+        args=(log_path, "Qwen", logger, stop),
         kwargs={"poll_interval": 0.02},
         daemon=True,
     )
@@ -311,7 +311,7 @@ def test_tailer_logs_progress_from_appended_lines(tmp_path):
             time.sleep(0.02)
         assert logger.info.called, "tailer must log prefill progress lines"
         logged = str(logger.info.call_args_list[0].args[0])
-        assert "[slot:1 Qwen3]" in logged
+        assert "[slot:1 Qwen]" in logged
         assert "(50%)" in logged
     finally:
         stop.set()
@@ -327,7 +327,7 @@ def test_tailer_follows_log_rotation(tmp_path):
     stop = threading.Event()
     thread = threading.Thread(
         target=lifecycle._llama_log_progress_tailer,
-        args=(log_path, "Qwen3", logger, stop),
+        args=(log_path, "Qwen", logger, stop),
         kwargs={"poll_interval": 0.02},
         daemon=True,
     )
@@ -343,7 +343,7 @@ def test_tailer_follows_log_rotation(tmp_path):
         while time.time() < deadline and not logger.info.called:
             time.sleep(0.02)
         assert logger.info.called, "tailer must follow the rotated log file"
-        assert "[slot:2 Qwen3]" in str(logger.info.call_args_list[0].args[0])
+        assert "[slot:2 Qwen]" in str(logger.info.call_args_list[0].args[0])
     finally:
         stop.set()
         thread.join(timeout=5)
@@ -354,7 +354,7 @@ def test_stop_tailer_ends_thread_and_is_idempotent(tmp_path):
     log_path.write_text("", encoding="utf-8")
     srv = _make_srv(log_dir=tmp_path)
 
-    lifecycle.start_llama_log_tailer(srv, model_name="Qwen3")
+    lifecycle.start_llama_log_tailer(srv, model_name="Qwen")
     thread = lifecycle._log_tailer_thread
     assert thread is not None and thread.is_alive()
 
@@ -373,9 +373,9 @@ def test_start_tailer_replaces_existing_tailer(tmp_path):
     log_path.write_text("", encoding="utf-8")
     srv = _make_srv(log_dir=tmp_path)
 
-    lifecycle.start_llama_log_tailer(srv, model_name="Qwen3")
+    lifecycle.start_llama_log_tailer(srv, model_name="Qwen")
     first = lifecycle._log_tailer_thread
-    lifecycle.start_llama_log_tailer(srv, model_name="Qwen3")
+    lifecycle.start_llama_log_tailer(srv, model_name="Qwen")
     second = lifecycle._log_tailer_thread
 
     assert second is not None and second.is_alive()
@@ -399,7 +399,7 @@ def test_spawn_clears_stale_unhealthy_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(lifecycle, "start_llama_log_tailer", lambda *a, **k: None)
     monkeypatch.setattr(lifecycle, "_write_llama_server_signature", lambda *a, **k: None)
 
-    assert lifecycle.start_llama_server("Qwen3") is not None
+    assert lifecycle.start_llama_server("Qwen") is not None
     assert srv.llama_log_source_unhealthy is False
 
 
@@ -440,7 +440,7 @@ async def test_health_exposes_log_freshness_fields(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "llama_process", Proc())
     monkeypatch.setattr(server, "backend_ready", True)
-    monkeypatch.setattr(server, "current_model", "qwen3")
+    monkeypatch.setattr(server, "current_model", "qwen")
     monkeypatch.setattr(server, "config", {"server": {"llama_router_mode": False}})
     monkeypatch.setattr(server, "log_dir", tmp_path)
     monkeypatch.setattr(server, "llama_log_source_unhealthy", False, raising=False)
@@ -474,7 +474,7 @@ async def test_health_reports_unhealthy_after_broken_relay(tmp_path, monkeypatch
 
     monkeypatch.setattr(server, "llama_process", Proc())
     monkeypatch.setattr(server, "backend_ready", True)
-    monkeypatch.setattr(server, "current_model", "qwen3")
+    monkeypatch.setattr(server, "current_model", "qwen")
     monkeypatch.setattr(server, "config", {"server": {"llama_router_mode": False}})
     monkeypatch.setattr(server, "log_dir", tmp_path)
     monkeypatch.setattr(server, "llama_log_source_unhealthy", True, raising=False)
@@ -614,7 +614,7 @@ def test_restart_with_preserved_backend_keeps_watched_log_live(
         inode_before = log_path.stat().st_ino
 
         # The restart's spawn path attempts rotation while the backend writes.
-        assert lifecycle.start_llama_server("Qwen3") is not None
+        assert lifecycle.start_llama_server("Qwen") is not None
         assert not (tmp_path / "llama-server.1.log").exists(), (
             "a preserved backend's inode must remain the watched path"
         )
@@ -628,7 +628,7 @@ def test_restart_with_preserved_backend_keeps_watched_log_live(
         assert (
             asyncio.run(
                 lifecycle._try_adopt_running_llama_server(
-                    srv, "Qwen3", router_mode=False
+                    srv, "Qwen", router_mode=False
                 )
             )
             is True
@@ -679,13 +679,13 @@ def test_adoption_warning_names_frozen_path_and_live_sibling(
     )
     try:
         assert "backend line" in _wait_for_content(rotated)
-        lifecycle._write_llama_server_signature("Qwen3", 1, router_mode=False)
+        lifecycle._write_llama_server_signature("Qwen", 1, router_mode=False)
 
         srv = _make_srv(log_dir=tmp_path)
         assert (
             asyncio.run(
                 lifecycle._try_adopt_running_llama_server(
-                    srv, "Qwen3", router_mode=False
+                    srv, "Qwen", router_mode=False
                 )
             )
             is True

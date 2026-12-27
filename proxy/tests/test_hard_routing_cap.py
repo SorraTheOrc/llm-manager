@@ -715,13 +715,17 @@ class TestSessionSlotMaxPromptDerivation:
 # PINNED value below at both geometries, never to an unpinned number.
 
 #: ``mode -> pinned cap`` for ratio 0.5 against the shipped routing geometry.
-_PINNED_HALF_RATIO_CAP: dict[str, int] = {"fast": 60000, "cheap": 60000}
+#: Re-derived at the 655,360 window (LP-0MXGHV5TT0045D1W): the cap is
+#: ``round(0.5 x min(warm 300000, per-slot clamp))``, and the warm config is
+#: still the smaller term at both 1 slot (clamp 651,264) and 2 slots
+#: (clamp 323,584), so the pinned value is 150,000 at both geometries.
+_PINNED_HALF_RATIO_CAP: dict[str, int] = {"fast": 150000, "cheap": 150000}
 
 
 class TestHardRoutingCapGeometryDerivation:
     """LP-0MVTV6F65005HKQZ AC4: the hard-routing cap is
     ``round(ratio x min(warm config, per-slot clamp))`` and the warm config
-    (120000) is the smaller term at BOTH 1 and 2 slots, so the cap is
+    (300,000) is the smaller term at BOTH 1 and 2 slots, so the cap is
     geometry-invariant for a given ratio — pinned at 60000 for ratio 0.5."""
 
     @pytest.mark.parametrize("slots", [1, 2])
@@ -739,7 +743,7 @@ class TestHardRoutingCapGeometryDerivation:
             expected = _PINNED_HALF_RATIO_CAP[mode]
             assert cap == expected, (
                 f"hard-routing cap ({mode}) @{slots} slot(s) "
-                f"(ctx=262144, ratio=0.5): expected {expected}, got {cap} — "
+                f"(ctx=655360, ratio=0.5): expected {expected}, got {cap} — "
                 "pinned at 1 slot=60000 and 2 slots=60000 "
                 "(round(0.5 x min(warm 120000, per-slot clamp)))"
             )

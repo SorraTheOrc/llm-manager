@@ -1,0 +1,812 @@
+{
+ "meta": {
+  "work_item": "LP-0MXNUGCYI004WDHM",
+  "generated_at": "2026-12-17T12:48:48Z",
+  "log_dir": "/var/log/llama-proxy",
+  "synthetic_excluded": true,
+  "synthetic_prefixes": [
+   "audit-"
+  ],
+  "cli": "scripts/local_retention_measurement.py --before-start 2026-12-14 18:47:00 --before-end 2026-12-14 21:47:00 --after-start 2026-12-16 00:32:00 --after-end 2026-12-17 00:32:00 --analyzer-before /tmp/base.json --analyzer-after /tmp/post.json --out docs/dev/local-retention-measurement-2026-12-16-to-12-17.json --json"
+ },
+ "windows": {
+  "before": {
+   "window": {
+    "start": "2026-12-14 18:47:00",
+    "end": "2026-12-14 21:47:00",
+    "hours": 3.0
+   },
+   "coverage": {
+    "complete": true,
+    "gaps": [],
+    "window_start_gap_seconds": 1.0,
+    "window_end_gap_seconds": 0.0,
+    "segments": [
+     {
+      "file": "proxy.log.2026-12-14_200301.gz",
+      "first": "2026-12-14 18:47:01",
+      "last": "2026-12-14 20:03:01",
+      "lines": 23816
+     },
+     {
+      "file": "proxy.log.2026-12-14_211540.gz",
+      "first": "2026-12-14 20:03:06",
+      "last": "2026-12-14 21:15:40",
+      "lines": 21965
+     },
+     {
+      "file": "proxy.log.2026-12-14_230306.gz",
+      "first": "2026-12-14 21:15:44",
+      "last": "2026-12-14 21:47:00",
+      "lines": 11146
+     }
+    ],
+    "lines_covered": 56927
+   },
+   "restarts": {
+    "proxy_restart_markers": [
+     {
+      "at": "2026-12-14 20:03:06",
+      "pid": 3060515,
+      "file": "proxy.log.2026-12-14_211540.gz"
+     },
+     {
+      "at": "2026-12-14 21:15:44",
+      "pid": 3103786,
+      "file": "proxy.log.2026-12-14_230306.gz"
+     }
+    ],
+    "proxy_restart_free": false
+   },
+   "synthetic": {
+    "prefixes": [
+     "audit-"
+    ],
+    "excluded": true,
+    "sessions": 3571,
+    "lines": 12340,
+    "share_of_lines": 0.2168,
+    "metric_lines_by_kind": {
+     "stream_finished": 60,
+     "fallback": 32,
+     "admission_admit": 27,
+     "dispatch": 26,
+     "dispatch_denied": 1,
+     "admission_reject": 10,
+     "measured_cache_abort": 2
+    }
+   },
+   "turns": {
+    "local": 392,
+    "remote": 1416,
+    "total": 1808,
+    "local_share": 0.2168,
+    "local_per_hour": 130.667,
+    "remote_per_hour": 472.0,
+    "error_streams": 6
+   },
+   "sessions": {
+    "active_sessions": 38,
+    "sessions_with_transitions": 21,
+    "share_sessions_with_transitions": 0.553,
+    "transitions_total": 187,
+    "local_to_remote": 99,
+    "remote_to_local": 88,
+    "transitions_per_active_session": 4.921,
+    "transitions_per_100_turns": 10.343,
+    "completed_turns_in_sessions": 1808
+   },
+   "fallbacks": {
+    "total": 992,
+    "per_hour": 330.667,
+    "by_reason": {
+     "local_concurrency_limit": {
+      "count": 749,
+      "per_hour": 249.667
+     },
+     "local_admission_guard": {
+      "count": 109,
+      "per_hour": 36.333
+     },
+     "resident_prefix_insufficient": {
+      "count": 92,
+      "per_hour": 30.667
+     },
+     "local_lease_active": {
+      "count": 17,
+      "per_hour": 5.667
+     },
+     "tenant_limit": {
+      "count": 11,
+      "per_hour": 3.667
+     },
+     "post_deadline_terminal": {
+      "count": 6,
+      "per_hour": 2.0
+     },
+     "context_too_large": {
+      "count": 3,
+      "per_hour": 1.0
+     },
+     "eta_exceeds_budget": {
+      "count": 3,
+      "per_hour": 1.0
+     },
+     "HTTP": {
+      "count": 1,
+      "per_hour": 0.333
+     },
+     "prefill_thrash_cooldown": {
+      "count": 1,
+      "per_hour": 0.333
+     }
+    }
+   },
+   "admission": {
+    "admits": 515,
+    "rejects": 254,
+    "rejects_per_hour": 84.667,
+    "reject_reasons": {
+     "prefill_budget_exceeded": 242,
+     "eta_exceeds_budget": 7,
+     "eta_exceeds_budget_direct": 5
+    },
+    "cold_priced_prefill_budget_rejects": 242,
+    "cold_priced_prefill_budget_per_hour": 80.667,
+    "cold_share_of_rejects": 0.9528
+   },
+   "restores": {
+    "window_start": "2026-12-14 18:47:00",
+    "window_end": "2026-12-14 21:46:59",
+    "outcomes": {
+     "success": 31
+    },
+    "attempts": 31,
+    "hit_rate": 1.0,
+    "success_rate_of_attempted": 1.0,
+    "sessions": 4,
+    "success_sessions": 4,
+    "skipped_reasons": {},
+    "virtual_slot_turn_ends": 0,
+    "local_share": {
+     "<34k": {
+      "total": 0,
+      "local": 0,
+      "share": null,
+      "baseline": null
+     },
+     "34-64k": {
+      "total": 144,
+      "local": 96,
+      "share": 0.6666666666666666,
+      "baseline": 0.4
+     },
+     "64-128k": {
+      "total": 80,
+      "local": 66,
+      "share": 0.825,
+      "baseline": 0.32
+     },
+     "128-200k": {
+      "total": 53,
+      "local": 10,
+      "share": 0.18867924528301888,
+      "baseline": 0.1
+     },
+     ">200k": {
+      "total": 18,
+      "local": 8,
+      "share": 0.4444444444444444,
+      "baseline": 0.0
+     }
+    }
+   },
+   "queue_wait_ms": {
+    "n": 394,
+    "p50": 1.0,
+    "p90": 1.9,
+    "p99": 3.107,
+    "max": 4.5,
+    "over_100ms": 0,
+    "over_1s": 0,
+    "over_10s": 0
+   },
+   "dispatch": {
+    "total": 394,
+    "cache_state": {
+     "warm": 177,
+     "restored": 101,
+     "cold": 109,
+     "unknown": 7
+    },
+    "cache_state_share": {
+     "warm": 0.4492,
+     "restored": 0.2563,
+     "cold": 0.2766,
+     "unknown": 0.0178
+    }
+   },
+   "evictions": {
+    "after_acceptance_total": 17,
+    "after_acceptance_per_hour": 5.667,
+    "after_acceptance_by_reason": {
+     "measured_cache_deficit": 10,
+     "prefill_eta_exceeded": 7
+    },
+    "measured_cache_abort": 26
+   },
+   "counters": {
+    "local_dispatch_denied": 26,
+    "local_dispatch_yield_lines": 0,
+    "abandoned_slot_drain": 13,
+    "measured_cache_abort": 26
+   },
+   "unfiltered": {
+    "turns_local": 418,
+    "turns_remote": 1450,
+    "error_streams": 6,
+    "fallbacks": 1024,
+    "admission_rejects": 264,
+    "cold_priced_prefill_budget_rejects": 252,
+    "dispatches": 420,
+    "evictions_after_acceptance": 17,
+    "sessions": 3629
+   },
+   "analyzer_all_sessions": {
+    "window_start": "2026-12-14 18:47:00",
+    "window_end": "2026-12-14 21:47:00",
+    "session_scope": "all_sessions",
+    "local_requests": 426,
+    "remote_requests": 1454,
+    "prefill_budget_refusals": 252,
+    "local_admission_admit": 163,
+    "local_admission_reject": 264,
+    "local_admission_reject_enforced": 264,
+    "local_idle_admit": 0,
+    "local_evictions": 46,
+    "local_evictions_after_acceptance": 17,
+    "local_evictions_after_acceptance_by_reason": {
+     "measured_cache_deficit": 10,
+     "prefill_eta_exceeded": 7
+    },
+    "residency_decisions": 302,
+    "residency_measured_decisions": 247,
+    "residency_resident_admits": 187,
+    "fallback_events": 1027,
+    "prefill_deadline_events": 0,
+    "local_busy": {
+     "avg_concurrency": 1.62,
+     "avg_stream_duration_seconds": 38.4,
+     "busy_pct": 92.3,
+     "busy_seconds": 9963.4,
+     "cheap_busy_seconds": 0.0,
+     "cheap_window_seconds": 0.0,
+     "decode_busy_seconds": 9169.0,
+     "definition": "dispatch_to_finish",
+     "fast_busy_seconds": 9963.4,
+     "fast_window_seconds": 10800.0,
+     "idle_pct": 7.7,
+     "idle_seconds": 836.6,
+     "lower_bound_label": "decode-only union (Stream started \u2192 Stream finished)",
+     "peak_concurrency": 2,
+     "pre_window_unfinished": 76,
+     "prefill_busy_seconds": 794.4,
+     "prefill_extended_streams": 420,
+     "prefill_vs_decode": {
+      "combined_slot_seconds": 16136.6,
+      "decode": {
+       "max_seconds": 467.5,
+       "p10": 4.9,
+       "p50": 13.9,
+       "p90": 79.5,
+       "pct": 85.7,
+       "samples": 418,
+       "slot_seconds": 13821.6,
+       "unknown_streams": 8
+      },
+      "prefill": {
+       "max_seconds": 96.9,
+       "p10": 0.5,
+       "p50": 1.9,
+       "p90": 14.3,
+       "pct": 14.3,
+       "samples": 420,
+       "slot_seconds": 2315.0,
+       "unknown_streams": 6
+      },
+      "unit": "slot-seconds"
+     },
+     "streams": 420,
+     "total_compute_seconds": 16146.1,
+     "unfinished_streams": 10,
+     "upper_bound_label": "dispatch \u2192 finish union (prefill + decode)",
+     "window_seconds": 10800.0
+    },
+    "restarts": {
+     "proxy_restarts_in_window": 2,
+     "backend_restarts_in_window": 0,
+     "restart_free": false
+    }
+   }
+  },
+  "after": {
+   "window": {
+    "start": "2026-12-16 00:32:00",
+    "end": "2026-12-17 00:32:00",
+    "hours": 24.0
+   },
+   "coverage": {
+    "complete": true,
+    "gaps": [],
+    "window_start_gap_seconds": 0.0,
+    "window_end_gap_seconds": 2.0,
+    "segments": [
+     {
+      "file": "proxy.log.2026-12-16_00",
+      "first": "2026-12-16 00:32:00",
+      "last": "2026-12-16 06:31:48",
+      "lines": 72785
+     },
+     {
+      "file": "proxy.log.2026-12-16_06",
+      "first": "2026-12-16 06:32:02",
+      "last": "2026-12-16 12:32:01",
+      "lines": 56942
+     },
+     {
+      "file": "proxy.log.2026-12-16_12",
+      "first": "2026-12-16 12:32:04",
+      "last": "2026-12-16 18:32:03",
+      "lines": 93491
+     },
+     {
+      "file": "proxy.log-2026-12-17_00",
+      "first": "2026-12-16 18:32:04",
+      "last": "2026-12-16 23:59:58",
+      "lines": 44189
+     },
+     {
+      "file": "proxy.log.2026-12-16_18",
+      "first": "2026-12-17 00:00:01",
+      "last": "2026-12-17 00:31:58",
+      "lines": 2330
+     }
+    ],
+    "lines_covered": 269737
+   },
+   "restarts": {
+    "proxy_restart_markers": [],
+    "proxy_restart_free": true
+   },
+   "synthetic": {
+    "prefixes": [
+     "audit-"
+    ],
+    "excluded": true,
+    "sessions": 16421,
+    "lines": 37153,
+    "share_of_lines": 0.1377,
+    "metric_lines_by_kind": {
+     "admission_admit": 107,
+     "dispatch": 81,
+     "stream_finished": 180,
+     "measured_cache_abort": 8,
+     "eviction_after_acceptance": 4,
+     "admission_reject": 36,
+     "fallback": 90,
+     "dispatch_denied": 21,
+     "abandoned_slot_drain": 3
+    }
+   },
+   "turns": {
+    "local": 1844,
+    "remote": 6490,
+    "total": 8334,
+    "local_share": 0.2213,
+    "local_per_hour": 76.833,
+    "remote_per_hour": 270.417,
+    "error_streams": 44
+   },
+   "sessions": {
+    "active_sessions": 148,
+    "sessions_with_transitions": 90,
+    "share_sessions_with_transitions": 0.608,
+    "transitions_total": 1017,
+    "local_to_remote": 530,
+    "remote_to_local": 487,
+    "transitions_per_active_session": 6.872,
+    "transitions_per_100_turns": 12.206,
+    "completed_turns_in_sessions": 8332
+   },
+   "fallbacks": {
+    "total": 5550,
+    "per_hour": 231.25,
+    "by_reason": {
+     "resident_prefix_insufficient": {
+      "count": 2416,
+      "per_hour": 100.667
+     },
+     "local_concurrency_limit": {
+      "count": 1662,
+      "per_hour": 69.25
+     },
+     "local_admission_guard": {
+      "count": 865,
+      "per_hour": 36.042
+     },
+     "context_too_large": {
+      "count": 287,
+      "per_hour": 11.958
+     },
+     "local_lease_active": {
+      "count": 188,
+      "per_hour": 7.833
+     },
+     "post_deadline_terminal": {
+      "count": 53,
+      "per_hour": 2.208
+     },
+     "tenant_limit": {
+      "count": 42,
+      "per_hour": 1.75
+     },
+     "HTTP": {
+      "count": 15,
+      "per_hour": 0.625
+     },
+     "large_context_bypass": {
+      "count": 11,
+      "per_hour": 0.458
+     },
+     "empty_response": {
+      "count": 6,
+      "per_hour": 0.25
+     },
+     "measured_cache_deficit": {
+      "count": 2,
+      "per_hour": 0.083
+     },
+     "prefill_thrash_cooldown": {
+      "count": 2,
+      "per_hour": 0.083
+     },
+     "eta_exceeds_budget": {
+      "count": 1,
+      "per_hour": 0.042
+     }
+    }
+   },
+   "admission": {
+    "admits": 2394,
+    "rejects": 1700,
+    "rejects_per_hour": 70.833,
+    "reject_reasons": {
+     "prefill_budget_exceeded": 1442,
+     "eta_exceeds_budget_direct": 122,
+     "prefill_eta_exceeds_capacity": 110,
+     "prefill_eta_exceeds_deadline": 14,
+     "eta_exceeds_budget": 12
+    },
+    "cold_priced_prefill_budget_rejects": 1442,
+    "cold_priced_prefill_budget_per_hour": 60.083,
+    "cold_share_of_rejects": 0.8482
+   },
+   "restores": {
+    "window_start": "2026-12-16 00:32:00",
+    "window_end": "2026-12-17 00:31:59",
+    "outcomes": {
+     "success": 317,
+     "skipped": 6
+    },
+    "attempts": 323,
+    "hit_rate": 0.9814241486068112,
+    "success_rate_of_attempted": 1.0,
+    "sessions": 38,
+    "success_sessions": 36,
+    "skipped_reasons": {
+     "no_prediction": 3,
+     "below_break_even": 3
+    },
+    "virtual_slot_turn_ends": 1199,
+    "local_share": {
+     "<34k": {
+      "total": 0,
+      "local": 0,
+      "share": null,
+      "baseline": null
+     },
+     "34-64k": {
+      "total": 1110,
+      "local": 690,
+      "share": 0.6216216216216216,
+      "baseline": 0.4
+     },
+     "64-128k": {
+      "total": 1659,
+      "local": 742,
+      "share": 0.4472573839662447,
+      "baseline": 0.32
+     },
+     "128-200k": {
+      "total": 845,
+      "local": 128,
+      "share": 0.1514792899408284,
+      "baseline": 0.1
+     },
+     ">200k": {
+      "total": 697,
+      "local": 5,
+      "share": 0.007173601147776184,
+      "baseline": 0.0
+     }
+    }
+   },
+   "queue_wait_ms": {
+    "n": 1837,
+    "p50": 1.1,
+    "p90": 2.5,
+    "p99": 3.7,
+    "max": 49566.8,
+    "over_100ms": 6,
+    "over_1s": 3,
+    "over_10s": 3
+   },
+   "dispatch": {
+    "total": 1837,
+    "cache_state": {
+     "warm": 515,
+     "restored": 668,
+     "cold": 633,
+     "unknown": 21
+    },
+    "cache_state_share": {
+     "warm": 0.2803,
+     "restored": 0.3636,
+     "cold": 0.3446,
+     "unknown": 0.0114
+    }
+   },
+   "evictions": {
+    "after_acceptance_total": 180,
+    "after_acceptance_per_hour": 7.5,
+    "after_acceptance_by_reason": {
+     "prefill_eta_exceeded": 109,
+     "measured_cache_deficit": 71
+    },
+    "measured_cache_abort": 176
+   },
+   "counters": {
+    "local_dispatch_denied": 277,
+    "local_dispatch_yield_lines": 57,
+    "abandoned_slot_drain": 95,
+    "measured_cache_abort": 176
+   },
+   "unfiltered": {
+    "turns_local": 1925,
+    "turns_remote": 6585,
+    "error_streams": 48,
+    "fallbacks": 5640,
+    "admission_rejects": 1736,
+    "cold_priced_prefill_budget_rejects": 1467,
+    "dispatches": 1918,
+    "evictions_after_acceptance": 184,
+    "sessions": 16787
+   },
+   "analyzer_all_sessions": {
+    "window_start": "2026-12-16 00:32:00",
+    "window_end": "2026-12-17 00:32:00",
+    "session_scope": "all_sessions",
+    "local_requests": 1967,
+    "remote_requests": 6578,
+    "prefill_budget_refusals": 1467,
+    "local_admission_admit": 1764,
+    "local_admission_reject": 1736,
+    "local_admission_reject_enforced": 1736,
+    "local_idle_admit": 447,
+    "local_evictions": 190,
+    "local_evictions_after_acceptance": 184,
+    "local_evictions_after_acceptance_by_reason": {
+     "measured_cache_deficit": 71,
+     "prefill_eta_exceeded": 113
+    },
+    "residency_decisions": 4366,
+    "residency_measured_decisions": 3739,
+    "residency_resident_admits": 1610,
+    "fallback_events": 5715,
+    "prefill_deadline_events": 0,
+    "local_busy": {
+     "avg_concurrency": 1.34,
+     "avg_stream_duration_seconds": 34.2,
+     "busy_pct": 56.6,
+     "busy_seconds": 48890.9,
+     "cheap_busy_seconds": 15203.5,
+     "cheap_window_seconds": 32400.0,
+     "decode_busy_seconds": 42606.1,
+     "definition": "dispatch_to_finish",
+     "fast_busy_seconds": 33687.4,
+     "fast_window_seconds": 54000.0,
+     "idle_pct": 43.4,
+     "idle_seconds": 37509.1,
+     "lower_bound_label": "decode-only union (Stream started \u2192 Stream finished)",
+     "peak_concurrency": 4,
+     "pre_window_unfinished": 117,
+     "prefill_busy_seconds": 6284.8,
+     "prefill_extended_streams": 1918,
+     "prefill_vs_decode": {
+      "combined_slot_seconds": 65782.2,
+      "decode": {
+       "max_seconds": 946.3,
+       "p10": 4.9,
+       "p50": 14.3,
+       "p90": 58.7,
+       "pct": 83.6,
+       "samples": 1920,
+       "slot_seconds": 54992.5,
+       "unknown_streams": 47
+      },
+      "prefill": {
+       "max_seconds": 162.4,
+       "p10": 0.5,
+       "p50": 1.8,
+       "p90": 13.9,
+       "pct": 16.4,
+       "samples": 1918,
+       "slot_seconds": 10789.7,
+       "unknown_streams": 49
+      },
+      "unit": "slot-seconds"
+     },
+     "streams": 1919,
+     "total_compute_seconds": 65675.8,
+     "unfinished_streams": 50,
+     "upper_bound_label": "dispatch \u2192 finish union (prefill + decode)",
+     "window_seconds": 86400.0
+    },
+    "restarts": {
+     "proxy_restarts_in_window": 0,
+     "backend_restarts_in_window": 0,
+     "restart_free": true
+    }
+   }
+  }
+ },
+ "comparison": {
+  "local_turn_share": {
+   "before": 0.2168,
+   "after": 0.2213,
+   "delta_pp": 0.45
+  },
+  "local_turns_per_hour": {
+   "before": 130.667,
+   "after": 76.833,
+   "change_pct": -41.2
+  },
+  "remote_turns_per_hour": {
+   "before": 472.0,
+   "after": 270.417,
+   "change_pct": -42.7
+  },
+  "fallback_per_hour": {
+   "before": 330.667,
+   "after": 231.25,
+   "change_pct": -30.1
+  },
+  "fallback_by_reason": {
+   "HTTP": {
+    "before_per_hour": 0.333,
+    "after_per_hour": 0.625,
+    "change_pct": 87.7,
+    "before_count": 1,
+    "after_count": 15
+   },
+   "context_too_large": {
+    "before_per_hour": 1.0,
+    "after_per_hour": 11.958,
+    "change_pct": 1095.8,
+    "before_count": 3,
+    "after_count": 287
+   },
+   "empty_response": {
+    "before_per_hour": 0.0,
+    "after_per_hour": 0.25,
+    "change_pct": null,
+    "before_count": 0,
+    "after_count": 6
+   },
+   "eta_exceeds_budget": {
+    "before_per_hour": 1.0,
+    "after_per_hour": 0.042,
+    "change_pct": -95.8,
+    "before_count": 3,
+    "after_count": 1
+   },
+   "large_context_bypass": {
+    "before_per_hour": 0.0,
+    "after_per_hour": 0.458,
+    "change_pct": null,
+    "before_count": 0,
+    "after_count": 11
+   },
+   "local_admission_guard": {
+    "before_per_hour": 36.333,
+    "after_per_hour": 36.042,
+    "change_pct": -0.8,
+    "before_count": 109,
+    "after_count": 865
+   },
+   "local_concurrency_limit": {
+    "before_per_hour": 249.667,
+    "after_per_hour": 69.25,
+    "change_pct": -72.3,
+    "before_count": 749,
+    "after_count": 1662
+   },
+   "local_lease_active": {
+    "before_per_hour": 5.667,
+    "after_per_hour": 7.833,
+    "change_pct": 38.2,
+    "before_count": 17,
+    "after_count": 188
+   },
+   "measured_cache_deficit": {
+    "before_per_hour": 0.0,
+    "after_per_hour": 0.083,
+    "change_pct": null,
+    "before_count": 0,
+    "after_count": 2
+   },
+   "post_deadline_terminal": {
+    "before_per_hour": 2.0,
+    "after_per_hour": 2.208,
+    "change_pct": 10.4,
+    "before_count": 6,
+    "after_count": 53
+   },
+   "prefill_thrash_cooldown": {
+    "before_per_hour": 0.333,
+    "after_per_hour": 0.083,
+    "change_pct": -75.1,
+    "before_count": 1,
+    "after_count": 2
+   },
+   "resident_prefix_insufficient": {
+    "before_per_hour": 30.667,
+    "after_per_hour": 100.667,
+    "change_pct": 228.3,
+    "before_count": 92,
+    "after_count": 2416
+   },
+   "tenant_limit": {
+    "before_per_hour": 3.667,
+    "after_per_hour": 1.75,
+    "change_pct": -52.3,
+    "before_count": 11,
+    "after_count": 42
+   }
+  },
+  "cold_priced_prefill_budget_per_hour": {
+   "before": 80.667,
+   "after": 60.083,
+   "change_pct": -25.5
+  },
+  "cold_share_of_rejects": {
+   "before": 0.9528,
+   "after": 0.8482,
+   "delta_pp": -10.46
+  },
+  "restore_hit_rate": {
+   "before": 1.0,
+   "after": 0.9814241486068112
+  },
+  "evictions_after_acceptance_per_hour": {
+   "before": 5.667,
+   "after": 7.5,
+   "change_pct": 32.3
+  },
+  "transitions_per_100_turns": {
+   "before": 10.343,
+   "after": 12.206,
+   "delta": 1.863
+  }
+ }
+}

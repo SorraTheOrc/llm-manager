@@ -24,8 +24,10 @@ python -m proxy.benchmarks.compare_results baseline_<timestamp>.json candidate_<
 | File | Purpose |
 |------|---------|
 | `run_benchmark.py` | Main benchmark runner — executes requests against the proxy and records metrics |
+| `quality_smoke.py` | Objective quality smoke set (exact answers, JSON, executable Python, diff) |
 | `compare_results.py` | Delta computation and gating policy checker |
 | `prometheus_snapshot.sh` | Helper that polls `/admin/metrics` and GPU/system memory endpoints during runs |
+| `slot_save_restore_benchmark.py` | Slot KV save/restore measurement core (native-token fixtures 38K/72K/100K/124K) |
 | `README.md` | This file — gating policy and usage documentation |
 
 ## Requirements
@@ -73,11 +75,12 @@ python -m proxy.benchmarks.run_benchmark --candidate \
 | `--config` | — | Path to `models.ini` (for quantization info) |
 | `--output` | `<run_type>_<timestamp>.json` | Output file path |
 | `--base-url` | `http://localhost:8000` | Proxy base URL |
-| `--model` | `plan` | Model name to benchmark. Use a configured alias (`plan`, `author`, `code`) — `Qwen3` does NOT resolve to a model config, so requests bypass `proxy_with_fallback` smart routing (no routing clamp, no remote fallback) and are dispatched directly to local. |
+| `--model` | `plan` | Model name to benchmark. Use a configured alias (`plan`, `author`, `code`) — `Qwen` does NOT resolve to a model config, so requests bypass `proxy_with_fallback` smart routing (no routing clamp, no remote fallback) and are dispatched directly to local. |
 | `--num-requests` | `5` | Number of requests to send |
 | `--concurrency` | `1` | Concurrent request count |
 | `--max-tokens` | `128` | Max tokens per response |
 | `--timeout` | `60.0` | Request timeout (seconds) |
+| `--stream-ttft` | OFF | Measure first-byte latency from a streaming response (real first content delta). Without it TTFT is estimated from the total duration; every JSON records `ttft_mode` / `summary.ttft_source` so a run says how it was measured. |
 | `--prompts` | — | JSON file with prompts array |
 | `--snapshot-script` | — | Path to `prometheus_snapshot.sh` |
 
@@ -104,6 +107,24 @@ python -m proxy.benchmarks.compare_results baseline.json candidate.json \
 | 0 | All gates passed |
 | 1 | One or more gates failed |
 | 2 | Inconclusive (missing data) |
+
+### quality_smoke.py
+
+Objective before/after quality check for a model or quantisation change. Seven
+deterministic (temperature 0, thinking off) cases cover arithmetic, JSON
+validity, an executable Python function, instruction following, reasoning
+suppression and a unified diff; each answer is checked mechanically, never judged
+by another model. Replay the same set against the baseline and the candidate and
+compare the artefacts.
+
+```bash
+python -m proxy.benchmarks.quality_smoke --base-url http://localhost:8000 \
+    --model Qwen --output qwen4-smoke.json
+```
+
+Exit code 0 = every check passed, 1 = one or more failed (each failure carries
+its objective reason), 2 = endpoint unusable. Results are written as JSON
+(`config`, per-case `passed`/`reason`/`content`, `summary.pass_rate`).
 
 ### prometheus_snapshot.sh
 
@@ -291,7 +312,7 @@ production instrumentation:
 | Metric | Source | JSON key |
 |--------|--------|----------|
 | Queue-timeout count / rate | Proxy log parsing of the `contention_queue_fallback_after_queue` and `contention_queue_dispatch` markers in the run window (reusing `contention_queue_simulation`). The rate is `timeout / (dispatch + timeout)`. | `contention.queue_timeout_count`, `contention.queue_timeout_rate` |
-| Local stream share | Per-request `X-Resolved-Model` response header; the fraction of completed streams served by a local provider (`local/…`, `local-qwen3/…`). | `contention.local_stream_share`, `contention.local_stream_count`, `contention.observed_stream_count` |
+| Local stream share | Per-request `X-Resolved-Model` response header; the fraction of completed streams served by a local provider (`local/…`, `local-qwen/…`). | `contention.local_stream_share`, `contention.local_stream_count`, `contention.observed_stream_count` |
 | Peak local concurrency | Per-request start/end windows (recorded on every request); the max number of local streams that ran at the same time. LP-0MVLHNEDO008FTBH AC3 requires ≥ 2 for a valid warm-concurrency sample. | `contention.max_concurrent_local_streams` |
 | Local quarantine episodes | `/health` snapshots taken during the run (sampling is on by default; disable with `--no-health-samples`); a count of transitions from a known-available local backend into `self_healing_in_progress` / `gpu_wedge_detected` / `llama_server_running=false` / `backend_reachable=false`. | `contention.quarantine_episode_count`, `contention.health_samples` |
 
@@ -314,7 +335,7 @@ python -c "import json; d=json.load(open('benchmark-results/slot_benchmark_repor
 ### Measured findings (ctx-size eval F2/F3, 2026-08-04)
 
 1. **Routing-estimate tokenizer mismatch**: the large-prompt fixtures (seeded
-   prose, `large_prompts.json`) tokenize ~1.69x higher under Qwen3's native
+   prose, `large_prompts.json`) tokenize ~1.69x higher under Qwen's native
    tokenizer than tiktoken cl100k estimates (90930 chars → est 22732, actual
    38529). Prompts can pass the routing clamp yet exceed the KV slot → llama-server
    HTTP 400 → remote fallback. See `docs/llama-router.md`.
@@ -332,7 +353,7 @@ python -c "import json; d=json.load(open('benchmark-results/slot_benchmark_repor
 
 Reproducible via `python3 proxy/benchmarks/kv_memory_table.py` (or `--json`).
 Method: q8_0 KV per-token cost measured from llama-server logs
-(1362.7 MiB / 131072 total ctx cells); model Qwen3 35B Q5_K_M = 24.7 GiB;
+(1362.7 MiB / 131072 total ctx cells); model Qwen 35B Q5_K_M = 24.7 GiB;
 ~87 GiB available (124 GiB total, measured across F2/F3 run snapshots):
 
 ```
@@ -383,6 +404,144 @@ restarts). Triage of every recorded error in `benchmark-results/F3_candidates/`:
 The 503 `backend_unavailable` path itself is code-verified
 (`proxy/proxy/backend_health.py`, `proxy/proxy/router_helpers.py`) and
 test-covered (`proxy/tests/test_backend_resilience.py`).
+
+### slot_save_restore_benchmark.py (slot save/restore measurement core)
+
+The reusable measurement core behind the virtual-slot spike
+(LP-0MVGD9ZKI004ETTE, slice LP-0MVKU0RG0002WWF2). Every later save/restore
+measurement child drives this module instead of growing its own plumbing: it
+builds native-token prompts, drives llama-server's slot endpoints directly,
+issues a deterministic completion on the restored slot, and records failures as
+measurement outcomes rather than retrying them away.
+
+#### Fixtures (exact native token sizes)
+
+Four bands — **38K, 72K, 100K, 124K** — sized with the project's own tokenizer
+registry (`proxy.tokenizers.get_tokenizer` via the model's `tokenizer:` key in
+`config.yaml`, the same resolution the request path uses), so a "38K" fixture
+really is 38 000 Qwen tokens rather than a chars/4 guess. Each fixture leads
+with a unique salt so two bands (or two runs) can never share a KV prefix. The
+fitting loop measures, adjusts and refuses to undershoot: a band that cannot
+reach its target makes `--dry-run` **fail loudly** (exit 1, naming the band).
+
+```bash
+# Offline: validate the four fixture sizes — no llama-server, no GPU, no proxy
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run --json
+
+# A subset, or explicit token counts
+python3 -m proxy.benchmarks.slot_save_restore_benchmark --dry-run --bands 38k,100k
+```
+
+#### Live run
+
+```bash
+python3 -m proxy.benchmarks.slot_save_restore_benchmark \
+    --base-url http://127.0.0.1:8080 --slot-id 0 --model Qwen \
+    --run-label bands-2026-01-01
+```
+
+Per band the harness issues `POST /slots/{slot-id}?action=save`, then
+`?action=restore`, then one `max_tokens: 1` completion pinned to the restored
+slot (`id_slot`, `cache_prompt: true`). The save/restore payload is
+`{"filename": <basename>}` (plus `model`), mirroring
+`proxy/proxy/session.py::_call_slot_endpoint`; each request carries the live
+adaptive timeout `min(3.0 + 0.0015 × tokens, 60)` from `config.yaml`.
+
+#### Results and the hit signal
+
+Results are append-only artifacts under `proxy/benchmarks/results/<run-label>/`:
+`raw.json` (one row per attempt: `outcome`, `elapsed_s`, `timeout_s`, `slot_id`,
+`filename`, and — when the completion ran — `prompt_n`, `prompt_total`,
+`cached_tokens`, `cached_ratio`) plus a markdown `report.md`. Override the root
+with `--output-dir`; the harness code can live in a worktree via
+`LLAMA_PROXY_BENCHMARK_ROOT` while operating on the live checkout's config.
+
+The hit signal is token based, never latency based:
+`cached_tokens = prompt_total - timings.prompt_n`, where `prompt_total` is the
+completion's `usage.prompt_tokens` (falling back to the fixture's native count)
+and `prompt_n` is what llama-server actually reprocessed. A zero-prefill
+completion (`prompt_n == 0`) is a full hit (`cached_ratio` 1.0). llama-server's
+save/restore response echo (`n_saved` / `n_restored`, `timings.save_ms` /
+`restore_ms`) is recorded as `server_tokens` / `server_ms` when present, so the
+harness needs neither that echo nor wall-clock timing to decide a hit; the
+llama-server log line (`prompt_save: ... length N`) remains a third check.
+
+A failed attempt is recorded with its outcome (`ok | http_error | timeout |
+exception | skipped`) and **never retried**: a retry would silently replace a
+timeout with a success. A failed save skips its restore and completion; a
+restore whose snapshot file is absent is `skipped` with
+`error=snapshot_missing`, mirroring `_restore_slot_snapshot`. The run continues
+to the next band. Save/restore requests are strictly serial per slot (llama-server
+serialises KV copies anyway), so a run is always safe to abort.
+
+#### Caveats inherited from the slot-count verdict
+
+The validity caveats of `docs/slot-count-verdict-lp-0mv9ungeb009xuz5.md` apply
+here: a live run only measures local behaviour when the local dispatch lease is
+held by the benchmark itself (otherwise requests queue-timeout to a remote
+provider), GPU memory capture on this host is unreliable (~0.2 GB readings) and
+non-available values are reported rather than hidden, and per-slot KV memory is
+read from the snapshot's own `n_written` echo, not inferred. The module is an
+analysis tool: no production module imports it (guard test), and its import
+graph stays stdlib + `httpx` (no request-path module is pulled in).
+
+### Chunked cache reuse mode (`--mode cache-reuse`)
+
+LP-0MXI5Z0FA005QQGE measures llama-server's per-request `n_cache_reuse`
+chunked KV reuse on the hybrid build without changing launch config or
+routing. The driver is the same harness; the pure arithmetic lives in
+`proxy/benchmarks/cache_reuse.py`.
+
+```bash
+cd proxy
+python3 -m benchmarks.slot_save_restore_benchmark --mode cache-reuse \
+    --base-url http://127.0.0.1:8080 --slot-id 0 --second-slot-id 1 \
+    --model Qwen --bands 4096 --thresholds 64,256,1024 \
+    --llama-log /var/log/llama-proxy/llama-server.log \
+    --run-label cache-reuse-2026-12-17
+```
+
+What it measures, in order:
+
+1. **Correctness gate (AC1).** For every shape and threshold, a pinned
+   completion (temperature 0, fixed seed, `max_tokens` > 1) is run with
+   `n_cache_reuse=0` and with the threshold; the generated content and
+   reasoning content must be identical. Any mismatch (or a comparison that
+   could not be made) fails the run, exits non-zero and records the offending
+   prompt plus its sha256 in the artifact.
+2. **Reuse fraction (AC2).** Per `(shape, target_tokens, threshold)` cell,
+   cached-token terms are reported against the reuse-off baseline measured in
+   the same run (never across runs). The baseline is rebuilt from a clean slot
+   state for every threshold.
+3. **Shift cost (AC3).** Mean/median baseline prompt time (the re-prefill
+   cost), reuse-on prompt time (shift + residual prefill), avoided re-prefill
+   time, estimated shift overhead and net prompt time saved are reported side by
+   side.
+4. **Log-confirmed chunks (AC4).** Every replay records the llama-server log
+   byte span around the request; `reusing chunk with size N, shifting KV
+   cache ...` lines are parsed with their offsets and slot id and attributed to
+   exactly one attempt. Unattributed markers are surfaced in the artifact.
+5. **Go/no-go (AC5).** The recommendation names the chosen threshold and the
+   evidence, or records the failure mode (`correctness_gate_failed`,
+   `no_chunk_reuse_observed`, `shift_cost_exceeds_savings`) so it is not
+   retried blindly.
+
+Shapes: the invalidation item's `exact_replay`, `one_turn_extension`,
+`prefix_drift`, `cold_control` and `cross_slot`, plus `removed_mid_block` — the
+chunk-reuse-positive shape where the cached prompt carries an extra middle span
+the new prompt omits, so llama-server advances past the span and shifts the
+matching suffix into place. `prefix_drift` changes the head of the new prompt
+(the new head's tokens are not in the cached prompt), so it tests whether
+chunked reuse helps that shape at all rather than assuming it does.
+
+Artifacts: `results/<run-label>/cache_reuse.json` and
+`cache-reuse-report.md`; the llama-server `build_info` is read from `/props`
+and recorded in the artifact. The run is read-only against
+`/var/log/llama-proxy/` and changes no launch config or routing. The first
+measured run (build `b13115-98c7da373`) returned NO-GO with failure mode
+`cache_reuse_unsupported` (M-RoPE makes `get_can_shift()` false); see
+`docs/dev/chunked-cache-reuse.md`.
 
 ## Gating Policy
 
@@ -467,7 +626,7 @@ curl -s http://127.0.0.1:8000/health
 python -m proxy.benchmarks.run_benchmark --baseline --output baseline.json
 
 # Step 3: Modify config (e.g., change quantization in models.ini)
-# Change hf-repo from Q5_K_M to Q4_K_M for Qwen3
+# Change hf-repo from Q5_K_M to Q4_K_M for Qwen
 
 # Step 4: Restart proxy to pick up new config
 # Restart proxy (kill and re-run start-proxy.sh)
@@ -491,7 +650,7 @@ cat report.md
 {
   "config": {
     "run_type": "baseline",
-    "model": "Qwen3",
+    "model": "Qwen",
     "prompts": ["..."],
     "num_requests": 5,
     "quantization": "Q5_K_M",

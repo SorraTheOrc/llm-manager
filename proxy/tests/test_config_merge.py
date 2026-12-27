@@ -128,7 +128,7 @@ class TestLoadConfig:
 
         cfg = load_config()
         assert cfg == _base_config()
-        assert cfg["server"]["session_slot_pool_size"] == 2
+        assert cfg["server"]["session_slot_pool_size"] == 4
 
     def test_explicit_path_loads_that_file_raw(self, monkeypatch, tmp_path):
         from proxy.utils import load_config
@@ -236,13 +236,13 @@ class TestMergedConfigSha256:
         base.write_text("server:\n  x: 1\n", encoding="utf-8")
         models_ini = tmp_path / "models.ini"
         models_ini.write_text(
-            "[global]\nngl=99\n\n[gpt120]\nhf-repo=Unsloth/gpt-oss-120b-GGUF:Q5_K_M\n",
+            "[global]\nngl=99\n\n[Qwen]\nhf-repo=unsloth/Qwen3.6-35B-A3B-GGUF:Q5_K_M\n",
             encoding="utf-8",
         )
 
         with_big_model = merged_config_sha256(base, base)
 
-        # The operator mitigation of 2026-11-02: remove the 120B preset.
+        # The operator mitigation of 2026-11-02: remove the extra preset.
         models_ini.write_text("[global]\nngl=99\n", encoding="utf-8")
         without_big_model = merged_config_sha256(base, base)
 
@@ -272,7 +272,7 @@ class TestMergedConfigSha256:
         base = proxy_dir / "config.yaml"
         base.write_text("server:\n  x: 1\n", encoding="utf-8")
         presets = tmp_path / "elsewhere.ini"
-        presets.write_text("[qwen3]\nctx-size=65536\n", encoding="utf-8")
+        presets.write_text("[qwen]\nctx-size=65536\n", encoding="utf-8")
 
         assert merged_config_sha256(
             base, base, models_ini_path=presets

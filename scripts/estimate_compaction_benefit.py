@@ -131,6 +131,14 @@ ROUTING = {
 
 # ---------------------------------------------------------------------------
 # Compaction constants (proxy/config.yaml, proxy/proxy/compaction.py).
+#
+# These describe the 2026-11-01 basis the committed register
+# (docs/dev/compaction-benefit-estimate-2026-11-01.json) was generated against,
+# including the dedicated small summariser backend that existed then. They are
+# kept verbatim so ``--check`` still reproduces that dated record; the live
+# binding moved to the chat preset in LP-0MXFC29HM0015GO8 (proxy/config.yaml
+# ``server.summarizer_model``), so a fresh estimate would drop the separate
+# weights/parallel terms.
 # ---------------------------------------------------------------------------
 COMPACTION = {
     "trigger_ratio": 0.0,  # shipped: assembly-time compaction DISABLED

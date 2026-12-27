@@ -268,3 +268,62 @@ def test_queue_wait_release_token_is_distinct_and_countable(script):
     assert split[token]["total"] == 2
     assert split["prefill_eta_exceeded"]["total"] == 1
     assert split[token]["total"] != split["prefill_eta_exceeded"]["total"]
+
+
+# ---------------------------------------------------------------------------
+# LP-0MWM0CSDL008RB1E AC1 — per-reason before-start / mid-prefill cross-tab
+# ---------------------------------------------------------------------------
+
+
+def test_by_reason_rows_carry_the_task_started_phase_cross_tab(split):
+    """Each reason row splits before-start / mid-prefill with user stall + p95.
+
+    Fixture (see FIXTURE_LINES): eta-exceeded is ``task_started=yes`` 30 s
+    (user); stalled is ``task_started=no`` 60 s (audit); umbrella is
+    ``task_started=no`` 20 s (user); deadline is a pre-split line
+    (``unknown``, user 180 s).
+    """
+    rows = split["by_reason"]
+
+    eta_yes = rows["prefill_eta_exceeded"]["by_task_started"]["yes"]
+    assert eta_yes["events"] == 1
+    assert eta_yes["user"] == 1
+    assert eta_yes["user_stall_seconds"] == pytest.approx(30.0)
+    assert eta_yes["user_stall_seconds_per_hour"] == pytest.approx(30.0)
+    assert eta_yes["user_p95"] == pytest.approx(30.0)
+    assert rows["prefill_eta_exceeded"]["by_task_started"]["no"]["events"] == 0
+
+    stalled_no = rows["prefill_stalled"]["by_task_started"]["no"]
+    assert stalled_no["events"] == 1
+    assert stalled_no["user"] == 0
+    assert stalled_no["audit"] == 1
+    assert stalled_no["user_stall_seconds"] == 0.0
+    assert stalled_no["user_p95"] is None
+
+    umbrella_no = rows["no_progress_watchdog"]["by_task_started"]["no"]
+    assert umbrella_no["user"] == 1
+    assert umbrella_no["user_stall_seconds"] == pytest.approx(20.0)
+
+    deadline_unknown = rows["prefill_deadline"]["by_task_started"]["unknown"]
+    assert deadline_unknown["user"] == 1
+    assert deadline_unknown["user_stall_seconds"] == pytest.approx(180.0)
+
+
+def test_phase_cross_tab_is_additive_and_preserves_existing_reason_keys(split):
+    """The new by_task_started cells do not replace any pre-existing key."""
+    eta = split["by_reason"]["prefill_eta_exceeded"]
+    for key in (
+        "events",
+        "share",
+        "user",
+        "audit",
+        "stall_seconds",
+        "stall_seconds_per_hour",
+        "never_started",
+    ):
+        assert key in eta
+    assert set(eta["by_task_started"]) == {"yes", "no", "unknown"}
+    # Σ across phases reconciles to the reason's event base.
+    assert sum(
+        cell["events"] for cell in eta["by_task_started"].values()
+    ) == eta["events"]

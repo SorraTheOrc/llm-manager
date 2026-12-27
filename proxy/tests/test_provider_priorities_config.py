@@ -51,7 +51,7 @@ from proxy.utils import _validate_config, load_config
 CHAIN_MODELS = ("plan", "author", "code")
 
 PLAN_PROVIDER_ORDER = [
-    "local-qwen3",
+    "local-qwen",
     "opencode-go-3",
     "opencode-go-2",
     "opencode-go",
@@ -64,7 +64,7 @@ PLAN_PROVIDER_ORDER = [
 #: the timed ``opencode-go`` accounts (LP-0MVWG4U7F0009LTH) so free tokens are
 #: spent in the opencode gap periods rather than during their windows.
 AUTHOR_CODE_PROVIDER_ORDER = [
-    "local-qwen3",
+    "local-qwen",
     "munitoai-free",
     "opencode-go-3",
     "opencode-go-2",
@@ -82,7 +82,7 @@ COMPACT_PROVIDER_ORDER = ["opencode-go-compact", "deepseek-flash-compact"]
 #: for every priority (the documented legacy default, Q3).
 UNLABELLED_MODELS = {
     "embed": ["local-embed"],
-    "private": ["local-qwen3"],
+    "private": ["local-qwen"],
 }
 
 ALL_LABELLED_MODELS = CHAIN_MODELS + ("compact",)
@@ -351,7 +351,7 @@ class TestValidatePriorityConfig:
 
     def test_validate_config_raises_on_stale_priority_routes(self):
         cfg = load_config()
-        cfg["models"]["plan"]["priority_routes"] = {"low": ["local-qwen3"]}
+        cfg["models"]["plan"]["priority_routes"] = {"low": ["local-qwen"]}
         with pytest.raises(ValueError, match="priorit"):
             _validate_config(cfg)
 

@@ -24,7 +24,7 @@ server:
   llama_router_mode: true
   llama_router_preload:
     - "embeddings"
-    - "qwen3"
+    - "qwen"
   llama_models_max: 2
   max_concurrent_queries: 4
   backend_retry_attempts: 3
@@ -56,7 +56,9 @@ The router exposes:
 
 ## Notes
 
-- `models.ini` must include both the embeddings model and the primary model preset.
+- `models.ini` declares **exactly two** presets (LP-0MXFC29HM0015GO8): the
+  embeddings model and the chat model. Nothing else is served, so no preset
+  is advertised that this host does not budget memory for.
 - `llama_models_max` limits concurrent models and controls LRU eviction.
 - **Startup `current_model` (LP-0MVWBYAGL004BV8X).** After the router preload
   completes, `current_model` is set to the first **non-embed** preset in the
@@ -81,7 +83,7 @@ KV-cache data type is a first-class llama-server preset option, so it is configu
 per-model in `models.ini` (in the model's own section, like `ctx-size`):
 
 ```ini
-[Qwen3]
+[Qwen]
 cache-type-k = q8_0
 cache-type-v = q8_0
 ```
@@ -153,10 +155,10 @@ server:
   # (fast: 0.70 × 258,048 = 180,634 → target ≤ 117K;
   #  cheap: 0.70 × 83,285 = 58,300 → target ≤ 38K).
   compaction_trigger_ratio: 0.70   # default 0.70; 0 disables
-  # Summariser model — reuses the existing local Qwen3 model, no new download.
+  # Summariser model — reuses the existing local Qwen model, no new download.
   summarizer_model:
     type: local
-    llama_model: Qwen3
+    llama_model: Qwen
   summarizer_ctx_size: 8192        # default 8192; summariser KV footprint
   summarizer_max_tokens: 512       # default 512; summary output budget
   # Reasoning suppression for the compaction summarizer (LP-0MU58PBRD004OV1I).
@@ -165,7 +167,7 @@ server:
   # null to use the upstream default. Mapped to reasoning.effort for
   # openai-responses providers.
   summarizer_reasoning_effort: minimal
-  # Disable Qwen3 thinking for the local summarizer (llama-server
+  # Disable Qwen thinking for the local summarizer (llama-server
   # chat_template_kwargs.enable_thinking).
   summarizer_disable_thinking: true
   # Warn-only dry-run mode (LP-0MTGBPICV003JMXI/LP-0MTGBQ01A000ZFT9):
@@ -399,8 +401,8 @@ release-ordering, fail-open and integration coverage.
 The smart-routing clamp (`_effective_large_context_thresholds` in
 `proxy/proxy/provider.py`) estimates prompt tokens with tiktoken (cl100k) via
 `count_text_tokens`. Benchmark measurements (2026-08-04) found tiktoken
-**undercounts Qwen3-native tokens by ~1.69x for dense prose**: a 90930-char
-fixture estimates 22732 tokens but Qwen3's tokenizer produces 38529.
+**undercounts Qwen-native tokens by ~1.69x for dense prose**: a 90930-char
+fixture estimates 22732 tokens but Qwen's tokenizer produces 38529.
 
 Consequences:
 - A prompt can pass the clamp check (est < per_slot − 4096) yet exceed the KV
@@ -412,15 +414,15 @@ Consequences:
 
 Mitigations (implemented in follow-up LP-0MSEGPO77005CYCQ F2/F3, replaced by
 LP-0MSEQ71IF0003FRT):
-- **Native tokenizer (current):** local Qwen3 models carry `tokenizer: qwen3`
-  in `proxy/config.yaml`, loading the vendored Qwen3 `tokenizer.json` via
+- **Native tokenizer (current):** local Qwen models carry `tokenizer: qwen`
+  in `proxy/config.yaml`, loading the vendored Qwen `tokenizer.json` via
   `proxy/proxy/tokenizers.py`. `_get_tokenizer_for_model` in
   `proxy/proxy/provider.py` resolves (tokenizer, multiplier) and is shared by
   the routing estimate (provider.py), the slot-persistence estimate
   (session.py) **and the prompt-assembly compaction trigger**
   (`router_helpers._handle_session`, LP-0MU5A84YU003YOTY), so the routing
   clamp, the persistence cap and the compaction trigger all compare the same
-  exact Qwen3-native token counts (multiplier forced to 1.0 when a native
+  exact Qwen-native token counts (multiplier forced to 1.0 when a native
   tokenizer is active). The server-level `token_estimate_multiplier`
   heuristic was removed — tiktoken+multiplier remains only as a fallback for
   models without a named tokenizer.
@@ -428,7 +430,7 @@ LP-0MSEQ71IF0003FRT):
   Before LP-0MU5A84YU003YOTY the compaction trigger's estimate closure called
   `_estimate_prompt_tokens_for_routing({"messages": msgs})` with **no**
   tokenizer, so it silently fell back to tiktoken while routing used the
-  native Qwen3 tokenizer. The ~1.7× estimator gap meant a session could log
+  native Qwen tokenizer. The ~1.7× estimator gap meant a session could log
   `context_pressure ... ratio=0.73 >= 0.70; consider compacting` (native
   estimate) and then decide `noop`/`below_trigger` because the compaction
   estimate (tiktoken) was under the trigger — the advisory fired but
@@ -473,9 +475,13 @@ context-size check before committing to local, in
    dominates when `slots == 1`. The absolute
    `local_large_context_warm_cache_threshold` is retained as an upper bound;
    a ratio of `0` falls back to the absolute value, and both `0` disables the
-   warm cap. The shipped ratio is `0.4578` (= `120000 / 262144`, raised from
-   `0.3815` by LP-0MVHSET0A008VU95), which resolves to fast 1-slot = 120000,
-   2-slot = 120000, cheap 3-slot = 83285 (the physical clamp binds there).
+   warm cap. The shipped ratio is `0.4578` (raised from `0.3815` by
+   LP-0MVHSET0A008VU95, unchanged by the window raise), which now resolves to
+   1 slot = 300000 and 2 slots = 300000 at the 655,360-token window
+   (`round(0.4578 x 655360) = 300024`, bounded down by the absolute cap), and
+   to 214357 at 3 slots and 159744 at 4 slots (the physical clamp binds at
+   >= 3 slots; 4 slots is the shipped geometry since LP-0MXXWGOKK004NA6U). It
+   resolved to 120000 at the previous 262,144 window.
 
    > **The absolute value and the ratio are a co-change.** Because the
    > absolute warm value only caps the economic ceiling, setting it *above*
@@ -543,7 +549,7 @@ Config keys (both nested under `server:` and flat forms are supported):
 ```yaml
 server:
   local_large_context_cold_cache_threshold: 38000     # cold-cache new-token cap
-  local_large_context_warm_cache_threshold: 120000    # absolute warm upper bound
+  local_large_context_warm_cache_threshold: 300000    # absolute warm upper bound
   local_large_context_economic_ceiling_ratio: 0.4578  # warm scales with model ctx
 ```
 
@@ -555,10 +561,10 @@ server:
 > - `proxy/config.yaml` (authoritative base, default/fallback) — `38000`.
 > - `proxy/config-fast.yaml` — inherits `38000` from the base (fast mode runs
 >   1 slot × 262144 total ctx, LP-0MU03AL730000B5W, so the warm clamp is
->   `min(120000, 262144//1 − 4096 = 258048) = 120000`; recaptures the old
+>   `min(300000, 655360//1 − 4096 = 651264) = 300000`; recaptures the old
 >   (30000, 38000] cold-cache bypass band).
 > - `proxy/config-cheap.yaml` — overrides to `42000` (3 slots → warm resolves
->   to `min(120000, 262144//3 − 4096 = 83285) = 83285`; the 60000 raise failed
+>   to `min(300000, 655360//3 − 4096 = 214357) = 214357`; the 60000 raise failed
 >   guardrails and was reverted to 38000 before the cheap-only raise to 42000
 >   — LP-0MSOMVOPH004ATAK / LP-0MSRM54YO007YG0K / LP-0MSY0V4ZO002ANPL /
 >   LP-0MT50SMU1005ZAD6 / LP-0MT50WCCP000DU00).
@@ -573,14 +579,90 @@ server:
 > ceiling and effective warm/cold thresholds so an operator can confirm the
 > runtime value.
 
+### Slot affinity: the served slot is the owned candidate (`LP-0MXHNBJYD008YTRO`)
+
+A residency measurement is only worth the slot it is measured against.
+Candidate-first admission assigns the session a slot (`proxy/session.py`
+registry, `session._slot_owners`) and measures **that** slot's reusable prefix
+— but until this change the main local dispatch forwarded the client body
+unchanged, so llama.cpp picked the served slot per request (`kv_unified=false`,
+`--parallel N`). The registry entry was fiction: the session owned slot N, a
+different slot served the prompt, and N's KV cache was never reused.
+
+Measured 2026-12-10 (`docs/dev/residency-slot-ownership.md`, H3): **321 of 330**
+measured decisions read `n_past_actual=0` even though the deciding session
+*was* the registry holder, and with contention fully cleared (258/258
+measured) resident admission was still **0** because the measurement read
+zero. `id_slot` previously appeared in one sender only
+(`proxy/compaction_summarizer.py`, for the pinned summariser).
+
+The dispatch now asks for the slot the session owns:
+
+- `proxy/slot_pin.py::pinned_slot_id` reads the ownership registry
+  **read-only** (it never assigns) with the request's endpoint scope first and
+  the whole registry as fallback, so legacy single-server keys keep working.
+- The value is injected as `id_slot` on a **copy** of the parsed body after
+  every other body rewrite and immediately before the send. The recorded /
+  client-visible payload (`body_json`) never gains the key; the persisted
+  session history is unaffected.
+- **No ownership ⇒ no `id_slot`, byte-for-byte.** A session without a registry
+  binding (or a request that is not a JSON body) is forwarded exactly as
+  before, which is also what a client that already set its own `id_slot` sees.
+
+Each `routing_resident_prefix` decision line ends with the additive
+`id_slot_pinned=` field, derived from the same read-only lookup the dispatch
+uses, so the effect is countable per window:
+
+```
+routing_resident_prefix ... slot_candidate=0 new_tokens=… id_slot_pinned=true
+```
+
+**Fail-open (best effort).** llama-server may not support `id_slot` (older
+build) or may reject the pinned slot under contention. On a client-error
+status (`400`/`404`/`422`) whose message names the slot, the dispatch retries
+**once** with the unpinned body — no generation had started, so the retry is
+free of side effects — and logs:
+
+```
+slot_pin_fallback session=<id> slot=<n> status=<code> reason=upstream_rejected endpoint=<url|none>
+```
+
+The client sees the unpinned result; no user-visible error is introduced. Any
+error, unreadable registry or malformed config resolves to the pre-change
+unpinned dispatch.
+
+**Queueing consequence (accepted trade-off).** A pinned slot serialises the
+session's own concurrent requests behind that one slot — the per-slot lock
+(`SlotLockCoordinator`) already serialised them for the owned slot — and
+llama-server may queue a pinned request behind whatever else holds that slot.
+The alternative is not reusing the prefix at all. The eviction and
+prefill-ETA guards are unchanged; if a measured window shows the queueing cost
+outweighs the recovered reuse, set `server.local_slot_pin_enabled: 0` to
+restore the pre-change dispatch and record the trade-off on the work item
+rather than keeping the pin silently.
+
+**Rollback (single flag).** `server.local_slot_pin_enabled: 0` (`false` /
+`off` / `no` accepted; absent or malformed keeps the shipped `true`) restores
+the unpinned dispatch byte-for-byte. No code revert and no restart-ordering
+constraint beyond the usual process restart.
+
+**Head-byte stability is a precondition, not a consequence.** Pinning the
+served slot only recovers a prefix that is still *byte-identical* to what the
+slot holds; llama-server matches the prompt cache from the first token, so one
+volatile byte near the head (a timestamp, a reordered tool list, per-turn
+metadata in the system block) re-prefills everything after it regardless of
+ownership. The audit of every head contributor — with the regression test that
+asserts an unchanged conversation serialises to an identical head — is
+[`docs/dev/prompt-head-stability.md`](dev/prompt-head-stability.md).
+
 ## Per-mode slot counts (operator-directed simplification LP-0MTZRM5HV0007S0V)
 
-Each resolved mode profile defines its slot count **once** via
-``session_slot_pool_size`` (default base and fast: 1 — fast inherits it —
-cheap: 3, an overlay override; counts set by LP-0MU03AL730000B5W, structure
-from LP-0MTZRM5HV0007S0V). There is no ``slot_schedule``; the time-based slot
-scheduler was removed. The slot count changes only when the operating mode
-changes (a mode switch restarts the proxy with the new profile).
+The single live profile defines its slot count **once** via
+``session_slot_pool_size`` in ``proxy/config.yaml`` — **4 slots since
+LP-0MXXWGOKK004NA6U** (was 2; the mode overlays are retired,
+LP-0MVDT94F0003VHUA, and the time-based slot scheduler was removed,
+LP-0MTZRM5HV0007S0V). There is no ``slot_schedule``; a slot-count change is
+a config edit plus an attributed restart.
 
 The co-located llama-server is preserved across a `start-proxy.sh --restart`
 when the **merged** config signature (base `config.yaml` + the active mode
@@ -596,11 +678,11 @@ self-heal path cannot silently adopt a stale-config server
 (LP-0MUPIIDPW009RMLB).
 
 Per-slot context is derived from the profile's static pair:
-``local_model_ctx_size // session_slot_pool_size`` (262144 across all
-profiles since the operator supersede LP-0MSY0SDAS0031Y7F), so the routing
-clamp (``_effective_large_context_thresholds``) resolves to
-`262144 // 1 - 4096 = 258048` per-slot in fast/default (clamped to `100000`
-by the warm config cap) and `262144 // 3 - 4096 = 83285` in cheap.
+``local_model_ctx_size // session_slot_pool_size`` (655360 total since
+LP-0MXGHV5TT0045D1W, split 4 ways since LP-0MXXWGOKK004NA6U => **163,840
+per slot**), so the routing clamp (``_effective_large_context_thresholds``)
+resolves to `655360 // 4 - 4096 = 159744` per-slot and caps the effective
+warm threshold at 159744.
 
 **Router-mode mechanism:** a global `--ctx-size` on the router command line
 would override per-model INI `ctx-size` for EVERY model (CLI args take highest
@@ -949,6 +1031,16 @@ produced — the proxy holds no second ETA implementation.
   floor refusal.
 - The dispatch-class fields are **additive**: a caller that sends neither
   `kind` nor `min_free_slots` gets the same verdict as before.
+- A **high-priority temporal wait is waitable** (LP-0MXRHA5NO0051675): the
+  downtime mapping sends a critical work item as `priority=high` (never
+  queues), so its queue-wait budget is `0`. A `high` probe whose own prefill
+  fits the prefill deadline is admitted when the free prefill gate and a slot
+  are free (the free slot absorbs it); when an occupied prefill gate pushes
+  the projected wait over the bound, the refusal is
+  `reason=eta_exceeds_budget` with the enforced bound as `budget_s` (non-zero)
+  and a bounded `retry_after_s` — never `prefill_eta_exceeds_deadline` with
+  `budget_s=0.0`. Oversized prompts keep the existing reason vocabulary
+  (`prefill_budget_exceeded`, `prefill_eta_exceeds_capacity`, …).
 
 This is the proxy half of the seam *proxy owns “is there capacity?”, consumer
 owns “is this work allowed?”*. Host-side and worklog-side facts (pane budget,
@@ -1025,3 +1117,47 @@ Regression coverage: `proxy/tests/test_lease_truthfulness.py`
 admitted immediately afterwards, and a reaper cancellation releases the
 dispatch), `proxy/tests/test_disconnect_detection.py` (reaper verdict, poll
 during prefill, 499 with no spurious backend cooldown / 5xx metric).
+
+## Post-queue lease re-dispatch streaming success and internal-discard attribution (LP-0MXWBZU5A009KYLD)
+
+After a `local_lease_active` contention-queue wait resolves with
+`_lease_action == "dispatch"`, the re-dispatched response is a **fresh**
+response that the loop's primary `_handle_streaming_success` call never saw.
+It is now routed through the same streaming-success primitive
+(`_route_redispatched_streaming_success`): a successful local
+`StreamingResponse` is returned to the caller as a streaming success, and the
+local-400 streak reset and resolved-model header match the main path.
+
+Pre-fix that branch fell through to the non-streaming empty-response check,
+where `_response_body_text` reads a `StreamingResponse` as `""` and
+`_is_empty_response("", None)` returns `True`: the proxy retried local (three
+local streams for one client request), logged a false
+`Stream finished: reason=client_disconnect` when the abandoned generators
+were garbage-collected, applied a `local_provider_cooldown` and fell back
+remote for that request and the following turns (herdr-1797799452-310619,
+turn 42f61cda).
+
+The same "a `StreamingResponse` is never classified as empty" guard sits
+before the empty-response check (catching responses replaced by a retry loop)
+and inside the local empty-response retry loop; a genuinely empty
+non-streaming local response keeps the existing retry → cooldown → fallback
+behaviour unchanged.
+
+**Internal-discard verdict.** A local `StreamingResponse` the proxy itself
+abandons is marked on the request's ASGI scope
+(`llama_proxy.stream_internal_discard`) and its body iterator closed
+(`_abandon_local_stream_response`) before the close can happen by garbage
+collection. The router's `GeneratorExit` handler attributes a marked close as
+`Stream finished: reason=internally_discarded` and records the history skip as
+`session_history_skipped session=… reason=internal_discard` — never the
+misleading downstream `client_disconnect` / `aborted_turn` pair. Unmarked
+closes (in-loop `is_disconnected()` detection, the disconnect reaper's
+confirmed verdict, or an unconfirmed close) keep the existing
+`client_disconnect` attribution, and a real downstream disconnect is still
+never treated as a local backend fault.
+
+Regression coverage: `proxy/tests/test_lease_redispatch_streaming_success.py`
+(lease queue → re-dispatch → streaming success; empty-response retry loop
+with a streaming retry; internal-discard scope verdict),
+`proxy/tests/test_disconnect_detection.py` (internal-discard vs
+client_disconnect close attribution and the history-skip reason).

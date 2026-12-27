@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import proxy.provider as provider
 import pytest
+
 from proxy import prefill_eta
 
 MODEL = "Qwen3"

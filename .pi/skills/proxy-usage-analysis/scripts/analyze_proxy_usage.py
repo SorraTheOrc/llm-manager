@@ -1,9 +1,3 @@
-
-# <!-- REFACTOR-LP-0MW2CBT7J000AS7B
-# smell: naming
-# severity: medium
-# description: Exception name `AnalysisFailure` should be named with an Error suffix
-# -->
 """Proxy usage analysis — turn the last 24h of llama-proxy logs into
 per-session CSVs (fast/cheap) and an operator-facing report.
 
@@ -59,7 +53,7 @@ DEFAULT_OUTPUT_DIR = "~/proxy-usage-reports"
 DEFAULT_METRICS_ARCHIVE_DIR = "~/proxy-usage-reports"
 
 
-class AnalysisFailure(Exception):
+class AnalysisError(Exception):
     """A run that failed in a way worth announcing on the webhook.
 
     Carries the operator-facing reason and the exit code the run would have
@@ -348,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         return _run(args)
-    except AnalysisFailure as exc:
+    except AnalysisError as exc:
         print(f"error: {exc.detail}", file=sys.stderr)
         _notify_failure(args, exc.detail)
         return exc.code
@@ -368,7 +362,7 @@ def _run(args: argparse.Namespace) -> int:
         window_start = window_end - timedelta(hours=args.hours)
 
     if window_start >= window_end:
-        raise AnalysisFailure("window start must be before window end", 2)
+        raise AnalysisError("window start must be before window end", 2)
 
     config = config_loader.load_proxy_config(config_loader.find_config_path(args.config))
 
@@ -380,7 +374,7 @@ def _run(args: argparse.Namespace) -> int:
         # never needs (or touches) a live log window.
         archive_dir = Path(args.seed_metrics_history).expanduser()
         if not archive_dir.is_dir():
-            raise AnalysisFailure(f"archive directory not found: {archive_dir}")
+            raise AnalysisError(f"archive directory not found: {archive_dir}")
         result = _seed_metrics_history(archive_dir, metrics_config, metrics_state)
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
@@ -408,7 +402,7 @@ def _run(args: argparse.Namespace) -> int:
             ),
         )
     except OSError as exc:
-        raise AnalysisFailure(str(exc)) from exc
+        raise AnalysisError(str(exc)) from exc
 
     data = reporting.summary_to_json(
         run.summary,

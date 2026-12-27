@@ -1,0 +1,450 @@
+{
+  "schema_version": 1,
+  "work_item": "LP-0MXGHV2KI005HGO5",
+  "parent_work_item": "LP-0MXFC2R2Q001QFV1",
+  "title": "Model the context budget and choose the ladder",
+  "read_only": true,
+  "kind": "predicted",
+  "generated_by": "scripts/context_budget_model.py",
+  "measurement_date": "2026-12-09",
+  "inputs": {
+    "baseline_ctx": 262144,
+    "baseline_slots": 2,
+    "native_max_ctx": 1048576,
+    "min_valid_ctx": 65536,
+    "routing_clamp_reserve": 4096,
+    "mem_total_mib": {
+      "value": 127436.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/measurements/qwen4-validation-memory-2026-12-09.json",
+      "date": "2026-12-09",
+      "note": "host block"
+    },
+    "mem_available_mib": {
+      "value": 78450.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/measurements/qwen4-validation-memory-2026-12-09.json",
+      "date": "2026-12-09",
+      "note": "post-load, before the prompt cache fills"
+    },
+    "headroom_floor_mib": {
+      "value": 15292.3,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/measurements/qwen4-cache-analysis-2026-12-09.json",
+      "date": "2026-12-09",
+      "note": "12% of MemTotal, the host-pressure fallback trigger"
+    },
+    "cache_ram_mib": {
+      "value": 40960.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/measurements/qwen4-cache-analysis-2026-12-09.json",
+      "date": "2026-12-09",
+      "note": "the shipped cache-ram"
+    },
+    "checkpoint_mib": {
+      "value": 63.094,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/measurements/qwen4-cache-analysis-2026-12-09.json",
+      "date": "2026-12-09",
+      "note": "per context checkpoint, per slot"
+    },
+    "kv_mib": {
+      "value": 2720.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md",
+      "date": "2026-12-09",
+      "note": "llama_kv_cache K+V at 262144, q8_0, 2 seqs"
+    },
+    "indexer_mib": {
+      "value": 680.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md",
+      "date": "2026-12-09",
+      "note": "sparse-attention indexer KV cache"
+    },
+    "recurrent_mib": {
+      "value": 126.19,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md",
+      "date": "2026-12-09",
+      "note": "llama_memory_recurrent, 40 layers, 2 seqs"
+    },
+    "device_weights_mib": {
+      "value": 36488.0,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md",
+      "date": "2026-12-09",
+      "note": "ROCm0 model buffer"
+    },
+    "compute_buffers_mib": {
+      "value": 1503.8799999999999,
+      "unit": "MiB",
+      "kind": "measured",
+      "source": "docs/dev/qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md",
+      "date": "2026-12-09",
+      "note": "compute buffers"
+    },
+    "cotenant_mib": {
+      "value": 17408.0,
+      "unit": "MiB",
+      "kind": "declared",
+      "source": "LP-0MXFC2R2Q001QFV1 (constraints block)",
+      "date": "2026-12-09",
+      "note": "parent item's '~17 GB training co-tenant', read as 17 GiB (17,408 MiB); the decimal-GB reading is priced in the sensitivity block and Q2"
+    },
+    "cache_state_lines": [
+      [
+        19846,
+        447.594
+      ],
+      [
+        61760,
+        993.136
+      ],
+      [
+        107915,
+        1593.878
+      ]
+    ]
+  },
+  "derived": {
+    "kv_mib_per_token": 0.0103759765625,
+    "indexer_mib_per_token": 0.002593994140625,
+    "state_mib_per_token": 0.012969970703125,
+    "recurrent_mib_per_slot": 63.095,
+    "baseline_state_mib": 3526.19,
+    "fixed_non_reclaimable_mib": 45459.80999999999,
+    "compute_buffers_mib": 1503.8799999999999,
+    "device_weights_mib": 36488.0,
+    "unattributed_overhead_mib": 7467.929999999993,
+    "baseline_headroom_mib": 37490.0,
+    "required_headroom_mib": 32700.3,
+    "floor_mib": 15292.3,
+    "cotenant_mib": 17408.0,
+    "cache_ram_mib": 40960.0,
+    "prompt_state_mib_per_token": 0.013015749014976891,
+    "prompt_state_checkpoint_mib": 189.282,
+    "prompt_state_fit_intercept_mib": 189.2834450487686,
+    "prompt_state_checkpoints_retained": 3,
+    "boundary_ctx": 631435.5049411765
+  },
+  "baseline": {
+    "ctx_size": 262144,
+    "slots": 2,
+    "per_slot_ctx": 131072,
+    "routing_clamp_tokens": 126976,
+    "kv_mib": 2720.0,
+    "indexer_mib": 680.0,
+    "recurrent_mib": 126.19,
+    "state_mib": 3526.19,
+    "state_delta_mib": 0.0,
+    "non_reclaimable_mib": 48985.99999999999,
+    "cache_ram_mib": 40960.0,
+    "resident_mib": 89946.0,
+    "mem_available_mib": 78450.0,
+    "headroom_mib": 37490.0,
+    "headroom_floor_mib": 15292.3,
+    "required_headroom_mib": 32700.3,
+    "floor_ok": true,
+    "cotenant_reserve_ok": true,
+    "binding_constraint": "cotenant_reserve",
+    "per_prompt_state_mib": 1895.282254891051,
+    "prompts_held": 21,
+    "kind": "measured"
+  },
+  "ladder": [
+    {
+      "ctx_size": 262144,
+      "slots": 2,
+      "per_slot_ctx": 131072,
+      "routing_clamp_tokens": 126976,
+      "kv_mib": 2720.0,
+      "indexer_mib": 680.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 3526.19,
+      "state_delta_mib": 0.0,
+      "non_reclaimable_mib": 48985.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 89946.0,
+      "mem_available_mib": 78450.0,
+      "headroom_mib": 37490.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": true,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 1895.282254891051,
+      "prompts_held": 21,
+      "role": "baseline",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 327680,
+      "slots": 2,
+      "per_slot_ctx": 163840,
+      "routing_clamp_tokens": 159744,
+      "kv_mib": 3400.0,
+      "indexer_mib": 850.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 4376.19,
+      "state_delta_mib": 849.9999999999995,
+      "non_reclaimable_mib": 49835.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 90796.0,
+      "mem_available_mib": 77600.0,
+      "headroom_mib": 36640.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": true,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 2321.782318613814,
+      "prompts_held": 17,
+      "role": "smaller_increment",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 393216,
+      "slots": 2,
+      "per_slot_ctx": 196608,
+      "routing_clamp_tokens": 192512,
+      "kv_mib": 4080.0,
+      "indexer_mib": 1020.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 5226.19,
+      "state_delta_mib": 1699.9999999999995,
+      "non_reclaimable_mib": 50685.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 91646.0,
+      "mem_available_mib": 76750.0,
+      "headroom_mib": 35790.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": true,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 2748.282382336577,
+      "prompts_held": 14,
+      "role": "smaller_increment",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 524288,
+      "slots": 2,
+      "per_slot_ctx": 262144,
+      "routing_clamp_tokens": 258048,
+      "kv_mib": 5440.0,
+      "indexer_mib": 1360.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 6926.19,
+      "state_delta_mib": 3399.9999999999995,
+      "non_reclaimable_mib": 52385.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 93346.0,
+      "mem_available_mib": 75050.0,
+      "headroom_mib": 34090.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": true,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 3601.2825097821024,
+      "prompts_held": 11,
+      "role": "candidate",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 622592,
+      "slots": 2,
+      "per_slot_ctx": 311296,
+      "routing_clamp_tokens": 307200,
+      "kv_mib": 6460.0,
+      "indexer_mib": 1615.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 8201.19,
+      "state_delta_mib": 4675.0,
+      "non_reclaimable_mib": 53660.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 94621.0,
+      "mem_available_mib": 73775.0,
+      "headroom_mib": 32815.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": true,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 4241.032605366247,
+      "prompts_held": 9,
+      "role": "finer_step",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 655360,
+      "slots": 2,
+      "per_slot_ctx": 327680,
+      "routing_clamp_tokens": 323584,
+      "kv_mib": 6800.0,
+      "indexer_mib": 1700.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 8626.19,
+      "state_delta_mib": 5100.0,
+      "non_reclaimable_mib": 54085.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 95046.0,
+      "mem_available_mib": 73350.0,
+      "headroom_mib": 32390.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": false,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 4454.282637227628,
+      "prompts_held": 9,
+      "role": "reject",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 786432,
+      "slots": 2,
+      "per_slot_ctx": 393216,
+      "routing_clamp_tokens": 389120,
+      "kv_mib": 8160.0,
+      "indexer_mib": 2040.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 10326.19,
+      "state_delta_mib": 6800.0,
+      "non_reclaimable_mib": 55785.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 96746.0,
+      "mem_available_mib": 71650.0,
+      "headroom_mib": 30690.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": false,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 5307.282764673154,
+      "prompts_held": 7,
+      "role": "reject",
+      "kind": "predicted"
+    },
+    {
+      "ctx_size": 1048576,
+      "slots": 2,
+      "per_slot_ctx": 524288,
+      "routing_clamp_tokens": 520192,
+      "kv_mib": 10880.0,
+      "indexer_mib": 2720.0,
+      "recurrent_mib": 126.19,
+      "state_mib": 13726.19,
+      "state_delta_mib": 10200.0,
+      "non_reclaimable_mib": 59185.99999999999,
+      "cache_ram_mib": 40960.0,
+      "resident_mib": 100146.0,
+      "mem_available_mib": 68250.0,
+      "headroom_mib": 27290.0,
+      "headroom_floor_mib": 15292.3,
+      "required_headroom_mib": 32700.3,
+      "floor_ok": true,
+      "cotenant_reserve_ok": false,
+      "binding_constraint": "cotenant_reserve",
+      "per_prompt_state_mib": 7013.283019564205,
+      "prompts_held": 5,
+      "role": "reject",
+      "kind": "predicted"
+    }
+  ],
+  "validity": {
+    "min_ctx": 65536,
+    "max_ctx": 1048576,
+    "slots": 2,
+    "measured_at_ctx": 262144,
+    "statement": "Coefficients are measured at 262,144 total tokens (131,072 per slot) and extrapolated linearly within [65,536, 1,048,576] on the fixed 2-slot geometry; requests outside that range raise BudgetRangeError rather than being clamped or averaged."
+  },
+  "sensitivity": {
+    "cotenant_17gib_mib": 17408.0,
+    "cotenant_17gb_mib": 16212.5,
+    "boundary_17gib_ctx": 631435.5,
+    "boundary_17gb_ctx": 723612.8
+  },
+  "checks": [
+    {
+      "name": "baseline_state",
+      "ok": true,
+      "fact": "state at 262,144 = 3,526.19 MiB",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "baseline_mem_available",
+      "ok": true,
+      "fact": "post-load MemAvailable = 78,450 MiB",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "baseline_headroom",
+      "ok": true,
+      "fact": "headroom after cache-ram = 37,490 MiB (models.ini 37,490)",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "residency_closes_the_host",
+      "ok": true,
+      "fact": "residency 89,946 + headroom 37,490 = MemTotal 127,436 MiB",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "prompt_state_fit",
+      "ok": true,
+      "fact": "max residual 0.001 MiB over 3 measured cache-state lines",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "floor_never_binds_in_range",
+      "ok": true,
+      "fact": "every rung clears the headroom floor, so the co-tenant reserve is the binding term",
+      "verdict": "reproduces"
+    },
+    {
+      "name": "boundary_crossing",
+      "ok": true,
+      "fact": "reserve boundary 631,435.5 falls inside the ladder",
+      "verdict": "reproduces"
+    }
+  ],
+  "open_questions": [
+    {
+      "id": "Q1",
+      "topic": "unattributed post-load residency",
+      "statement": "MemTotal - MemAvailable accounts for 7,467.9 MiB more than the device weight buffer, the compute buffers and the cache state. Candidates are ROCm/GTT allocations the loader does not log as model buffers, GTT-vs-RSS accounting, and si_mem_available's page-cache reserve. Not reconciled: the model carries it as one calibrated constant."
+    },
+    {
+      "id": "Q2",
+      "topic": "co-tenant allowance unit",
+      "statement": "'~17 GB' is read as 17 GiB (17,408 MiB), the conservative reading. The decimal-GB reading (16,212 MiB) moves the reserve boundary from ~631,400 to ~723,600 tokens. Recorded, not silently reconciled; the sensitivity block prices both."
+    },
+    {
+      "id": "Q3",
+      "topic": "two MemAvailable baselines in the register",
+      "statement": "The memory register carries 78,450 MiB post-load and 71,131.8 MiB idle-after-benchmark (a 7,318 MiB gap). The post-load figure is the pinned baseline; on the warm figure even today's 262,144 deployment fails floor+co-tenant. The ladder must therefore measure warm MemAvailable, not only post-load."
+    },
+    {
+      "id": "Q4",
+      "topic": "per-prompt checkpoint count",
+      "statement": "models.ini derives ~1,873 MiB per full-context prompt as ~13 KiB/token + 2 x 63.094 MiB. The measured cache-state lines fit 13.33 KiB/token + 3 x 63.094 MiB (1,895 MiB at 131,072). The 1.2% difference is recorded here, not reconciled, and the cache register's 2,019 MiB (32 pinned checkpoints) is the upper bound."
+    },
+    {
+      "id": "Q5",
+      "topic": "weight-split arithmetic",
+      "statement": "The declared 37.25 GiB mappable + 20.75 GiB lazy Engram split does not match the two GGUF file sizes (37.74 + 20.27 GiB) or the measured buffers (ROCm0 36,488 MiB + CPU_Mapped 20,752.42 MiB). The budget narrative uses the declared split; the MemAvailable arithmetic uses the measured device buffer. Not silently reconciled."
+    }
+  ]
+}

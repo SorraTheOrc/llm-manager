@@ -601,3 +601,52 @@ further change would have to alter a producer-agreed threshold.
 No new figures are computed here. Every number above comes from §0–§9 and the
 committed artefacts listed in §1 and §9.4; the reproduction commands are §8 and
 §9.4.
+
+### 10.7 Closure disposition (2026-12-26) — NOT CERTIFIED, ownership transferred
+
+The producer answered §10.5 on 2026-11-25 (**option 1 — count the relabelled
+class**), re-scoping the criterion to the reason-agnostic all-reasons
+user-class stall-weighted rate (≤ **6.06 s/h** versus the group-1 baseline
+**60.572 s/h**) over the first ≥ 24 h restart-free window after the label split
+LP-0MWKQJHSM000CI6W. The criterion was measured and **not met**, and the
+abort-class closure verdict **LP-0MWM0CTPX002K0Z3** (report
+[abort-class-closure-verdict.md](abort-class-closure-verdict.md), commit
+`b1333a3a8`) certified **NOT CERTIFIED**.
+
+| AC3 path | Closure test | Outcome |
+|---|---|---|
+| **(a)** zero user-class `prefill_deadline` evictions in a certified post-landing window | V3 live-regime 24 h finding reads 0/h, but its declared 7-day window is void | **not certified** |
+| **(b)** re-scoped criterion met | all-reasons user stall **77.192 s/h** (V3 live regime) against ≤ **6.06 s/h** — 12.7× the line | **not met** |
+
+Absolute figures across every baseline: group-1 **60.572**, group-2
+**230.556**, V1 **88.567**, W4 **159.992**, V3 **77.192 s/h**. The unmet line is
+owned by **ETA pricing / admission** (`eta_pricing_admission`), explicitly not
+abort policy; per the producer decision of 2026-11-27 the abort-class epic
+LP-0MWM0B7IQ008W2FP does not claim it. The residual's repair is tracked on
+**LP-0MWM0CT2J006H0RX** (conservative unmeasured-residency pricing,
+`5233dab02`), whose deploy **LP-0MXU99WT60079XBW** and validation
+**LP-0MXU9A2RY006CGQS** both reached `completed`/`in_review` on 2026-12-26,
+with the open follow-ups LP-0MW0KZVRX005VPMT (second-slot decision),
+LP-0MXQ2WXYP0005OA1 (occupancy reconciliation) and LP-0MXRJZFJJ0076UNP
+(`resident_prefix_insufficient`).
+
+**Rollback note re-affirmed (AC4) with the fresh window's numbers.** No
+rollback is recommended. The [abort-class-closure-verdict.md](abort-class-closure-verdict.md)
+§5 rollback record carries the fresh figures: the runaway-ETA lever
+(`6b036f043`) revert cost **180.692 s/h** pre-lever versus **159.992 s/h** W4
+(dead-air p50 51.119 s vs 25.962 s) — not indicated; the never-started gate
+kill switch (`server.local_dispatch_queue_wait_budget_seconds: 0`) gives V3
+**77.192 s/h** and 0/h `prefill_deadline`, but its P1 never-started share
+35.06 % is not met and confounded — not indicated on stall; the label split
+(`989358278`) is analysis-only — not indicated. The
+`server.local_eta_pricing_basis: predicted` key remains the pricing rollback
+lever byte-for-byte, with the decision owned by LP-0MWM0CT2J006H0RX / the
+producer.
+
+**Item closure.** Neither closure path is satisfied, so the closure condition
+remains **unmet**. The verdict item's recording deliverable (verdict, successor
+links and rollback note) is complete, and it closes with AC3 recorded as
+**not met — ownership transferred** to the ETA-pricing chain. The disposition
+is recorded on the verdict item LP-0MVRMOV8K0007NFO and propagated to the
+parent-AC4 owner LP-0MVN3KMGI009BZ0D. No parent AC4 text, threshold or AC is
+changed by this addendum.

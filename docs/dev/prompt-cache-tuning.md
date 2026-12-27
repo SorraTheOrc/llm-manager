@@ -62,6 +62,34 @@ checkpoint term alone is:
 32 x 62.813 MiB = 2,010 MiB per prompt
 ```
 
+> **Qwen4 successor (LP-0MXFC28I70071WZQ, measured 2026-12-09).** The live
+> preset now serves `Qwen4-35B-A3B` at `UD-Q8_K_XL`. The geometry is the same
+> family (hybrid, 32 checkpoints), with a measured checkpoint size of
+> **63.094 MiB** and prompt states of ~13 KiB/token + 2 checkpoints, i.e.
+> ~1,873 MiB for a full 131,072-token prompt. `cache-ram = 40960` was
+> re-derived from those figures and still holds ≈21 full-context prompts.
+> The full measurement (weights, KV, re-derivation, tokeniser parity) is in
+> [qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md](qwen4-chat-preset-swap-LP-0MXFC28I70071WZQ.md).
+> The before/after validation — a same-build Qwen3.6 vs Qwen4 throughput A/B,
+> measured occupancy/eviction on the new footprint, the re-run of
+> `scripts/prompt_cache_analysis.py --recommend` (which reproduces the shipped
+> 40,960 MiB) and the alert-window correction for the 38 GiB load transient —
+> is [qwen4-validation-LP-0MXFC2BIF002GNC1.md](qwen4-validation-LP-0MXFC2BIF002GNC1.md).
+> The derivation below is the historical Qwen3.6 record and is kept intact.
+>
+> **Window raise (LP-0MXGHV50F002J7BU / LP-0MXGHV5TT0045D1W, 2026-12-10).** The
+> window is now 655,360 tokens (327,680 per slot), so a checkpoint grows with the
+> tokens it covers: 63.094 MiB at 131,072 per slot becomes **~157.7 MiB** at
+> 327,680 per slot, and a full-context prompt's state grows from ~2,010 MiB to
+> **~5,047 MiB**. `cache-ram` stays 40,960 MiB — the largest 1 GiB step the
+> measured headroom permits once the floor and the ~17 GB co-tenant are
+> preserved — so it now holds about **8 full-context prompts** instead of ≈21.
+> Real prompts are usually far shorter, so total retained token volume is
+> similar, but a workload of many long sessions can now evict where it used to
+> fit. Measurement and arithmetic:
+> [ctx-ladder-measurement-LP-0MXGHV4620098YTL.md](ctx-ladder-measurement-LP-0MXGHV4620098YTL.md);
+> the preset commentary carries the same derivation.
+
 which is why a single prompt consumes ~1.5 GiB and only a handful fit in
 8 GiB. Upstream guidance (ggml-org/llama.cpp#21831) is to size the cache as
 roughly `ctx-checkpoints x ~100 MB` — for 32 checkpoints that is ~3.2 GiB per
@@ -1060,18 +1088,22 @@ by effort. Ship it with its two prerequisites:
 
 | follow-up | role | state |
 |---|---|---|
-| `LP-0MWRWBPFV00339XP` — *Price cross-session prompt-cache warmth at admission from the measured reuse of a matching prefix* | the recommended path | filed, blocked |
+| `LP-0MWRWBPFV00339XP` — *Price cross-session prompt-cache warmth at admission from the measured reuse of a matching prefix* | the recommended path | **implemented** — `proxy/proxy/warm_prefix.py` (bounded index, record at first byte, lookup at admission, credit capped by measured reuse × safety margin); rollback `server.local_cross_session_warmth_enabled: 0`; guard line names `cache_ratio_source=measured_prefix`; over-credit backstop = measured-cache-abort early release (still armed); fresh 24 h measurement in `docs/dev/cross-session-warmth.md` |
 | `LP-0MWRWBJPP001Q5JX` — *Prefill calibration window is fed the predicted cache ratio* | blocking prerequisite (path (c)) | implemented |
 | `LP-0MWL0VHOY0065EI8` — *Warm 99 %-cached prompt priced near cold rate* | conditional prerequisite: the coded coefficient that the credit multiplies | pre-existing, open |
 
-Expected effect, stated against this document's own baseline: the audited
+Projected effect, stated against this document's own baseline: the audited
 population's own-ETA p50 falls from **29.7 s** to the coded-term floor of
 **≈25.6 s** from the credit alone, and to **< 1 s** with LP-0MWL0VHOY0065EI8;
 the matched `prefill_eta_accuracy` p50 over those pairs falls from **10,764 %**
 to below **1,000 %**; and the audit set stops being refused behind a single
-occupant (59.4 s → < 2 s projected wait against a 30 s budget). None of these
-figures is a behaviour change in this item: it is an investigation, and the
-pricing ships under the items above, each with its own restart.
+occupant (59.4 s → < 2 s projected wait against a 30 s budget). **Measured
+post-deploy 24 h window** (2026-12-23 05:00 → 2026-12-24 05:00 UTC, restart-free,
+`docs/dev/cross-session-warmth.md`): the guard `eta_prefill_s` p50 over the
+cold-labelled sub-second population is **1.9 s** (down from 29.7 s) and the
+matched accuracy p50 is **355 %** (down from 10,764 %); the < 1 s own-ETA
+target is not reached while LP-0MWL0VHOY0065EI8's coded coefficient is
+pending.
 
 ## Non-goals
 

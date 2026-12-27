@@ -26,8 +26,10 @@ decrement (a local stream ended → a slot freed) AND slot-persistence /
 lease release (slot save/restore frees the backend during model switches).
 Call sites: router_helpers._decrement_local_active_queries,
 router_helpers._release_local_dispatch,
-router_helpers._cleanup_stale_local_dispatch, and
-router_helpers._recover_stuck_local_active_queries.
+router_helpers._cleanup_stale_local_dispatch,
+router_helpers._recover_stuck_local_active_queries, and
+server._dispatch_cleanup_loop (after an orphaned prefill marker is reclaimed,
+LP-0MWM8BQ5H008N3WF).
 
 The queue is cross-session: state lives at module scope (one proxy process),
 so a request from session B can wait behind a long audit stream from session
@@ -56,6 +58,18 @@ _local_grant_times: dict[str, float] = {}
 #: Cap on the grant registry (one entry per session, pruned on insert).
 _MAX_GRANT_ENTRIES = 1000
 
+#: ``session_id -> monotonic`` time of its most recent local first byte
+#: (LP-0MVOJ6KAW004EBV0 AC2). Persists after the dispatch record is released or
+#: popped at turn end so a returning session is still recognised as one that
+#: already delivered a first byte when it re-acquires between turns.
+_local_first_byte_times: dict[str, float] = {}
+
+#: ``session_id -> monotonic`` end of a deliberate fairness yield hold-off
+#: (LP-0MVOJ6KAW004EBV0 AC2). While in effect the yielding session may not
+#: re-acquire the local gate, so the queued other-session waiter it woke can
+#: claim the slot first.
+_fairness_yield_until: dict[str, float] = {}
+
 
 def _get_condition() -> asyncio.Condition:
     global _condition
@@ -70,12 +84,14 @@ def reset() -> None:
     _waiters = deque()
     _condition = None
     _local_grant_times.clear()
+    _local_first_byte_times.clear()
+    _fairness_yield_until.clear()
     _publish_depth()
 
 
 def queue_depth() -> int:
     """Current number of waiters in the cross-session queue."""
-    return len(_waiters)
+    return len(list(_waiters))
 
 
 #: Canonical fall-through reason the queue records when it drops a request.
@@ -146,6 +162,131 @@ def forget_local_grant(session_id: str | None) -> None:
     if not session_id:
         return
     _local_grant_times.pop(session_id, None)
+    _local_first_byte_times.pop(session_id, None)
+    _fairness_yield_until.pop(session_id, None)
+
+
+def note_local_first_byte(
+    session_id: str | None, *, now: float | None = None
+) -> None:
+    """Record that *session_id* delivered a local first byte.
+
+    LP-0MVOJ6KAW004EBV0 AC2: the fairness yield applies to a session that has
+    already delivered a first byte and keeps re-acquiring the gate between
+    turns while other sessions queue. The timestamp survives the dispatch
+    record's release/pop at turn end, unlike the record's ``first_byte_seen``
+    flag. Never raises.
+    """
+    if not session_id:
+        return
+    try:
+        timestamp = time.monotonic() if now is None else float(now)
+        if (
+            session_id not in _local_first_byte_times
+            and len(_local_first_byte_times) >= _MAX_GRANT_ENTRIES
+        ):
+            try:
+                _local_first_byte_times.pop(
+                    next(iter(_local_first_byte_times)), None
+                )
+            except StopIteration:
+                pass
+        _local_first_byte_times[session_id] = timestamp
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("note_local_first_byte failed", exc_info=True)
+
+
+def has_recent_local_first_byte(
+    session_id: str | None,
+    grace_seconds: float,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True when *session_id* delivered a local first byte within the grace.
+
+    ``grace_seconds <= 0`` disables the predicate (returns False), which keeps
+    the pre-change unconditional same-session re-acquisition reachable as the
+    fairness rollback.
+    """
+    if not session_id or grace_seconds <= 0:
+        return False
+    delivered = _local_first_byte_times.get(session_id)
+    if delivered is None:
+        return False
+    current = time.monotonic() if now is None else float(now)
+    return (current - delivered) <= grace_seconds
+
+
+def note_fairness_yield(
+    session_id: str | None,
+    holdoff_seconds: float,
+    *,
+    now: float | None = None,
+) -> None:
+    """Record that *session_id* yielded the local gate to queued sessions.
+
+    The hold-off keeps the yielding session from immediately re-acquiring the
+    slot ahead of the waiter it just woke (LP-0MVOJ6KAW004EBV0 AC2). Bounded
+    registry, fail-open.
+    """
+    if not session_id or holdoff_seconds <= 0:
+        return
+    try:
+        timestamp = time.monotonic() if now is None else float(now)
+        if (
+            session_id not in _fairness_yield_until
+            and len(_fairness_yield_until) >= _MAX_GRANT_ENTRIES
+        ):
+            try:
+                _fairness_yield_until.pop(
+                    next(iter(_fairness_yield_until)), None
+                )
+            except StopIteration:
+                pass
+        _fairness_yield_until[session_id] = timestamp + float(holdoff_seconds)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("note_fairness_yield failed", exc_info=True)
+
+
+def in_fairness_yield_holdoff(
+    session_id: str | None, *, now: float | None = None
+) -> bool:
+    """True while *session_id* is inside its fairness-yield hold-off."""
+    if not session_id:
+        return False
+    until = _fairness_yield_until.get(session_id)
+    if until is None:
+        return False
+    current = time.monotonic() if now is None else float(now)
+    if current >= until:
+        _fairness_yield_until.pop(session_id, None)
+        return False
+    return True
+
+
+def other_session_waiter_count(session_id: str | None) -> int:
+    """Count queued waiters that belong to sessions other than *session_id*.
+
+    Used by the fairness yield (LP-0MVOJ6KAW004EBV0 AC2): a returning session
+    only gives way when another session is actually waiting in the contention
+    queue. Anonymous/unknown waiters are not counted (they cannot be
+    attributed to another session). Never raises.
+    """
+    count = 0
+    try:
+        for waiter in list(_waiters):
+            try:
+                waiter_session = waiter[2]
+            except (IndexError, TypeError):
+                waiter_session = None
+            if not waiter_session:
+                continue
+            if session_id and waiter_session == session_id:
+                continue
+            count += 1
+    except Exception:  # pragma: no cover - defensive
+        return 0
+    return count
 
 
 def is_recent_local_owner(
@@ -224,6 +365,41 @@ async def wake_all() -> None:
 # Bounded wait
 # ---------------------------------------------------------------------------
 
+def _promote_aged_newcomers(now: float, promote_after_seconds: float) -> tuple | None:
+    """Move a long-waiting non-retained waiter to the head of the queue.
+
+    Retained priority (LP-0MVI2VRT2000V1AP) is bounded in time
+    (`LP-0MXNUGC3H006THEC` AC4, *returning sessions keep retention priority
+    without starving other sessions*): once a newcomer has waited
+    *promote_after_seconds*, a steady stream of returning sessions must not keep
+    jumping it, so it is promoted ahead of the retained class at the next
+    arrival. No-op when promotion is disabled (``0``), which keeps the
+    pre-change ordering byte-for-byte.
+    """
+    if promote_after_seconds <= 0:
+        return None
+    for waiter in list(_waiters):
+        try:
+            retained = bool(waiter[3])
+        except (IndexError, TypeError):
+            retained = False
+        if retained:
+            continue
+        try:
+            age = now - float(waiter[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if age < promote_after_seconds:
+            continue
+        try:
+            _waiters.remove(waiter)
+        except ValueError:
+            continue
+        _waiters.appendleft(waiter)
+        return waiter
+    return None
+
+
 def _enqueue(
     entry: tuple,
     retained: bool,
@@ -249,6 +425,10 @@ def _enqueue(
     so a long prefill that keeps losing still gets the slot once it has
     waited long enough.
     """
+    # Starvation bound across classes: an aged newcomer is moved ahead of the
+    # retained class before this entry is placed (LP-0MXNUGC3H006THEC AC4).
+    promoted = _promote_aged_newcomers(time.monotonic(), promote_after_seconds)
+
     def _eta_of(waiter: tuple) -> float | None:
         return waiter[4] if len(waiter) > 4 else None
 
@@ -271,8 +451,11 @@ def _enqueue(
         while segment_start < len(_waiters) and _waiters[segment_start][3]:
             segment_start += 1
         return _insert_sorted(entry, segment_start, len(_waiters), _key)
-    insert_at = 0
-    for index, existing in enumerate(_waiters):
+    # An aged newcomer promoted to the head outranks the retained class, so a
+    # retained arrival is placed after it rather than in front of it.
+    insert_at = 1 if promoted is not None and _waiters and _waiters[0] is promoted else 0
+    for index in range(insert_at, len(_waiters)):
+        existing = _waiters[index]
         if existing[3] if len(existing) > 3 else False:
             insert_at = index + 1
         else:
@@ -318,6 +501,7 @@ async def wait_for_local_slot(
     loss_reason: str = DEFAULT_LOSS_REASON,
     cause_out: list[str] | None = None,
     already_waited_seconds: float = 0.0,
+    depth_cap_exempt: bool = False,
 ) -> float | None:
     """Wait (bounded, cross-session) for a local slot to free.
 
@@ -361,6 +545,12 @@ async def wait_for_local_slot(
     ``proxy_contention_queue_loss_total`` when the caps drop the request
     (``fallback_after_queue`` by default; the lease-protected call site passes
     ``local_lease_active``). It never changes queue behaviour.
+
+    *depth_cap_exempt* lets a warm-cache ``remote-ok`` request wait even when
+    the queue is already at ``max_depth`` (LP-0MXW0AKJB000VA4E AC8): the cap
+    still refuses every ordinary waiter, but it must not turn the warm
+    request into an immediate remote move. Defaults to ``False`` so existing
+    callers keep the depth cap byte-for-byte.
     """
     cond = _get_condition()
     started = time.monotonic()
@@ -369,7 +559,7 @@ async def wait_for_local_slot(
     except (TypeError, ValueError):
         spent = 0.0
     async with cond:
-        if len(_waiters) >= max_depth:
+        if len(_waiters) >= max_depth and not depth_cap_exempt:
             # Depth cap exceeded — don't even enqueue; fall back immediately.
             _record_loss(loss_reason)
             if cause_out is not None:

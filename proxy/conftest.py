@@ -57,6 +57,26 @@ def _reset_slot_counts_cache():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_session_recordings(tmp_path, monkeypatch):
+    """Keep test-generated session recordings out of the live recordings dir.
+
+    ``_schedule_traffic_recording`` builds a ``SessionRecorder`` from
+    ``proxy.server.config`` and falls back to ``~/.llm-proxy/session-recordings``
+    when no path is configured.  Without this override, tests that exercise
+    remote dispatch leak synthetic session directories (e.g. the CRLF
+    header-injection test) into the operator's live recordings tree
+    (LP-0MXPF1E2N0025YFP).
+    """
+    import proxy.server as server
+
+    cfg = dict(getattr(server, "config", {}) or {})
+    recording_cfg = dict(cfg.get("session_recording") or {})
+    recording_cfg["path"] = str(tmp_path / "session-recordings")
+    cfg["session_recording"] = recording_cfg
+    monkeypatch.setattr(server, "config", cfg)
+
+
+@pytest.fixture(autouse=True)
 def _reset_slots_poll_cache():
     """Reset the coalesced /slots poll cache before every test.
 
@@ -67,12 +87,14 @@ def _reset_slots_poll_cache():
     import proxy.observability as obs
 
     obs.reset_slots_poll_cache()
+    obs.reset_sustained_connection_error_state()
     # LP-0MVVXGLTM008ROJ9: in-flight shared /slots fetches are shared tasks; a
     # task left behind by one test must not be joined by the next (and a
     # closed event loop must never be awaited).
     obs.reset_slots_snapshot_state()
     yield
     obs.reset_slots_poll_cache()
+    obs.reset_sustained_connection_error_state()
     obs.reset_slots_snapshot_state()
 
 
@@ -250,6 +272,29 @@ def _isolate_provider_availability_state(tmp_path, monkeypatch):
     provider._usage_reset_guessed.clear()
     provider._usage_reset_window.clear()
     provider._usage_limit_last_probe.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_prefill_eta_calibration_state(tmp_path, monkeypatch):
+    """Isolate the persisted prefill-ETA calibration snapshot between tests.
+
+    The calibration windows are snapshotted to ``proxy/prefill-eta-state.json``
+    as samples are recorded and reloaded at startup (LP-0MXRHA4W70039U80), so a
+    test that records a sample or exercises the startup hook must never touch
+    the real runtime file. Point the env override at a per-test temporary path
+    and leave persistence unconfigured (the library default) unless a test
+    explicitly configures it — the in-memory windows are left alone so tests
+    that seed calibration keep working unchanged.
+    """
+    import proxy.prefill_eta as prefill_eta
+
+    monkeypatch.setenv(
+        prefill_eta.PREFILL_ETA_STATE_FILE_ENV,
+        str(tmp_path / "prefill-eta-state.json"),
+    )
+    prefill_eta.configure_calibration_state(None)
+    yield
+    prefill_eta.configure_calibration_state(None)
 
 
 def _find_live_e2e_summary_data() -> tuple[dict[str, Any] | None, str | None]:

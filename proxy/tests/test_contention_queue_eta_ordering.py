@@ -13,7 +13,8 @@ Constraints covered here:
   shorter newcomer);
 - ordering applies only within a retention class;
 - a long-ETA waiter is promoted to the front of its class after
-  ``contention_queue_eta_promotion_seconds`` so it cannot starve;
+  ``contention_queue_eta_promotion_seconds`` so it cannot starve, and the
+  shipped bound sits strictly below the wait budget (LP-0MVWADQ06004GLV7);
 - ``contention_queue_eta_ordering: false`` restores plain FIFO (rollback).
 """
 
@@ -247,3 +248,47 @@ async def test_missing_eta_never_jumps_ahead_of_a_known_eta():
     await asyncio.gather(unknown_task, known_task)
 
     assert dispatched[0] == "known-eta"
+
+
+# ---------------------------------------------------------------------------
+# Shipped-config invariant (LP-0MVWADQ06004GLV7)
+#
+# Promotion only fires for a waiter already more than
+# ``eta_promotion_seconds`` old, but the waiter is expired at
+# ``max_wait_seconds``. A bound equal to (or above) the budget is therefore
+# inert: the sweep to a 30 s budget made the old 30 s bound unreachable. Pin
+# the relationship so a future budget/depth change cannot silently make
+# promotion inert again.
+# ---------------------------------------------------------------------------
+
+
+def test_shipped_promotion_bound_is_strictly_below_the_wait_budget():
+    """LP-0MVWADQ06004GLV7: in the shipped config the ETA promotion bound must
+    be strictly below the contention-queue wait budget, otherwise promotion
+    can never fire before the waiter is expired."""
+    from config_test_utils import get_merged_config
+
+    server = get_merged_config("fast")["server"]
+    promotion = float(server["contention_queue_eta_promotion_seconds"])
+    wait_budget = float(server["contention_queue_max_wait_seconds"])
+
+    assert promotion < wait_budget, (
+        "contention_queue_eta_promotion_seconds "
+        f"({promotion}) must be strictly below "
+        f"contention_queue_max_wait_seconds ({wait_budget}); equal or greater "
+        "makes the starvation promotion unreachable (LP-0MVWADQ06004GLV7)"
+    )
+
+
+def test_resolver_reports_a_promotable_promotion_window():
+    """The values the resolver hands the queue satisfy the same invariant, so
+    the guard is pinned at the runtime surface and not just in the file."""
+    from config_test_utils import get_merged_config
+    from proxy.router import _get_contention_queue_config
+
+    cfg = _get_contention_queue_config(get_merged_config("fast")["server"])
+    assert cfg["eta_promotion_seconds"] < cfg["max_wait_seconds"], (
+        "the resolved queue config must keep ``eta_promotion_seconds`` below "
+        f"``max_wait_seconds`` (got {cfg['eta_promotion_seconds']} vs "
+        f"{cfg['max_wait_seconds']})"
+    )

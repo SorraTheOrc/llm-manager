@@ -271,13 +271,18 @@ Outputs written to:
       (LP-0MWRQ6LSV009DVP4 AC3): the measured-vs-predicted split of
       ETA-priced admissions, sourced from each `local_admission_guard` line's
       additive `eta_pricing_basis=` field. Entries: `measured`, `predicted`,
+      `credited` (admitted guard records whose ratio came from a cross-session
+      warm-prefix measurement: `cache_ratio_source=measured_prefix`, a bucket
+      distinct from `measured` per-session residency and from `predicted`; a
+      line without the additive field never lands here),
       `unknown` (lines that predate the field — never relabelled `predicted`),
-      `total`, and `measured_share_pct` = `measured / (measured + predicted)`
+      `total`, `measured_share_pct` = `measured / (measured + predicted)`
       (`null` when neither basis was observed, so an empty window renders
-      `n/a`, not `0`). Only **admitted** guard records with a positive
-      `eta_prefill_s` are counted (enforced refusals never dispatched). The
-      pre-change 2026-11-21 baseline was `2.3 %` measured (103 of 4 457
-      residency decisions, ladder-gated).
+      `n/a`, not `0`) and `credited_share_pct` = `credited /
+      (measured + predicted + credited)` (`null` when none classified). Only
+      **admitted** guard records with a positive `eta_prefill_s` are counted
+      (enforced refusals never dispatched). The pre-change 2026-11-21 baseline
+      was `2.3 %` measured (103 of 4 457 residency decisions, ladder-gated).
     - **absolute error p50/p90** — `accuracy`: `samples` (matched pairs),
       `p50_pct` (the same figure as `prefill_eta_accuracy`) and `p90_pct`
       (LP-0MWRQ6LSV009DVP4 AC4), both the **absolute** relative error
@@ -626,8 +631,12 @@ Operational definitions:
 - **Top-two fallback reasons per band** — the two most common reasons among
   that band's sessions (deterministic tie-break: higher count, then
   alphabetical), each as a count and a percentage **of that band's sessions**,
-  plus an explicit `other` remainder so every row reads as shares of 100 %.
-  Reasons are categorical: counts and shares only, no percentiles.
+  plus an explicit `other` remainder. Percentages are rounded to one decimal
+  and the remainder is the **rounded remainder of 100 %**, not an
+  independently rounded share, so every populated band row sums to exactly
+  100 % (a three-way band renders `33.3 + 33.3 + 33.4`, never
+  `33.3 + 33.3 + 33.3 = 99.9`). Reasons are categorical: counts and shares
+  only, no percentiles.
 - **Empty and sparse windows** — an empty band renders `-` (no fabricated
   mean, no 0). When the cohort is empty (no local turns at all) the whole
   section is **omitted**, so the unattended 05:00 cron exits 0 on an empty
@@ -638,7 +647,10 @@ Operational definitions:
 
 The machine-readable projection is the `context_at_fallback_by_percentile`
 `--json` key (shape documented in the outputs list above), so the Markdown
-table and `jq` cannot drift.
+table and `jq` cannot drift. The section is documented **only** in `SKILL.md`
+(the operator-facing summary) and in this subsection (plus the key's shape in
+the outputs list above) — the repository keeps no wiki or docs-site copy of
+the usage report, so there is no third surface to keep in sync.
 
 ### Archival
 
@@ -843,7 +855,7 @@ key, the `--json` key and the detail-subsection prefix.
 | `time_to_first_token` | Time to first token | ms | lower is better | `dispatch_first_byte_ms` and `ttft_seconds` log lines |
 | `stream_error_rate` | Stream error rate | % | lower is better | `Stream error` and `Stream finished reason=error` lines |
 | `context_pressure` | Context-size pressure | % | lower is better | Per-session peak context (`max_context_size`) versus the effective per-slot context (`local_model_ctx_size` / active slots) |
-| `prompt_cache_hit_ratio` | Prompt cache hit ratio | ratio | higher is better | `cached_ratio` and `cache_state` log fields |
+| `prompt_cache_hit_ratio` | Prompt cache hit ratio | ratio | higher is better | measured cached_ratio / window_cached_ratio and cache_state log fields |
 | `contention_denials_per_hour` | Contention denials per hour | denials/h | lower is better | `local_dispatch_denied` log events |
 | `prefill_eta_accuracy` | Prefill ETA error | % | lower is better | median absolute relative error between the admission guard's priced prefill ETA and the dispatch's observed first byte (local_admission_guard and dispatch first-byte pairs) |
 
@@ -890,10 +902,23 @@ single roll-up that produces exactly these keys):
   sizes approaching per-slot limits** recommendation applies. Sessions whose
   per-slot limit cannot be resolved are excluded, and a window with no
   measurable session renders `n/a`, never `0`.
-- **`prompt_cache_hit_ratio`** — median `cached_ratio` across local dispatches
-  (a 0–1 ratio, rendered to three decimals); the warm/cold share comes from
-  the `cache_state` field. The underlying data section is **Time to first
-  token**, which carries the per-dispatch cache fields.
+- **`prompt_cache_hit_ratio`** — median of the **measured** prompt-cache
+  ratio across local dispatches — `window_cached_ratio` when the dispatch
+  stamps `window_ratio_basis=measured`, otherwise `cached_ratio` when its
+  `cache_ratio_basis=measured` — (a 0–1 ratio, rendered to three decimals).
+  A predicted or absent figure never enters the median: a window with no
+  measured dispatch renders `n/a` with a stated reason plus the
+  measured/unmeasured dispatch counts (`measured_samples` / `unmeasured_samples` /
+  `unmeasured_reasons` on `PromptCacheStats`, with `median_na_reason` stating
+  the absence), while a genuine measured `0.0` stays `0.0`. The warm/cold share
+  comes from the `cache_state` field (`unknown` counts in neither share and
+  stays visible in `state_counts`). The underlying data section is **Time to
+  first token**, which carries the per-dispatch cache fields and states the
+  measured/unmeasured split with its basis breakdown.
+  This is a median across **all** prompt sizes — it is not the size-filtered
+  figure pre-registered condition (b) needs; use
+  `scripts/size_filtered_prefix_reuse.py` for that (see **Prefix-reuse and
+  slot-steal Prometheus series**).
 - **`contention_denials_per_hour`** — `local_dispatch_denied` events divided
   by the window length in hours (the **Local contention prediction vs
   reality** section's denials-per-hour row). `n/a` for a zero-length window.
@@ -1123,6 +1148,28 @@ relative band the verdict was judged against, `10.0` by default), `actual`
 derivation as the rendered table, so the two views can never disagree, and it
 is **read-only**: the single state write happens while the report is built.
 
+The prompt-cache provenance is additionally exposed as an additive top-level
+`prompt_cache` block, produced by the same breakdown helper that renders the
+scorecard `n/a` reason and the `## Time to first token` provenance line, so the
+Markdown and `--json` can never disagree:
+
+```json
+"prompt_cache": {
+  "measured_samples": 2,
+  "unmeasured_samples": 2,
+  "unmeasured_reasons": {"predicted": 1, "unavailable": 1},
+  "median_cached_ratio": 0.98,
+  "median_na_reason": null
+}
+```
+
+`median_cached_ratio` medians measured ratios only and is `null` for a
+prediction-only window, where `median_na_reason` states why it is absent
+(e.g. `no measured prompt-cache ratio in the window (0 measured, 3 unmeasured:
+predicted 3)`). The block is `null` when the window logged no cache evidence at
+all — never a fabricated `0`, so a missing measurement cannot read as a cache
+collapse.
+
 ## Wasted GPU compute (LP-0MW2SQNHJ0044PV6)
 
 `report.md` carries three wasted-compute renderings, and `--json` carries the
@@ -1274,6 +1321,122 @@ Below the field table, a **Post-acceptance evictions by cause** table lists
 (`none` when absent) and baseline count, so a regression in reclaim behaviour
 names its cause even on a quiet window.
 
+**`no_slot` decisions by cause (LP-0MXHNB0N2002WBOT).** The section also renders
+a by-cause table for the `measurement=unavailable:no_slot` population — the
+decisions whose session held no slot to measure. The cause is the admission's
+**acquisition outcome**, named on the decision line as `no_slot_cause=`:
+
+| Cause | Meaning | Operator reading |
+|---|---|---|
+| `first_dispatch` | no slot held and the pool was not full (first dispatch of a turn, or no slot bookkeeping) | expected at the start of every turn |
+| `pool_exhausted` | every slot of the configured pool was registered as held by another session; the line names the holders and their ages (`no_slot_holders=<session>@slot<id>:<age>s,…`) | starvation/leak — a long or unreleased binding is blocking newcomers |
+| `reassigned_in_turn` | a candidate was acquired then released or re-assigned within the same admission | a scheduling race, not a cold pool |
+
+Every cause is named even when the window has none of it (an explicit `none`
+rather than a missing row), so a quiet window stays auditable. A line predating
+the field is reported separately as unattributed and is never folded into
+`first_dispatch`.
+
+**Residual attribution (LP-0MXBECOW0007Q1PJ).** Beside the `no_slot` cause
+split the section renders the additive attribution block built from the
+classifier (`scripts/attribute_residency_residuals.py`) over the same
+unmeasured decisions `_residency_measurement_breakdown` counts:
+
+- a **`stale_view` class** table (`no_snapshot`, `ttl_ceiling`,
+  `refresh_stalled`, `child_port_fallback`, `unclassified`) with decisions and
+  share, plus the age-band and decision-provenance refresh-outcome breakdowns
+  (`residency_snapshot_age_s=` / `residency_refresh_outcome=`, when present);
+- a **`no_prior_measurement` class** table (`first_turn_only`,
+  `never_streamed`, `no_progress_event`, `cleared_by_reclaim`,
+  `capture_disabled`, `unclassified`) with sessions, decisions and share;
+- one **dominant residual cause** sentence naming the disposition — `fixed`
+  (`refresh_stalled`, LP-0MXBECO6U003HK6O), `accepted` (deliberate ceiling /
+  expected first-turn or capture-gap causes) or a linked work item — plus an
+  explicit `no_prior_measurement` residual line recording a zero window.
+
+Every class is named with an explicit `none` when empty, and a window with no
+residuals prints an explicit `no residual` line rather than an empty table.
+The per-class counts sum to the existing per-reason counts for the window.
+
+**Reproducing the attribution standalone (`attribute_residency_residuals.py`, LP-0MXBECPK70033O2U).**
+The report's attribution block is produced by a standalone classifier that can
+be run over any log corpus:
+
+```bash
+python3 .pi/skills/proxy-usage-analysis/scripts/attribute_residency_residuals.py \
+    --log-dir ~/proxy-usage-reports/residency-retention-postdeploy-2026-12-01/raw \
+    --start '2026-11-30 23:42:00' --until '2026-12-01 23:42:00'
+```
+
+- **Input directory (`--log-dir`, default `/var/log/llama-proxy`):** scans
+  `<dir>/proxy.log*`, plain and gzipped, rotation-aware. `--start` / `--until`
+  bound the window (`YYYY-MM-DD HH:MM:SS`, local time); omitting them scans the
+  whole corpus.
+- **Output:** a Markdown summary by default, and JSON with `--json`; add
+  `--rows` to include the per-observation rows (`stale_view` rows carry `ts`,
+  `session`, `class`, `age_band`, `snapshot_age_seconds`, `child_port_fallback`;
+  `no_prior_measurement` rows carry `ts`, `session`, `class`).
+- **How to read the tables:** the `stale_view` table counts each decision in
+  exactly one class (`no_snapshot`, `ttl_ceiling`, `refresh_stalled`,
+  `child_port_fallback`, `unclassified`; every class is named even when zero)
+  beside its share; the **Age bands** table places those decisions by snapshot
+  age (`no_snapshot`, `5-10s`, `10-60s`, `>60s`, `unknown`); the
+  `slots_child_port_unavailable` **hypothesis verdict** contrasts coinciding
+  child-port fallback decisions against the snapshot-age-ceiling mechanism
+  (`ttl_ceiling` + `refresh_stalled`). The `no_prior_measurement` table counts
+  each session in exactly one class (`first_turn_only`, `never_streamed`,
+  `no_progress_event`, `cleared_by_reclaim`, `capture_disabled`,
+  `unclassified`) with sessions, decisions and share. A high `refresh_stalled`
+  share is a refresh-path defect (`LP-0MXBECO6U003HK6O` shipped the fix);
+  `ttl_ceiling` is the deliberate 5 s residency ceiling; `first_turn_only` is
+  expected first-turn traffic.
+
+**Within-budget ETA/deadline refusal decomposition and correlation
+(LP-0MXBETWJE003WR8U, parent LP-0MX5CN1ST00631Q7 AC1/AC2/AC4).** The last
+block of the section decomposes the `within_budget_refusals` population by
+guard reason and correlates it with the residency hold:
+
+- **Decomposition table.** One row per member of
+  `WITHIN_BUDGET_ETA_DEADLINE_REASONS` (`eta_exceeds_budget`,
+  `prefill_eta_exceeds_deadline`, `eta_exceeds_budget_direct`,
+  `prefill_eta_exceeds_safety_budget`) giving the frozen baseline split
+  (142 / 139 / 106 / 42, summing to 429, from
+  `residency_baseline.WITHIN_BUDGET_REFUSALS_BY_REASON`) beside the window
+  count and Δ. The window side is derived from `local_admission_events` by
+  `_within_budget_eta_deadline_decomposition` — never hard-coded — and sums to
+  the published `within_budget_refusals` total in both windows.
+- **Correlation table.** Window vs frozen baseline on five dimensions:
+  the decision path (`free_slot`, as a free-slot / queued / unknown share),
+  the occupancy term (`eta_occupancy_s` / `occupant_hold_s` means, plus the
+  share where occupancy exceeds the prompt's own prefill ETA and the share
+  that is zero), the governing bound (`bound_s` vs `deadline_budget_s`, the
+  share where the queue bound governs, and the share with
+  `gate_occupancy == 0` — the uplift condition), the pricing basis
+  (`predicted` / `measured` / `unknown` shares of `eta_pricing_basis`) and the
+  pricing ratio (`eta_pricing_ratio` mean and the fully-cold predicted share).
+  The baseline window predates the occupancy, bound and pricing-ratio fields,
+  so those four baseline cells render `not recorded (pre-change guard lines)`
+  rather than a fabricated number; only the decision path is frozen (direct
+  free-slot 106 / queued 142 / deadline-reason 181, from the reason-family
+  split in the parent's evidence).
+- **Driving term and finding.** One line names the driving term from the
+  closed vocabulary `occupancy_hold` / `own_prefill_eta` /
+  `predicted_vs_measured_ratio`: the candidate with the largest share of
+  window refusals (ties broken occupancy → own prefill → pricing ratio), or
+  `none` when the window has no refusals or no occupancy/pricing evidence.
+  A finding sentence states which term drives the rise.
+- **Measured-basis limitation (AC4).** The block closes with an explicit
+  limitation quoting the window's measured-basis share of residency decisions
+  (all decisions and measurable-only) — on the 2026-11-30 → 12-01 post-deploy
+  window **1.84 % of all decisions / 8.58 % of measurable ones** (118 of
+  6,425 / 118 of 1,375). The pricing-basis comparison therefore rests
+  overwhelmingly on predicted pricing, and any conclusion about
+  predicted-vs-measured mispricing is bounded by that measurement coverage.
+
+The underlying guard-line fields `bound_s`, `deadline_budget_s`,
+`eta_pricing_ratio` and `gate_occupancy` are parsed additively by
+`log_parser` (staying `None` on pre-change lines, never a fabricated default).
+
 Interpretation: a higher measured-ratio share, more resident admits and fewer
 evicted denials, refusals and skips all read as retention improving; an
 increasing wasted-prefill or post-acceptance-eviction figure is a defect
@@ -1291,6 +1454,9 @@ One additive top-level key:
   "measurable_decisions": 2,
   "unmeasurable_decisions": 0,
   "unmeasured_reasons": {"unavailable:no_slot": 0},
+  "no_slot_causes": null,
+  "no_slot_cause_shares": null,
+  "slot_pool_exhaustion_share": null,
   "measured_ratio_share_measurable": 0.5,
   "measured_ratio_gate": 0.05,
   "measured_ratio_gate_met": true,
@@ -1299,6 +1465,20 @@ One additive top-level key:
   "post_acceptance_evictions": 2,
   "post_acceptance_evictions_by_reason": {"prefill_deadline": 1, "lease_evicted": 1},
   "within_budget_refusals": 1,
+  "within_budget_decomposition_by_reason": {
+    "eta_exceeds_budget": 1, "prefill_eta_exceeds_deadline": 0,
+    "eta_exceeds_budget_direct": 0, "prefill_eta_exceeds_safety_budget": 0
+  },
+  "within_budget_correlation": {
+    "decision_path": {"window": {"free_slot_share": 1.0, "queued_share": 0.0, "unknown_share": 0.0}, "baseline": {"direct_free_slot_refusals": 106, "queued_path_refusals": 142, "deadline_reason_refusals": 181, "direct_free_slot_share": 0.247}},
+    "occupancy_term": {"window": {"eta_occupancy_s_mean": 0.0, "occupant_hold_s_mean": null, "occupancy_dominant_share": 0.0, "own_prefill_dominant_share": 0.0, "zero_occupancy_share": 1.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "governing_bound": {"window": {"queue_bound_governs_share": 1.0, "bound_s_mean": 30.0, "deadline_budget_s_mean": 171.0, "gate_occupancy_zero_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "pricing_basis": {"window": {"predicted_share": 1.0, "measured_share": 0.0, "unknown_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "pricing_ratio": {"window": {"eta_pricing_ratio_mean": null, "fully_cold_predicted_share": 0.0}, "baseline": {"recorded": false, "detail": "..."}},
+    "driving_term": null,
+    "finding": "No driving term could be attributed: ...",
+    "limitation": "Only 50.00 % of residency decisions in this window ..."
+  },
   "resident_prefix_insufficient_skips": 1,
   "wasted_prefill_tokens": 39500,
   "local_tokens_processed": 30200,
@@ -1316,6 +1496,9 @@ One additive top-level key:
       "prefill_deadline": 126, "measured_cache_deficit": 99,
       "no_progress_watchdog": 21, "idle_timeout": 6, "lease_evicted": 2},
     "within_budget_refusals": 429,
+    "within_budget_decomposition_by_reason": {
+      "eta_exceeds_budget": 142, "prefill_eta_exceeds_deadline": 139,
+      "eta_exceeds_budget_direct": 106, "prefill_eta_exceeds_safety_budget": 42},
     "resident_prefix_insufficient_skips": 7764,
     "wasted_prefill_tokens": 796993,
     "local_tokens_processed": 37954924,
@@ -1337,13 +1520,39 @@ Contract:
   is `null` when there is nothing measurable and `true`/`false` otherwise; `gpu_busy_share` is a percentage-point number (same unit as
   `gpu_busy.busy_pct`); `gpu_busy_share` is `null` (rendered `n/a`) when no
   GPU result was collected.
+- The no-slot attribution keys (`no_slot_causes`, `no_slot_cause_shares`,
+  `slot_pool_exhaustion_share`) are additive and aggregate the parsed
+  `no_slot_cause=` field over the `unavailable:no_slot` decisions. Shares are
+  fractions over the attributed decisions; all three report `null` when the
+  window has no attributed no-slot decision (never a missing key).
+- The residual-attribution keys (`stale_view_attribution`,
+  `no_prior_attribution`, `dominant_residual_cause`) are additive. The first
+  two carry `decisions`, `zero`, `by_class` (counts plus shares; sessions for
+  the no-prior classes) and, for `stale_view`, `by_age_band` and
+  `by_refresh_outcome`. `dominant_residual_cause` is `null` on a zero-residual
+  window, otherwise names `residual`, `cause`, `decisions`, `share`,
+  `disposition` (`fixed` / `accepted` / `linked`), `disposition_detail`,
+  `linked_work_item` and the rendered `sentence`.
+- The within-budget decomposition and correlation keys
+  (`within_budget_decomposition_by_reason`, `within_budget_correlation`) are
+  additive. The decomposition keys every `WITHIN_BUDGET_ETA_DEADLINE_REASONS`
+  member (explicit `0` on a quiet window) and sums to
+  `within_budget_refusals`. `within_budget_correlation` carries the five
+  `{"window": ..., "baseline": ...}` dimensions (`decision_path`,
+  `occupancy_term`, `governing_bound`, `pricing_basis`, `pricing_ratio`), the
+  named `driving_term` (`occupancy_hold` / `own_prefill_eta` /
+  `predicted_vs_measured_ratio` or `null`), the `finding` sentence and the
+  measured-basis `limitation`. `baseline.within_budget_decomposition_by_reason`
+  is the frozen 429 split (142 / 139 / 106 / 42); the baseline's other
+  correlation dimensions are marked `recorded: false` because the baseline
+  guard lines predate those fields.
 - `baseline` is the frozen pre-change block from `scripts/residency_baseline.py`
   (`BASELINE_VALUES`), so the follow-up measurement item
   (LP-0MVZ9U8E7007AXPL) compares windows without parsing Markdown.
 - The key is **additive**: no existing `--json` key is renamed, removed or
   retyped (asserted by `test_summary_json_key_set_is_additive`). The section
-  introduces **no new log fields** — every figure derives from already-parsed
-  events.
+  reads one additive log field, `no_slot_cause=` (and, on an exhausted pool,
+  `no_slot_holders=`); every other figure derives from already-parsed events.
 
 ## Verifying the daily path is agent-free
 
@@ -1613,7 +1822,7 @@ entry is a local runtime edit, not a committed artifact.
    `local_busy.prefill_vs_decode`.
    **Engine cross-check** (LP-0MVNWULLI006ZYXX) validates that split against the
    engine's own accounting: `SpeedStats.engine_seconds` sums the
-   Qwen3-attributed, in-window `prompt eval time` / `eval time` durations
+   Qwen-attributed, in-window `prompt eval time` / `eval time` durations
    (produced inside the same attribution loop as the speed percentiles, so the
    port rules are inherited verbatim) and the `## Engine cross-check` section
    compares them with `PrefillStats.total_seconds` / `DecodeStats.total_seconds`
@@ -1746,12 +1955,17 @@ entry is a local runtime edit, not a committed artifact.
    includes a `compaction` object (see [Outputs](#outputs)).
 9. **Decode/prompt-eval speed** — llama-server eval-timing lines
    (`eval time = <ms> ms / <n> tokens (<x> tok/s)` and `prompt eval time =`)
-   are streamed from `llama-server.log*`, filtered to the Qwen3 child port
-   (discovered per file from the `name=Qwen3 on port <port>` spawn line;
-   the port changes on every restart). Rotation is recognised in both
+   are streamed from `llama-server.log*`, filtered to the Qwen child port
+   (discovered per file from the `name=Qwen on port <port>` spawn line;
+   the port changes on every restart). A current llama-server build interposes
+   `<sec>.<msec>.<usec> I slot print_timing: id N | task N |` between the
+   `[<port>]` prefix and the timing body; that prefix is tolerated (it may
+   contain no `=`) while the body still anchors at end of line, so
+   `slot print_timing` lines without a timing body and `total time` lines stay
+   unparsed (LP-0MXHNBS2S009WCPA). Rotation is recognised in both
    schemes: numbered in-process rotations (`llama-server.N.log`) and the
    logrotate daily archives (`llama-server.log-YYYY-MM-DD`), decompressing
-   `.gz` transparently. When rotation splits the Qwen3 spawn line away from a
+   `.gz` transparently. When rotation splits the Qwen spawn line away from a
    child log, the port is **inferred** from the single, otherwise-unannounced
    port carried by that file's eval lines (ports announced for other models,
    e.g. `name=mxbai-embed on port N`, are excluded); a file whose port stays
@@ -1763,10 +1977,12 @@ entry is a local runtime edit, not a committed artifact.
    time (approximate; documented in the report). An empty window is
    **self-diagnosing**: the section prints
    the log directory scanned, the files scanned, the eval lines matched and
-   a named cause — `verbosity/build` (no `eval time` lines in the files at
-   all), `rotation` (files outside the window), or `attribution failure`
-   (Qwen3 port undeterminable) — instead of an unattributed blank
-   (LP-0MVJNIZRO008S031). The same context is in the `--json` summary under
+   a named cause — `format drift` (timing-like text present but no supported
+   line shape parsed; a sample offending line is quoted), `verbosity/build`
+   (no `eval time` lines in the files at all), `rotation` (files outside the
+   window), or `attribution failure` (Qwen port undeterminable) — instead of
+   an unattributed blank (LP-0MVJNIZRO008S031,
+   LP-0MXHNBUPY009OZBO). The same context is in the `--json` summary under
    `decode_speed` / `prompt_eval_speed` (`log_dir`, `files_discovered`,
    `files_outside_window`, `files_unrecognised`, `qwen3_ports`,
    `eval_lines_total`, `eval_lines_matched`, `file_diagnostics`, and
@@ -2043,21 +2259,47 @@ The reproducible queries (Prometheus, 24 h window):
 
 ```promql
 # Share of served local streams that reused any prefix (1 = all reused).
-sum(rate(llama_prefix_cache_reuse_total{outcome="reused"}[24h]))
-  / clamp_min(sum(rate(llama_prefix_cache_reuse_total[24h])), 1)
+sum(increase(llama_prefix_cache_reuse_total{outcome="reused"}[24h]))
+  / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)
 
 # Steal/eviction events per 100 local turns (local turns = every counted stream).
 100 * sum(increase(llama_slot_steal_total[24h]))
   / clamp_min(sum(increase(llama_prefix_cache_reuse_total[24h])), 1)
 ```
 
+`./scripts/slot_steal_verdict.py --window-end "2026-12-11 00:00" --json`
+computes both figures over one exact 24 h window, prints the per-reason steal
+split, and evaluates the two conditions below: its `increase`-based expressions
+are the executable form of the queries above, and its pinned constants are
+these thresholds (values unchanged, and neither side may be loosened).
+
 The size-filtered ratio for condition (b) (`prompts > 20,000` tokens) is not on
 the live counter — it carries no prompt-size label, to keep cardinality flat —
-so read it from the nightly report's per-dispatch `cached_ratio` for
-`prompt_tokens > 20000` (`## Prompt cache` / `prompt_cache_hit_ratio`); the
-report's `local_eviction` records are the log-side equivalent of
-`llama_slot_steal_total` (same reason vocabulary, same eviction chokepoint), so
-the two figures can always be cross-checked against the series.
+and the nightly report's `prompt_cache_hit_ratio` is **not** it either: that
+metric is a median over *every* prompt size. Reproduce the size-filtered figure
+in one command:
+
+```bash
+./scripts/size_filtered_prefix_reuse.py \
+    --since "2026-12-10 00:00" --until "2026-12-11 00:00" --json
+```
+
+It filters the per-dispatch `dispatch_first_byte_ms` lines on their
+`estimated_tokens` estimate (strict `> 20000` by default; `--inclusive` selects
+`>=`), records the aggregate **measured-ratio** reuse
+`sum(prompt_tokens × measured_ratio) / sum(prompt_tokens)` — applying the same
+`window_cached_ratio` / `cached_ratio` provenance rule as the nightly metric, so
+a predicted or unrecorded ratio is excluded rather than read as cold — and
+prints the sample count, `sessions_in_cohort` and the per-session breakdown.
+`condition_b.status` is `demonstrated` only with at least two sessions in the
+cohort, and `n/a` (never `0 %`) for an empty cohort.
+
+The same command cross-checks the whole-window logged stream reuse against
+`llama_prefix_cache_reuse_total{outcome="reused"}` over the identical window,
+reporting the divergence against a stated tolerance — or an explicit
+unavailability reason — and never reconciling the two silently. The report's
+`local_eviction` records remain the log-side equivalent of
+`llama_slot_steal_total` (same reason vocabulary, same eviction chokepoint).
 
 > **Verdict status.** The verdict itself is recorded on LP-0MVWPK2VH008YWBD once
 a pool-of-one window of at least 24 h exists. It cannot be produced from the
@@ -2186,12 +2428,15 @@ figure is a defect signal, never a trend.
   compaction or slot-count rebalancing, never a larger context.
 - **Decode speed / Prompt eval speed**: when these sections are empty, read
   the **Why no eval-timing samples** block rather than assuming a data
-  problem: `verbosity/build` means the files were read but carry no
+  problem: `format drift` means timing-like text is present but matches no
+  supported line shape (the log format changed; a sample offending line is
+  quoted — this is a parser problem, not missing output),
+  `verbosity/build` means the files were read but carry no
   `eval time` lines (llama-server log verbosity or build flags), `rotation`
   means every `llama-server*` file falls outside the window (retention/-
   rotation too aggressive for the window), and `attribution failure` means
-  the eval lines exist but no Qwen3 child port could be determined (an
-  ambiguous or non-Qwen3 port). The block always names the log directory,
+  the eval lines exist but no Qwen child port could be determined (an
+  ambiguous or non-Qwen port). The block always names the log directory,
   the files scanned and the eval lines matched.
 - **Local model utilization**: busy time is the share of the window with at
   least one local slot occupied **from dispatch to finish** (prefill +
@@ -2285,7 +2530,7 @@ figure is a defect signal, never a trend.
   the taxonomy table counts each error type; the **Provider/model breakdown**
   table splits each type by provider and model (e.g. a spike of
   `Stream finished: reason=error` on `opencode-go/deepseek-v4-flash` vs
-  `local/Qwen3` pinpoints which provider/model to fix). Provider/model
+  `local/Qwen` pinpoints which provider/model to fix). Provider/model
   attribution is best effort (see [How it works](#how-it-works)); values not
   derivable from the log line show as `-` in the report and `(unknown)` in
   `errors.json`.
@@ -2542,7 +2787,7 @@ figure is a defect signal, never a trend.
   sessions" row and count toward the action breakdown.
 - llama-server.log eval-timing lines carry no timestamps, so the speed
   section's window filtering and fast/cheap split are approximate: each
-  sample is bucketed by its log file's last-write time. Files whose Qwen3
+  sample is bucketed by its log file's last-write time. Files whose Qwen
   child port cannot be discovered are counted and skipped (never fatal).
 - **The hour availability state uses proxy-log evidence only**
   (LP-0MVKUKG3F0035I85). llama-server writes its prefill/decode evidence

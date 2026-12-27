@@ -25,8 +25,9 @@ import proxy.observability as observability
 import proxy.provider as provider
 import proxy.session as session_registry
 import pytest
-from proxy import prefill_eta
 from proxy.measured_prefill import MeasuredPrefill
+
+from proxy import prefill_eta
 
 MODEL = "Qwen3"
 SESSION = "sess-a"
@@ -61,6 +62,9 @@ def _slot(slot_id: int, context_tokens: int | None, *, processing: bool = True) 
         "is_processing": processing,
         "n_decoded": None,
         "context_tokens": context_tokens,
+        # LP-0MXUAJQS60060IO4: the residency ladder measures the cached
+        # prefix; the fixtures supply the same value as the resident prefix.
+        "cached_prefix_tokens": context_tokens,
     }
 
 

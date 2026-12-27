@@ -16,6 +16,7 @@ import base64
 import json
 import logging
 import time
+from pathlib import Path
 
 import httpx
 from fastapi import HTTPException, Request, Response
@@ -29,6 +30,30 @@ logger = logging.getLogger("llama-proxy.router")
 
 
 # Lazy server import — avoids circular imports when server.py imports us
+def _abort_priced_basis(measured, decision) -> str:
+    """The priced basis of an aborted dispatch, for the abort line.
+
+    LP-0MXNW7LT6006YC2Q: the abort join used to read the session's last ladder
+    source, which names what the *router* saw — not what the **guard** priced.
+    After `recorded_prefix` was removed from the guard's evidence set the two
+    disagree, and the join still blamed a rung the guard could no longer use.
+
+    ``priced_basis=<measured|cold>`` and ``priced_cached_ratio=`` come from the
+    abort decision itself: a dispatch priced from a measured prefix has
+    ``priced_new_tokens`` below the whole prompt.
+    """
+    try:
+        total = int(getattr(measured, "total", 0) or 0)
+        priced = int(getattr(decision, "priced_new_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        return "priced_basis=unknown"
+    if total <= 0:
+        return "priced_basis=unknown"
+    ratio = max(0.0, min(1.0, 1.0 - (priced / float(total))))
+    basis = "measured" if priced < total else "cold"
+    return f"priced_basis={basis} priced_cached_ratio={ratio:.4f}"
+
+
 def _srv():
     import proxy.server as _m
     return _m
@@ -104,6 +129,180 @@ def _log_local_stream_client_disconnect(srv, session_id, model_name):
         pass
 
 
+def _log_local_stream_internal_discard(srv, session_id, model_name):
+    """Log a terminal ``Stream finished: reason=internally_discarded`` line.
+
+    Emitted when a local stream generator is closed because the proxy itself
+    abandoned the response (an unconsumed ``StreamingResponse`` dropped after
+    a routing decision), never because a downstream client left
+    (LP-0MXWBZU5A009KYLD AC3). The line is parseable like the
+    ``client_disconnect`` variant but attributes the close to a proxy-internal
+    event, so usage analysis never reads an internal discard as a downstream
+    disconnect. Logging is best-effort and must never change stream
+    behaviour.
+    """
+    try:
+        srv.logger.info(
+            "Stream finished: reason=internally_discarded session=%s provider=local model=%s%s",
+            session_id or "unknown",
+            model_name,
+            turn_field(),
+        )
+    except Exception:
+        pass
+
+
+def _attribute_local_stream_close(srv, session_id, model_name, request) -> bool:
+    """Attribute a local stream generator close (``GeneratorExit``).
+
+    LP-0MXWBZU5A009KYLD AC3: a close whose request scope carries the
+    internal-discard verdict (set by the proxy before abandoning the stream)
+    is logged as ``internally_discarded``; every other close keeps the
+    ``client_disconnect`` attribution (in-loop disconnect detection, the
+    disconnect reaper's confirmed verdict, or an unconfirmed close).
+
+    Returns ``True`` when the close was attributed to a downstream disconnect,
+    ``False`` for a proxy-internal discard.
+    """
+    if stream_internal_discard_observed(request):
+        _log_local_stream_internal_discard(srv, session_id, model_name)
+        return False
+    _log_local_stream_client_disconnect(srv, session_id, model_name)
+    return True
+
+
+#: Connection-level failures raised while peeking the first chunk: the upstream
+#: socket died before any byte reached the client, so the request can safely be
+#: re-issued on another provider (LP-0MX5CN15F003KJUR AC2).
+_PEEK_CONNECTION_ERRORS = (
+    httpx.ReadError,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _peek_failure_is_detour(error: BaseException | None, buffered_chunks) -> bool:
+    """Whether a captured peek error must detour (503) instead of streaming.
+
+    LP-0MXP2NSSP004ELU0. The first-iteration failure observed on 2026-12-15
+    (18:51:54) was a `ReadError` the peek had **captured** in ``_prefetch.error``
+    and then *replayed* into the stream loop one chunk later — so the client got
+    `finish_reason=error tokens=missing` although nothing had been yielded.
+
+    A connection-level error with **no buffered chunk** is a detour: nothing has
+    reached the client, so raising now lets the outer handler release the dispatch
+    and return the retryable 503 the provider chain detours on. A non-empty buffer
+    means bytes were already read and replayed, so the stream path keeps them.
+    """
+    if error is None:
+        return False
+    if not isinstance(error, _PEEK_CONNECTION_ERRORS):
+        return False
+    try:
+        return len(buffered_chunks or ()) == 0
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+def _is_pre_content_stream_detour(
+    error: BaseException | None, yielded_any: bool
+) -> bool:
+    """Whether a stream-loop failure must detour (503) instead of erroring.
+
+    LP-0MXP2NSSP004ELU0. The failures measured on 2026-12-15 (18:51:54 and
+    19:37:59) died in the stream loop on the first iteration with a
+    `ReadError` **before any chunk reached the client** (`tokens=missing`), on a
+    path the peek-only detour could not reach (the peek had buffered a
+    ``prompt_progress`` chunk, or the error arrived on the live read after the
+    peek exited).
+
+    A connection-level error with nothing yielded yet is a detour: the stream
+    is not committed, so raising hands it to ``proxy_to_local`` which returns
+    the retryable 503 the provider chain detours on. Once any chunk was yielded
+    the stream is committed and the behaviour is unchanged (no duplicated
+    output; accurate error naming the proxy-side abort).
+    """
+    if error is None or yielded_any:
+        return False
+    return isinstance(error, _PEEK_CONNECTION_ERRORS)
+
+
+class PreContentStreamDetourError(Exception):
+    """Unwinds the local stream generator on a pre-content connection error.
+
+    LP-0MXP2NSSP004ELU0. Raised out of the generator (instead of synthesising
+    ``finish_reason=error``) when its first iteration fails with a
+    connection-level error and nothing has been yielded to the client. The
+    generator is only primed by ``proxy_to_local`` before the response is
+    committed, so this unwinds to the detour there.
+    """
+
+    def __init__(self, cause: BaseException) -> None:
+        self.cause = cause
+        super().__init__(
+            f"pre-content local stream error ({type(cause).__name__})"
+        )
+
+
+async def _replay_primed_stream(first_chunk, inner):
+    """Replay the primed first chunk, then continue *inner* verbatim.
+
+    LP-0MXP2NSSP004ELU0: ``proxy_to_local`` primes the local stream generator
+    by one chunk before committing the ``StreamingResponse`` so a connection
+    error on the first iteration can still detour instead of synthesising
+    ``finish_reason=error``. The primed chunk is forwarded byte-for-byte.
+    """
+    try:
+        if first_chunk is not None:
+            yield first_chunk
+        async for chunk in inner:
+            yield chunk
+    finally:
+        try:
+            await inner.aclose()
+        except Exception:
+            pass
+
+
+def _local_stream_error_message(
+    error_type: str,
+    watchdog_abort_reason: str | None,
+    abort_reason: str | None,
+) -> tuple[str, str]:
+    """Return the (message, suggested_action) for a synthetic stream error.
+
+    LP-0MXBBYHQJ004P07H: a watchdog prefill abort
+    (``prefill_eta_exceeded`` / ``prefill_stalled`` / ``prefill_max_exceeded``)
+    is a proxy policy decision, not a llama-server fault — the message names
+    the abort. Otherwise the existing proxy-side-release / llama-server-health
+    wording is kept byte-identical.
+    """
+    if watchdog_abort_reason:
+        abort_label = (
+            "prefill-ETA abort"
+            if watchdog_abort_reason == "prefill_eta_exceeded"
+            else "prefill abort"
+        )
+        return (
+            f"Local stream ended after a {abort_label} "
+            f"(reason={watchdog_abort_reason}, {error_type}); "
+            "the turn can be retried",
+            "The proxy aborted this local prefill "
+            f"(reason={watchdog_abort_reason}); retry the turn",
+        )
+    if abort_reason:
+        return (
+            f"Local stream ended after a proxy-side {abort_reason} release "
+            f"({error_type}); the turn can be retried",
+            "The proxy released this local dispatch "
+            f"(reason={abort_reason}); retry the turn",
+        )
+    return (
+        f"Local stream error ({error_type}); llama-server may be unhealthy",
+        "Check llama-server logs; the request may be retried",
+    )
+
+
 class MeasuredCacheAbortDetourError(Exception):
     """Raised when a dispatch is released early on a measured cache deficit.
 
@@ -149,6 +348,43 @@ def _log_measured_prefill(srv, session_id, model_name, measured) -> None:
         pass
 
 
+async def _record_prefill_progress(
+    srv, endpoint, session_id, processed: int | None
+) -> None:
+    """Feed the measured prefill progress into the dispatch record.
+
+    LP-0MWNRBUUX0015S4A: ``record["last_progress"]`` is what the runaway-ETA cut
+    consults to project completion from the *measured* rate
+    (``_projected_prefill_completion_s``). Nothing populated it on this build —
+    measured 2026-12-15, **107 of 111** abandoned-slot records were
+    ``progress_observed=no`` — so the conservative ``elapsed > 2 x ETA`` bound
+    still cut dispatches that were progressing. The proxy already observes the
+    count in each ``prompt_progress`` event (``processed``); record the maximum
+    seen so a reordered or duplicate event cannot move it backwards. Never raises.
+    """
+    try:
+        if processed is None or session_id is None:
+            return
+        value = int(processed)
+        if value <= 0:
+            return
+        _lock = getattr(srv, "local_dispatch_records_lock", None)
+        if _lock is None:
+            return
+        record_key = _dispatch_lease_key(endpoint, session_id)
+        async with _lock:
+            _record = getattr(srv, "local_dispatch_records", {}).get(record_key)
+            if isinstance(_record, dict):
+                try:
+                    current = int(_record.get("last_progress") or 0)
+                except (TypeError, ValueError):
+                    current = 0
+                if value > current:
+                    _record["last_progress"] = value
+    except Exception:
+        pass
+
+
 async def _stamp_measured_prefill_record(srv, endpoint, session_id, measured) -> None:
     """Expose the measurement on the dispatch record (F2 AC3). Never raises."""
     try:
@@ -168,12 +404,17 @@ async def _stamp_measured_prefill_record(srv, endpoint, session_id, measured) ->
 import proxy.metrics as metrics  # noqa: E402
 from proxy import cold_start  # noqa: E402
 from proxy import measured_prefill as _measured_prefill  # noqa: E402
-from proxy.disconnect_reaper import client_disconnect_observed  # noqa: E402,F401
+from proxy import slot_pin as _slot_pin  # noqa: E402
+from proxy.disconnect_reaper import (  # noqa: E402,F401
+    client_disconnect_observed,
+    stream_internal_discard_observed,
+)
 from proxy.lifecycle import (  # noqa: E402
     _compute_adaptive_timeout,
     _is_self_healing_active,
     _resolve_slot_model_name,
     _self_healing_response,
+    is_sanctioned_local_model,
 )
 from proxy.local_route_starvation import (  # noqa: E402
     LOCAL_ROUTE_REASON_PREFILL_THRASH,
@@ -272,6 +513,7 @@ from .router_helpers import (  # noqa: E402  # noqa: E402, F401
     _schedule_traffic_recording,
     _spawn_detached_release,
     _try_acquire_local_dispatch,
+    _watchdog_prefill_abort_reason,
     flush_pending_stream_finish,
     is_usage_only_chunk,
     log_non_stream_usage,
@@ -569,12 +811,22 @@ async def _update_session_and_slot(
     llama_log_path=None,
     llama_log_offset: int = 0,
     endpoint: str | None = None,
+    persist_history: bool = True,
+    history_skip_reason: str = "aborted_turn",
 ) -> None:
     """Update session history and save slot snapshot after a response.
 
     Shared by both streaming and buffered paths. When *endpoint* is
     provided, the slot snapshot is saved to that specific llama-server
     instance (LP-0MRPILSMW004T4H8).
+
+    *persist_history* is False for an aborted/incomplete local stream
+    (LP-0MXKM6FHG003LJK1): persisting a partial assistant message made the
+    client's identical retry fail ``compute_delta`` (incoming shorter than the
+    stored history) and evict the session as ``session_evicted`` ~2 s later.
+    The last completed turn stays the stored history so the retry
+    prefix-matches it and is admitted locally. Default True keeps every
+    completed-turn caller unchanged.
     """
     if not session_id:
         return
@@ -608,7 +860,23 @@ async def _update_session_and_slot(
         )
 
     # Update session history
-    if (
+    if not persist_history:
+        try:
+            from proxy.turn_id import turn_field
+
+            # LP-0MXWBZU5A009KYLD AC3: the skip reason names what aborted the
+            # turn — a downstream ``aborted_turn`` (default) or a proxy-internal
+            # ``internal_discard`` — so an internal discard is never logged as
+            # a downstream abort.
+            srv.logger.info(
+                "session_history_skipped session=%s reason=%s%s",
+                session_id,
+                history_skip_reason,
+                turn_field(),
+            )
+        except Exception:
+            pass
+    elif (
         session_id
         and isinstance(body_json, dict)
         and "messages" in body_json
@@ -737,6 +1005,23 @@ async def _update_session_and_slot(
                         cached_tokens=_cached,
                         prompt_tokens=_prompt,
                     )
+                    # Confirm or invalidate a pending restored snapshot from
+                    # the measured cached ratio (LP-0MXNUGC3H006THEC): a
+                    # restored-but-invalidated (hybrid-attention) snapshot is
+                    # dropped and the session cooled down so the next turn
+                    # falls back to cold prefill instead of thrashing.
+                    try:
+                        from proxy.router_helpers import _server_config_of
+                        from proxy.virtual_slot_scheduler import note_measured_turn
+
+                        note_measured_turn(
+                            session_id,
+                            cached_tokens=_cached,
+                            prompt_tokens=_prompt,
+                            server_config=_server_config_of(srv),
+                        )
+                    except Exception:
+                        pass
                     # Record the prompt size + message fingerprints so the
                     # *next* turn can earn expected-reuse credit even when
                     # this turn measured 0 cached tokens (LP-0MVI2XOTY008Q4UV).
@@ -783,12 +1068,56 @@ async def _update_session_and_slot(
                 endpoint=endpoint,
                 session_id=session_id,
             )
+            if not saved and slot_filename and _save_failed_with_timeout(slot_id):
+                # A client-side ReadTimeout on the save call does not mean the
+                # write failed: llama-server usually finishes it and the proxy
+                # never sees the 200 (LP-0MX69A1OG008IOLF). The `.bin` then sat
+                # on disk unseedable until the session saved again — which is
+                # the residual the sidecar reconciliation kept finding.
+                #
+                # Reconcile against the disk instead of trusting the timeout:
+                # if the snapshot exists and its size is stable, the write
+                # completed, so treat it as saved and pair the sidecar from a
+                # trustworthy count as usual. The stability check is bounded and
+                # prevents pairing a file still being written.
+                reconciled = _reconcile_timed_out_save(slot_filename)
+                if reconciled:
+                    srv.logger.info(
+                        "slot_save reconciled session=%s slot=%s "
+                        "reason=read_timeout_but_snapshot_present size=%s",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                        reconciled,
+                    )
+                    saved = True
+                else:
+                    srv.logger.info(
+                        "slot_save abandoned session=%s slot=%s "
+                        "reason=read_timeout_and_no_stable_snapshot",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                    )
             if saved:
                 srv.logger.info(
                     "slot_save success session=%s slot=%s",
                     session_id[:8] if session_id else "unknown",
                     slot_id,
                 )
+                # Retain the fresh snapshot in the bounded LRU pool
+                # (LP-0MXNUGC3H006THEC): bounds entries and disk budget and
+                # retires evicted snapshots together with their sidecars.
+                try:
+                    from proxy.router_helpers import _server_config_of
+                    from proxy.virtual_slot_scheduler import note_snapshot_saved
+
+                    note_snapshot_saved(
+                        session_id,
+                        slot_filename,
+                        _server_config_of(srv),
+                        tokens=_measured_prompt_tokens,
+                    )
+                except Exception:
+                    pass
                 # Update per-session cached-tokens ratio (LP-0MRMMBZ7T007ER59)
                 # as a FALLBACK when no real usage data was reported.
                 if session_id and srv.current_model and not _real_usage_applied:
@@ -824,6 +1153,22 @@ async def _update_session_and_slot(
                 # router's own prompt estimate, and returns 0 only when there
                 # is no trustworthy count at all — then we write nothing rather
                 # than invent a measurement.
+                if not (session_id and srv.current_model):
+                    # Block-level skip (LP-0MXKS3P0G005MDYM). Before this line the
+                    # whole pairing block was guarded but had no ``else``, so a
+                    # save with no session identity or no current model wrote an
+                    # unseedable snapshot and logged *nothing at all* — neither a
+                    # sidecar nor a skip. That is the one branch the per-write
+                    # attribution could not reach, and it is why an unpaired
+                    # snapshot used to be indistinguishable from a failed write.
+                    srv.logger.info(
+                        "slot_sidecar_write_skipped reason=%s source=router "
+                        "session=%s slot=%s model=%s",
+                        "no_session_id" if not session_id else "no_current_model",
+                        session_id[:8] if session_id else "unknown",
+                        slot_id,
+                        srv.current_model or "unknown",
+                    )
                 if session_id and srv.current_model:
                     try:
                         from proxy.provider import sidecar_cached_tokens
@@ -836,14 +1181,21 @@ async def _update_session_and_slot(
                             if isinstance(body_json, dict)
                             else None
                         )
+                        try:
+                            from proxy.router_helpers import _server_config_of
+
+                            _sidecar_server_cfg = _server_config_of(srv)
+                        except Exception:
+                            _sidecar_server_cfg = {}
                         _sidecar_tokens = sidecar_cached_tokens(
                             srv.current_model,
                             session_id,
                             _sidecar_messages,
                             measured_prompt_tokens=_measured_prompt_tokens,
+                            server_config=_sidecar_server_cfg,
                         )
                         if _sidecar_tokens > 0:
-                            write_slot_ratio_sidecar(
+                            _sidecar_written = write_slot_ratio_sidecar(
                                 slot_filename,
                                 session_id=session_id,
                                 model=srv.current_model,
@@ -851,6 +1203,28 @@ async def _update_session_and_slot(
                                 prompt_tokens=_sidecar_tokens,
                                 messages=_sidecar_messages,
                             )
+                            if _sidecar_written:
+                                # Per-save pairing outcome (LP-0MXKS3P0G005MDYM
+                                # AC2): every `slot_save success` maps 1:1 to a
+                                # sidecar write, a skip or a failure line, so
+                                # the reconciliation can join saves to sidecar
+                                # outcomes per save with a zero remainder
+                                # instead of comparing separate totals.
+                                srv.logger.info(
+                                    "slot_sidecar_written source=router "
+                                    "session=%s slot=%s cached_tokens=%s",
+                                    session_id[:8] if session_id else "unknown",
+                                    slot_id,
+                                    _sidecar_tokens,
+                                )
+                            else:
+                                srv.logger.info(
+                                    "slot_sidecar_write_failed "
+                                    "reason=write_returned_false source=router "
+                                    "pairing=no_sidecar session=%s slot=%s",
+                                    session_id[:8] if session_id else "unknown",
+                                    slot_id,
+                                )
                         else:
                             # LP-0MVVX6RAR002QAUT AC2: a 0-token fallback
                             # used to leave an unseedable snapshot with no log
@@ -866,13 +1240,69 @@ async def _update_session_and_slot(
                                 slot_id,
                                 srv.current_model,
                             )
-                    except Exception:
-                        srv.logger.debug(
-                            "slot ratio sidecar write failed", exc_info=True
+                    except Exception as exc:
+                        # INFO, not DEBUG (LP-0MXIXXGIU001MEBY): a pairing
+                        # failure that only exists at DEBUG makes an unpaired
+                        # snapshot indistinguishable from one written by a path
+                        # with no sidecar step at all.
+                        srv.logger.info(
+                            "slot_sidecar_write_failed reason=exception error=%s "
+                            "source=dispatch pairing=no_sidecar session=%s slot=%s",
+                            type(exc).__name__,
+                            session_id[:8] if session_id else "unknown",
+                            slot_id,
                         )
 
         except Exception:
             srv.logger.debug("slot_save failed", exc_info=True)
+
+
+def _save_failed_with_timeout(slot_id: int | None) -> bool:
+    """True when this save's failure class was a client-side timeout."""
+    if slot_id is None:
+        return False
+    try:
+        from proxy.session import slot_call_failed_with_timeout
+
+        return slot_call_failed_with_timeout("save", slot_id)
+    except Exception:
+        return False
+
+
+#: How long the reconciliation waits for a timed-out save's file to stop
+#: growing before deciding it is incomplete. Bounded on purpose: a save path
+#: must never block the request pipeline (LP-0MX69A1OG008IOLF constraint).
+_RECONCILE_STABILITY_SECONDS = 0.25
+
+
+def _reconcile_timed_out_save(filename: str | None) -> int | None:
+    """Bytes on disk when a timed-out save demonstrably completed, else ``None``.
+
+    llama-server joins the basename onto its own cache directory, and the proxy's
+    save call is the only thing that writes it, so a present, non-empty and
+    **size-stable** file means the write finished even though the HTTP response
+    never arrived. Anything else (absent, empty, still growing, unreadable)
+    returns ``None`` so the caller leaves today's behaviour untouched and records
+    the abandonment instead.
+    """
+    if not filename:
+        return None
+    path = Path(filename)
+    if not path.is_absolute():
+        # A basename is resolved by llama-server; without the configured save
+        # directory there is nothing to check, so do not guess.
+        return None
+    try:
+        first = path.stat().st_size
+        if first <= 0:
+            return None
+        time.sleep(_RECONCILE_STABILITY_SECONDS)
+        second = path.stat().st_size
+    except OSError:
+        return None
+    if second != first or second <= 0:
+        return None
+    return second
 
 
 async def _cleanup_after_request(
@@ -965,7 +1395,29 @@ async def _cleanup_after_request(
         # remove the dispatch record instead of letting it linger with
         # a 60-second inactive lease — these one-shot sessions won't
         # return, so accumulating inactive records would block slots.
-        if not session_explicit and session_id:
+        #
+        # Per-turn virtual-slot scheduler (LP-0MXNUGC3H006THEC): with the
+        # feature enabled the physical slot lease is per-turn for explicit
+        # sessions too — the completed session's record is released at turn end
+        # (reason=virtual_slot_turn_end) instead of held for the post-stream
+        # cooldown, while its warm snapshot stays in the bounded LRU pool as its
+        # virtual slot. That is what lets >= 4 sessions interleave locally over
+        # the 2 physical slots without per-session lease starvation.
+        try:
+            from proxy.router_helpers import _server_config_of as _vslot_cfg_of
+            from proxy.virtual_slot_scheduler import (
+                note_turn_end as _vslot_note_turn_end,
+            )
+            from proxy.virtual_slot_scheduler import (
+                virtual_slot_enabled as _vslot_enabled_fn,
+            )
+
+            _vslot_cfg = _vslot_cfg_of(srv)
+            _vslot_on = bool(_vslot_enabled_fn(_vslot_cfg))
+        except Exception:
+            _vslot_cfg = {}
+            _vslot_on = False
+        if (_vslot_on or not session_explicit) and session_id:
             try:
                 lock = getattr(srv, "local_dispatch_records_lock", None)
                 if lock is not None:
@@ -988,10 +1440,16 @@ async def _cleanup_after_request(
                             records.get(record_key)
                         ):
                             removed_record = records.pop(record_key, None)
+                            _release_reason = (
+                                "virtual_slot_turn_end"
+                                if session_explicit and _vslot_on
+                                else "non_explicit"
+                            )
                             try:
                                 srv.logger.info(
-                                    "lease_released session=%s reason=non_explicit",
+                                    "lease_released session=%s reason=%s",
                                     session_id if session_id else "unknown",
+                                    _release_reason,
                                     extra=_client_identity_extra(request),
                                 )
                             except Exception:
@@ -1001,11 +1459,16 @@ async def _cleanup_after_request(
                             _note_local_dispatch_release(
                                 srv,
                                 session_id,
-                                reason="non_explicit",
+                                reason=_release_reason,
                                 record=removed_record,
                                 record_key=record_key,
                                 endpoint=backend,
                             )
+            except Exception:
+                pass
+        if _vslot_on and session_id:
+            try:
+                _vslot_note_turn_end(session_id, _vslot_cfg)
             except Exception:
                 pass
 
@@ -1021,6 +1484,38 @@ async def _cleanup_after_request(
     # request that succeeded. Released here, at completion, it is never seen by
     # the tenancy-expiry / no-progress sweep at all.
     if decrement_local and session_id:
+        # Refresh the session's KV snapshot now the turn is served
+        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
+        # the prompt, which caps every residency credit at a third.
+        #
+        # The PLAN is computed HERE, before the release: once the dispatch is
+        # released the session owns no slot and `plan_eviction_snapshot` returns
+        # None, so planning inside the task gated every save (measured
+        # 2026-12-14: 14 of 14 skipped `reason=gated`). Detached and fail-soft:
+        # a save must never delay or fail a completed response, and the helper
+        # rate-limits per session.
+        try:
+            from proxy import session as _session_mod
+
+            _completion_cfg = (
+                srv.config.get("server", srv.config)
+                if isinstance(getattr(srv, "config", None), dict)
+                else {}
+            )
+            _completion_plan = _session_mod.plan_eviction_snapshot(
+                session_id, _completion_cfg, endpoint=backend
+            )
+            if _completion_plan is not None:
+                asyncio.create_task(
+                    _session_mod.save_slot_on_turn_completion(
+                        session_id,
+                        _completion_cfg,
+                        endpoint=backend,
+                        plan=_completion_plan,
+                    )
+                )
+        except Exception:
+            pass
         try:
             await _release_completed_dispatch(
                 srv,
@@ -1399,6 +1894,16 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
         server_config, session_id, body_json, endpoint
     )
     slot_enabled = slot_id is not None and slot_filename is not None
+    # Per-turn virtual-slot scheduler (LP-0MXNUGC3H006THEC): bind this turn's
+    # physical slot so turn-end release and the bounded snapshot pool observe
+    # the real assignment. Inert unless session_virtual_slot_enabled is set.
+    if slot_id is not None and session_id:
+        try:
+            from proxy.virtual_slot_scheduler import note_turn_start
+
+            note_turn_start(session_id, server_config, slot_id=slot_id)
+        except Exception:
+            pass
 
     # Log request with resolved session_id and slot_id (LP-0MQQSM1V7004QOGL)
     log_request(
@@ -1422,6 +1927,36 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
     slot_model_name = _resolve_slot_model_name(
         model_name, srv.current_model, server_config
     )
+
+    # Guard: never forward an unsanctioned local model name to the router.
+    # The router runs ``--models-autoload``, so a literal name that is not a
+    # configured local model would autoload an arbitrary ``models.ini`` preset
+    # (a stray loopback request naming ``Qwen3-Coder-Next`` autoloaded a second
+    # 35B model, exhausted RAM and OOM-killed the backend - LP-0MXF2VNIM008ACMI).
+    # Refuse loudly and name the caller so a bad test/client identifies itself.
+    if server_config.get("llama_router_mode", False) and slot_model_name:
+        if not is_sanctioned_local_model(
+            srv.config, slot_model_name, srv.current_model
+        ):
+            srv.logger.error(
+                "Refusing local dispatch for unsanctioned local model: "
+                "requested=%r resolved=%r session=%s endpoint=%s "
+                "(not a configured local llama_model; the router would "
+                "autoload it)",
+                model_name,
+                slot_model_name,
+                session_id,
+                endpoint,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown local model {slot_model_name!r}: it is not a "
+                    "configured local model. Use the default model or a "
+                    "configured tier (e.g. code, plan), or add the model to "
+                    "models.ini and its llama_model to config.yaml first."
+                ),
+            )
 
     if server_config.get("llama_router_mode", False) and isinstance(
         body_json, dict
@@ -1494,7 +2029,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
     # so the gate fires whenever the provider would skip local.  The body-
     # only tiktoken estimate (``_estimate_tokens_sent``, which returns a DICT
     # and would crash the cap comparison) undercounts session-heavy /
-    # native-tokenized requests (~1.69x vs Qwen3).  With a lower gate
+    # native-tokenized requests (~1.69x vs Qwen).  With a lower gate
     # estimate an over-cap cheap request passes the gate, then the provider
     # block fires ``context_too_large`` → routes to the next REMOTE provider
     # = silent remote fallback in cheap mode (AC2 violation).
@@ -1541,6 +2076,19 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             if _measured_prefill.capture_enabled(server_config):
                 _prompt_progress_capture_enabled = True
                 _injected_body = _measured_prefill.inject_return_progress(body_json)
+                # Why a measured ratio is or is not available for this dispatch
+                # (LP-0MXKIYBXN005VV1B): 94 of 123 local dispatches captured no
+                # ``prompt_progress`` and there was no way to tell whether the
+                # proxy never asked, asked and was refused, or asked and the
+                # events never came. One attributable line per dispatch closes
+                # that gap; it is metadata only and never changes routing.
+                srv.logger.info(
+                    "prompt_progress_injection session=%s injected=%s"
+                    " already_present=%s",
+                    session_id or "unknown",
+                    "true" if _injected_body is not None else "false",
+                    "true" if _measured_prefill.RETURN_PROGRESS_KEY in body_json else "false",
+                )
                 if _injected_body is not None:
                     body = _injected_body
                     # The proxy asked for progress on its own behalf: the
@@ -1561,6 +2109,90 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             _prompt_progress_capture_enabled = False
             _suppress_progress_events = False
             _measured_abort_settings = None
+
+    if not _prompt_progress_capture_enabled:
+        # The other half of the vocabulary: capture off for this dispatch, and
+        # which of the two reasons applied. ``not_streaming`` is legitimate (a
+        # non-streaming body cannot carry SSE progress); ``capture_disabled`` is
+        # a configuration state, not a per-request defect.
+        _why = (
+            "not_streaming"
+            if not (isinstance(body_json, dict) and body_json.get("stream"))
+            else "capture_disabled"
+        )
+        srv.logger.info(
+            "prompt_progress_capture_skipped session=%s reason=%s",
+            session_id or "unknown",
+            _why,
+        )
+
+    # ── Slot affinity: serve the slot this session owns (LP-0MXHNBJYD008YTRO) ──
+    # Candidate-first admission already assigned and *measured* a slot, but
+    # nothing told llama-server which slot to serve, so ``kv_unified=false``
+    # (``--parallel 2``) meant the engine picked one and the owned slot's KV
+    # was never reused (measured 2026-12-10: 321 of 330 measured decisions read
+    # ``n_past_actual=0`` even when the session *was* the registry holder). The
+    # pin is applied to a COPY of the body, after every other body rewrite and
+    # before the send, so ``body_json`` (the recorded/client-visible payload)
+    # never carries the internal key; with no ownership the body is forwarded
+    # byte-for-byte unchanged (AC1). Best-effort: see ``_slot_pin.body()`` and
+    # the rejection fallback on both send paths (AC4).
+    # The pin rebuilds the outbound body from ``body_json`` (the client-visible
+    # payload), which is deliberate for the *pin* key — but it therefore also
+    # discards any upstream-only rewrite that happened in between. That silently
+    # dropped the injected ``return_progress`` on every pinned dispatch, so the
+    # engine never emitted progress and measured cache capture fell to zero
+    # (LP-0MXL3FSED004775W). Carry the injected key into the pinned base.
+    _pin_body_json = body_json
+    try:
+        if _suppress_progress_events and isinstance(body_json, dict):
+            _pin_body_json = {
+                **body_json,
+                _measured_prefill.RETURN_PROGRESS_KEY: True,
+            }
+    except Exception:
+        _pin_body_json = body_json
+    _dispatch_slot_pin = _slot_pin.plan_pin(
+        session_id,
+        _pin_body_json,
+        body,
+        endpoint=endpoint,
+        server_config=server_config,
+    )
+    # One attributable line per dispatch: what the outbound body actually asks
+    # for. Without it, "the engine emitted nothing" and "we never asked" are
+    # indistinguishable from the logs (LP-0MXL3FSED004775W AC1).
+    try:
+        _outbound = _dispatch_slot_pin.body() if _dispatch_slot_pin is not None else body
+        _outbound_text = _outbound.decode("utf-8", "replace") if isinstance(_outbound, (bytes, bytearray)) else ""
+        srv.logger.info(
+            "prompt_progress_outbound session=%s pinned=%s return_progress=%s stream=%s",
+            session_id or "unknown",
+            "true" if _dispatch_slot_pin is not None else "false",
+            "true" if _measured_prefill.RETURN_PROGRESS_KEY in _outbound_text else "false",
+            "true" if '"stream": true' in _outbound_text or '"stream":true' in _outbound_text else "false",
+        )
+    except Exception:
+        pass
+
+    def _upstream_body() -> bytes:
+        """The body the next upstream attempt sends (pinned, unless degraded)."""
+        return _dispatch_slot_pin.body() if _dispatch_slot_pin is not None else body
+
+    async def _note_slot_pin_rejection(status_code, message) -> None:
+        """Fail open to the unpinned body when llama-server rejects the pin.
+
+        Called only on the client-error statuses (400/404/422): no generation
+        happened, so the single unpinned retry is free of side effects. The
+        ``slot_pin_fallback`` line is emitted once per dispatch.
+        """
+        if _dispatch_slot_pin is None or not _dispatch_slot_pin.can_degrade():
+            return
+        if not _slot_pin.is_slot_pin_rejection(status_code, message):
+            return
+        _dispatch_slot_pin.degrade(
+            status_code, session_id=session_id, endpoint=endpoint
+        )
 
     try:
         from proxy import priority as _priority_mod
@@ -1761,50 +2393,67 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                 request, session_id, "refused", endpoint=endpoint
             )
             _cold = cold_start.is_cold(server_config)
-            # AC2/AC3 (LP-0MW0KZTWC004HXQ5): a refusal must be diagnosable from
-            # the log alone. The evidence snapshot names every input the gate
-            # refuses on (record keys with active/expiry state, the active
-            # counter, max_local, generating/prefill counts and the effective
-            # prefill cap, plus llama-server's last known slot counts), and a
-            # contradiction between the refusal and that view gets its own
-            # ``local_occupancy_divergence`` line instead of being left for a
-            # poll reader to spot. Both are additive suffixes: the
-            # operator-facing prefix of the denial line is unchanged.
-            _occupancy = await _local_dispatch_occupancy_evidence(
-                srv, max_local=local_max
+            # LP-0MVOJ6KAW004EBV0 AC2: a fairness yield is a deliberate
+            # request-boundary hand-over to queued sessions, not a capacity
+            # denial. Keep the local_lease_active routing signal (so the
+            # provider queues/falls through) but log it under its own name and
+            # skip the denial counter/diagnostic noise.
+            _fairness_yield = (
+                bool(getattr(request, "_local_fairness_yield", False))
+                and not _cold
             )
-            srv.logger.info(
-                "local_dispatch_denied session=%s owner=%s active=%s cold_start=%s%s %s",
-                session_id if session_id else "unknown",
-                owner if owner else "none",
-                active_count,
-                _cold,
-                turn_field(),
-                _format_occupancy_evidence(_occupancy),
-            )
-            _divergence = _occupancy_divergence_reason(_occupancy)
-            if _divergence:
-                # ``occupancy_unexplained`` is a bookkeeping defect (our
-                # numbers cannot reproduce the refusal) and is worth a
-                # WARNING; ``llama_reports_free_slots`` is an expected
-                # capacity-view disagreement (an idle-leased slot counts as
-                # free to llama while the prefill cap refuses), so it is
-                # logged at INFO beside the denial rather than flooding the
-                # WARNING stream that produced 2,633 denial lines in the
-                # observed window.
-                _log = (
-                    srv.logger.warning
-                    if _divergence == LOCAL_OCCUPANCY_DIVERGENCE_UNEXPLAINED
-                    else srv.logger.info
+            if _fairness_yield:
+                srv.logger.info(
+                    "local_dispatch_yield session=%s retry_after=%.0fs%s",
+                    session_id if session_id else "unknown",
+                    float(retry_after or 1.0),
+                    turn_field(),
                 )
-                _log(
-                    "local_occupancy_divergence reason=%s session=%s owner=%s %s",
-                    _divergence,
+            else:
+                # AC2/AC3 (LP-0MW0KZTWC004HXQ5): a refusal must be diagnosable from
+                # the log alone. The evidence snapshot names every input the gate
+                # refuses on (record keys with active/expiry state, the active
+                # counter, max_local, generating/prefill counts and the effective
+                # prefill cap, plus llama-server's last known slot counts), and a
+                # contradiction between the refusal and that view gets its own
+                # ``local_occupancy_divergence`` line instead of being left for a
+                # poll reader to spot. Both are additive suffixes: the
+                # operator-facing prefix of the denial line is unchanged.
+                _occupancy = await _local_dispatch_occupancy_evidence(
+                    srv, max_local=local_max
+                )
+                srv.logger.info(
+                    "local_dispatch_denied session=%s owner=%s active=%s cold_start=%s%s %s",
                     session_id if session_id else "unknown",
                     owner if owner else "none",
+                    active_count,
+                    _cold,
+                    turn_field(),
                     _format_occupancy_evidence(_occupancy),
                 )
-            _record_backend_signal("local_dispatch_denied")
+                _divergence = _occupancy_divergence_reason(_occupancy)
+                if _divergence:
+                    # ``occupancy_unexplained`` is a bookkeeping defect (our
+                    # numbers cannot reproduce the refusal) and is worth a
+                    # WARNING; ``llama_reports_free_slots`` is an expected
+                    # capacity-view disagreement (an idle-leased slot counts as
+                    # free to llama while the prefill cap refuses), so it is
+                    # logged at INFO beside the denial rather than flooding the
+                    # WARNING stream that produced 2,633 denial lines in the
+                    # observed window.
+                    _log = (
+                        srv.logger.warning
+                        if _divergence == LOCAL_OCCUPANCY_DIVERGENCE_UNEXPLAINED
+                        else srv.logger.info
+                    )
+                    _log(
+                        "local_occupancy_divergence reason=%s session=%s owner=%s %s",
+                        _divergence,
+                        session_id if session_id else "unknown",
+                        owner if owner else "none",
+                        _format_occupancy_evidence(_occupancy),
+                    )
+                _record_backend_signal("local_dispatch_denied")
 
             if _cold:
                 # Retryable deferral with a short, cold-specific Retry-After
@@ -1835,21 +2484,29 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                 )
 
             _lease_retry_after = max(1, int(retry_after))
+            if _fairness_yield:
+                _lease_message = (
+                    "Local backend yielded to a queued session; retry."
+                )
+            else:
+                _lease_message = (
+                    f"Local backend busy. Owner session "
+                    f"{(owner[:8] + '...') if owner else 'unknown'} "
+                    f"holds the lease."
+                )
             payload = {
                 "error": {
                     "type": "server_busy",
                     "code": "no_slots_available",
-                    "message": (
-                        f"Local backend busy. Owner session "
-                        f"{(owner[:8] + '...') if owner else 'unknown'} "
-                        f"holds the lease."
-                    ),
+                    "message": _lease_message,
                 },
                 "status": 503,
                 "retry_after": _lease_retry_after,
                 "reason": "local_lease_active",
                 "local_owner_session_id": owner,
             }
+            if _fairness_yield:
+                payload["local_fairness_yield"] = True
             # LP-0MUCEFCV5006UKSZ: denied sessions must be able to honor
             # Retry-After — surface it as a header (not just the JSON body).
             return JSONResponse(
@@ -1998,6 +2655,8 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             model=slot_model_payload,
                             endpoint=endpoint,
                             session_id=session_id,
+                            server_config=server_config,
+                            body_json=body_json,
                         )
 
                         if restored:
@@ -2015,9 +2674,37 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             request.method,
                             target_url,
                             headers=headers,
-                            content=body,
+                            content=_upstream_body(),
                         )
                         stream_resp = await stream_cm.__aenter__()
+                        # Slot pin rejected upstream? Fail open once, unpinned
+                        # (LP-0MXHNBJYD008YTRO AC4): the error body is tiny and
+                        # only read for a client-error status.
+                        if (
+                            _dispatch_slot_pin is not None
+                            and _dispatch_slot_pin.can_degrade()
+                            and stream_resp.status_code
+                            in _slot_pin.SLOT_REJECTION_STATUSES
+                        ):
+                            try:
+                                _rejection_body = await stream_resp.aread()
+                            except Exception:
+                                _rejection_body = b""
+                            await _note_slot_pin_rejection(
+                                stream_resp.status_code, _rejection_body
+                            )
+                            if _dispatch_slot_pin.degraded:
+                                try:
+                                    await stream_cm.__aexit__(None, None, None)
+                                except Exception:
+                                    pass
+                                stream_cm = client.stream(
+                                    request.method,
+                                    target_url,
+                                    headers=headers,
+                                    content=_upstream_body(),
+                                )
+                                stream_resp = await stream_cm.__aenter__()
                         return stream_cm, stream_resp
 
                     # Enter the stream with bounded retries on transient backend failures.
@@ -2245,6 +2932,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     dispatch_session_id=session_id,
                                 )
                                 _prefetch_error = _prefetch.error
+                                # A connection error the peek *captured* (rather
+                                # than raised) used to be replayed into the stream
+                                # loop, ending the turn with `tokens=missing`
+                                # (LP-0MXP2NSSP004ELU0). With nothing buffered,
+                                # detour now — the outer handler returns the
+                                # retryable 503 and the chain serves the request
+                                # elsewhere.
+                                if _peek_failure_is_detour(
+                                    _prefetch_error, _prefetched_chunks
+                                ):
+                                    raise _prefetch_error
                                 if _prefetch.abort:
                                     raise MeasuredCacheAbortDetourError(
                                         _prefetch.decision, _prefetch.measured
@@ -2277,7 +2975,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             "cache=%s measured_new_tokens=%s "
                                             "priced_new_tokens=%s "
                                             "deficit_ratio=%s bound_tokens=%s "
-                                            "measured_eta_s=%s budget_s=%s "
+                                            "measured_eta_s=%s budget_s=%s %s "
                                             "→ measured deficit fits the "
                                             "prefill budget, continuing local "
                                             "dispatch",
@@ -2300,6 +2998,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             _format_abort_seconds(
                                                 _continue_budget_s
                                             ),
+                                            # The credit the guard actually
+                                            # priced (LP-0MXNW7LT6006YC2Q /
+                                            # LP-0MXNZCOIU007W873): the
+                                            # continuing variant is the one that
+                                            # fires in practice, so without the
+                                            # field the abort join still read the
+                                            # ladder's verdict.
+                                            _abort_priced_basis(
+                                                _prefetch.measured,
+                                                _continue_decision,
+                                            ),
                                         )
                                     except Exception:
                                         pass
@@ -2317,6 +3026,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 # consumed reads are replayed and the stream loop
                                 # applies its own heartbeat + termination path.
                                 _prefetch_error = None
+                            except _PEEK_CONNECTION_ERRORS as _peek_conn_exc:
+                                # A dead connection before the first byte is a
+                                # detour, not an unanswered turn
+                                # (LP-0MX5CN15F003KJUR AC2). The fail-open below
+                                # swallows the error and lets the stream loop hit
+                                # the same dead socket, which ends the response in
+                                # a terminal `finish_reason=error` with no tokens.
+                                # Re-raising hands it to the outer handler, which
+                                # releases the dispatch and returns the retryable
+                                # 503 the provider chain already knows how to
+                                # detour on (the same shape as the deadline path).
+                                # Nothing has been yielded to the client at this
+                                # point, so no duplicate output is possible.
+                                raise
                             except Exception:
                                 # Fail-open (AC5): keep every byte already read.
                                 _prefetch_error = None
@@ -2459,7 +3182,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 "measured_new_tokens=%s priced_new_tokens=%s "
                                 "deficit_ratio=%s bound_tokens=%s "
                                 "measured_eta_s=%s budget_s=%s "
-                                "elapsed_s=%.1f → cancelling local dispatch "
+                                "elapsed_s=%.1f %s → cancelling local dispatch "
                                 "early and detouring to the next provider",
                                 session_id or "unknown",
                                 model_name or "unknown",
@@ -2478,6 +3201,14 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 ),
                                 _format_abort_seconds(_abort_decision.budget_s),
                                 _abort_elapsed,
+                                # The credit the GUARD actually priced
+                                # (LP-0MXNW7LT6006YC2Q): a join on the ladder
+                                # source cannot tell "the router saw a prefix"
+                                # from "the guard priced one", and after the
+                                # recorded_prefix revert those differ.
+                                _abort_priced_basis(
+                                    _abort_measured, _abort_decision
+                                ),
                             )
                         except Exception:
                             pass
@@ -2567,6 +3298,41 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             local_dispatch_reason=MEASURED_CACHE_DEFICIT_REASON,
                         )
                     except Exception as _exc:
+                        # LP-0MXBBYHQJ004P07H: a watchdog prefill abort that
+                        # killed the upstream stream before any client-visible
+                        # content is the same retryable detour as the deadline
+                        # and connection-error detours — a proxy policy
+                        # decision, not a llama-server fault. Mark local
+                        # terminal for this request and do not blame the
+                        # backend (``backend_ready`` stays True).
+                        _watchdog_abort_reason = None
+                        try:
+                            _watchdog_abort_reason = (
+                                _watchdog_prefill_abort_reason(
+                                    srv,
+                                    session_id,
+                                    endpoint=endpoint,
+                                    slot_id=slot_id,
+                                )
+                            )
+                        except Exception:
+                            _watchdog_abort_reason = None
+                        if _watchdog_abort_reason:
+                            _mark_local_dispatch_terminal(request)
+                            try:
+                                srv.logger.warning(
+                                    "local_stream_pre_content_detour session=%s "
+                                    "provider=local model=%s reason=%s error=%s%s "
+                                    "→ nothing was yielded; detouring to the next "
+                                    "provider",
+                                    session_id or "unknown",
+                                    model_name,
+                                    _watchdog_abort_reason,
+                                    type(_exc).__name__,
+                                    turn_field(),
+                                )
+                            except Exception:
+                                pass
                         # LP-0MUCEFB8E003YVFF: distinct, observable log line
                         # when the first-byte ceiling aborts a stuck prefill.
                         # LP-0MVIQ0G2M0006QF6: when the (tighter) prefill
@@ -2701,7 +3467,16 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             except Exception:
                                 pass
                             cm = None
-                        srv.backend_ready = False
+                        if isinstance(_exc, _PEEK_CONNECTION_ERRORS):
+                            # LP-0MXP2NSSP004ELU0: the peek connection-error
+                            # detour is terminal for local inside this request
+                            # too (the same marking the deadline detour uses),
+                            # so an in-request retry cannot re-dispatch local.
+                            _mark_local_dispatch_terminal(request)
+                        if not _watchdog_abort_reason:
+                            # LP-0MXBBYHQJ004P07H: a watchdog prefill abort is
+                            # not evidence that llama-server is unhealthy.
+                            srv.backend_ready = False
                         await _cleanup_after_request(
                             srv, session_id,
                             decrement_local=True,
@@ -2893,6 +3668,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         # between chunks so a split read is never counted as
                         # client data (parent AC3: first-byte path unchanged).
                         _progress_fragment_open = False
+                        # LP-0MXP2NSSP004ELU0: whether any chunk has been yielded
+                        # to the consumer yet, and whether this unwound as a
+                        # pre-content detour (skip session/slot persistence).
+                        _yielded_any = False
+                        _pre_content_detour = False
+                        # LP-0MXKM6FHG003LJK1: the turn was cut mid-stream
+                        # (client disconnect / cancel / stream error), so its
+                        # partial output must not become session history.
+                        _stream_aborted = False
+                        # LP-0MXWBZU5A009KYLD AC3: the stream was closed by a
+                        # proxy-internal discard (not a downstream disconnect);
+                        # the history-skip line names that reason instead of
+                        # ``aborted_turn``.
+                        _internal_discard = False
 
                         async def _stamp_measured_prefill(_measured):
                             """Expose the measurement on the dispatch record (AC3)."""
@@ -2921,6 +3710,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 _measured_prefill.set_measured_prefill(
                                     model_name, session_id, _measured
                                 )
+                                # Advance the dispatch record's progress clock so
+                                # the runaway-ETA cut is priced from the measured
+                                # rate rather than a blind elapsed bound
+                                # (LP-0MWNRBUUX0015S4A). Every event, not only the
+                                # first: the projection needs the latest count.
+                                try:
+                                    await _record_prefill_progress(
+                                        srv,
+                                        endpoint,
+                                        session_id,
+                                        getattr(_progress, "processed", None),
+                                    )
+                                except Exception:
+                                    pass
                                 if _prompt_progress.events_seen == 1:
                                     # AC6: one attributable line per dispatch.
                                     # LP-0MW81DS4W008DKDV: the same (first)
@@ -2951,6 +3754,62 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         srv, session_id, model_name, _measured
                                     )
                                     await _stamp_measured_prefill(_measured)
+                                    # LP-0MXB3EIRL00627QL: this dispatch's
+                                    # measured prompt size (llama-server's
+                                    # ``n_tokens``) is what the slot now holds.
+                                    # Record it — paired with this request's
+                                    # fingerprints — so an eviction/router save
+                                    # can pair a sidecar even when the turn
+                                    # carries no extractable usage block. This
+                                    # is the *sidecar* measurement, not the
+                                    # routing-credit prefix, so no routing
+                                    # decision changes. Gated by the
+                                    # one-value rollback key
+                                    # ``local_residency_sidecar_full_coverage_enabled``
+                                    # (LP-0MXB3EIRL00627QL).
+                                    try:
+                                        from proxy.provider import (
+                                            record_sidecar_prefix_measurement,
+                                        )
+                                        from proxy.slot_cache_ratio import (
+                                            full_coverage_enabled,
+                                        )
+
+                                        if full_coverage_enabled(server_config):
+                                            # Key the measurement the same way
+                                            # the eviction and router writers
+                                            # look it up (``srv.current_model``),
+                                            # so a request-model alias cannot
+                                            # hide it from them.
+                                            record_sidecar_prefix_measurement(
+                                                getattr(srv, "current_model", None)
+                                                or model_name,
+                                                session_id,
+                                                int(_progress.total or 0),
+                                                body_json.get("messages")
+                                                if isinstance(body_json, dict)
+                                                else None,
+                                            )
+                                            # Cross-session warmth index
+                                            # (LP-0MWRWBPFV00339XP): llama-server's
+                                            # prompt cache is global, so this
+                                            # measurement describes warmth ANY later
+                                            # session can be given. Written here —
+                                            # off the admission path — and read at
+                                            # admission only.
+                                            from proxy import warm_prefix
+
+                                            warm_prefix.record(
+                                                getattr(srv, "current_model", None)
+                                                or model_name,
+                                                body_json.get("messages")
+                                                if isinstance(body_json, dict)
+                                                else None,
+                                                _progress.total,
+                                                _progress.cache,
+                                            )
+                                    except Exception:
+                                        pass
                             except Exception:
                                 pass
                             return True
@@ -3120,6 +3979,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         f'"max_tokens":{max_completion_tokens},'
                                         f'"pct":{_pct}}}' + '\n\n'
                                     ).encode("utf-8")
+                                    _yielded_any = True
                                     yield _hb
                                     continue
 
@@ -3354,7 +4214,9 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                 try:
                                                     from proxy.router_helpers import _lookup_dispatch_cache_state
                                                 except Exception:
-                                                    _cache_state, _cached_ratio = "cold", 0.0
+                                                    # No helper ⇒ no evidence: "unknown", never "cold"
+                                                    # (LP-0MXHNAWEG000Y9OE).
+                                                    _cache_state, _cached_ratio = "unknown", 0.0
                                                 else:
                                                     _cache_state, _cached_ratio = _lookup_dispatch_cache_state(
                                                         model_name, session_id
@@ -3410,11 +4272,37 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                     _window_measured = None
                                                     _window_ratio = _cached_ratio
                                                     _window_ratio_basis = "predicted"
+                                                # Provenance of the two cache fields above
+                                                # (LP-0MXHNAWEG000Y9OE, parent AC1): the line
+                                                # now says whether they are evidence, so a
+                                                # predicted 0.000 can never be read as "the
+                                                # cache stopped working". Derived from the
+                                                # same resolution that made
+                                                # ``window_ratio_basis`` — ``measured``
+                                                # exactly when that is ``measured`` — and it
+                                                # is metadata only: the priced ratio and the
+                                                # recorded calibration sample are untouched
+                                                # (parent AC4). Fail-open: a marker that
+                                                # cannot be resolved says ``unavailable``
+                                                # rather than claiming a measurement.
+                                                try:
+                                                    from proxy.router_helpers import (
+                                                        _dispatch_cache_ratio_basis,
+                                                    )
+
+                                                    _cache_ratio_basis = (
+                                                        _dispatch_cache_ratio_basis(
+                                                            _cache_state,
+                                                            _window_ratio_basis,
+                                                        )
+                                                    )
+                                                except Exception:
+                                                    _cache_ratio_basis = "unavailable"
                                                 srv.logger.info(
                                                     "dispatch_first_byte_ms=%.1f dispatch_to_first_byte_ms=%.1f "
                                                     "cache_state=%s cached_ratio=%.3f queue_wait_ms=%.1f session=%s model=%s "
                                                     "priority=%s estimated_tokens=%d "
-                                                    "window_cached_ratio=%.4f window_ratio_basis=%s%s",
+                                                    "window_cached_ratio=%.4f window_ratio_basis=%s cache_ratio_basis=%s%s",
                                                     _first_byte_total_ms,
                                                     _first_byte_service_ms,
                                                     _cache_state,
@@ -3426,6 +4314,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                                     int(_estimated_tokens or 0),
                                                     _window_ratio,
                                                     _window_ratio_basis,
+                                                    _cache_ratio_basis,
                                                     turn_field(),
                                                 )
                                                 # Feed the prefill-ETA calibration window
@@ -3633,6 +4522,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         _dc = await request.is_disconnected()
                                         if isinstance(_dc, bool) and _dc:
                                             disconnected = True
+                                            _stream_aborted = True
                                             # Terminal line so the aborted stream
                                             # is attributable (LP-0MSVRRTAB0078TMK)
                                             _log_local_stream_client_disconnect(
@@ -3670,6 +4560,7 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             expect_usage=True,
                                         )
                                         continue
+                                    _yielded_any = True
                                     yield _event
                                     log_response_chunk(_event, session_id=session_id, model=model_name, provider="local", body_json=body_json, expect_usage=_expect_usage_chunk)
 
@@ -3701,11 +4592,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 final_bytes = (
                                     f"data: {json.dumps(final_obj)}\n\n"
                                 ).encode()
+                                _yielded_any = True
                                 yield final_bytes
                                 log_response_chunk(final_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                                 # Emit [DONE] marker after synthetic finish event
                                 # so client agents detect stream completion (LP-0MS14PM7I0077MXD)
                                 done_bytes = b"data: [DONE]\n\n"
+                                _yielded_any = True
                                 yield done_bytes
                                 log_response_chunk(done_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                         except GeneratorExit:
@@ -3713,8 +4606,13 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # Log a terminal line so the aborted stream is
                             # attributable (LP-0MSVRRTAB0078TMK), then skip the
                             # final event yield and proceed directly to cleanup.
-                            _log_local_stream_client_disconnect(
-                                srv, session_id, model_name
+                            # LP-0MXWBZU5A009KYLD AC3: a proxy-internal discard
+                            # (scope verdict) is attributed as
+                            # ``internally_discarded``, never as a downstream
+                            # ``client_disconnect``.
+                            _stream_aborted = True
+                            _internal_discard = not _attribute_local_stream_close(
+                                srv, session_id, model_name, request
                             )
                         except asyncio.CancelledError:
                             # The disconnect reaper (LP-0MQTHP828000JYM6) cancels
@@ -3722,11 +4620,48 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # the connection. Log a terminal line so the aborted
                             # stream is attributable, then re-raise so the task
                             # cancellation propagates normally (LP-0MSVRRTAB0078TMK).
+                            _stream_aborted = True
                             _log_local_stream_client_disconnect(
                                 srv, session_id, model_name
                             )
                             raise
                         except Exception as exc:
+                            # LP-0MXBBYHQJ004P07H: a watchdog prefill abort is a
+                            # proxy policy decision, not a llama-server fault.
+                            # Before any client-visible chunk the dispatch must
+                            # detour (the same retryable 503 the connection-error
+                            # detour returns) so the provider chain serves the
+                            # request remotely; after content it must never
+                            # re-dispatch and must name the prefill abort.
+                            try:
+                                _watchdog_abort_reason = (
+                                    _watchdog_prefill_abort_reason(
+                                        srv,
+                                        session_id,
+                                        endpoint=endpoint,
+                                        slot_id=slot_id,
+                                    )
+                                )
+                            except Exception:
+                                _watchdog_abort_reason = None
+                            if _watchdog_abort_reason and not _yielded_any:
+                                _pre_content_detour = True
+                                slot_save_allowed = False
+                                raise PreContentStreamDetourError(exc) from exc
+                            # LP-0MXP2NSSP004ELU0: a connection-level error before
+                            # any chunk was yielded means nothing reached the
+                            # client. Unwind instead of synthesising
+                            # ``finish_reason=error`` so ``proxy_to_local`` can
+                            # return the retryable 503 detour the provider chain
+                            # serves from the next provider.
+                            if _is_pre_content_stream_detour(exc, _yielded_any):
+                                _pre_content_detour = True
+                                slot_save_allowed = False
+                                raise PreContentStreamDetourError(exc) from exc
+                            # LP-0MXKM6FHG003LJK1: the stream died mid-turn and
+                            # is about to synthesise a terminal error — the
+                            # partial turn is not persisted as session history.
+                            _stream_aborted = True
                             # httpx stream error (e.g. RemoteProtocolError, ReadTimeout).
                             # Log and let the finally block handle cleanup so backend_ready
                             # is not spuriously set to False (which would cooldown the
@@ -3796,27 +4731,52 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 pass
                             # Synthesize a final SSE event so the client receives a
                             # proper finish_reason marker even on stream error.
+                            # Name the real cause (LP-0MX5CN15F003KJUR AC2): when
+                            # the proxy released this dispatch moments ago, the
+                            # stream death is a policy decision, not a
+                            # llama-server fault — measured 2026-12-15, 18 of 18
+                            # local ReadErrors followed a proxy-side release with
+                            # a 0 ms gap. The old message pointed the operator at
+                            # the wrong subsystem.
+                            _abort_reason = None
+                            try:
+                                from proxy.local_abort_reason import (
+                                    last_local_abort,
+                                )
+
+                                _abort_reason = last_local_abort(session_id)
+                            except Exception:
+                                _abort_reason = None
+                            _err_message, _err_action = (
+                                _local_stream_error_message(
+                                    _error_type,
+                                    _watchdog_abort_reason,
+                                    _abort_reason,
+                                )
+                            )
                             final_obj = _build_stream_error_event(
                                 provider="local",
                                 model=model_name,
                                 error_type="stream_exception",
-                                message=f"Local stream error ({_error_type}); llama-server may be unhealthy",
-                                suggested_action="Check llama-server logs; the request may be retried",
+                                message=_err_message,
+                                suggested_action=_err_action,
                                 session_id=session_id,
                             )
                             final_bytes = _stream_error_event_bytes(
                                 provider="local",
                                 model=model_name,
                                 error_type="stream_exception",
-                                message=f"Local stream error ({_error_type}); llama-server may be unhealthy",
-                                suggested_action="Check llama-server logs; the request may be retried",
+                                message=_err_message,
+                                suggested_action=_err_action,
                                 session_id=session_id,
                             )
+                            _yielded_any = True
                             yield final_bytes
                             log_response_chunk(final_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                             # Emit [DONE] marker after synthetic error finish event
                             # so client agents detect stream completion (LP-0MS14PM7I0077MXD)
                             done_bytes = b"data: [DONE]\n\n"
+                            _yielded_any = True
                             yield done_bytes
                             log_response_chunk(done_bytes, session_id=session_id, model=model_name, provider="local", body_json=body_json)
                         finally:
@@ -3827,6 +4787,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             flush_pending_stream_finish(
                                 session_id, provider="local", model=model_name
                             )
+                            # AC1 (LP-0MXL3FSED004775W): a dispatch that saw zero
+                            # progress frames leaves an attributable line at
+                            # stream end instead of being known only by absence.
+                            _pp_probe = locals().get("_prompt_progress")
+                            if _pp_probe is not None and _pp_probe.events_seen == 0:
+                                logger.info(
+                                    "prompt_progress_capture_absent session=%s "
+                                    "model=%s events_seen=0 reason=no_progress_frames",
+                                    session_id or "unknown",
+                                    model_name or "unknown",
+                                )
 
                             # Record assembled streaming response (fire-and-forget)
                             if session_id and collected_content:
@@ -3848,7 +4819,12 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # Zero GPU footprint: same save/restore calls and
                             # timeouts (AC4), just ordered behind the existing
                             # SlotLockCoordinator (AC2 unchanged).
-                            if slot_save_allowed and slot_enabled and slot_id is not None:
+                            if (
+                                not _pre_content_detour
+                                and slot_save_allowed
+                                and slot_enabled
+                                and slot_id is not None
+                            ):
                                 async with slot_lock_coordinator.acquire(slot_id):
                                     await _update_session_and_slot(
                                         srv, session_id, body_json,
@@ -3864,13 +4840,23 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                         llama_log_path=llama_log_path,
                                         llama_log_offset=llama_log_offset,
                                         endpoint=endpoint,
+                                        persist_history=not _stream_aborted,
+                                        history_skip_reason=(
+                                            "internal_discard"
+                                            if _internal_discard
+                                            else "aborted_turn"
+                                        ),
                                     )
                                     try:
                                         from proxy.session import _record_hot_slot_owner
                                         _record_hot_slot_owner(slot_id, session_id)
                                     except Exception:
                                         pass
-                            else:
+                            elif not _pre_content_detour:
+                                # Nothing was yielded on a pre-content detour and
+                                # the provider chain will serve this request
+                                # elsewhere: do not persist session history or a
+                                # slot snapshot.
                                 await _update_session_and_slot(
                                     srv, session_id, body_json,
                                     is_delta_request, delta_messages,
@@ -3885,6 +4871,12 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     llama_log_path=llama_log_path,
                                     llama_log_offset=llama_log_offset,
                                     endpoint=endpoint,
+                                    persist_history=not _stream_aborted,
+                                    history_skip_reason=(
+                                        "internal_discard"
+                                        if _internal_discard
+                                        else "aborted_turn"
+                                    ),
                                 )
 
 
@@ -3961,8 +4953,42 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                 backend=endpoint,
                             )
 
+                    _stream_iterator = stream_generator()
+                    try:
+                        _first_stream_chunk = await _stream_iterator.__anext__()
+                    except StopAsyncIteration:
+                        _first_stream_chunk = None
+                    except PreContentStreamDetourError as _pre_detour_exc:
+                        # LP-0MXP2NSSP004ELU0: the stream loop's first iteration
+                        # failed with a connection error before anything reached
+                        # the client. Nothing is committed, so this is the same
+                        # retryable 503 detour as the peek/deadline path: mark
+                        # local terminal for this request (existing terminal
+                        # marking) and let the provider chain serve it from the
+                        # next provider (respecting its quota and failure
+                        # domains). The generator's own ``finally`` already
+                        # released the dispatch and closed the upstream stream.
+                        _mark_local_dispatch_terminal(request)
+                        try:
+                            srv.logger.warning(
+                                "local_stream_pre_content_detour session=%s "
+                                "provider=local model=%s error=%s%s → nothing was "
+                                "yielded; detouring to the next provider",
+                                session_id or "unknown",
+                                model_name,
+                                type(_pre_detour_exc.cause).__name__,
+                                turn_field(),
+                            )
+                        except Exception:
+                            pass
+                        return _build_backend_error_response(
+                            srv, path, session_id, session_created,
+                            is_delta_request, session_fallback_reason,
+                        )
                     return StreamingResponse(
-                        stream_generator(),
+                        _replay_primed_stream(
+                            _first_stream_chunk, _stream_iterator
+                        ),
                         media_type=media_type,
                         headers=outgoing_headers,
                         status_code=upstream_status,
@@ -4043,6 +5069,8 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             endpoint=endpoint,
                             source="router",
                             session_id=session_id,
+                            server_config=server_config,
+                            body_json=body_json,
                         )
 
                         if restored:
@@ -4060,13 +5088,28 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             method = request.method.lower()
 
                             async def _send_once():
-                                return await getattr(
-                                    client, method
-                                )(
+                                _sent = await getattr(client, method)(
                                     target_url,
                                     headers=headers,
-                                    content=body,
+                                    content=_upstream_body(),
                                 )
+                                # Fail open once when the pin itself is what
+                                # upstream refused (LP-0MXHNBJYD008YTRO AC4).
+                                if (
+                                    _dispatch_slot_pin is not None
+                                    and _dispatch_slot_pin.can_degrade()
+                                ):
+                                    await _note_slot_pin_rejection(
+                                        _sent.status_code,
+                                        getattr(_sent, "content", b""),
+                                    )
+                                    if _dispatch_slot_pin.degraded:
+                                        _sent = await getattr(client, method)(
+                                            target_url,
+                                            headers=headers,
+                                            content=_upstream_body(),
+                                        )
+                                return _sent
 
                             try:
                                 response = (
@@ -4236,6 +5279,59 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
             }
             return JSONResponse(status_code=429, content=payload)
 
+#: Shipped default for the warm-cache ``remote-ok`` contention-queue wait
+#: budget (LP-0MXW0AKJB000VA4E). ``0`` disables the warm-queue path and
+#: restores the immediate remote fall-through.
+DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS = 45.0
+
+
+def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
+    """Resolve ``remote_ok_warm_queue_max_wait_seconds`` (LP-0MXW0AKJB000VA4E).
+
+    A warm-cache ``remote-ok`` request may wait up to this budget for a local
+    slot before falling through remote. The shipped default is 45 seconds; a
+    non-zero value bounds the wait (clamped to the session guardrail ceiling)
+    and ``0`` (or negative) disables the warm-queue behaviour (today's
+    immediate remote fall-through). Unparseable values fail safe to the
+    default.
+    """
+    server_config = server_config if isinstance(server_config, dict) else {}
+    raw = server_config.get(
+        "remote_ok_warm_queue_max_wait_seconds",
+        DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS,
+    )
+    try:
+        value = float(raw) if raw is not None else DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
+            raw,
+        )
+        value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+    if value != value or value in (float("inf"), float("-inf")):  # NaN / inf
+        logger.warning(
+            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
+            raw,
+        )
+        value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+    if value <= 0:
+        return 0.0
+    try:
+        max_runtime = int(
+            server_config.get("session_guardrail_max_runtime_seconds", 1800) or 1800
+        )
+    except (TypeError, ValueError):
+        max_runtime = 1800
+    bounded = min(value, float(max(1, max_runtime)))
+    if bounded != value:
+        logger.warning(
+            "remote_ok_warm_queue_max_wait_seconds=%r clamped to %s "
+            "(bounds (0, session_guardrail_max_runtime_seconds=%s])",
+            raw, bounded, max_runtime,
+        )
+    return bounded
+
+
 # Backward-compatibility re-exports for tests
 from .proxy_remote import (  # noqa: E402, F401
     _build_stream_error_event,
@@ -4247,3 +5343,5 @@ from .router_helpers import (  # noqa: E402, F811
     log_response,
     log_response_chunk,
 )
+
+

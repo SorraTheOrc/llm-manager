@@ -671,6 +671,60 @@ now **verified over a full 24 h window anchored on the deploy**, not on the
 push. No deployed knob was re-tuned for it (`local_cold_prefill_budget_tokens`
 and the other admission settings remain as deployed).
 
+## Lease fairness (LP-0MVOJ6KAW004EBV0) — AC4 post-deploy re-run procedure
+
+The lease-fairness change caps a session's consecutive prefill-lease renewals:
+
+- **No-first-byte hold cap** (`local_dispatch_no_first_byte_hold_seconds`,
+default `local_prefill_deadline_seconds + local_dispatch_lease_prefill_buffer_seconds`
+= 210 s at the shipped 180 + 30): once a record's total first-byte-less hold
+reaches the bound, `_extend_lease_during_prefill` refuses extension for **all**
+signals (progress, liveness, in-flight) and releases the dispatch record +
+`local_prefill_in_flight` marker (`lease_released reason=no_first_byte_hold_cap`,
+`local_eviction_after_acceptance reason=no_first_byte_hold_cap`) so a queued
+session is admitted. `0` disables the cap (rollback).
+- **Request-boundary fairness yield** (`local_dispatch_fairness_yield_holdoff_seconds`,
+default 2 s): a session that has already delivered a first byte and returns for
+another turn while another session waits in the contention queue yields the
+gate (`local_dispatch_yield`) — releasing its idle lease, waking the queued
+waiter and holding off its own re-acquisition for the hold-off window. It never
+kills a producing stream (no mid-stream preemption). Retention priority is
+preserved, so warm-slot affinity is unchanged when nobody queues. `0` disables
+the yield (rollback).
+
+**AC4 baseline** (LP-0MVM83F6X0005V8S 24 h post-fix classification):
+`productive_holder_denials = 2`, `short_hold_denials = 306`,
+`stale_owner_denials = 141`, `wedge_denials = 0`.
+
+**Post-deploy re-run procedure** (run after the deploy/restart, anchored on the
+restart timestamp; the window is the full 24 h from that anchor — see
+[measurement-windows.md](measurement-windows.md), never deploy inside another
+item's window):
+
+```bash
+python3 scripts/prefill_recovery_verification.py --measure \
+    --log-dir /var/log/llama-proxy \
+    --since '<deploy-restart>' --until '<deploy-restart + 24h>' --json \
+    > docs/dev/prefill-recovery-verification-lease-fairness-24h-<date>.json
+
+jq '.ac1 | {wedge_denials, productive_holder_denials,
+              fairness_yield_denials, short_hold_denials,
+              stale_owner_denials, denials_examined}' \
+    docs/dev/prefill-recovery-verification-lease-fairness-24h-<date>.json
+```
+
+**AC4 gate:** `ac1.wedge_denials == 0` (hard gate) **and**
+`ac1.productive_holder_denials <= 1` (a ≥50 % reduction from the 2 baseline;
+the target is directional because 24 h windows are noisy).
+`fairness_yield_denials` counts self-denials (`local_dispatch_denied session=X
+owner=X`, or the distinct `local_dispatch_yield` line) — they are excluded
+from the productive-holder class because they are the returning session giving
+way, not a holder denying another session.
+
+**Status:** implementation landed; the 24 h measurement is pending the
+post-deploy restart + window. Record the result artefact and the gate verdict
+in this section when the window closes.
+
 ## Limitations
 
 1. **24 h sample.** The fix went live at 20:08:53 on 2026-10-23, so the

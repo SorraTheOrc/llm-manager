@@ -72,9 +72,9 @@ Quick start (development)
    The root checkout has no `requirements.txt` of its own — the proxy's
    `proxy/requirements.txt` is the single source of truth, and it includes the
    native-tokenizer deps (`tiktoken`, `tokenizers`) required by the full
-   suite (vendored Qwen3 `proxy/tokenizers.py`, see
+   suite (vendored Qwen `proxy/tokenizers.py`, see
    `proxy/tests/test_qwen3_tokenizer.py`). Omitting them makes
-   `get_tokenizer('qwen3')` fall back to `None` and the tokenizer tests fail.
+   `get_tokenizer('qwen')` fall back to `None` and the tokenizer tests fail.
 3. Run the proxy server (from repo root):
    ```
    cd proxy
@@ -244,7 +244,10 @@ Per-priority contention-queue tuning (cost vs latency)
 capacity should claim it *before* sending: `POST /llama/local/reserve` returns
 the occupancy-aware admission verdict and, on `admit`, a single-use ticket the
 request presents as `X-Local-Reservation: <id>`; a ticketed request dispatches
-**without re-checking and without queueing**. `X-Local-Preference`
+**without re-checking and without queueing**. Repeating the same reserve
+request while its ticket is still pending returns the same ticket
+(`reused: true`) instead of minting another, so per-tick retries cannot turn
+into a ticket grant storm. `X-Local-Preference`
 (`prefer-local` / `local-preferred` / `remote-ok`) states what the client wants
 when local capacity is unavailable. That reservation handshake is the primary
 cooperative path — see [`proxy/docs/routing.md`](proxy/docs/routing.md).
@@ -312,15 +315,15 @@ busy or unhealthy (sequential fallback — no load balancing).
 
 ```yaml
 models:
-  qwen3:
+  qwen:
     providers:
-      - name: local-qwen3-server-1
+      - name: local-qwen-server-1
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         endpoint: http://192.168.0.199:8080
-      - name: local-qwen3-server-2
+      - name: local-qwen-server-2
         type: local
-        llama_model: Qwen3
+        llama_model: Qwen
         endpoint: http://192.168.0.200:8080
       - name: remote-fallback
         type: remote
@@ -579,7 +582,7 @@ ngl = 99          # GPU layers (99 = offload all layers to GPU)
 
 - Router-mode startup in `start-llama.sh` reads `[global] ngl` from `models.ini`
   and passes it as `-ngl <value>` to the llama-server command.
-- This applies to ALL model workers spawned by the router (both Qwen3 and the
+- This applies to ALL model workers spawned by the router (both Qwen and the
   mxbai-embed embeddings preset).
 - Single-model mode also uses `-ngl 99` for GPU offload.
 

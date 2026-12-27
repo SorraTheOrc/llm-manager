@@ -55,7 +55,7 @@ _ACCESS_RE = re.compile(
     r"^\[?(?P<pid>\d+)?\]?\s*srv  log_server_r: done request: "
     r"(?P<method>\w+) /slots\s+\S+\s+(?P<status>\d{3})"
 )
-# srv  proxy_reques: proxying request to model Qwen3 on port 59455
+# srv  proxy_reques: proxying request to model Qwen on port 59455
 _PROXY_RE = re.compile(r"srv\s+proxy_reques: proxying request to model (\S+) on port (\d+)")
 # srv  operator(): http client error: Connection handling canceled
 _CANCEL_RE = re.compile(r"operator\(\): http client error: (Connection handling canceled|Failed to read connection)")

@@ -369,7 +369,7 @@ def test_models_ini_change_forces_a_llama_server_restart(tmp_path):
     """D1: a ``models.ini`` edit is a local-backend change and must restart.
 
     LP-0MVZ810NG008A3EW D1: the signature covered only the merged YAML, so
-    removing the ``[gpt120]`` preset left it matching and the launcher printed
+    removing a preset left it matching and the launcher printed
     "Preserving running llama-server" for a backend whose preset list had
     changed — the removed model was still advertised on :8080 until the
     signature file was deleted by hand.

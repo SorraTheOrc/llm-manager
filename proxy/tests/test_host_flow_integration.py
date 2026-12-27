@@ -195,8 +195,8 @@ class TestHostFlowMocked:
         assert progress == 0.50
 
         formatted = format_progress(n_tokens, 200, progress,
-                                     model_name="Qwen3", slot_id=slot_id, tokens_per_sec=45.2)
+                                     model_name="Qwen", slot_id=slot_id, tokens_per_sec=45.2)
         assert "100" in formatted
         assert "200" in formatted
-        assert "[slot:3 Qwen3]" in formatted
+        assert "[slot:3 Qwen]" in formatted
         assert "@ 45.2 tok/s" in formatted

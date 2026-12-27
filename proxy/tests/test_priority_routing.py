@@ -371,11 +371,11 @@ class TestModeRemoval:
         assert not (proxy_dir() / "config-cheap.yaml").exists()
         assert not (proxy_dir() / "mode_schedule.yaml").exists()
 
-    def test_slot_pool_fixed_at_2(self):
+    def test_slot_pool_fixed_at_4(self):
         from proxy.utils import load_config
 
         cfg = load_config()
-        assert cfg["server"]["session_slot_pool_size"] == 2
+        assert cfg["server"]["session_slot_pool_size"] == 4
 
     def test_priority_window_declared(self):
         from proxy.utils import load_config
