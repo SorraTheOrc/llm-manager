@@ -172,3 +172,16 @@ python3 proxy/scripts/analyse_prefill_deadline_residual.py --log-dir /var/log/ll
 Unanswered local turns: **0.2 %** beside the 0.17 % baseline (3 of 1,811) and the
 10.8 % regression (329 of 3,051); client-visible unanswered reported separately at
 **1.6 %** (63 of 3,959).
+
+## `tokens=missing` ReadError count (recorded 2026-12-27)
+
+AC4 requires the `tokens=missing` local ReadError count to be **0** post-change
+(baseline 1 of 148 local turns, 2026-12-15 18:05–19:05). Measured from the raw
+proxy logs:
+
+| Window | Local ReadError lines | `tokens=missing` |
+|---|---|---|
+| Fresh 24 h restart-free, `2026-12-23 05:00 → 12-24 05:00 UTC` | 116 | **0** |
+| Post-restart, `2026-12-26T14:22:12Z →` | 34 | **0** |
+
+No local ReadError line in either window carries `tokens=missing`.
