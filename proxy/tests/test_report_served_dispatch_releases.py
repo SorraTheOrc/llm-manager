@@ -78,6 +78,22 @@ _DECODE_STALL_TURN = [
     "provider=local model=Qwen error=ReadError turn=deadb33f",
 ]
 
+_POST_FINISH_TURN = [
+    # Measured 2026-12-27: turn finished, then a *new* dispatch on the same
+    # session (no new Stream started logged yet) was released
+    # prefill_eta_exceeded with elapsed_s=10.5 while the previous turn's first
+    # byte was 25.8 s earlier. It must count as unserved, not as a served
+    # prefill-family defect.
+    "2026-12-27 02:35:13,453 - INFO - Stream started: provider=local model=Qwen "
+    "session=sess-fin request=[...] turn=09bec3f3",
+    "2026-12-27 02:35:14,400 - INFO - dispatch_first_byte_ms=912.5 "
+    "session=sess-fin model=Qwen turn=09bec3f3",
+    "2026-12-27 02:35:29,253 - INFO - Stream finished: reason=tool_calls "
+    "session=sess-fin provider=local model=Qwen request=[...] turn=09bec3f3",
+    "2026-12-27 02:35:40,200 - WARNING - lease_released session=sess-fin "
+    "reason=prefill_eta_exceeded endpoint=default elapsed_s=10.5 stalled_for_s=10.5",
+]
+
 #: An audit-tier lease event shares the ``lease_released`` suffix but is a
 #: different lease entirely (``audit_lease_released``); it must never be
 #: counted as a dispatch release.
@@ -134,6 +150,33 @@ def test_turn_rollover_does_not_inherit_a_stale_first_byte(report_mod, tmp_path)
     # ...and the unserved release is still counted, so the split is not
     # "served by construction".
     assert report["lease_releases"]["served"]["total"] < report["lease_releases"]["total"]
+
+
+def test_stale_first_byte_from_an_earlier_dispatch_is_not_counted(report_mod, tmp_path):
+    path = tmp_path / "fin.log"
+    path.write_text("\n".join(_POST_FINISH_TURN) + "\n")
+    report = report_mod.analyse([str(path)])
+    releases = report["lease_releases"]
+    assert releases["served"]["prefill_family"] == 0, (
+        "a first byte 25.8 s before a release whose elapsed_s is 10.5 belongs to "
+        "the earlier dispatch and must not count the release as served"
+    )
+    assert "sess-fin" not in {e["session"] for e in releases["events"]}
+
+    # Same shape without elapsed_s on the release line (measured 2026-12-27:
+    # prefill_queue_wait_exceeded 2,602.8 s after the finished turn's first
+    # byte): the post-finish prefill-family rule still classifies it unserved.
+    path2 = tmp_path / "fin2.log"
+    path2.write_text(
+        "\n".join(
+            line.replace("reason=prefill_eta_exceeded endpoint=default elapsed_s=10.5 stalled_for_s=10.5",
+                         "reason=prefill_queue_wait_exceeded endpoint=default")
+            for line in _POST_FINISH_TURN
+        ) + "\n"
+    )
+    releases2 = report_mod.analyse([str(path2)])["lease_releases"]
+    assert releases2["served"]["prefill_family"] == 0
+    assert "sess-fin" not in {e["session"] for e in releases2["events"]}
 
 
 def test_audit_tier_lease_events_are_not_dispatch_releases(report_mod, tmp_path):

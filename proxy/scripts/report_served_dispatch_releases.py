@@ -207,6 +207,8 @@ def analyse(paths: list[str], since: datetime | None = None,
     for event in log.stream_errors:
         if event.error == "ReadError":
             events.append((event.seq, "read_error", event))
+    for event in log.stream_finishes:
+        events.append((event.seq, "finish", event))
     events.sort(key=lambda item: item[0])
 
     # session -> {"first_byte": datetime | None, "turn": str | None}
@@ -230,13 +232,48 @@ def analyse(paths: list[str], since: datetime | None = None,
             }
             continue
 
+        if kind == "finish":
+            # The turn's stream has completed; a *later* prefill-family release
+            # on the session cannot describe this served turn (measured
+            # 2026-12-27: prefill_queue_wait_exceeded 2,602.8 s after a finished
+            # turn's first byte, elapsed_s absent). Non-prefill turn-end
+            # releases below stay served as before.
+            turn = turns.get(session)
+            if turn is not None and (
+                event.turn is None or turn.get("turn") in (None, event.turn)
+            ):
+                turn["finished_ts"] = stamp
+            continue
+
         if kind == "release":
             reason = event.reason or "unknown"
             releases_total += 1
             releases_by_reason[reason] = releases_by_reason.get(reason, 0) + 1
             turn = turns.get(session) or {}
             first_byte = turn.get("first_byte")
-            if first_byte is not None and first_byte <= stamp:
+            finished_ts = turn.get("finished_ts")
+            delta = (
+                (stamp - first_byte).total_seconds()
+                if first_byte is not None and first_byte <= stamp
+                else None
+            )
+            # A first byte cannot predate the dispatch's own start: when the
+            # release carries elapsed_s, a delta larger than it (beyond a
+            # small clock slack) proves the stamp belongs to another turn.
+            if (
+                delta is not None
+                and event.elapsed_s is not None
+                and delta > float(event.elapsed_s) + 0.5
+            ):
+                delta = None
+            if (
+                delta is not None
+                and reason in PREFILL_REASONS
+                and finished_ts is not None
+                and finished_ts <= stamp
+            ):
+                delta = None
+            if delta is not None:
                 served_by_reason[reason] = served_by_reason.get(reason, 0) + 1
                 served_events.append(
                     {
@@ -244,9 +281,7 @@ def analyse(paths: list[str], since: datetime | None = None,
                         "session": session,
                         "turn": turn.get("turn"),
                         "reason": reason,
-                        "first_byte_before_release_s": round(
-                            (stamp - first_byte).total_seconds(), 3
-                        ),
+                        "first_byte_before_release_s": round(delta, 3),
                         "elapsed_s": event.elapsed_s,
                         "stalled_for_s": event.stalled_for_s,
                     }
