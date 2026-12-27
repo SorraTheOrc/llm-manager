@@ -29,3 +29,16 @@ The cap now binds throughout the day.
 `tests/test_install_cron.sh` gains `test_slot_cache_cleanup_is_sub_daily`:
 schedule must be sub-daily, must run `cleanup-slot-cache.sh`, and
 `SLOT_CACHE_SCHEDULE` must override it.
+
+## Measured effect (recorded 2026-12-27)
+
+The entry is installed as `0 */2 * * * cd /home/rgardler/projects/llm &&
+/home/rgardler/projects/llm/scripts/cleanup-slot-cache.sh >>
+/home/rgardler/logs/pi-cleanup.log 2>&1` (crontab), and the cleanup log's last
+write is `2026-12-27 10:00:01` — the 2-hourly firing confirmed.
+
+Per-run summaries over the last ~24 h (12 two-hourly runs, `SUMMARY: N files
+deleted; cache is now X GB (was Y GB)`): recorded cache sizes **0–12 GB**
+(max **12 GB**), current `slot-cache/` **4.3 GB / 13 files**. Against the 37 GB
+pre-change observation (and the 80 GB pre-schedule peak) the cache stays far
+under the cap between runs; the cap binds throughout the day.
