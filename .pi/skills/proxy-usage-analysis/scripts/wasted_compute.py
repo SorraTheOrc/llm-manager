@@ -40,10 +40,11 @@ Usage::
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -145,6 +146,57 @@ class StallRow:
 
 
 @dataclass(frozen=True)
+class StallBaseline:
+    """A named comparison window's all-reasons user figures and the delta.
+
+    LP-0MWNRB3E2006AJ7L AC4/AC6: the scorecard shows each all-reasons figure
+    against a baseline analyser payload (``--stall-baseline`` or the
+    ``stall_baseline`` config key), rendered as ``baseline → value (×N, ±P %)``
+    with the baseline window named. Absent -> ``None`` and the report says
+    ``no baseline`` rather than fabricating a zero.
+    """
+
+    label: str
+    source: str | None
+    hours: float | None
+    all_user_events: int
+    all_user_events_per_hour: float | None
+    all_user_stall_seconds: float
+    all_user_stall_seconds_per_hour: float | None
+    reason_count: int
+    composite_user_events: int
+    composite_user_per_hour: float | None
+    composite_user_stall_seconds_per_hour: float | None
+    stall_ratio: float | None
+    stall_change_pct: float | None
+    event_rate_ratio: float | None
+    event_rate_change_pct: float | None
+
+    def to_json(self) -> dict:
+        return {
+            "label": self.label,
+            "source": self.source,
+            "hours": self.hours,
+            "all_user_events": self.all_user_events,
+            "all_user_events_per_hour": self.all_user_events_per_hour,
+            "all_user_stall_seconds": self.all_user_stall_seconds,
+            "all_user_stall_seconds_per_hour": (
+                self.all_user_stall_seconds_per_hour
+            ),
+            "reason_count": self.reason_count,
+            "composite_user_events": self.composite_user_events,
+            "composite_user_per_hour": self.composite_user_per_hour,
+            "composite_user_stall_seconds_per_hour": (
+                self.composite_user_stall_seconds_per_hour
+            ),
+            "stall_ratio": self.stall_ratio,
+            "stall_change_pct": self.stall_change_pct,
+            "event_rate_ratio": self.event_rate_ratio,
+            "event_rate_change_pct": self.event_rate_change_pct,
+        }
+
+
+@dataclass(frozen=True)
 class StallCost:
     """The window's stall-weighted cost, with the (b2) composite (AC1/AC2).
 
@@ -167,6 +219,17 @@ class StallCost:
     deadline_user_percentiles: dict
     deadline_user_buckets: dict
     rows: tuple[StallRow, ...] = ()
+    # LP-0MWNRB3E2006AJ7L AC1/AC2/AC6: all-reasons user-class figures beside
+    # the two-reason composite, so a reason conversion cannot flatter the
+    # scorecard. Additive fields; older callers leave the defaults.
+    all_user_events: int = 0
+    all_user_events_per_hour: float | None = None
+    all_user_stall_seconds: float = 0.0
+    all_user_stall_seconds_per_hour: float | None = None
+    all_user_percentiles: dict = field(default_factory=dict)
+    all_user_buckets: dict = field(default_factory=dict)
+    reason_count: int = 0
+    baseline: StallBaseline | None = None
 
     @property
     def deadline_row(self) -> StallRow | None:
@@ -199,6 +262,19 @@ class StallCost:
             "deadline_user_percentiles": dict(self.deadline_user_percentiles),
             "deadline_user_buckets": dict(self.deadline_user_buckets),
             "reasons": [row.to_json() for row in self.rows],
+            # LP-0MWNRB3E2006AJ7L: additive all-reasons user aggregate and the
+            # baseline delta, so report.md carries no number --json cannot
+            # produce.
+            "all_user_events": self.all_user_events,
+            "all_user_events_per_hour": self.all_user_events_per_hour,
+            "all_user_stall_seconds": self.all_user_stall_seconds,
+            "all_user_stall_seconds_per_hour": (
+                self.all_user_stall_seconds_per_hour
+            ),
+            "all_user_percentiles": dict(self.all_user_percentiles),
+            "all_user_buckets": dict(self.all_user_buckets),
+            "reason_count": self.reason_count,
+            "baseline": self.baseline.to_json() if self.baseline else None,
         }
 
 
@@ -380,6 +456,7 @@ def analyse_window(
     llama_log_dir: Path | str | None = None,
     rate_target_per_hour: float = DEFAULT_RATE_TARGET_PER_HOUR,
     analyser: ModuleType | None = None,
+    stall_baseline: Path | str | dict | None = None,
 ) -> WastedCompute:
     """Analyse one window and return its :class:`WastedCompute`.
 
@@ -417,7 +494,11 @@ def analyse_window(
     except Exception as exc:
         LOGGER.warning("wasted_compute: analysis failed: %s", exc)
         return WastedCompute(status="unavailable", reason=f"analysis failed: {exc}")
-    return normalise(dataset, rate_target_per_hour=rate_target_per_hour)
+    return normalise(
+        dataset,
+        rate_target_per_hour=rate_target_per_hour,
+        stall_baseline=stall_baseline,
+    )
 
 
 def _llama_spec(llama_log_dir: Path | str) -> str | None:
@@ -428,7 +509,10 @@ def _llama_spec(llama_log_dir: Path | str) -> str | None:
 
 
 def normalise(
-    dataset: dict, *, rate_target_per_hour: float = DEFAULT_RATE_TARGET_PER_HOUR
+    dataset: dict,
+    *,
+    rate_target_per_hour: float = DEFAULT_RATE_TARGET_PER_HOUR,
+    stall_baseline: Path | str | dict | None = None,
 ) -> WastedCompute:
     """Turn an analyser payload into a :class:`WastedCompute` (pure)."""
     if not isinstance(dataset, dict):
@@ -584,7 +668,9 @@ def normalise(
         verdict=verdict,
         caveats=tuple(caveats),
         stall_cost=normalise_stall_cost(
-            dataset.get("stall_cost"), hours=hours
+            dataset.get("stall_cost"),
+            hours=hours,
+            baseline=stall_baseline,
         ),
     )
 
@@ -647,12 +733,109 @@ def _values_of(row: dict | None) -> list[float]:
     return [float(value) for value in values if _opt_float(value) is not None]
 
 
-def normalise_stall_cost(block, *, hours: float | None) -> StallCost | None:
+def _load_stall_baseline(source):
+    """Return ``(block, hours, label, source_label)`` for a baseline source.
+
+    ``source`` may be a path to a prior analyser JSON or an already-parsed
+    analyser dataset. Any unreadable/absent baseline degrades to ``None`` (the
+    report then says "no baseline" instead of failing or inventing a zero).
+    """
+    if isinstance(source, (str, Path)):
+        path = Path(source).expanduser()
+        try:
+            dataset = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("wasted_compute: baseline %s unreadable: %s", path, exc)
+            return None
+        source_label = str(path)
+    elif isinstance(source, dict):
+        dataset = source
+        source_label = None
+    else:
+        return None
+    if not isinstance(dataset, dict):
+        return None
+    block = dataset.get("stall_cost")
+    if not isinstance(block, dict) or not block:
+        return None
+    window = dataset.get("window") or {}
+    hours = _opt_float(window.get("hours"))
+    start = window.get("start")
+    end = window.get("end")
+    if start and end:
+        label = f"{start} → {end}"
+    elif source_label:
+        label = Path(source_label).name
+    else:
+        label = "comparison window"
+    return block, hours, label, source_label
+
+
+def _delta(current, baseline) -> tuple[float | None, float | None]:
+    """``(ratio, pct)`` of *current* versus *baseline*, or ``(None, None)``."""
+    if current is None or baseline is None or baseline == 0:
+        return None, None
+    return round(current / baseline, 3), round((current - baseline) / baseline * 100.0, 1)
+
+
+def _baseline_stall(
+    current: StallCost, source, *, hours: float
+) -> StallBaseline | None:
+    loaded = _load_stall_baseline(source)
+    if loaded is None:
+        return None
+    block, base_hours, label, source_label = loaded
+    base_hours = base_hours if base_hours and base_hours > 0 else hours
+    base = normalise_stall_cost(block, hours=base_hours)
+    if base is None:
+        return None
+    stall_ratio, stall_pct = _delta(
+        current.all_user_stall_seconds_per_hour,
+        base.all_user_stall_seconds_per_hour,
+    )
+    event_ratio, event_pct = _delta(
+        current.all_user_events_per_hour, base.all_user_events_per_hour
+    )
+    base_composite_rate = (
+        round(base.composite_user_events / base_hours, 3)
+        if base_hours
+        else None
+    )
+    return StallBaseline(
+        label=label,
+        source=source_label,
+        hours=base_hours,
+        all_user_events=base.all_user_events,
+        all_user_events_per_hour=base.all_user_events_per_hour,
+        all_user_stall_seconds=base.all_user_stall_seconds,
+        all_user_stall_seconds_per_hour=base.all_user_stall_seconds_per_hour,
+        reason_count=base.reason_count,
+        composite_user_events=base.composite_user_events,
+        composite_user_per_hour=base_composite_rate,
+        composite_user_stall_seconds_per_hour=(
+            base.composite_user_stall_seconds_per_hour
+        ),
+        stall_ratio=stall_ratio,
+        stall_change_pct=stall_pct,
+        event_rate_ratio=event_ratio,
+        event_rate_change_pct=event_pct,
+    )
+
+
+def normalise_stall_cost(
+    block,
+    *,
+    hours: float | None,
+    baseline: Path | str | dict | None = None,
+) -> StallCost | None:
     """Turn the analyser's ``stall_cost`` payload into a :class:`StallCost`.
 
     Pure, and tolerant of an older payload: a dataset without ``stall_cost``
     yields ``None`` (the report then omits the stall rows instead of printing
-    zeros it did not measure).
+    zeros it did not measure). LP-0MWNRB3E2006AJ7L adds the all-reasons
+    user-class aggregate (sourced from ``total.by_session_class.user`` when
+    present, else summed from the per-reason user rows) and an optional
+    baseline delta.
     """
     if not isinstance(block, dict) or not block:
         return None
@@ -666,6 +849,7 @@ def normalise_stall_cost(block, *, hours: float | None) -> StallCost | None:
 
     rows: list[StallRow] = []
     composite_values: list[float] = []
+    all_user_values: list[float] = []
     for reason, payload in by_reason.items():
         if not isinstance(payload, dict):
             continue
@@ -695,15 +879,54 @@ def normalise_stall_cost(block, *, hours: float | None) -> StallCost | None:
                 user_buckets=dict(user.get("buckets") or {}),
             )
         )
+        user_values = _values_of(user)
+        all_user_values.extend(user_values)
         if reason in COMPOSITE_REASONS:
-            composite_values.extend(_values_of(user))
+            composite_values.extend(user_values)
     rows.sort(key=lambda row: (-row.total_stall_seconds, row.reason))
 
     total = block.get("total") or {}
+    total_user = (total.get("by_session_class") or {}).get("user") or {}
+    if total_user:
+        # Newer payload: the analyser already published the all-reasons user
+        # split on the total row. Prefer it; percentiles/buckets still come
+        # from the per-reason value union below (the analyser only keeps raw
+        # values per reason).
+        all_user_events = int(total_user.get("events") or 0)
+        all_user_stall_seconds = _float_or_zero(total_user.get("stall_seconds"))
+        all_user_rate = _opt_float(total_user.get("stall_seconds_per_hour"))
+    else:
+        # Older/class-less payload: sum the per-reason user rows.
+        all_user_events = sum(row.user_events for row in rows)
+        all_user_stall_seconds = round(
+            sum(row.user_stall_seconds for row in rows), 3
+        )
+        all_user_rate = None
+    if all_user_rate is None:
+        all_user_rate = (
+            round(all_user_stall_seconds / window_hours, 3)
+            if window_hours
+            else None
+        )
+    all_user_events_per_hour = (
+        round(all_user_events / window_hours, 3) if window_hours else None
+    )
+    reason_count = sum(1 for row in rows if row.user_events > 0)
+    if all_user_values:
+        all_user_percentiles = _percentiles(all_user_values)
+        all_user_buckets = _stall_buckets(all_user_values, deadline_seconds)
+    else:
+        all_user_percentiles = dict(
+            total_user.get("percentiles") or _percentiles([])
+        )
+        all_user_buckets = dict(
+            total_user.get("buckets") or _stall_buckets([], deadline_seconds)
+        )
+
     deadline_row = next(
         (row for row in rows if row.reason == "prefill_deadline"), None
     )
-    return StallCost(
+    stall = StallCost(
         hours=window_hours,
         deadline_seconds=deadline_seconds,
         total_events=int(total.get("events") or 0),
@@ -723,7 +946,20 @@ def normalise_stall_cost(block, *, hours: float | None) -> StallCost | None:
             dict(deadline_row.user_buckets) if deadline_row else {}
         ),
         rows=tuple(rows),
+        all_user_events=all_user_events,
+        all_user_events_per_hour=all_user_events_per_hour,
+        all_user_stall_seconds=all_user_stall_seconds,
+        all_user_stall_seconds_per_hour=all_user_rate,
+        all_user_percentiles=all_user_percentiles,
+        all_user_buckets=all_user_buckets,
+        reason_count=reason_count,
     )
+    if baseline is None or not window_hours:
+        return stall
+    resolved = _baseline_stall(stall, baseline, hours=window_hours)
+    if resolved is None:
+        return stall
+    return replace(stall, baseline=resolved)
 
 
 def _float_or_zero(value) -> float:

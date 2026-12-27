@@ -11,7 +11,11 @@ GPU compute burned on work no client received (dispatch accepted, then released 
 | Wasted GPU tokens (priced prefill discarded at the deadline + evaluated after cancel) | 9000 | minimise | — |
 | Restart-free window | no — 0 proxy / 1 backend restart(s) | required | FAIL |
 | User-class prefill **stall** (Σ elapsed s/h, `prefill_deadline` + `measured_cache_deficit`) | 36.1 s/h (361 s over 3 events) | minimise | — |
+| User-class stall, all abort reasons (Σ elapsed s/h) | 36.4 s/h (364 s over 4 events, 3 reasons); no baseline | minimise | — |
+| User-class stall event rate, all abort reasons (events/h) | 0.40/h (4 events across 3 reasons); no baseline | minimise | — |
 | **Overall** | | | **NOT CERTIFIED** |
+
+The two all-abort-reason rows are reported, not scored: the (b2) threshold applies only to the composite row above.
 
 Caveats: no measured prefill-progress capture in this window: the attribution rests on the admission price alone; no llama-server log supplied: abandoned-prefill overlap, release->cancel latency and backend waste are unavailable; window contains 1 backend restart(s) that discarded in-flight dispatches: not certifiable (a restart with no in-flight dispatch leaves no eviction event, so this is a lower bound); restart-free window required for a certifiable rate; use a window that starts after the last proxy/backend restart.
 
@@ -54,8 +58,9 @@ The rows above count events; these price them in **seconds a user waited**. A `m
 | `measured_cache_deficit` | 1 (1 / 0) | 0.4 s | 0.0 s/h | 0.4 s | 0.4 s | 0.4 s | 0.4 s | 1 (100%) | 1 (100%) | 0 (0%) |
 
 **User-class composite** (the (b2) population, stall-weighted): 3 event(s), 360.6 s of user waiting, **36.1 s/h** — p50 180.1 s, p90 180.1 s, p95 180.1 s, p99 180.1 s; under 1 s 1 (33%), under 5 s 1 (33%), at/near the deadline 2 (67%).
+**User-class, every abort reason** (user only, not the composite): 4 event(s), 363.7 s of user waiting, **36.4 s/h**, event rate **0.40/h** across 3 reason(s); no baseline — p50 91.6 s, p90 180.1 s, p95 180.1 s, p99 180.1 s; under 1 s 1 (25%), under 5 s 2 (50%), at/near the deadline 2 (50%).
 
-**Whole window** (every reason, user + audit): 5 event(s), 543.8 s of waiting, 54.4 s/h.
+**Whole window** (every reason, user + audit, audit-inclusive): 5 event(s), 543.8 s of waiting, 54.4 s/h.
 
 Caveats: no measured prefill-progress capture in this window: the attribution rests on the admission price alone; no llama-server log supplied: abandoned-prefill overlap, release->cancel latency and backend waste are unavailable; window contains 1 backend restart(s) that discarded in-flight dispatches: not certifiable (a restart with no in-flight dispatch leaves no eviction event, so this is a lower bound); restart-free window required for a certifiable rate; use a window that starts after the last proxy/backend restart.
 
@@ -74,6 +79,8 @@ Caveats: no measured prefill-progress capture in this window: the attribution re
 | Stall-weighted rate | `Σ elapsed_s / window_hours` over the same events the per-event rate counts, split by reason and by user / `audit` session. It prices **how long users waited**, where the per-event rate prices **how many dispatches failed**. Both are reported because neither alone answers the residual question |
 | Stall percentiles | p50 / p90 / p95 / p99 of `elapsed_s` per reason for user traffic: the shape of the wait, not just its total |
 | Under 1 s / under 5 s / at-near deadline | the share of a reason's events that ended within 1 s, within 5 s, or at (within 1 s of) the prefill deadline. A reason whose events are mostly under 1 s is the early detector *working*, not a stall |
+| All-reasons user-class stall | every post-acceptance eviction reason for non-`audit` sessions, priced in `Σ elapsed_s / window_hours` and events/h, with the distinct reason count. The composite prices only the two reasons a defect can move out of, so a conversion into an uncounted reason (e.g. `no_progress_watchdog`) can lower the composite while this figure rises |
+| Baseline delta | this window's all-reasons user stall and event rate versus a named comparison window from `--stall-baseline <analyser JSON>` (or the config key `stall_baseline`), rendered `<base> → <value> (×N, ±P %)`; `no baseline` when none is supplied, never a fabricated zero |
 
 **`measured_cache_deficit` and `prefill_deadline` are not equivalent.**
 

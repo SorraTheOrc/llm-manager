@@ -1215,7 +1215,31 @@ its payload — the attribution rules live there, never in the skill.
   "backend_restarts_in_window": 0,
   "restart_free": true,
   "verdict": "fail",
-  "caveats": ["llama-server log coverage is 'mismatch' (867 backend segments joined against 32 releases): the per-release and backend figures are indicative, not exact"]
+  "caveats": ["llama-server log coverage is 'mismatch' (867 backend segments joined against 32 releases): the per-release and backend figures are indicative, not exact"],
+  "stall_cost": {
+    "hours": 5.609,
+    "deadline_seconds": 180.0,
+    "composite_user_events": 23,
+    "composite_user_stall_seconds": 3065.8,
+    "composite_user_stall_seconds_per_hour": 546.6,
+    "all_user_events": 180,
+    "all_user_events_per_hour": 32.09,
+    "all_user_stall_seconds": 6222.0,
+    "all_user_stall_seconds_per_hour": 1109.3,
+    "reason_count": 8,
+    "baseline": {
+      "label": "2026-11-16 15:20:47 → 2026-11-17 18:20:00",
+      "all_user_events": 90,
+      "all_user_events_per_hour": 3.335,
+      "all_user_stall_seconds_per_hour": 60.572,
+      "composite_user_per_hour": 0.72,
+      "composite_user_stall_seconds_per_hour": 30.444,
+      "stall_ratio": 18.314,
+      "stall_change_pct": 1731.4,
+      "event_rate_ratio": 9.622,
+      "event_rate_change_pct": 862.2
+    }
+  }
 }
 ```
 
@@ -1248,11 +1272,69 @@ Contract:
 - **`verdict`** — `pass` (rate and both guards pass in a restart-free
   window), `fail` (rate over target, occupancy over 25 %, or capacity ≥ 50 %),
   or `inconclusive` (everything passes but the window contains a restart).
+- **`stall_cost.all_user_*` / `reason_count`** — the all-abort-reasons
+  user-class figures: every post-acceptance eviction reason for non-`audit`
+  sessions, priced in `Σ elapsed_s / window_hours`
+  (`all_user_stall_seconds_per_hour`) and events/h
+  (`all_user_events_per_hour`), with the distinct reason count it spans. The
+  composite prices only `prefill_deadline` + `measured_cache_deficit`, so a
+  conversion out of those two into e.g. `no_progress_watchdog` can lower the
+  composite while the all-reasons user stall rises (the group-2 contrast:
+  composite 30.444 → 6.844 s/h, all-reasons user stall 60.572 → 230.556 s/h,
+  ×3.81). Both figures are reported, not scored against a new gate.
+- **`stall_cost.baseline`** — the named comparison window supplied with
+  `--stall-baseline <analyser JSON>` (or the optional config key
+  `stall_baseline`), carrying its all-reasons figures and the deltas
+  (`stall_ratio` / `stall_change_pct`, `event_rate_ratio` /
+  `event_rate_change_pct`); `null` when no baseline was supplied, and the
+  rendered delta reads `no baseline` rather than a fabricated zero. The
+  scorecard's two all-reasons rows render it as
+  `baseline <window>: <base> → <value> (×N, ±P %)`.
 - All keys are **additive**; no existing `--json` key changes value or
   meaning.
 
 Thresholds are the producer-agreed criterion on LP-0MVN3KMGI009BZ0D (option
 b2) and are repeated in the report appendix alongside the window's caveats.
+
+### All-reasons user-class stall cost and the baseline delta
+
+The scorecard (`## Wasted GPU compute (summary)`) carries two rows beside the
+two-reason composite:
+
+| Row | Figure | Why it exists |
+|---|---|---|
+| `User-class stall, all abort reasons (Σ elapsed s/h)` | user-only `Σ elapsed_s / window_hours` across every abort reason, with event and reason counts | the honest total: a relabelling into an uncounted reason (`no_progress_watchdog`) lowers the composite while this rises |
+| `User-class stall event rate, all abort reasons (events/h)` | user-only events/h across every abort reason | shows whether users waited less or the abort merely moved reason |
+
+Both are marked `minimise` with `—` as the verdict — reported, not scored; the
+(b2) threshold stays on the composite row only. The *Stall cost* detail section
+states the user-only all-reasons total explicitly beside the composite
+(`**User-class, every abort reason** ...`), while the existing user+audit
+"whole window" line is kept and labelled audit-inclusive.
+
+A comparison window is named with `--stall-baseline <path>` (a prior analyser
+JSON such as the committed datasets) or the optional config key
+`stall_baseline`. The delta renders as `baseline <window>: <base> → <value>
+(×N, ±P %)`; when neither flag nor config names a baseline the cell reads
+`no baseline`. When the composite falls against the baseline while the
+all-reasons user stall rises, the summary adds a **Relabelling check** line
+making clear that the abort moved reason and the run is **not** an
+improvement. Nothing new is persisted.
+
+Reproduction against a committed dataset:
+
+```bash
+python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py \
+  --log-dir /var/log/llama-proxy \
+  --start "2026-11-16 15:20:47" --end "2026-11-17 18:20:00" \
+  --stall-baseline docs/dev/prefill-deadline-residual-group2-24h.json \
+  --no-discord --json
+```
+
+The same figures are in `--json` under `wasted_compute.stall_cost`:
+`all_user_events`, `all_user_events_per_hour`, `all_user_stall_seconds`,
+`all_user_stall_seconds_per_hour`, `all_user_percentiles`,
+`all_user_buckets`, `reason_count` and `baseline`.
 
 ## Residency retention effectiveness (LP-0MW3GL0HY000SOMZ)
 

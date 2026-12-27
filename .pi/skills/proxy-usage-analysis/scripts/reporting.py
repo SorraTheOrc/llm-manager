@@ -3945,6 +3945,104 @@ def _wc_seconds(value: float | None, digits: int = 1) -> str:
     return "unknown" if value is None else f"{value:.{digits}f} s"
 
 
+def _wc_change(base, value, ratio, pct, fmt) -> str:
+    """``base → value (×N, ±P %)`` for one baseline comparison."""
+    text = f"{fmt(base)} → {fmt(value)}"
+    if ratio is not None:
+        text += f" (×{ratio:.2f}"
+        if pct is not None:
+            text += f", {pct:+.1f} %"
+        text += ")"
+    return text
+
+
+def _wc_baseline_cell(baseline, *, base_value, value, ratio, pct, fmt) -> str:
+    """A scorecard baseline cell; ``no baseline`` when none was supplied."""
+    if baseline is None:
+        return "no baseline"
+    return (
+        f"baseline {baseline.label}: "
+        f"{_wc_change(base_value, value, ratio, pct, fmt)}"
+    )
+
+
+def _wc_event_rate(value: float | None) -> str:
+    return f"{_wc_rate(value)}/h"
+
+
+def _wc_stall_baseline_detail(stall: wasted_compute.StallCost) -> str:
+    """Both all-reasons figure deltas for the detail honest-split line."""
+    baseline = stall.baseline
+    if baseline is None:
+        return "no baseline"
+    stall_part = _wc_change(
+        baseline.all_user_stall_seconds_per_hour,
+        stall.all_user_stall_seconds_per_hour,
+        baseline.stall_ratio,
+        baseline.stall_change_pct,
+        _wc_stall_rate,
+    )
+    rate_part = _wc_change(
+        baseline.all_user_events_per_hour,
+        stall.all_user_events_per_hour,
+        baseline.event_rate_ratio,
+        baseline.event_rate_change_pct,
+        _wc_event_rate,
+    )
+    return f"baseline {baseline.label}: stall {stall_part}; event rate {rate_part}"
+
+
+def _wc_relabelling_warning(stall: wasted_compute.StallCost) -> str | None:
+    """AC5: flag a composite fall beside an all-reasons user-stall rise.
+
+    The composite prices only the two reasons a defect can move out of, so a
+    conversion into an uncounted reason lowers it while the all-reasons user
+    stall rises. The warning makes that unmistakable on the summary screen and
+    prevents the fall being read as an improvement.
+    """
+    baseline = stall.baseline
+    if baseline is None:
+        return None
+    composite_rate = (
+        round(stall.composite_user_events / stall.hours, 3)
+        if stall.hours
+        else None
+    )
+    composite_fell = (
+        composite_rate is not None
+        and baseline.composite_user_per_hour is not None
+        and composite_rate < baseline.composite_user_per_hour
+    ) or (
+        stall.composite_user_stall_seconds_per_hour is not None
+        and baseline.composite_user_stall_seconds_per_hour is not None
+        and stall.composite_user_stall_seconds_per_hour
+        < baseline.composite_user_stall_seconds_per_hour
+    )
+    all_reasons_rose = (
+        stall.all_user_stall_seconds_per_hour is not None
+        and baseline.all_user_stall_seconds_per_hour is not None
+        and stall.all_user_stall_seconds_per_hour
+        > baseline.all_user_stall_seconds_per_hour
+    )
+    if not (composite_fell and all_reasons_rose):
+        return None
+    stall_change = _wc_change(
+        baseline.all_user_stall_seconds_per_hour,
+        stall.all_user_stall_seconds_per_hour,
+        baseline.stall_ratio,
+        baseline.stall_change_pct,
+        _wc_stall_rate,
+    )
+    return (
+        "**Relabelling check:** the counted composite fell ("
+        f"{_wc_rate(baseline.composite_user_per_hour)} → "
+        f"{_wc_rate(composite_rate)} events/h; composite stall "
+        f"{_wc_change(baseline.composite_user_stall_seconds_per_hour, stall.composite_user_stall_seconds_per_hour, None, None, _wc_stall_rate)}) "
+        f"while the all-reasons user-class stall rose ({stall_change}) — the "
+        "abort moved reason; this is **not** an improvement."
+    )
+
+
 def _append_stall_cost_detail(ap, stall: wasted_compute.StallCost | None) -> None:
     """Append the per-reason stall-cost table to the wasted-compute section.
 
@@ -4000,9 +4098,27 @@ def _append_stall_cost_detail(ap, stall: wasted_compute.StallCost | None) -> Non
         "at/near the deadline "
         f"{_wc_bucket_cell(stall.composite_user_buckets, 'at_or_near_deadline')}."
     )
+    all_pct = stall.all_user_percentiles or {}
+    ap(
+        "**User-class, every abort reason** (user only, not the composite): "
+        f"{stall.all_user_events} event(s), "
+        f"{_wc_seconds(stall.all_user_stall_seconds)} of user waiting, "
+        f"**{_wc_stall_rate(stall.all_user_stall_seconds_per_hour)}**, "
+        f"event rate **{_wc_event_rate(stall.all_user_events_per_hour)}** across "
+        f"{stall.reason_count} reason(s); "
+        f"{_wc_stall_baseline_detail(stall)} — "
+        f"p50 {_wc_seconds(all_pct.get('p50'))}, "
+        f"p90 {_wc_seconds(all_pct.get('p90'))}, "
+        f"p95 {_wc_seconds(all_pct.get('p95'))}, "
+        f"p99 {_wc_seconds(all_pct.get('p99'))}; under 1 s "
+        f"{_wc_bucket_cell(stall.all_user_buckets, 'under_1s')}, under 5 s "
+        f"{_wc_bucket_cell(stall.all_user_buckets, 'under_5s')}, at/near the "
+        "deadline "
+        f"{_wc_bucket_cell(stall.all_user_buckets, 'at_or_near_deadline')}."
+    )
     ap("")
     ap(
-        "**Whole window** (every reason, user + audit): "
+        "**Whole window** (every reason, user + audit, audit-inclusive): "
         f"{stall.total_events} event(s), "
         f"{_wc_seconds(stall.total_stall_seconds)} of waiting, "
         f"{_wc_stall_rate(stall.stall_seconds_per_hour)}."
@@ -4096,7 +4212,62 @@ def _append_wasted_compute_summary(ap, wasted: wasted_compute.WastedCompute | No
             f"({stall.composite_user_stall_seconds:.0f} s over "
             f"{stall.composite_user_events} events) | minimise | — |"
         )
+        # LP-0MWNRB3E2006AJ7L AC1/AC2/AC4: the same population across *all*
+        # abort reasons, so a conversion out of the counted two cannot read as
+        # an improvement. Reported, not scored: target minimise, verdict —.
+        baseline = stall.baseline
+        all_stall_delta = _wc_baseline_cell(
+            baseline,
+            base_value=(
+                baseline.all_user_stall_seconds_per_hour
+                if baseline is not None
+                else None
+            ),
+            value=stall.all_user_stall_seconds_per_hour,
+            ratio=baseline.stall_ratio if baseline is not None else None,
+            pct=baseline.stall_change_pct if baseline is not None else None,
+            fmt=_wc_stall_rate,
+        )
+        ap(
+            "| User-class stall, all abort reasons (Σ elapsed s/h) | "
+            f"{_wc_stall_rate(stall.all_user_stall_seconds_per_hour)} "
+            f"({stall.all_user_stall_seconds:.0f} s over "
+            f"{stall.all_user_events} events, {stall.reason_count} reasons); "
+            f"{all_stall_delta} | minimise | — |"
+        )
+        all_rate_delta = _wc_baseline_cell(
+            baseline,
+            base_value=(
+                baseline.all_user_events_per_hour
+                if baseline is not None
+                else None
+            ),
+            value=stall.all_user_events_per_hour,
+            ratio=baseline.event_rate_ratio if baseline is not None else None,
+            pct=(
+                baseline.event_rate_change_pct
+                if baseline is not None
+                else None
+            ),
+            fmt=_wc_event_rate,
+        )
+        ap(
+            "| User-class stall event rate, all abort reasons (events/h) | "
+            f"{_wc_event_rate(stall.all_user_events_per_hour)} "
+            f"({stall.all_user_events} events across {stall.reason_count} "
+            f"reasons); {all_rate_delta} | minimise | — |"
+        )
     ap(f"| **Overall** | | | **{_wc_verdict_label(wasted.verdict)}** |")
+    if stall is not None:
+        ap("")
+        ap(
+            "The two all-abort-reason rows are reported, not scored: the (b2) "
+            "threshold applies only to the composite row above."
+        )
+        relabelling = _wc_relabelling_warning(stall)
+        if relabelling:
+            ap("")
+            ap(relabelling)
     if wasted.caveats:
         ap("")
         ap("Caveats: " + "; ".join(wasted.caveats) + ".")
@@ -4310,6 +4481,21 @@ def _append_wasted_compute_appendix(ap, wasted: wasted_compute.WastedCompute | N
         "events that ended within 1 s, within 5 s, or at (within 1 s of) the "
         "prefill deadline. A reason whose events are mostly under 1 s is the "
         "early detector *working*, not a stall |"
+    )
+    ap(
+        "| All-reasons user-class stall | every post-acceptance eviction "
+        "reason for non-`audit` sessions, priced in `Σ elapsed_s / "
+        "window_hours` and events/h, with the distinct reason count. The "
+        "composite prices only the two reasons a defect can move out of, so a "
+        "conversion into an uncounted reason (e.g. `no_progress_watchdog`) can "
+        "lower the composite while this figure rises |"
+    )
+    ap(
+        "| Baseline delta | this window's all-reasons user stall and event "
+        "rate versus a named comparison window from `--stall-baseline "
+        "<analyser JSON>` (or the config key `stall_baseline`), rendered "
+        "`<base> → <value> (×N, ±P %)`; `no baseline` when none is supplied, "
+        "never a fabricated zero |"
     )
     ap("")
     _append_stall_cost_definition(ap, wasted.stall_cost)

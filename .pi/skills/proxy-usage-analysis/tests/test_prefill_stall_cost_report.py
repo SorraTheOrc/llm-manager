@@ -350,3 +350,343 @@ def test_rendered_stall_cost_section_matches_the_golden_file(result, tmp_path):
         GOLDEN.write_text(rendered, encoding="utf-8")
         pytest.fail(f"golden file created at {GOLDEN}; review it and re-run")
     assert rendered == GOLDEN.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# All-reasons user-class stall cost and baseline delta (LP-0MWNRB3E2006AJ7L)
+# ---------------------------------------------------------------------------
+
+#: A second synthetic window whose composite *falls* against the baseline below
+#: while the all-reasons user stall *rises*: one user deadline stall (composite)
+#: plus nine user `no_progress_watchdog` aborts (a reason the composite does not
+#: count). 180.1 + 9 × 30 = 450.1 s over 10 h = 45.0 s/h.
+RELABEL_LINES = [
+    _eviction("2026-11-04 17:10:00,000", "herdr-1", "prefill_deadline"),
+    *[
+        _eviction(
+            f"2026-11-04 {17 + i // 2:02d}:{(i % 2) * 30:02d}:00,000",
+            f"herdr-w{i}",
+            "no_progress_watchdog",
+            elapsed_s=30.0,
+        )
+        for i in range(9)
+    ],
+]
+
+#: Baseline analyser payload: four user `prefill_deadline` events at 60 s each
+#: over 10 h → composite 0.40 events/h, composite stall 24.0 s/h, all-reasons
+#: user stall 24.0 s/h.
+RELABEL_BASELINE = {
+    "window": {
+        "start": "2026-10-01 00:00:00",
+        "end": "2026-10-01 10:00:00",
+        "hours": 10.0,
+    },
+    "stall_cost": {
+        "hours": 10.0,
+        "deadline_seconds": 180.0,
+        "by_reason": {
+            "prefill_deadline": {
+                "events": 4,
+                "stall_seconds": 240.0,
+                "stall_seconds_per_hour": 24.0,
+                "by_session_class": {
+                    "user": {
+                        "events": 4,
+                        "stall_seconds": 240.0,
+                        "stall_seconds_per_hour": 24.0,
+                        "values": [60.0, 60.0, 60.0, 60.0],
+                    }
+                },
+            }
+        },
+        "total": {
+            "events": 4,
+            "stall_seconds": 240.0,
+            "stall_seconds_per_hour": 24.0,
+            "by_session_class": {
+                "user": {
+                    "events": 4,
+                    "stall_seconds": 240.0,
+                    "stall_seconds_per_hour": 24.0,
+                }
+            },
+        },
+    },
+}
+
+
+def _write_baseline(tmp_path: Path, payload: dict | None = None) -> Path:
+    import json
+
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(payload or RELABEL_BASELINE), encoding="utf-8")
+    return path
+
+
+def _write_relabel_window(tmp_path: Path) -> Path:
+    log_dir = tmp_path / "relabel-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "proxy.log").write_text(
+        "\n".join(RELABEL_LINES) + "\n", encoding="utf-8"
+    )
+    return log_dir
+
+
+def _summary_section(markdown: str) -> str:
+    start = markdown.index("## Wasted GPU compute (summary)\n")
+    end = markdown.index("\n## ", start + 10)
+    return markdown[start:end]
+
+
+def test_summary_renders_both_all_reason_rows_with_no_baseline(result):
+    """AC1/AC2/AC4: both rows render, with counts and the no-baseline phrase."""
+    summary = _summary_section(
+        reporting.build_report(_empty_summary(), None, wasted=result)
+    )
+
+    stall_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith("| User-class stall, all abort reasons (Σ elapsed s/h) |")
+    )
+    cells = [c.strip() for c in stall_row.strip("|").split("|")]
+    assert cells[1] == "36.4 s/h (364 s over 4 events, 3 reasons); no baseline"
+    assert cells[2] == "minimise"
+    assert cells[3] == "—"
+
+    rate_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith(
+            "| User-class stall event rate, all abort reasons (events/h) |"
+        )
+    )
+    rate_cells = [c.strip() for c in rate_row.strip("|").split("|")]
+    assert rate_cells[1] == "0.40/h (4 events across 3 reasons); no baseline"
+    assert rate_cells[2] == "minimise"
+    assert rate_cells[3] == "—"
+
+    # The composite row is still beside them (additive, not replaced).
+    assert (
+        "| User-class prefill failures (`prefill_deadline` + "
+        "`measured_cache_deficit`) |" in summary
+    )
+    # No fabricated 0 % baseline when none is supplied.
+    assert "×" not in stall_row
+    assert "0.0 %" not in stall_row
+
+
+def test_detail_states_user_only_all_reason_total_beside_composite(result):
+    """AC3: user-only all-reasons total explicit; whole-window line kept."""
+    markdown = reporting.build_report(_empty_summary(), None, wasted=result)
+    detail = markdown[
+        markdown.index("## Wasted GPU compute\n") :
+        markdown.index("## Appendix: wasted GPU compute")
+    ]
+
+    assert "**User-class composite** (the (b2) population, stall-weighted):" in detail
+    user_line = next(
+        line
+        for line in detail.splitlines()
+        if line.startswith("**User-class, every abort reason**")
+    )
+    # User-only: 2 deadline (360.2 s) + deficit (0.4 s) + restart (3.1 s) =
+    # 363.7 s over 10 h = 36.4 s/h. It must NOT be the user+audit 543.8 s.
+    assert "363.7 s of user waiting" in user_line
+    assert "**36.4 s/h**" in user_line
+    assert "event rate **0.40/h** across 3 reason(s)" in user_line
+    assert "543.8" not in user_line
+    # The existing user+audit closing line is kept and marked audit-inclusive.
+    assert (
+        "**Whole window** (every reason, user + audit, audit-inclusive): "
+        "5 event(s), 543.8 s of waiting, 54.4 s/h."
+    ) in detail
+
+
+def test_baseline_delta_shows_both_figures_against_a_named_window(tmp_path):
+    """AC4: `baseline value → value (×N, ±P %)` with the window named."""
+    log_dir = _write_relabel_window(tmp_path)
+    baseline_path = _write_baseline(tmp_path)
+    result = wasted_compute.analyse_window(
+        log_dir,
+        WINDOW_START,
+        WINDOW_END,
+        llama_log_dir=log_dir,
+        stall_baseline=baseline_path,
+    )
+    markdown = reporting.build_report(_empty_summary(), None, wasted=result)
+    summary = _summary_section(markdown)
+    label = "2026-10-01 00:00:00 → 2026-10-01 10:00:00"
+
+    stall_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith("| User-class stall, all abort reasons (Σ elapsed s/h) |")
+    )
+    assert "45.0 s/h (450 s over 10 events, 2 reasons)" in stall_row
+    assert f"baseline {label}: 24.0 s/h → 45.0 s/h (×1.88, +87.5 %)" in stall_row
+
+    rate_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith(
+            "| User-class stall event rate, all abort reasons (events/h) |"
+        )
+    )
+    assert "1.00/h (10 events across 2 reasons)" in rate_row
+    assert f"baseline {label}: 0.40/h → 1.00/h (×2.50, +150.0 %)" in rate_row
+
+    # The detail honest-split line also carries the named baseline.
+    detail = markdown[
+        markdown.index("## Wasted GPU compute\n") :
+        markdown.index("## Appendix: wasted GPU compute")
+    ]
+    user_line = next(
+        line
+        for line in detail.splitlines()
+        if line.startswith("**User-class, every abort reason**")
+    )
+    assert label in user_line
+    assert "24.0 s/h → 45.0 s/h (×1.88, +87.5 %)" in user_line
+
+
+def test_relabelling_run_is_not_labelled_an_improvement(tmp_path):
+    """AC5: composite falls while all-reasons user stall rises -> no 'improvement'."""
+    log_dir = _write_relabel_window(tmp_path)
+    baseline_path = _write_baseline(tmp_path)
+    result = wasted_compute.analyse_window(
+        log_dir,
+        WINDOW_START,
+        WINDOW_END,
+        llama_log_dir=log_dir,
+        stall_baseline=baseline_path,
+    )
+    markdown = reporting.build_report(_empty_summary(), None, wasted=result)
+    summary = _summary_section(markdown)
+
+    # Both figures are rendered: the composite fell (24.0 -> 18.0 s/h stall,
+    # 0.40 -> 0.10 events/h) and the all-reasons user stall rose.
+    composite_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith("| User-class prefill **stall**")
+    )
+    assert "18.0 s/h (180 s over 1 events)" in composite_row
+    all_row = next(
+        line
+        for line in summary.splitlines()
+        if line.startswith("| User-class stall, all abort reasons (Σ elapsed s/h) |")
+    )
+    assert "24.0 s/h → 45.0 s/h (×1.88, +87.5 %)" in all_row
+
+    # The rise is visible and the run is explicitly not an improvement.
+    assert "**Relabelling check:**" in summary
+    assert "0.40 → 0.10 events/h" in summary
+    assert "24.0 s/h → 18.0 s/h" in summary
+    assert "while the all-reasons user-class stall rose (24.0 s/h → 45.0 s/h" in summary
+    assert "**not** an improvement" in summary
+    # No counter-claim elsewhere in the summary calls it an improvement.
+    scrubbed = summary.replace("**not** an improvement", "")
+    assert "improved" not in scrubbed.lower()
+    assert "improvement" not in scrubbed.lower()
+
+
+def test_json_carries_all_reason_figures_and_baseline_delta(tmp_path):
+    """AC6: --json parity — the same two figures, counts and baseline block."""
+    log_dir = _write_relabel_window(tmp_path)
+    baseline_path = _write_baseline(tmp_path)
+    result = wasted_compute.analyse_window(
+        log_dir,
+        WINDOW_START,
+        WINDOW_END,
+        llama_log_dir=log_dir,
+        stall_baseline=baseline_path,
+    )
+    data = reporting.summary_to_json(_empty_summary(), None, None, wasted=result)
+    stall = data["wasted_compute"]["stall_cost"]
+
+    assert stall["all_user_events"] == 10
+    assert stall["all_user_events_per_hour"] == pytest.approx(1.0, abs=1e-3)
+    assert stall["all_user_stall_seconds"] == pytest.approx(450.1, abs=0.01)
+    assert stall["all_user_stall_seconds_per_hour"] == pytest.approx(45.01, abs=0.01)
+    assert stall["reason_count"] == 2
+    assert stall["all_user_percentiles"]["count"] == 10
+    # One 180.1 s deadline stall is at/near the deadline; the nine 30 s
+    # watchdog aborts are above the 5 s short-stall boundary.
+    assert stall["all_user_buckets"]["at_or_near_deadline"]["count"] == 1
+    assert stall["all_user_buckets"]["under_5s"]["count"] == 0
+
+    baseline = stall["baseline"]
+    assert baseline["label"] == "2026-10-01 00:00:00 → 2026-10-01 10:00:00"
+    assert baseline["all_user_events"] == 4
+    assert baseline["all_user_events_per_hour"] == pytest.approx(0.4, abs=1e-3)
+    assert baseline["all_user_stall_seconds"] == pytest.approx(240.0)
+    assert baseline["all_user_stall_seconds_per_hour"] == pytest.approx(24.0)
+    assert baseline["composite_user_per_hour"] == pytest.approx(0.4, abs=1e-3)
+    assert baseline["stall_ratio"] == pytest.approx(1.875, abs=1e-2)
+    assert baseline["stall_change_pct"] == pytest.approx(87.5, abs=0.1)
+    assert baseline["event_rate_ratio"] == pytest.approx(2.5, abs=1e-2)
+    assert baseline["event_rate_change_pct"] == pytest.approx(150.0, abs=0.1)
+
+    # No baseline supplied -> the key is present and null, never fabricated.
+    plain = _analyse(_write_relabel_window(tmp_path / "plain"))
+    plain_json = reporting.summary_to_json(
+        _empty_summary(), None, None, wasted=plain
+    )["wasted_compute"]["stall_cost"]
+    assert plain_json["baseline"] is None
+    assert plain_json["all_user_events"] == 10
+
+
+def test_cli_flag_and_config_key_resolve_the_stall_baseline(tmp_path):
+    """AC4 plumbing: --stall-baseline flag and optional config key."""
+    import analyze_proxy_usage as cli
+    import config_loader
+
+    assert cli.parse_args([]).stall_baseline is None
+    parsed = cli.parse_args(["--stall-baseline", str(tmp_path / "b.json")])
+    assert parsed.stall_baseline == str(tmp_path / "b.json")
+
+    cfg = config_loader.parse_config_text(
+        "server:\n  stall_baseline: docs/dev/prefill-deadline-residual-group2-24h.json\n"
+    )
+    assert cfg["stall_baseline"] == "docs/dev/prefill-deadline-residual-group2-24h.json"
+
+    # Precedence: the explicit flag wins over the config key; the config key
+    # supplies the path when the flag is absent.
+    assert cli.resolve_stall_baseline(parsed, cfg) == str(tmp_path / "b.json")
+    assert cli.resolve_stall_baseline(
+        cli.parse_args([]), cfg
+    ) == "docs/dev/prefill-deadline-residual-group2-24h.json"
+    assert cli.resolve_stall_baseline(cli.parse_args([]), {}) is None
+
+
+def test_docs_describe_the_all_reason_figures_and_reproduction():
+    """AC7: REFERENCE.md + SKILL.md explain the two figures and the command."""
+    root = TESTS_DIR.parent
+    reference = (root / "REFERENCE.md").read_text(encoding="utf-8")
+    skill = (root / "SKILL.md").read_text(encoding="utf-8")
+    wasted_ref = reference[
+        reference.index("## Wasted GPU compute (LP-0MW2SQNHJ0044PV6)") :
+        reference.index("## Residency retention effectiveness")
+    ]
+    wasted_skill = skill[
+        skill.index("## Wasted GPU compute (LP-0MW2SQNHJ0044PV6)") :
+    ]
+
+    for doc in (wasted_ref, wasted_skill):
+        assert "all abort reasons" in doc
+        assert "no_progress_watchdog" in doc
+        assert "composite" in doc
+        assert "--stall-baseline" in doc
+        assert "no baseline" in doc
+
+    # The reproduction command uses a committed dataset plus --stall-baseline.
+    assert "docs/dev/prefill-deadline-residual" in wasted_ref
+    assert "--stall-baseline" in wasted_ref
+    assert "stall_baseline" in wasted_ref
+    assert "all_user_stall_seconds_per_hour" in wasted_ref
+    assert "all_user_events_per_hour" in wasted_ref
+    # README keeps pointing at both docs.
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    assert "SKILL.md" in readme and "REFERENCE.md" in readme

@@ -419,3 +419,87 @@ def test_json_block_is_null_without_the_analysis():
     data = reporting.summary_to_json(_empty_summary(), None, None)
 
     assert data["wasted_compute"] is None
+
+
+# ---------------------------------------------------------------------------
+# All-reasons user aggregate (LP-0MWNRB3E2006AJ7L)
+# ---------------------------------------------------------------------------
+
+
+def test_all_reason_user_aggregate_counts_every_abort_reason(tmp_path):
+    """AC1/AC2: the user aggregate spans every reason, not only the composite."""
+    result = _analyse(_write_window(tmp_path))
+    stall = result.stall_cost
+
+    # User events: 2 prefill_deadline + 1 measured_cache_deficit + 1
+    # backend_restart = 4 events across 3 reasons.
+    assert stall.all_user_events == 4
+    # 2 × 180.1 deadline + 180.1 deficit + 3.1 backend restart = 543.4 s.
+    assert stall.all_user_stall_seconds == pytest.approx(543.4, abs=0.01)
+    assert stall.all_user_stall_seconds_per_hour == pytest.approx(54.34, abs=0.01)
+    assert stall.all_user_events_per_hour == pytest.approx(0.4, abs=1e-3)
+    assert stall.reason_count == 3
+
+    # Union of the per-reason user elapsed values: 3.1, 180.1, 180.1, 180.1.
+    assert stall.all_user_percentiles["count"] == 4
+    assert stall.all_user_percentiles["p50"] == pytest.approx(180.1, abs=0.05)
+    assert stall.all_user_percentiles["max"] == pytest.approx(180.1)
+    assert stall.all_user_buckets["under_1s"]["count"] == 0
+    assert stall.all_user_buckets["under_5s"]["count"] == 1
+    assert stall.all_user_buckets["at_or_near_deadline"]["count"] == 3
+    assert stall.all_user_buckets["at_or_near_deadline"]["share"] == pytest.approx(0.75)
+
+
+def test_all_reason_user_aggregate_falls_back_to_per_reason_rows():
+    """Older/class-less payloads still render: totals and rates re-derived."""
+    block = {
+        "deadline_seconds": 180.0,
+        "by_reason": {
+            "prefill_deadline": {
+                "events": 2,
+                "stall_seconds": 100.0,
+                "stall_seconds_per_hour": 10.0,
+                "by_session_class": {
+                    "user": {
+                        "events": 2,
+                        "stall_seconds": 100.0,
+                        "stall_seconds_per_hour": 10.0,
+                        "values": [50.0, 50.0],
+                    }
+                },
+            },
+            "no_progress_watchdog": {
+                "events": 1,
+                "stall_seconds": 20.0,
+                "by_session_class": {
+                    "user": {
+                        "events": 1,
+                        "stall_seconds": 20.0,
+                        "values": [20.0],
+                    }
+                },
+            },
+        },
+        # No total.by_session_class and no hours: an older payload shape.
+        "total": {"events": 3, "stall_seconds": 120.0},
+    }
+
+    stall = wasted_compute.normalise_stall_cost(block, hours=10.0)
+    assert stall is not None
+    assert stall.all_user_events == 3
+    assert stall.all_user_stall_seconds == pytest.approx(120.0, abs=0.01)
+    assert stall.all_user_stall_seconds_per_hour == pytest.approx(12.0, abs=0.01)
+    assert stall.all_user_events_per_hour == pytest.approx(0.3, abs=1e-3)
+    assert stall.reason_count == 2
+    assert stall.all_user_percentiles["count"] == 3
+    assert stall.all_user_percentiles["max"] == pytest.approx(50.0)
+    assert stall.all_user_buckets["under_5s"]["count"] == 0
+
+    # Completely hours-less: the figures still normalise, rates degrade to None.
+    no_hours = wasted_compute.normalise_stall_cost(block, hours=None)
+    assert no_hours is not None
+    assert no_hours.all_user_events == 3
+    assert no_hours.all_user_stall_seconds == pytest.approx(120.0, abs=0.01)
+    assert no_hours.all_user_stall_seconds_per_hour is None
+    assert no_hours.all_user_events_per_hour is None
+    assert no_hours.all_user_percentiles["count"] == 3

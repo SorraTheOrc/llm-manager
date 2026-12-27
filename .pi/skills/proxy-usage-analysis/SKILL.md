@@ -75,6 +75,7 @@ Options:
 | `--no-discord` | off | Do not post the report (or a failure notice) to the Discord webhook; the report notes `disabled (--no-discord)` |
 | `--discord-webhook-url` | — | Discord webhook URL, overriding `discord.webhook_url` in the worklog config. A credential: never written to the report, `--json` or the logs |
 | `--discord-config` | auto-discovered `.worklog/config.yaml` | Path to the worklog config holding `discord.webhook_url` |
+| `--stall-baseline` | — (optional config key `stall_baseline`) | Path to a prior analyser JSON (e.g. a committed `docs/dev/prefill-deadline-residual-*.json` dataset) to compare the all-reasons user stall and event rate against; renders `no baseline` when absent |
 
 ## Daily cadence (05:00 cron)
 
@@ -512,6 +513,7 @@ The figures, and what each is for:
 | Occupancy share | share of deadline events where another tenant held the slot pool | fairness/head-of-line class; the only one an admission change can fix |
 | Capacity share | share attributed to an honest cold price the GPU could not deliver | distinguishes "our pricing is wrong" from "this box is too slow" |
 | Wasted GPU tokens | priced prefill discarded at the deadline + tokens evaluated after the backend cancel | the number to drive down; the tail is measured (≤ 1 ubatch by design) |
+| **User-class stall, all abort reasons** (Σ s/h, events/h) | user-only waiting across *every* abort reason, with event and reason counts and the change vs a named baseline (`--stall-baseline`) | the honest total: the composite prices only the two reasons a defect can move out of, so a conversion into e.g. `no_progress_watchdog` can lower the composite while this rises — reported, not scored |
 | Release→cancel (p50/p90) | latency from release to the backend stopping that task | sizes the real abandoned window instead of estimating it from tokens ÷ rate |
 | Restart-free | no proxy restart and no backend restart that discarded an in-flight dispatch | a window with a restart cannot certify anything: the restart re-prices capacity and drops prefills |
 
@@ -520,6 +522,28 @@ LP-0MVN3KMGI009BZ0D (option b2): ≤ **0.5** user-class events/h, occupancy ≤
 **25 %**, capacity < **50 %**, measured over a **restart-free ≥ 24 h** window.
 The appendix repeats them next to the window's own caveats, so a figure is
 never read as certified when it is not.
+
+**Why the composite alone is insufficient.** The composite counts
+`prefill_deadline` + `measured_cache_deficit` so a conversion between those
+two cannot hide a defect, but it still lets a conversion *out of* the counted
+pair flatter the scorecard: when the group-2 validation moved 180 of 184
+aborts into `no_progress_watchdog`, the composite fell 30.444 → 6.844 s/h
+while the all-reasons user stall rose ×3.81 (60.572 → 230.556 s/h). The
+scorecard therefore reports the two all-abort-reason rows beside the
+composite, shown against a named comparison window with `--stall-baseline`
+(or the config key `stall_baseline`; `no baseline` when absent). A fall in the
+counted composite beside a rise in the all-reasons total renders a
+**Relabelling check** line stating the run is **not** an improvement.
+
+Reproduction against a committed dataset:
+
+```bash
+python3 .pi/skills/proxy-usage-analysis/scripts/analyze_proxy_usage.py \
+  --log-dir /var/log/llama-proxy \
+  --start "2026-11-16 15:20:47" --end "2026-11-17 18:20:00" \
+  --stall-baseline docs/dev/prefill-deadline-residual-group2-24h.json \
+  --no-discord --json
+```
 
 **One source of truth.** `scripts/wasted_compute.py` does not re-implement
 the attribution rules: it drives the committed analyser

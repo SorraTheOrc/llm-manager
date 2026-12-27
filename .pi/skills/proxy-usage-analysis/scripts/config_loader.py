@@ -30,6 +30,10 @@ SCALAR_KEYS = (
 # coerced with ``float`` rather than ``int`` so a value such as ``12.5`` is not
 # silently truncated to ``12`` (LP-0MVNWULLI006ZYXX).
 FLOAT_SCALAR_KEYS = ("local_engine_cross_check_threshold_pct",)
+# Path-valued keys: read as strings so a config file can name the optional
+# all-reasons stall baseline (LP-0MWNRB3E2006AJ7L AC4), mirroring the
+# --stall-baseline flag.
+STRING_KEYS = ("stall_baseline",)
 
 
 def _find_nested(cfg: dict, key: str):
@@ -61,6 +65,10 @@ def _normalize(cfg: dict | None) -> dict | None:
             except (TypeError, ValueError):
                 # Malformed value: leave it out so the consumer's default wins.
                 continue
+    for key in STRING_KEYS:
+        value = _find_nested(cfg, key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
     priority_window = normalize_priority_window(_find_nested(cfg, "priority_window"))
     if priority_window is not None:
         result["priority_window"] = priority_window
@@ -237,6 +245,10 @@ def _parse_config_text_regex(text: str) -> dict:
         m = re.search(rf"^\s*{re.escape(key)}:\s*(\d+(?:\.\d+)?)\s*$", body, re.M)
         if m:
             cfg[key] = float(m.group(1))
+    for key in STRING_KEYS:
+        m = re.search(rf"^\s*{re.escape(key)}:\s*(.+?)\s*$", body, re.M)
+        if m:
+            cfg[key] = m.group(1).strip().strip("\"'")
 
     matches = [i for i, line in enumerate(lines) if re.match(r"^\s*slot_schedule:\s*$", line)]
     if matches:

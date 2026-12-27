@@ -165,7 +165,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(default: auto-discovered .worklog/config.yaml)"
         ),
     )
+    parser.add_argument(
+        "--stall-baseline",
+        help=(
+            "path to a prior analyser JSON (e.g. a committed "
+            "docs/dev/prefill-deadline-residual-*.json dataset) to show the "
+            "all-reasons user stall and event rate change versus it; falls "
+            "back to the config key stall_baseline and degrades to "
+            "'no baseline' when neither is supplied"
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def resolve_stall_baseline(
+    args: argparse.Namespace, config: dict | None
+) -> str | None:
+    """The baseline path: the explicit flag wins over the config key."""
+    if getattr(args, "stall_baseline", None):
+        return str(Path(args.stall_baseline).expanduser())
+    configured = (config or {}).get("stall_baseline")
+    if isinstance(configured, str) and configured.strip():
+        return str(Path(configured.strip()).expanduser())
+    return None
 
 
 def _parse_iso(value: str) -> datetime:
@@ -399,6 +421,7 @@ def _run(args: argparse.Namespace) -> int:
                 window_start,
                 window_end,
                 llama_log_dir=Path(args.llama_log_dir),
+                stall_baseline=resolve_stall_baseline(args, config),
             ),
         )
     except OSError as exc:
