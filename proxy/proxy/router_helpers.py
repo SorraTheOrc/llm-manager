@@ -3905,6 +3905,14 @@ def _reset_request_stream_finished(request) -> None:
         request._local_dispatch_stream_finished = False
     except Exception:
         pass
+    try:
+        # LP-0MXQ2SJNQ004OGE4: a new dispatch has its own lease, so the
+        # terminal-chunk logical-release guard and any completion snapshot
+        # plan stashed for the previous dispatch no longer apply.
+        request._local_dispatch_released = False
+        request._local_completion_plan = None
+    except Exception:
+        pass
 
 
 async def _mark_local_dispatch_stream_finished(
@@ -4245,6 +4253,202 @@ async def _decrement_local_active_queries(
         pass
 
     return released_record is not None
+
+
+async def _release_local_dispatch_lease(
+    srv,
+    session_key: str | None,
+    *,
+    endpoint: str | None = None,
+    request=None,
+    session_explicit: bool = False,
+) -> bool:
+    """Logically release this dispatch's local lease at its turn end.
+
+    Parent LP-0MXQ2S74L0063ED9 **AC1** (child LP-0MXQ2SJNQ004OGE4): a
+    completed streaming turn releases its dispatch credit, lease record, slot
+    assignment and ``local_prefill_in_flight`` marker at the **terminal
+    chunk** (``finish_reason`` / ``[DONE]``) — before the slow post-stream
+    work (slot snapshot save, upstream close, client close).
+    ``router._cleanup_after_request`` calls this for every other exit path
+    (buffered completion, client disconnect, cancellation) and as the
+    idempotent second pass for a streamed turn.
+
+    Releases, in order:
+
+    - this dispatch's ``local_active_queries`` credit — token-scoped
+      (LP-0MVYZEYZY003IQAH) and claimed exactly once
+      (LP-0MVWF78QK0060TZH) by :func:`_claim_local_dispatch_credit`;
+    - the dispatch record when that was its **last** credit — retired with
+      ``lease_released reason=virtual_slot_turn_end`` (explicit session with
+      the virtual-slot scheduler enabled) or ``reason=non_explicit``; a record
+      a sibling dispatch still holds a credit on is kept;
+    - the session's virtual-slot turn end (the physical slot is handed back);
+    - the completion snapshot **plan**, resolved while the session still owns
+      its slot assignment (the plan needs the assignment it is about to save)
+      and stashed on *request* for ``_cleanup_after_request`` to schedule —
+      with LP-0MXQ2SJNQ004OGE4 the assignment can already be gone by the time
+      the request's post-stream work runs;
+    - the session's slot assignment, when no live credit remains on its record
+      (a sibling dispatch still holding a credit owns the slot);
+    - the session's ``local_prefill_in_flight`` marker (idempotent, per the
+      LP-0MWL5KLN1003E990 invariant), then wakes the cross-session contention
+      queue.
+
+    **Exactly-once guard**: once this request's lease has been released the
+    request is stamped ``_local_dispatch_released``, so the later
+    ``_cleanup_after_request`` pass cannot release a second credit. Without the
+    guard, a shared record still holding a *sibling* dispatch's credit would
+    fall into :func:`_claim_local_dispatch_credit`'s untracked ``pop(0)``
+    fallback and consume the sibling's credit. The guard (and any stashed
+    completion plan) is cleared when the request takes a new dispatch
+    (:func:`_reset_request_stream_finished`).
+
+    Fail-soft: every step is best-effort and never raises. Returns ``True``
+    when this call performed the release, ``False`` when the request had
+    already released its lease.
+    """
+    if request is not None and getattr(request, "_local_dispatch_released", False):
+        return False
+    if request is not None:
+        try:
+            request._local_dispatch_released = True
+        except Exception:
+            pass
+
+    dispatch_token = (
+        getattr(request, "_local_dispatch_token", None)
+        if request is not None
+        else None
+    )
+    try:
+        await _decrement_local_active_queries(
+            srv,
+            session_key=session_key,
+            backend=endpoint,
+            dispatch_token=dispatch_token,
+        )
+    except Exception:
+        pass
+
+    # Resolve the virtual-slot scheduler config once: it decides both the
+    # retirement reason (``virtual_slot_turn_end`` vs ``non_explicit``) and
+    # whether the session's physical slot is handed back.
+    try:
+        from proxy.virtual_slot_scheduler import (
+            note_turn_end as _vslot_note_turn_end,
+        )
+        from proxy.virtual_slot_scheduler import (
+            virtual_slot_enabled as _vslot_enabled_fn,
+        )
+
+        _vslot_cfg = _server_config_of(srv)
+        _vslot_on = bool(_vslot_enabled_fn(_vslot_cfg))
+    except Exception:
+        _vslot_cfg = {}
+        _vslot_on = False
+
+    if (_vslot_on or not session_explicit) and session_key:
+        try:
+            lock = getattr(srv, "local_dispatch_records_lock", None)
+            if lock is not None:
+                async with lock:
+                    records = getattr(srv, "local_dispatch_records", {})
+                    record_key = _dispatch_lease_key(endpoint, session_key)
+                    if record_key in records and not _dispatch_credit_tokens(
+                        records.get(record_key)
+                    ):
+                        removed_record = records.pop(record_key, None)
+                        _release_reason = (
+                            "virtual_slot_turn_end"
+                            if session_explicit and _vslot_on
+                            else "non_explicit"
+                        )
+                        try:
+                            srv.logger.info(
+                                "lease_released session=%s reason=%s",
+                                session_key if session_key else "unknown",
+                                _release_reason,
+                                extra=_client_identity_extra(request),
+                            )
+                        except Exception:
+                            pass
+                        # LP-0MVYWLHNI000AQ7X AC1: release attribution for
+                        # the self-healing clamp.
+                        _note_local_dispatch_release(
+                            srv,
+                            session_key,
+                            reason=_release_reason,
+                            record=removed_record,
+                            record_key=record_key,
+                            endpoint=endpoint,
+                        )
+        except Exception:
+            pass
+
+    if _vslot_on and session_key:
+        try:
+            _vslot_note_turn_end(session_key, _vslot_cfg)
+        except Exception:
+            pass
+
+    # Completion snapshot: plan while the session still owns its slot
+    # assignment (``plan_eviction_snapshot`` returns ``None`` once it is
+    # freed), and stash the plan on the request for the post-stream owner.
+    if session_key:
+        try:
+            from proxy import session as _session_mod
+
+            _completion_cfg = (
+                srv.config.get("server", srv.config)
+                if isinstance(getattr(srv, "config", None), dict)
+                else {}
+            )
+            _plan = _session_mod.plan_eviction_snapshot(
+                session_key, _completion_cfg, endpoint=endpoint
+            )
+            if _plan is not None and request is not None:
+                try:
+                    request._local_completion_plan = _plan
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # Hand back the slot assignment only when no live credit remains for
+        # this session on the served endpoint; a sibling dispatch that still
+        # holds a credit owns the slot.
+        live_credit = False
+        try:
+            records = getattr(srv, "local_dispatch_records", None)
+            if isinstance(records, dict):
+                served_record = records.get(
+                    _dispatch_lease_key(endpoint, session_key)
+                )
+                live_credit = isinstance(served_record, dict) and (
+                    bool(served_record.get("active"))
+                    or bool(_dispatch_credit_tokens(served_record))
+                )
+        except Exception:
+            live_credit = False
+        if not live_credit:
+            try:
+                from proxy.session import _free_slot_assignment
+
+                _free_slot_assignment(session_key, endpoint=endpoint)
+            except Exception:
+                pass
+
+    # LP-0MWL5KLN1003E990: every lease release pops the session's prefill
+    # marker (idempotent) and wakes the contention queue so a queued session
+    # is admitted promptly.
+    _pop_prefill_marker(srv, session_key)
+    try:
+        from proxy.contention_queue import wake
+
+        await wake(1)
+    except Exception:
+        pass
+    return True
 
 
 async def _increment_local_active_queries(

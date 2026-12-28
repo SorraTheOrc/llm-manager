@@ -1597,6 +1597,38 @@ disconnected-but-credit-holding stream keeps counting until its credit is
 released — the conservative direction, because the slot may still be draining
 upstream work.
 
+**The terminal chunk also performs the turn's logical lease release
+(LP-0MXQ2SJNQ004OGE4, parent LP-0MXQ2S74L0063ED9 AC1).** A completed streaming
+turn used to keep its dispatch credit, lease record, slot assignment and
+`local_prefill_in_flight` marker held until `_cleanup_after_request` ran in the
+generator's `finally` — *after* `_update_session_and_slot` (the slot snapshot
+save, measured 10–25 s), `cm.__aexit__` and `client.aclose()`, and a
+cancellation during that window could skip the cleanup entirely.
+`_release_local_dispatch_lease` now runs at the terminal chunk (both the
+upstream `finish_reason`/`[DONE]` chunk and the synthesised error chunk) and
+performs the synchronous logical release:
+
+- claim/release this dispatch's `local_active_queries` credit — token-scoped
+  (`LP-0MVYZEYZY003IQAH`) and exactly-once (`_claim_local_dispatch_credit`);
+- retire the record when that was its last credit, logging
+  `lease_released session=… reason=virtual_slot_turn_end` (explicit session
+  with the virtual-slot scheduler enabled) or `reason=non_explicit`; a record
+  shared with a sibling dispatch still holding a credit is kept;
+- end the session's virtual-slot turn (hand the physical slot back) and free
+  the session's slot assignment when no live credit remains;
+- pop the session's `local_prefill_in_flight` marker and wake the cross-session
+  contention queue.
+
+History update, the slot snapshot save, the upstream close and the client close
+stay after that release. The completion snapshot plan is resolved at the same
+point (while the session still owns its slot assignment) and carried on the
+request for the post-stream cleanup to schedule. A per-request guard
+(`_local_dispatch_released`) makes the later `_cleanup_after_request` pass a
+no-op for the lease, so the cleanup cannot claim a *second* credit — on a
+shared record the untracked `pop(0)` fallback of
+`_claim_local_dispatch_credit` would otherwise consume a sibling dispatch's
+credit. Exactly-once release and per-dispatch token scoping are unchanged.
+
 `session_id=None` (anonymous callers, and the pool-description readers behind
 `/llama/local/status` and `/llama/local/reserve`) excludes nothing, so the
 engine-capacity view and the pure-legacy global-counter path are unchanged. A

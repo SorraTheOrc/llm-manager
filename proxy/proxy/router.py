@@ -475,7 +475,6 @@ from .router_helpers import (  # noqa: E402  # noqa: E402, F401
     _client_identity_extra,
     _compute_request_timeout,
     _decrement_active_queries,
-    _decrement_local_active_queries,
     _decrement_per_model_query,
     _dispatch_credit_tokens,
     _dispatch_lease_key,
@@ -505,6 +504,7 @@ from .router_helpers import (  # noqa: E402  # noqa: E402, F401
     _record_prefill_thrash_cooldown,
     _release_client_disconnect_dispatch,
     _release_completed_dispatch,
+    _release_local_dispatch_lease,
     _release_measured_cache_abort_dispatch,
     _release_prefill_deadline_dispatch,
     _request_dedup_hash,
@@ -1363,7 +1363,47 @@ async def _cleanup_after_request(
         pass
     await _decrement_active_queries(srv)
     await _decrement_per_model_query(srv, model_name)
+    _completion_plan = None
+    _completion_cfg = None
     if decrement_local:
+        # Refresh the session's KV snapshot now the turn is served
+        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
+        # the prompt, which caps every residency credit at a third.
+        #
+        # The PLAN is computed HERE, before the release: once the dispatch is
+        # released the session owns no slot and `plan_eviction_snapshot` returns
+        # None, so planning inside the task gated every save (measured
+        # 2026-12-14: 14 of 14 skipped `reason=gated`). A streamed turn that ran
+        # the terminal-chunk logical release already planned it while the slot
+        # assignment was still held and carried it on the request
+        # (LP-0MXQ2SJNQ004OGE4). Detached and fail-soft: a save must never
+        # delay or fail a completed response, and the helper rate-limits per
+        # session.
+        if session_id:
+            try:
+                from proxy import session as _session_mod
+
+                _completion_cfg = (
+                    srv.config.get("server", srv.config)
+                    if isinstance(getattr(srv, "config", None), dict)
+                    else {}
+                )
+                _completion_plan = (
+                    getattr(request, "_local_completion_plan", None)
+                    if request is not None
+                    else None
+                )
+                if _completion_plan is None:
+                    _completion_plan = _session_mod.plan_eviction_snapshot(
+                        session_id, _completion_cfg, endpoint=backend
+                    )
+                if _completion_plan is not None and request is not None:
+                    try:
+                        request._local_completion_plan = _completion_plan
+                    except Exception:
+                        pass
+            except Exception:
+                _completion_plan = None
         # LP-0MWNHBFN6000GH2J AC4: a non-streaming local response reaches its
         # terminal state here, so its dispatch is marked stream-finished
         # immediately before the credit is claimed and released. The streaming
@@ -1378,97 +1418,35 @@ async def _cleanup_after_request(
                 )
             except Exception:
                 pass
-        await _decrement_local_active_queries(
-            srv,
-            session_key=session_id,
-            backend=backend,
-            # LP-0MVYZEYZY003IQAH: scope the teardown to the dispatch this
-            # request acquired, so a late teardown cannot clear a newer turn's
-            # live-work attribution on the shared session record.
-            dispatch_token=(
-                getattr(request, "_local_dispatch_token", None)
-                if request is not None
-                else None
-            ),
-        )
-        # For non-explicit sessions (no session affinity), immediately
-        # remove the dispatch record instead of letting it linger with
-        # a 60-second inactive lease — these one-shot sessions won't
-        # return, so accumulating inactive records would block slots.
-        #
-        # Per-turn virtual-slot scheduler (LP-0MXNUGC3H006THEC): with the
-        # feature enabled the physical slot lease is per-turn for explicit
-        # sessions too — the completed session's record is released at turn end
-        # (reason=virtual_slot_turn_end) instead of held for the post-stream
-        # cooldown, while its warm snapshot stays in the bounded LRU pool as its
-        # virtual slot. That is what lets >= 4 sessions interleave locally over
-        # the 2 physical slots without per-session lease starvation.
+        # Logical lease release (LP-0MXQ2SJNQ004OGE4): token-scoped,
+        # exactly-once credit claim/release; record retirement
+        # (``virtual_slot_turn_end`` / ``non_explicit``); virtual-slot turn
+        # end; slot assignment free; prefill marker pop; contention wake. A
+        # streamed turn already ran this at its terminal chunk — the
+        # per-request guard makes this second pass a no-op, so the cleanup
+        # cannot claim a sibling dispatch's credit on a shared record.
         try:
-            from proxy.router_helpers import _server_config_of as _vslot_cfg_of
-            from proxy.virtual_slot_scheduler import (
-                note_turn_end as _vslot_note_turn_end,
+            await _release_local_dispatch_lease(
+                srv,
+                session_id,
+                endpoint=backend,
+                request=request,
+                session_explicit=session_explicit,
             )
-            from proxy.virtual_slot_scheduler import (
-                virtual_slot_enabled as _vslot_enabled_fn,
-            )
-
-            _vslot_cfg = _vslot_cfg_of(srv)
-            _vslot_on = bool(_vslot_enabled_fn(_vslot_cfg))
         except Exception:
-            _vslot_cfg = {}
-            _vslot_on = False
-        if (_vslot_on or not session_explicit) and session_id:
+            pass
+        if session_id and _completion_plan is not None:
             try:
-                lock = getattr(srv, "local_dispatch_records_lock", None)
-                if lock is not None:
-                    async with lock:
-                        records = getattr(srv, "local_dispatch_records", {})
-                        record_key = _dispatch_lease_key(backend, session_id)
-                        # LP-0MW0TLPOR002TAFO: a non-explicit session has no
-                        # cooldown lease to keep, so its record is dropped at
-                        # completion — but ONLY once this request's decrement
-                        # left no outstanding credits on it. A record shared by
-                        # overlapping dispatches of one session (a queued
-                        # sibling already holds a credit) is the live-work
-                        # evidence the recovery loops rely on; popping it while
-                        # a sibling is in flight stranded that sibling's
-                        # counter/record attribution and made the next tick
-                        # reclaim live work as stale (the measured
-                        # ``local_generating_queries`` / ``local_active_queries``
-                        # / ``active_queries`` recoveries).
-                        if record_key in records and not _dispatch_credit_tokens(
-                            records.get(record_key)
-                        ):
-                            removed_record = records.pop(record_key, None)
-                            _release_reason = (
-                                "virtual_slot_turn_end"
-                                if session_explicit and _vslot_on
-                                else "non_explicit"
-                            )
-                            try:
-                                srv.logger.info(
-                                    "lease_released session=%s reason=%s",
-                                    session_id if session_id else "unknown",
-                                    _release_reason,
-                                    extra=_client_identity_extra(request),
-                                )
-                            except Exception:
-                                pass
-                            # LP-0MVYWLHNI000AQ7X AC1: release attribution for
-                            # the self-healing clamp.
-                            _note_local_dispatch_release(
-                                srv,
-                                session_id,
-                                reason=_release_reason,
-                                record=removed_record,
-                                record_key=record_key,
-                                endpoint=backend,
-                            )
-            except Exception:
-                pass
-        if _vslot_on and session_id:
-            try:
-                _vslot_note_turn_end(session_id, _vslot_cfg)
+                from proxy import session as _session_mod
+
+                asyncio.create_task(
+                    _session_mod.save_slot_on_turn_completion(
+                        session_id,
+                        _completion_cfg or {},
+                        endpoint=backend,
+                        plan=_completion_plan,
+                    )
+                )
             except Exception:
                 pass
 
@@ -1484,38 +1462,6 @@ async def _cleanup_after_request(
     # request that succeeded. Released here, at completion, it is never seen by
     # the tenancy-expiry / no-progress sweep at all.
     if decrement_local and session_id:
-        # Refresh the session's KV snapshot now the turn is served
-        # (LP-0MXNI4MCY000Q1NL). Eviction-only snapshots covered a median 33 % of
-        # the prompt, which caps every residency credit at a third.
-        #
-        # The PLAN is computed HERE, before the release: once the dispatch is
-        # released the session owns no slot and `plan_eviction_snapshot` returns
-        # None, so planning inside the task gated every save (measured
-        # 2026-12-14: 14 of 14 skipped `reason=gated`). Detached and fail-soft:
-        # a save must never delay or fail a completed response, and the helper
-        # rate-limits per session.
-        try:
-            from proxy import session as _session_mod
-
-            _completion_cfg = (
-                srv.config.get("server", srv.config)
-                if isinstance(getattr(srv, "config", None), dict)
-                else {}
-            )
-            _completion_plan = _session_mod.plan_eviction_snapshot(
-                session_id, _completion_cfg, endpoint=backend
-            )
-            if _completion_plan is not None:
-                asyncio.create_task(
-                    _session_mod.save_slot_on_turn_completion(
-                        session_id,
-                        _completion_cfg,
-                        endpoint=backend,
-                        plan=_completion_plan,
-                    )
-                )
-        except Exception:
-            pass
         try:
             await _release_completed_dispatch(
                 srv,
@@ -4193,16 +4139,23 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     pass
 
                                 # Terminal-chunk finished marking
-                                # (LP-0MWNHBFN6000GH2J AC1): the moment the
-                                # response's terminal chunk is seen, this
-                                # dispatch's credit token leaves the record's
-                                # ``streaming_dispatch_tokens`` set, so the
-                                # routing gate can tell a finished-but-not-yet-
-                                # released turn from genuinely in-flight work.
-                                # The credit itself is untouched — teardown
-                                # still claims and releases it (AC3) — and a
-                                # marking failure is logged and leaves the
-                                # record counting (AC6).
+                                # (LP-0MWNHBFN6000GH2J AC1) and logical lease
+                                # release (LP-0MXQ2SJNQ004OGE4 AC1-AC4): the
+                                # moment the response's terminal chunk is seen,
+                                # this dispatch's credit token leaves the
+                                # record's ``streaming_dispatch_tokens`` set
+                                # AND the turn's lease is released — credit
+                                # claim/release (token-scoped, exactly-once),
+                                # record retirement (``lease_released
+                                # reason=virtual_slot_turn_end``), slot
+                                # assignment free, prefill marker pop and
+                                # contention-queue wake. Everything slow
+                                # (history update, slot save, upstream close,
+                                # client close) stays after this point, so the
+                                # completed turn cannot hold its slot through
+                                # that window. A failure is caught and the
+                                # record keeps counting (the conservative
+                                # direction).
                                 if (
                                     (saw_done or saw_finish)
                                     and not _stream_finished_marked
@@ -4214,6 +4167,16 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             session_id,
                                             endpoint=endpoint,
                                             request=request,
+                                        )
+                                    except Exception:
+                                        pass
+                                    try:
+                                        await _release_local_dispatch_lease(
+                                            srv,
+                                            session_id,
+                                            endpoint=endpoint,
+                                            request=request,
+                                            session_explicit=session_explicit,
                                         )
                                     except Exception:
                                         pass
@@ -4754,20 +4717,33 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                             # session's own record and exiled its retry with
                             # ``local_concurrency_limit``.
                             #
-                            # Marking only removes the token from the marker
-                            # set: ``active`` and ``dispatch_credits`` are
-                            # untouched, so teardown still claims and releases
-                            # exactly its own credit. A client disconnect never
+                            # LP-0MXQ2SJNQ004OGE4: the synthesised terminal
+                            # chunk is also the turn's logical end, so the
+                            # lease is released here exactly as on a clean
+                            # finish (token-scoped credit claim/release, record
+                            # retirement, slot assignment free, prefill marker
+                            # pop, contention wake) — before the slow
+                            # post-stream work. A client disconnect never
                             # reaches this branch (``GeneratorExit`` /
                             # ``CancelledError`` have their own handlers), so a
                             # disconnected-but-credit-holding stream keeps
-                            # counting.
+                            # counting until its cleanup owns the release.
                             try:
                                 await _mark_local_dispatch_stream_finished(
                                     srv,
                                     session_id,
                                     endpoint=endpoint,
                                     request=request,
+                                )
+                            except Exception:
+                                pass
+                            try:
+                                await _release_local_dispatch_lease(
+                                    srv,
+                                    session_id,
+                                    endpoint=endpoint,
+                                    request=request,
+                                    session_explicit=session_explicit,
                                 )
                             except Exception:
                                 pass

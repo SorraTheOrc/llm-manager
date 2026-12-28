@@ -44,9 +44,9 @@ Acceptance-criterion map
 Follow-up LP-0MWOZFF7T001YA87 (the synthesised error chunk is a terminal chunk):
 
 - ``test_stream_error_terminal_chunk_marks_finished_before_teardown`` — a local
-  stream that fails (``Local stream error``) has its token removed as the
-  synthesised ``finish_reason=error`` chunk is forwarded, while the credit is
-  still held;
+  stream that fails (``Local stream error``) has its token removed and its lease
+  logically released as the synthesised ``finish_reason=error`` chunk is
+  forwarded (LP-0MXQ2SJNQ004OGE4);
 - ``test_stream_error_finished_window_admits_the_next_turn`` — with one other
   session holding a slot the pool reads 1/2 at that moment, so the retry is not
   refused ``local_concurrency_limit``.
@@ -640,12 +640,13 @@ SESSION_STREAM = "sess-stream-finished-marking"
 
 @pytest.mark.asyncio
 async def test_streaming_terminal_chunk_marks_finished_before_teardown(monkeypatch):
-    """AC1: the real streaming path marks at the terminal chunk.
+    """AC1: the real streaming path marks and releases at the terminal chunk.
 
-    The dispatch is still ``active`` with its credit held when the terminal
-    chunk has been forwarded to the client — that is exactly the
-    finished-but-not-yet-released window the routing gate keys on — and the
-    credit is released only at teardown.
+    The terminal chunk clears the streaming token *and* — since
+    LP-0MXQ2SJNQ004OGE4 — performs the turn's logical lease release (credit
+    claimed and released, record inactive, counter 0), before the slot save
+    and the connection teardown. The teardown then leaves the same consistent
+    end state without a second release.
     """
     helpers._reset_prefill_thrash_cooldowns()
     _install_server(monkeypatch)
@@ -675,28 +676,31 @@ async def test_streaming_terminal_chunk_marks_finished_before_teardown(monkeypat
     )
     await _checkpoint(server, observations, "per_chunk")
 
-    # The terminal chunk: the marker clears while the credit is still held.
+    # The terminal chunk: the marker clears and the turn's lease is released
+    # (LP-0MXQ2SJNQ004OGE4) — the credit is claimed and released here, before
+    # the slow slot save and the connection teardown.
     upstream.push(_FINISH_CHUNK)
     upstream.parked.clear()
     await _wait(upstream.parked, "finish chunk consumed")
     assert record["streaming_dispatch_tokens"] == [], (
         "the terminal chunk must remove this dispatch's streaming token"
     )
-    assert record["dispatch_credits"] == [token], (
-        "the terminal chunk must not release the credit — teardown owns that"
+    assert record["dispatch_credits"] == [], (
+        "the terminal chunk must release this dispatch's credit"
     )
-    assert record["active"] is True
-    assert server.local_active_queries == 1
+    assert record["active"] is False
+    assert server.local_active_queries == 0
     await _checkpoint(server, observations, "terminal_chunk")
 
-    # A second terminal marker ([DONE]) must not remove anything twice.
+    # A second terminal marker ([DONE]) must not release anything twice.
     upstream.push(_DONE)
     upstream.parked.clear()
     await _wait(upstream.parked, "[DONE] consumed")
     assert record["streaming_dispatch_tokens"] == []
-    assert record["dispatch_credits"] == [token]
+    assert record["dispatch_credits"] == []
+    assert server.local_active_queries == 0
 
-    # Teardown releases the credit and leaves the consistent end state.
+    # Teardown leaves the consistent end state (idempotent: no double release).
     upstream.end()
     result, received = await asyncio.wait_for(task, timeout=10)
     assert isinstance(result, StreamingResponse)
@@ -812,10 +816,10 @@ async def test_stream_error_terminal_chunk_marks_finished_before_teardown(
     """AC1: the synthesised error chunk is a terminal chunk and clears the marker.
 
     The client has its complete response (``finish_reason=error`` + ``[DONE]``)
-    the moment this chunk is forwarded, so the dispatch is no longer streaming:
-    the record's streaming token must already be gone while the credit is still
-    held — exactly the finished-but-not-yet-released shape the routing gate
-    keyed on for a clean finish.
+    the moment this chunk is forwarded, so the dispatch is no longer streaming
+    *and* its lease is logically released there (LP-0MXQ2SJNQ004OGE4): the
+    record's streaming token and credit are both gone, the record is inactive
+    and the counter is back to 0.
     """
     upstream = _install_error_scenario(monkeypatch)
     request = _StreamRequest(SESSION_ERROR, SESSION_ERROR)
@@ -848,12 +852,12 @@ async def test_stream_error_terminal_chunk_marks_finished_before_teardown(
         "the synthesised error terminal chunk must remove this dispatch's "
         f"streaming token; it still shows {seen.streaming}"
     )
-    assert seen.credits == [token], (
-        "marking must not release the credit — teardown owns that: "
-        f"{seen.credits}"
+    assert seen.credits == [], (
+        "the synthesised error terminal chunk must release this dispatch's "
+        f"credit (LP-0MXQ2SJNQ004OGE4); it still shows {seen.credits}"
     )
-    assert seen.active is True
-    assert seen.counter == 1
+    assert seen.active is False
+    assert seen.counter == 0
 
     # Teardown still releases exactly the one credit and settles the record.
     assert record["dispatch_credits"] == []
