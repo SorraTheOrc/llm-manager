@@ -7,6 +7,8 @@ single endpoint, with a live dashboard, model routing and switching,
 per-session slot management, session recording, and full server
 administration from the browser.
 
+Release notes: every release must carry a project summary and a release-focus paragraph; see [docs/dev/release-notes.md](docs/dev/release-notes.md) for the provider requirement and the `scripts/check_release_notes.sh` pre-release check.
+
 This repository contains a local copy of the llm proxy with an added model statistics panel and SSE status broadcasts. It was pushed to `SorraTheOrc/llm-manager` for development and review.
 
 Key features
