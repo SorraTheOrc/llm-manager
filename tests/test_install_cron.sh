@@ -194,6 +194,50 @@ test_alert_digest_sub_daily() {
         fail "ALERT_DIGEST_SCHEDULE override ignored (got: $overridden)"
     fi
 
+    # Install, re-run and uninstall against a fake crontab to prove the entry
+    # is installed once, is idempotent and is removed on --uninstall.
+    local fake_bin="$fake_home/bin"
+    local crontab_store="$fake_home/crontab.txt"
+    mkdir -p "$fake_bin"
+    cat > "$fake_bin/crontab" <<'EOF'
+#!/usr/bin/env bash
+store="${FAKE_CRONTAB_STORE:?}"
+if [ "${1:-}" = "-l" ]; then
+    [ -f "$store" ] && cat "$store" || exit 1
+else
+    cat > "$store"
+fi
+EOF
+    chmod +x "$fake_bin/crontab"
+
+    HOME="$fake_home" PROJECT_ROOT="$root" PATH="$fake_bin:$PATH" \
+        FAKE_CRONTAB_STORE="$crontab_store" bash "$SCRIPT" >/dev/null 2>&1
+    local installed_count
+    installed_count=$(grep -c "python3 .*alert_digest.py" "$crontab_store" 2>/dev/null || true)
+    if [ "$installed_count" = "1" ]; then
+        pass "install adds exactly one alert digest entry"
+    else
+        fail "expected one alert digest entry after install (got: $installed_count)"
+    fi
+
+    HOME="$fake_home" PROJECT_ROOT="$root" PATH="$fake_bin:$PATH" \
+        FAKE_CRONTAB_STORE="$crontab_store" bash "$SCRIPT" >/dev/null 2>&1
+    local rerun_count
+    rerun_count=$(grep -c "python3 .*alert_digest.py" "$crontab_store" 2>/dev/null || true)
+    if [ "$rerun_count" = "1" ]; then
+        pass "re-running the installer does not duplicate the alert digest entry"
+    else
+        fail "re-run duplicated the alert digest entry (got: $rerun_count)"
+    fi
+
+    HOME="$fake_home" PROJECT_ROOT="$root" PATH="$fake_bin:$PATH" \
+        FAKE_CRONTAB_STORE="$crontab_store" bash "$SCRIPT" --uninstall >/dev/null 2>&1
+    if grep -q "python3 .*alert_digest.py" "$crontab_store" 2>/dev/null; then
+        fail "--uninstall left the alert digest entry behind"
+    else
+        pass "--uninstall removes the alert digest entry"
+    fi
+
     rm -rf "$fake_home"
 }
 

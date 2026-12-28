@@ -119,6 +119,7 @@ def test_webhook_url_never_appears_in_logs_result_or_state(tmp_path, caplog):
 
     assert poster.messages
     blob = json.dumps(result) + "\n" + (tmp_path / "state.json").read_text()
+    blob += "\n" + "\n".join(poster.messages)
     blob += "\n" + "\n".join(record.getMessage() for record in caplog.records)
     assert "secret-token-value" not in blob
     assert WEBHOOK not in blob
@@ -329,3 +330,12 @@ def test_corrupt_state_file_is_fail_soft(tmp_path):
     assert result["ok"] is True
     assert result["sent"] == 1
     assert len(poster.messages) == 1
+
+
+def test_default_state_file_respects_xdg_state_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-root"))
+    assert alert_digest.default_state_file() == (tmp_path / "state-root" / "prometheus-alert-digest" / "state.json")
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    assert alert_digest.default_state_file() == (
+        Path.home() / ".local" / "state" / "prometheus-alert-digest" / "state.json"
+    )

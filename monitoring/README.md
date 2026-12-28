@@ -1257,8 +1257,27 @@ Alertmanager is not deployed; delivery is a small cron-driven digest instead:
   `ALERT_DIGEST_SCHEDULE`; log at `~/logs/prometheus-alert-digest.log`). A new
   firing alert reaches Discord within about ten minutes.
 - **Dedupe and escalation.** State lives in
-  `~/.local/state/llm-monitoring/alert_digest_state.json` (override with
-  `--state-file` / `ALERT_DIGEST_STATE_FILE`). Each transition to `firing` is
+  `${XDG_STATE_HOME:-~/.local/state}/prometheus-alert-digest/state.json`
+  (default `~/.local/state/prometheus-alert-digest/state.json`; override with
+  `--state-file` / `ALERT_DIGEST_STATE_FILE`). It records per alert the labels,
+  `state`, `first_notified`, `last_notified` and `last_value`, keyed by the
+  alert's canonical labels:
+
+  ```json
+  {
+    "alerts": {
+      "{\"alertname\":\"LlamaMemoryHighCritical\",\"instance\":\"localhost:8000\"}": {
+        "labels": {"alertname": "LlamaMemoryHighCritical", "severity": "critical"},
+        "state": "firing",
+        "first_notified": "2026-12-16T05:12:00+00:00",
+        "last_notified": "2026-12-16T05:12:00+00:00",
+        "last_value": "5.3482016768e+10"
+      }
+    }
+  }
+  ```
+
+  Each transition to `firing` is
   notified once with alert name, severity, instance, state and value; an alert
   still firing after 24 h is re-notified as **sustained** (and every 24 h
   after); clearing notifies **resolved** once. Delete the state file to reset

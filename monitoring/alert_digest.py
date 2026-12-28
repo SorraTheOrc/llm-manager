@@ -46,8 +46,17 @@ import discord_notify  # noqa: E402
 LOGGER = logging.getLogger("alert_digest")
 
 DEFAULT_PROMETHEUS_URL = "http://127.0.0.1:9090"
-DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "llm-monitoring" / "alert_digest_state.json"
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+
+def default_state_file() -> Path:
+    """Default state path: ``${XDG_STATE_HOME:-~/.local/state}`` outside the repo."""
+    base = os.environ.get("XDG_STATE_HOME", "").strip()
+    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
+    return root / "prometheus-alert-digest" / "state.json"
+
+
+DEFAULT_STATE_FILE = default_state_file()
 SUSTAINED_INTERVAL_SECONDS = 24 * 60 * 60
 
 RULE_HEALTH_ALERTNAME = "PrometheusRuleGroupUnhealthy"
@@ -519,6 +528,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strict",
+        "--fail-on-error",
+        dest="strict",
         action="store_true",
         default=_truthy(os.environ.get("ALERT_DIGEST_STRICT")),
         help="Exit non-zero on query/delivery/configuration failures",
