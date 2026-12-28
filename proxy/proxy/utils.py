@@ -541,9 +541,13 @@ def _normalize_outgoing_headers(in_headers: dict, buffered: bool = False) -> dic
             del lc_map[lk]
 
     if buffered:
-        # We're returning a buffered body; ensure Transfer-Encoding is not forwarded
+        # We're returning a buffered body; ensure Transfer-Encoding is not
+        # forwarded (the framework computes Content-Length for the new body).
         if 'transfer-encoding' in lc_map:
             out.pop(lc_map['transfer-encoding'], None)
+            # A TE-framed upstream has no trustworthy Content-Length.
+            if 'content-length' in lc_map:
+                out.pop(lc_map['content-length'], None)
     else:
         # Streaming or unknown delivery: do not forward Content-Length when TE exists
         if 'transfer-encoding' in lc_map and 'content-length' in lc_map:

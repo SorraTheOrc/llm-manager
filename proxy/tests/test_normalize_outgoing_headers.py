@@ -172,10 +172,56 @@ class TestBufferedPath:
     """Transfer-Encoding handling in buffered path."""
 
     def test_strips_te_when_buffered(self, normalize_fn):
-        """utils: TE should be removed for buffered responses."""
+        """TE is removed for buffered responses (LP-0MY6UEPEH00095S7).
+
+        A buffered ``Response`` sets its own ``Content-Length``; forwarding
+        the upstream ``Transfer-Encoding`` produces conflicting framing
+        headers that strict HTTP/1.1 clients (Node/undici) reject.
+        """
         headers = {"Transfer-Encoding": "chunked", "Content-Type": "text/plain"}
-        _result = normalize_fn(headers, buffered=True)
-        # At minimum, no crash; ideally TE is removed
+        result = normalize_fn(headers, buffered=True)
+        assert "transfer-encoding" not in {k.lower() for k in result}
+        assert result.get("Content-Type") == "text/plain"
+
+    def test_buffered_drops_content_length_when_te_present(self, normalize_fn):
+        """A TE-framed upstream has no trustworthy Content-Length to keep.
+
+        RFC 9112: Transfer-Encoding overrides Content-Length. When buffered,
+        the framework computes the length of the new body, so both framing
+        headers must be removed from the forwarded set.
+        """
+        headers = {
+            "Transfer-Encoding": "chunked",
+            "Content-Length": "42",
+            "Content-Type": "application/json",
+        }
+        result = normalize_fn(headers, buffered=True)
+        lowered = {k.lower() for k in result}
+        assert "transfer-encoding" not in lowered
+        assert "content-length" not in lowered
+        assert result.get("Content-Type") == "application/json"
+
+    def test_buffered_llama_server_non_streaming_headers(self, normalize_fn):
+        """Realistic llama-server non-streaming response headers.
+
+        llama-server answers a non-streaming request with ``Transfer-Encoding:
+        chunked`` and no Content-Length. Buffered normalisation must strip it
+        so Starlette's Response supplies the only framing header.
+        """
+        headers = {
+            "Server": "llama.cpp",
+            "Connection": "close",
+            "X-Accel-Buffering": "no",
+            "Content-Type": "application/json; charset=utf-8",
+            "Keep-Alive": "timeout=5, max=100",
+            "Transfer-Encoding": "chunked",
+        }
+        result = normalize_fn(headers, buffered=True)
+        lowered = {k.lower() for k in result}
+        assert "transfer-encoding" not in lowered
+        assert "server" not in lowered
+        assert "connection" not in lowered
+        assert "content-type" in lowered
 
 
 class TestEdgeCases:

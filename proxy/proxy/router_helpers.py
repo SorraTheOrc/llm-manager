@@ -10286,8 +10286,12 @@ def _normalize_outgoing_headers(
     - ``date``, ``server`` — uvicorn/Starlette set these automatically;
       forwarding them creates duplicate RFC-violating headers.
     - ``connection`` — hop-by-hop header managed by the HTTP stack.
+    - ``transfer-encoding`` — removed in the buffered path (the framework
+      computes Content-Length for the new buffered body; forwarding TE as
+      well produces conflicting framing headers, LP-0MY6UEPEH00095S7).
     - ``content-length`` — removed when ``transfer-encoding`` is present
-      (for streaming).
+      (for streaming), or together with a stripped ``transfer-encoding`` in
+      the buffered path (a TE-framed upstream length is untrustworthy).
     """
     result = dict(headers)
 
@@ -10297,11 +10301,18 @@ def _normalize_outgoing_headers(
         if k.lower() in _OUTGOING_STRIPPED_HEADERS:
             del result[k]
 
+    has_te = any(k.lower() == "transfer-encoding" for k in result)
     if buffered:
-        pass
+        # We're returning a buffered body; ensure Transfer-Encoding is not
+        # forwarded — Starlette's Response supplies Content-Length itself, so
+        # keeping TE would emit both framing headers at once.
+        if has_te:
+            for k in list(result.keys()):
+                if k.lower() in ("transfer-encoding", "content-length"):
+                    del result[k]
     else:
         # For streaming, remove content-length if TE is present
-        if "transfer-encoding" in {k.lower() for k in result.keys()}:
+        if has_te:
             for k in list(result.keys()):
                 if k.lower() == "content-length":
                     del result[k]
