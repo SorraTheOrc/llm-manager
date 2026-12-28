@@ -77,6 +77,32 @@ Consequences, each of which was a measured leak shape:
    the loser finds no credit and is a no-op. That is AC2's "never drops the
    counter below the active-record count".
 
+## Join-time pruning of leaked credits
+
+Work item: **LP-0MXQ2SM1E000LW1Z** (parent LP-0MXQ2S74L0063ED9). A completed
+turn whose teardown was skipped (a client close during post-stream cleanup —
+the ``CancelledError`` class of leak) leaves its credit behind: the record
+stays ``active`` forever while every later turn of the session appends and
+releases only its own credit, so one leaked credit pins the record and
+poisons every subsequent turn.
+
+When a later turn of the same session *joins* an already-active record, the
+acquisition path (`_try_acquire_local_dispatch`) first calls
+`_prune_finished_dispatch_credits`: every credit whose token is out of
+`streaming_dispatch_tokens` has reached its response's terminal chunk without
+its release ever being claimed, so it is finished and is dropped. Its counter
+share is reclaimed in the same critical section (the counter keeps matching the
+record set — no recovery-loop clamp), and the dropped tokens move to a
+`pruned_dispatch_tokens` tombstone so the original dispatch's late
+exactly-once release becomes a no-op instead of the `pop(0)` fallback
+consuming a live sibling's credit. A live sibling's credit (token still in the
+streaming set), the joining request's own prior token, and marker-less legacy
+records are never pruned. Each prune logs
+`dispatch_credits_pruned session=… record=… pruned=N remaining=M`.
+
+Test: `proxy/tests/test_dispatch_credit_prune_on_join.py` (leak-and-recover
+sequence, live-sibling preservation, tombstone no-op, legacy fallback).
+
 ## Nullable cases, documented
 
 - **Legacy state without a dispatch-record registry** keeps the pre-fix

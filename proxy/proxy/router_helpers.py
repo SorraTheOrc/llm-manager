@@ -3874,6 +3874,95 @@ def _prune_streaming_dispatch_tokens(record) -> None:
     ]
 
 
+def _prune_finished_dispatch_credits(
+    srv,
+    record_key,
+    record,
+    *,
+    exclude_token: int | None = None,
+) -> int:
+    """Drop the credits of finished turns from an active record's credit list.
+
+    LP-0MXQ2SM1E000LW1Z **AC1/AC2/AC3** (parent LP-0MXQ2S74L0063ED9). A
+    completed turn whose teardown was skipped (a client close during
+    post-stream cleanup, the ``CancelledError`` class of leak) leaves its
+    credit behind: the record stays ``active`` forever while every later turn
+    of the session appends and releases only its own credit, so one leaked
+    credit pins the record and poisons every subsequent turn.
+
+    When a later turn of the same session *joins* an already-active record,
+    every credit whose token is out of ``streaming_dispatch_tokens`` has
+    reached its response's terminal chunk without its release ever being
+    claimed — the credit is finished, so it is dropped here. Its counter
+    share (the ``local_active_queries`` increment it took and never
+    released) is reclaimed in the *same* critical section, so the counter
+    keeps matching the record set and the recovery loop has nothing to clamp
+    (the LP-0MW0TLPOR002TAFO invariant).
+
+    A live sibling's credit is never pruned: a token still in the streaming
+    set is in-flight work (prefill or generation) and stays untouched, as do
+    *exclude_token* — the joining request's own prior token (an in-request
+    re-acquisition) — and marker-less legacy records, where finished-versus-
+    live is not decidable and the pre-change behaviour is kept.
+
+    The dropped tokens move to ``pruned_dispatch_tokens`` (a tombstone), so
+    the original dispatch's late exactly-once release
+    (:func:`_claim_local_dispatch_credit`) becomes a no-op instead of
+    falling into the ``pop(0)`` fallback and consuming a live sibling's
+    credit.
+
+    The caller must hold ``local_active_queries_lock`` *and*
+    ``local_dispatch_records_lock`` (the order
+    :func:`_try_acquire_local_dispatch` uses). Returns the number of credits
+    pruned (the count still on the record is logged alongside, per AC3).
+    """
+    if not isinstance(record, dict):
+        return 0
+    streaming = _dispatch_streaming_tokens(record)
+    if streaming is None:
+        # Legacy/hand-built record with no marker: finished-versus-live is
+        # not decidable, so nothing is pruned (conservative).
+        return 0
+    credits = _dispatch_credit_tokens(record)
+    if credits is None:
+        return 0
+    streaming_set = set(streaming)
+    pruned = [
+        token
+        for token in credits
+        if token not in streaming_set and token != exclude_token
+    ]
+    if not pruned:
+        return 0
+    remaining = [token for token in credits if token not in set(pruned)]
+    record["dispatch_credits"] = remaining
+    tombstone = record.get("pruned_dispatch_tokens")
+    if not isinstance(tombstone, list):
+        tombstone = []
+    for token in pruned:
+        if token not in tombstone:
+            tombstone.append(token)
+    record["pruned_dispatch_tokens"] = tombstone
+    # Invariant LP-0MWNHBFN6000GH2J AC2: the streaming set stays a subset of
+    # the held credits (pruned tokens are out of the streaming set by
+    # construction, but re-assert it defensively).
+    _prune_streaming_dispatch_tokens(record)
+    # The pruned credits' counter increments were never released; reclaim
+    # them here so ``local_active_queries`` keeps matching the record set.
+    srv.local_active_queries = max(0, srv.local_active_queries - len(pruned))
+    try:
+        srv.logger.info(
+            "dispatch_credits_pruned session=%s record=%s pruned=%d remaining=%d",
+            _dispatch_key_session_id(record_key) or "unknown",
+            record_key,
+            len(pruned),
+            len(remaining),
+        )
+    except Exception:
+        pass
+    return len(pruned)
+
+
 def _add_streaming_dispatch_token(record, token) -> None:
     """Mark *token*'s dispatch as streaming (it just took its credit)."""
     if not isinstance(record, dict) or not isinstance(token, int):
@@ -4112,6 +4201,20 @@ async def _claim_local_dispatch_credit(
                 return {}
             async with records_lock:
                 record = records.get(record_key)
+                if dispatch_token is not None and isinstance(record, dict):
+                    # LP-0MXQ2SM1E000LW1Z: a token pruned at join time had
+                    # its counter share reclaimed in the pruning critical
+                    # section, so this late teardown is a no-op — never a
+                    # second decrement and never the ``pop(0)`` fallback
+                    # consuming a live sibling's credit.
+                    _tombstoned = record.get("pruned_dispatch_tokens")
+                    if (
+                        isinstance(_tombstoned, list)
+                        and dispatch_token in _tombstoned
+                    ):
+                        _tombstoned.remove(dispatch_token)
+                        record["pruned_dispatch_tokens"] = _tombstoned
+                        return None
                 credits = _dispatch_credit_tokens(record)
                 if isinstance(record, dict) and credits:
                     if dispatch_token is not None and dispatch_token in credits:
@@ -6363,6 +6466,16 @@ async def _try_acquire_local_dispatch(
                     and _prior_token in (_dispatch_credit_tokens(own_record) or ())
                 )
                 if isinstance(own_record, dict) and own_record.get("active"):
+                    # LP-0MXQ2SM1E000LW1Z AC1/AC2: a later turn joining this
+                    # active record first drops the credits of turns whose
+                    # dispatch already terminated (terminal chunk seen, credit
+                    # never released), so one leaked credit cannot pin the
+                    # record active forever. Live siblings (tokens still in
+                    # the streaming set) and this request's own prior token
+                    # are never pruned.
+                    _prune_finished_dispatch_credits(
+                        srv, record_key, own_record, exclude_token=_prior_token
+                    )
                     _existing_credits = _dispatch_credit_tokens(own_record)
                     if _resume_token:
                         dispatch_token = _prior_token
