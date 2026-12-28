@@ -140,3 +140,61 @@ test_slot_cache_cleanup_is_sub_daily() {
 }
 
 test_slot_cache_cleanup_is_sub_daily
+
+# ---------------------------------------------------------------
+# Test: Prometheus alert digest -> Discord cron entry
+# (LP-0MXQ2GNK000271AY — alerts must be pushed, not pull-only)
+# ---------------------------------------------------------------
+test_alert_digest_sub_daily() {
+    echo "Test: Prometheus alert digest runs sub-daily and logs to a writable path"
+
+    local fake_home
+    fake_home="$(mktemp -d)"
+    local root
+    root="$(cd "$SCRIPT_DIR/.." && pwd)"
+    local output
+    output=$(HOME="$fake_home" PROJECT_ROOT="$root" bash "$SCRIPT" --dry-run 2>&1)
+
+    local line
+    line=$(echo "$output" | grep "python3 .*alert_digest.py" | head -1)
+
+    if [ -z "$line" ]; then
+        fail "no alert digest cron entry produced"
+        rm -rf "$fake_home"
+        return
+    fi
+
+    local schedule
+    schedule=$(echo "$line" | awk '{print $1, $2, $3, $4, $5}')
+    if echo "$schedule" | grep -qE '^\*/[0-9]+ \* \* \* \*$'; then
+        pass "alert digest schedule is sub-daily ($schedule)"
+    else
+        fail "alert digest schedule is not sub-daily (got: $schedule)"
+    fi
+
+    if echo "$line" | grep -q ">> ${fake_home}/logs/prometheus-alert-digest.log 2>&1"; then
+        pass "alert digest cron entry logs to the writable path"
+    else
+        fail "alert digest cron entry does not redirect to the writable path"
+    fi
+
+    if [ -d "${fake_home}/logs" ]; then
+        pass "alert digest log directory was created under \$HOME"
+    else
+        fail "alert digest log directory was not created"
+    fi
+
+    local overridden
+    overridden=$(HOME="$fake_home" PROJECT_ROOT="$root" ALERT_DIGEST_SCHEDULE="*/5 * * * *" \
+        bash "$SCRIPT" --dry-run 2>&1 \
+        | grep "python3 .*alert_digest.py" | head -1 | awk '{print $1, $2, $3, $4, $5}')
+    if [ "$overridden" = "*/5 * * * *" ]; then
+        pass "ALERT_DIGEST_SCHEDULE overrides the schedule"
+    else
+        fail "ALERT_DIGEST_SCHEDULE override ignored (got: $overridden)"
+    fi
+
+    rm -rf "$fake_home"
+}
+
+test_alert_digest_sub_daily

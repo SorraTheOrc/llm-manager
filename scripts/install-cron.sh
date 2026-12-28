@@ -17,6 +17,10 @@
 #   CLEANUP_ENABLE_MODELS     0 to skip (default: 1)
 #   CLEANUP_ENABLE_CONTAINERS 0 to skip (default: 1)
 #   CLEANUP_ENABLE_PI         0 to skip (default: 1)
+#   ALERT_DIGEST_SCHEDULE     Cron schedule for the Prometheus alert digest
+#                             (default: */10 * * * *)
+#   ALERT_DIGEST_LOG          Alert digest log path
+#                             (default: $HOME/logs/prometheus-alert-digest.log)
 #
 # Usage:
 #   install-cron.sh [--dry-run] [--uninstall]
@@ -42,10 +46,17 @@ CLEANUP_LOG="${CLEANUP_LOG:-$HOME/logs/pi-cleanup.log}"
 # meaningful all day; the script's own --protect-minutes 10 guard still protects
 # an in-flight save.
 SLOT_CACHE_SCHEDULE="${SLOT_CACHE_SCHEDULE:-0 */2 * * *}"
+# Prometheus alert digest -> Discord (LP-0MXQ2GNK000271AY). Every 10 minutes
+# covers the quiet window 01:00-09:00 and the rest of the day, so a new firing
+# alert reaches the operator within minutes.
+ALERT_DIGEST_SCHEDULE="${ALERT_DIGEST_SCHEDULE:-*/10 * * * *}"
+ALERT_DIGEST_LOG="${ALERT_DIGEST_LOG:-$HOME/logs/prometheus-alert-digest.log}"
 
 # Ensure the log directory exists (user-writable path)
 LOG_DIR="$(dirname "$CLEANUP_LOG")"
 mkdir -p "$LOG_DIR" 2>/dev/null || true
+ALERT_DIGEST_LOG_DIR="$(dirname "$ALERT_DIGEST_LOG")"
+mkdir -p "$ALERT_DIGEST_LOG_DIR" 2>/dev/null || true
 CRON_TAG="# pi-cleanup-orchestrator"
 CRON_TAG_END="# end-pi-cleanup-orchestrator"
 
@@ -69,6 +80,8 @@ while [[ $# -gt 0 ]]; do
             echo "  CLEANUP_ENABLE_MODELS      0 to skip (default: 1)"
             echo "  CLEANUP_ENABLE_CONTAINERS  0 to skip (default: 1)"
             echo "  CLEANUP_ENABLE_PI          0 to skip (default: 1)"
+            echo "  ALERT_DIGEST_SCHEDULE      Alert digest cron schedule (default: */10 * * * *)"
+            echo "  ALERT_DIGEST_LOG           Alert digest log (default: \$HOME/logs/prometheus-alert-digest.log)"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -78,6 +91,7 @@ done
 # ---------- helpers ----------
 ORCHESTRATOR="$PROJECT_ROOT/scripts/cleanup-all.sh"
 SLOT_CACHE_SCRIPT="$PROJECT_ROOT/scripts/cleanup-slot-cache.sh"
+ALERT_DIGEST_SCRIPT="$PROJECT_ROOT/monitoring/alert_digest.py"
 
 info() { echo "$@"; }
 warn() { echo "WARNING: $@" >&2; }
@@ -122,6 +136,15 @@ build_cron_entries() {
 # within hours of the daily run, so once a day let it grow to ~80 GB. Override
 # with SLOT_CACHE_SCHEDULE.
 ${SLOT_CACHE_SCHEDULE} cd ${PROJECT_ROOT} && ${SLOT_CACHE_SCRIPT} >> ${CLEANUP_LOG} 2>&1
+"
+    fi
+
+    # Prometheus alert digest -> Discord (LP-0MXQ2GNK000271AY)
+    if [ -f "$ALERT_DIGEST_SCRIPT" ]; then
+        entries+="
+# Prometheus alert digest -> Discord (quiet window 01:00-09:00 and all day)
+# Silence with ALERT_DIGEST_ENABLED=0 or by removing/commenting this line.
+${ALERT_DIGEST_SCHEDULE} cd ${PROJECT_ROOT} && python3 ${ALERT_DIGEST_SCRIPT} >> ${ALERT_DIGEST_LOG} 2>&1
 "
     fi
 

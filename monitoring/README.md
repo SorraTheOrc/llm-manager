@@ -1230,9 +1230,10 @@ RAM — and 53 % of the pool, under the 75 % warning while only 0.2 % of RAM was
 kernel killed the proxy. The kernel's own watermark is ~0.2 % of RAM, so these
 thresholds leave real headroom to unload a model.
 
-Alerts are visible in the UI (`/alerts`) and API (`/api/v1/rules`). Notification
-routing (email, webhook) needs Alertmanager, which is **not deployed** — alerts
-are pull-only for now.
+Alerts are visible in the UI (`/alerts`) and API (`/api/v1/rules`), and are
+also pushed to Discord by a cron-driven digest — see
+[Alert delivery (Discord)](#alert-delivery-discord). Alertmanager is not
+deployed; the digest is the delivery path.
 
 Rules are unit-tested behaviourally against synthetic series in
 `monitoring/tests/gpu_rules_test.yml`:
@@ -1240,6 +1241,46 @@ Rules are unit-tested behaviourally against synthetic series in
 ```bash
 ~/bin/prometheus/promtool test rules monitoring/tests/gpu_rules_test.yml
 ```
+
+## Alert delivery (Discord)
+
+Alertmanager is not deployed; delivery is a small cron-driven digest instead:
+
+- **Delivery path.** `monitoring/alert_digest.py` polls
+  `http://127.0.0.1:9090/api/v1/alerts` (and `/api/v1/rules` health) and posts
+  to the Discord webhook configured as `discord.webhook_url` in
+  `.worklog/config.yaml`, reusing `discord_notify.py` credential discovery and
+  sender. The webhook URL is never written to logs, the state file or
+  `--json` output.
+- **Cadence.** `scripts/install-cron.sh` installs a `*/10 * * * *` entry that
+  runs throughout the quiet window 01:00–09:00 and all day (override with
+  `ALERT_DIGEST_SCHEDULE`; log at `~/logs/prometheus-alert-digest.log`). A new
+  firing alert reaches Discord within about ten minutes.
+- **Dedupe and escalation.** State lives in
+  `~/.local/state/llm-monitoring/alert_digest_state.json` (override with
+  `--state-file` / `ALERT_DIGEST_STATE_FILE`). Each transition to `firing` is
+  notified once with alert name, severity, instance, state and value; an alert
+  still firing after 24 h is re-notified as **sustained** (and every 24 h
+  after); clearing notifies **resolved** once. Delete the state file to reset
+  dedupe.
+- **Fail-soft.** A Prometheus-query or Discord-delivery failure is logged and
+  left unrecorded so the next run retries; the exit status is 0 unless
+  `--strict` (or `ALERT_DIGEST_STRICT=1`) is set. An unconfigured webhook is
+  reported clearly (naming the config path searched) rather than failing
+  silently.
+- **Silence it.** Set `ALERT_DIGEST_ENABLED=0` (prefix the crontab line with
+  it, or pass `--disabled`) or comment out the `monitoring/alert_digest.py`
+  crontab entry. `scripts/install-cron.sh --uninstall` removes all installed
+  entries.
+- **Test it.** Preview without posting or touching state:
+
+  ```bash
+  python3 monitoring/alert_digest.py --dry-run --json
+  ```
+
+  Unit tests cover new firing, repeat suppression, 24 h sustained escalation,
+  resolution, unconfigured webhook and unreachable Prometheus in
+  `monitoring/tests/test_alert_digest.py`.
 
 ## Service management
 
@@ -1328,8 +1369,9 @@ LP-0MW5K7WKZ005VJXA).
   pins `127.0.0.1:3000` and exposes the tailnet via `tailscale serve --tcp=3000`
   (never a wildcard or LAN bind); the admin password is generated once into
   `~/.config/grafana/admin.pass` (`0600`) and is never committed or printed.
-- **Never commit secrets** (Alertmanager webhook URLs, tokens) to
-  `monitoring/`; alerting delivery is not implemented yet.
+- **Never commit secrets** (Discord webhook URLs, tokens) to `monitoring/`:
+  the alert digest reads `discord.webhook_url` from `.worklog/config.yaml`
+  (untracked) and never logs or state-persists the URL.
 
 ## Related work items
 
@@ -1340,6 +1382,8 @@ LP-0MW5K7WKZ005VJXA).
 - LP-0MVO8DOHP008FL48 — GPU utilisation must come from power; two alert groups
   were dead.
 - LP-0MVO8DORX004P05G — this document.
+- LP-0MXQ2GNK000271AY — Discord alert digest with dedupe and 24 h sustained
+  escalation.
 - LP-0MS9GA6QL007XTBP — `gpu_busy_percent` is not a utilisation signal on this
   APU.
 - LP-0MVSQQO910077LYL — why the GPU-utilisation source stays power draw
