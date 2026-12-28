@@ -825,6 +825,12 @@ models:
     aliases:
     - author
     force_full_prompt: true
+    # Local thinking suppression (LP-0MY76K79Q004LRDW): inject llama-server
+    # ``chat_template_kwargs.enable_thinking=false`` for this alias's local
+    # dispatches, so Qwen4 does not spend a small ``max_tokens`` budget (e.g.
+    # the ship-skill release-focus request's 200 tokens) on ``reasoning_content``
+    # and return empty ``content``. Mirrors ``summarizer_disable_thinking``.
+    disable_thinking: true
     # Native tokenizer (LP-0MSEQ71IF0003FRT): exact Qwen4-native counts.
     tokenizer: qwen
     # Wiki authoring guidelines (LP-0MUYJHQ2W002I0CE, LP-0MV5S5IMX0091DZ5):

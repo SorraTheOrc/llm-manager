@@ -1759,6 +1759,31 @@ async def _route_remote_with_compaction_guidance(
     return resp
 
 
+def apply_local_disable_thinking(body_json, model_cfg) -> bool:
+    """Inject the llama-server ``enable_thinking=false`` flag for a model.
+
+    Per-model opt-in (``disable_thinking: true`` on the model config) mirroring
+    the summariser's ``summarizer_disable_thinking`` flag (LP-0MU58PBRD004OV1I).
+    Applied only on the local dispatch path so reasoning models (local Qwen4) do
+    not spend a small ``max_tokens`` budget on ``reasoning_content`` and return
+    empty ``content`` (LP-0MY76K79Q004LRDW — the ``author`` release-focus route).
+
+    A client-supplied ``enable_thinking`` is respected (never clobbered) and
+    any other ``chat_template_kwargs`` entries are preserved. Returns ``True``
+    when *body_json* was modified.
+    """
+    if not isinstance(body_json, dict) or not isinstance(model_cfg, dict):
+        return False
+    if not model_cfg.get("disable_thinking"):
+        return False
+    kwargs = body_json.get("chat_template_kwargs")
+    if not isinstance(kwargs, dict):
+        kwargs = {}
+    if "enable_thinking" in kwargs:
+        return False
+    body_json["chat_template_kwargs"] = {**kwargs, "enable_thinking": False}
+    return True
+
 
 async def proxy_to_local(request: Request, path: str, endpoint: str | None = None) -> Response:
     """Proxy request to local llama-server with session-based incremental ingestion.
@@ -1964,6 +1989,23 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
         if slot_model_name and body_json.get("model") != slot_model_name:
             body_json["model"] = slot_model_name
             body = json.dumps(body_json).encode("utf-8")
+
+    # LP-0MY76K79Q004LRDW: per-model thinking suppression for local dispatches.
+    # A model opted in via ``disable_thinking: true`` gets the llama-server
+    # ``chat_template_kwargs.enable_thinking=false`` flag so reasoning does not
+    # consume a small output budget and return empty content (e.g. the shared
+    # ship-skill release-focus call on the ``author`` alias). ``model_name`` is
+    # still the requested alias here (it is not yet rewritten to the llama model
+    # below), so the per-alias config resolves correctly. Fail-open: an unreadable
+    # config never breaks local dispatch.
+    try:
+        _disable_thinking_cfg = (
+            srv.get_model_config(model_name) if model_name else None
+        )
+        if apply_local_disable_thinking(body_json, _disable_thinking_cfg):
+            body = json.dumps(body_json).encode("utf-8")
+    except Exception:
+        pass
 
     # LP-0MVMHNVKT003PRIK AC1: ask llama-server for the measured OpenAI
     # ``usage`` block on streamed responses (``stream_options.include_usage``,

@@ -478,6 +478,21 @@ committed default.
  - Add a matching registry entry in `proxy/proxy/tokenizers.py` (`TOKENIZER_REGISTRY`) pointing at a vendored `tokenizer.json`, and vendor the file via `scripts/vendor_qwen4_tokenizer.sh` (checksum-verified; committed to the repo, no runtime network needed).
  - With a native tokenizer active the `token_estimate_multiplier` is forced to 1.0 for that model; models without a `tokenizer` field keep the tiktoken + multiplier fallback. See `docs/llama-router.md`.
 
+## Disable local thinking (optional, LP-0MY76K79Q004LRDW)
+
+ - Reasoning models served locally (e.g. Qwen4) can spend a small `max_tokens` budget on `reasoning_content` and return an empty/near-empty `content` (or a `finish_reason: length` truncation). Add `disable_thinking: true` to a local model entry so the proxy injects llama-server's `chat_template_kwargs: {enable_thinking: false}` on that model's local dispatches, mirroring the summariser's `summarizer_disable_thinking` flag:
+
+   ```yaml
+   author:
+     disable_thinking: true
+     providers:
+       - name: local-qwen
+         type: local
+         llama_model: Qwen
+   ```
+
+ - It applies only on the local dispatch path (remote providers never see it), preserves any other `chat_template_kwargs`, and respects a client-supplied `enable_thinking` value instead of overwriting it. When the field is absent or false the forwarded body is unchanged.
+
 ## Capability validation
 
 - The proxy does not require or use a `supports` field. The proxy forwards requests to the configured backend
