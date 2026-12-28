@@ -2028,7 +2028,13 @@ def _expired_active_record_recent_progress(model_name: str = "Qwen3") -> dict:
 
     ``started_at`` is also recent so the no-progress watchdog's max-prefill
     ceiling does not release the record in phase 1; the test is exercising
-    the phase-3 fail-closed verdict specifically."""
+    the phase-3 fail-closed verdict specifically.
+
+    LP-0MXQ2SL950013TS5: the record carries the production shape of a
+    *live* generating stream — a non-empty ``streaming_dispatch_tokens``
+    set (LP-0MWNHBFN6000GH2J) — because ``recent_progress`` now only
+    preserves a stream with evidence of live generation; a finished or
+    unmarked record retires promptly instead."""
     now = time.monotonic()
     return {
         "backend": "local",
@@ -2037,6 +2043,10 @@ def _expired_active_record_recent_progress(model_name: str = "Qwen3") -> dict:
         "expires_at": 0.0,  # expired
         "last_progress_ts": now,  # fresh progress
         "model_name": model_name,
+        # Live dispatch: the response's terminal chunk has not been seen.
+        "dispatch_token": 1,
+        "dispatch_credits": [1],
+        "streaming_dispatch_tokens": [1],
     }
 
 

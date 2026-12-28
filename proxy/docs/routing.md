@@ -82,6 +82,19 @@ skipped, the sweep verifies liveness before freeing a lease:
   lease is **extended** (logged `lease_verified_active
   reason=recent_progress stream_abandoned=False`) instead of orphaned. A busy
   backend is not a dead backend.
+- **Only live streams are protected (LP-0MXQ2SL950013TS5).** `recent_progress`
+  alone is not evidence that a stream is still generating: a **finished**
+  turn's `last_progress_ts` stays fresh, so a record carrying a leaked credit
+  was extended every sweep through the whole no-progress window and only
+  released by `decode_stalled` (measured 2026-12-16 no-remote window: leases
+  held 286–482 s after the turn finished, one leaked active record blocking
+  all new local prefills). The sweep therefore requires a non-empty
+  `streaming_dispatch_tokens` set (LP-0MWNHBFN6000GH2J — the record's dispatch
+  tokens that have not yet emitted their terminal chunk) as evidence of live
+  generation before extending. A record whose set is empty (every dispatch
+  finished) or that carries no marker cannot be extended by `recent_progress`:
+  it falls through to the prompt orphan-path release, so a completed turn
+  never ends as `decode_stalled` and a finished stream never keeps its lease.
 - **Bounded, not unbounded.** The no-progress watchdog
   (`reason=no_progress_watchdog`) and the max-prefill ceiling
   (`server.local_dispatch_max_prefill_seconds`, default 900 s) still release

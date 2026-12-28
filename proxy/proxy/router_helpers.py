@@ -8883,7 +8883,12 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
        long silent generation cannot lose its lease mid-flight
        (LP-0MSUO6XRP001MCB2). LP-0MVIQ0FJC000YLX0: also extended when the
        /slots probe is inconclusive (fail-closed) but the record has recent
-       ``last_progress_ts``. Genuinely idle slots are orphan-cleaned as
+       ``last_progress_ts``. LP-0MXQ2SL950013TS5: the ``recent_progress``
+       extension only preserves a *live* generating stream — a record whose
+       ``streaming_dispatch_tokens`` set is empty (every dispatch reached its
+       terminal chunk) or carries no marker is released promptly instead of
+       being extended until ``decode_stalled`` fires. Genuinely idle slots are
+       orphan-cleaned as
        before, logged at WARNING level with ``reason=orphan_cleanup`` plus
        an INFO-level ``lease_released reason=orphan_cleanup`` for parity.
        On genuine orphan cleanup, the upstream HTTP stream is cancelled
@@ -9208,25 +9213,47 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     # as alive and extend the lease rather than orphaning. This
                     # prevents orphaning streams that are still generating but
                     # whose /slots query timed out under heavy prefill load.
+                    # LP-0MXQ2SL950013TS5 (parent LP-0MXQ2S74L0063ED9 AC3):
+                    # recent progress only preserves a *live* generating
+                    # stream — see the ``streaming_dispatch_tokens`` guard
+                    # below.
                     no_progress_timeout = _get_no_progress_timeout_seconds(srv)
                     last_progress_ts = current.get("last_progress_ts")
                     if last_progress_ts is not None and no_progress_timeout > 0:
                         now = time.monotonic()
                         if now - last_progress_ts <= no_progress_timeout:
-                            # Recent progress detected — extend the lease.
-                            current["expires_at"] = (
-                                time.monotonic()
-                                + _get_chunk_refresh_buffer_seconds(srv)
-                            )
-                            try:
-                                srv.logger.info(
-                                    "lease_verified_active session=%s "
-                                    "reason=recent_progress stream_abandoned=False",
-                                    _dispatch_key_session_id(sid) if _dispatch_key_session_id(sid) else "unknown",
+                            # LP-0MXQ2SL950013TS5 (parent LP-0MXQ2S74L0063ED9
+                            # AC3): a finished turn's ``last_progress_ts``
+                            # stays fresh, so extending on it alone would hold
+                            # a record with a leaked credit through the whole
+                            # no-progress window until ``decode_stalled``
+                            # fires — a watchdog for a supposedly
+                            # still-generating stream, not a normal completion
+                            # path. ``streaming_dispatch_tokens`` is the
+                            # record's dispatch tokens that have not yet
+                            # emitted their terminal chunk
+                            # (LP-0MWNHBFN6000GH2J): a non-empty set is the
+                            # only evidence of live generation. An empty set
+                            # (every dispatch finished) or a missing marker
+                            # (no evidence at all) must NOT be extended —
+                            # such records fall through to the prompt release
+                            # below instead.
+                            _streaming = _dispatch_streaming_tokens(current)
+                            if _streaming is not None and len(_streaming) > 0:
+                                # Live generating stream — extend the lease.
+                                current["expires_at"] = (
+                                    time.monotonic()
+                                    + _get_chunk_refresh_buffer_seconds(srv)
                                 )
-                            except Exception:
-                                pass
-                            continue
+                                try:
+                                    srv.logger.info(
+                                        "lease_verified_active session=%s "
+                                        "reason=recent_progress stream_abandoned=False",
+                                        _dispatch_key_session_id(sid) if _dispatch_key_session_id(sid) else "unknown",
+                                    )
+                                except Exception:
+                                    pass
+                                continue
                     # Genuinely orphaned active record past its expires_at
                     # Capture stream_cm before deleting so we can cancel
                     # the upstream request and actually free the llama-server slot.
