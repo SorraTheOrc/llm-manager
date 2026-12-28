@@ -2565,3 +2565,189 @@ async def test_prefill_marker_liveness_evidence_reports_gate_priced_count(monkey
         f"prefill_in_flight={evidence['prefill_in_flight']}, "
         f"llama_available_slots={evidence['llama_available_slots']}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Decoupling the prefill gate from stale leases and markers
+# (LP-0MXQ2SMT6007VI1X)
+#
+# The gate must price the prefill cap with *verified live prefill work* — an
+# active dispatch record whose stream has not reached its terminal chunk — not
+# with a bare active record. A completed-but-unreleased lease (``active``
+# still True, ``streaming_dispatch_tokens`` already empty) is not running a
+# prefill and must not deny a new dispatch while a physical slot is free,
+# while genuinely concurrent prefills stay serialised exactly as before.
+# ---------------------------------------------------------------------------
+
+
+def _stale_finished_record(now: float) -> dict:
+    """An ``active`` record whose stream has reached its terminal chunk.
+
+    The completed-but-not-yet-released shape: the credit still belongs to
+    teardown (``active`` stays True), but ``streaming_dispatch_tokens`` is
+    empty, so no prefill work is running behind the record.
+    """
+    record = _live_dispatch_record(now)
+    record["dispatch_credits"] = [101]
+    record["dispatch_token"] = 101
+    record["streaming_dispatch_tokens"] = []
+    return record
+
+
+def _live_streaming_record(now: float, token: int = 202) -> dict:
+    """An ``active`` record whose stream has *not* reached its terminal chunk."""
+    record = _live_dispatch_record(now)
+    record["dispatch_credits"] = [token]
+    record["dispatch_token"] = token
+    record["streaming_dispatch_tokens"] = [token]
+    return record
+
+
+@pytest.mark.asyncio
+async def test_stale_finished_record_does_not_price_the_prefill_cap(monkeypatch):
+    """AC2: a stale/retained lease with no live streaming credit is not counted.
+
+    One marker backed by a completed-but-unreleased record (``active=True``,
+    ``streaming_dispatch_tokens=[]``). The raw marker count is 1; the priced
+    live count must be 0 — the record holds no prefill work, only an
+    unreleased credit.
+    """
+    from proxy.router_helpers import (
+        _get_live_prefill_in_flight_count,
+        _get_prefill_in_flight_count,
+    )
+
+    clock = _FrozenMonotonic()
+    monkeypatch.setattr("proxy.router_helpers.time", clock)
+    srv = _make_dispatch_srv(
+        session_slot_pool_size=2,
+        prefill_in_flight={"sess-stale": True},
+        dispatch_records={"sess-stale": _stale_finished_record(clock.now)},
+        max_concurrent_prefills=1,
+    )
+
+    raw = _get_prefill_in_flight_count(srv)
+    live = _get_live_prefill_in_flight_count(srv)
+    assert (raw, live) == (1, 0), (
+        f"fixture: a stale finished record must read raw=1 live=0, got {raw}/{live}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_record_with_free_slots_admits_new_prefill(monkeypatch):
+    """AC2/AC4 regression: one stale record + ``available_slots=2`` → admitted.
+
+    The incident shape: a single stale record keeps
+    ``prefill_in_flight=1`` while llama-server reports two free slots. With
+    the serialised prefill cap at 1, a new dispatch must still be admitted —
+    the stale record is not live prefill work.
+    """
+    from proxy.router_helpers import (
+        _get_live_prefill_in_flight_count,
+        _try_acquire_local_dispatch,
+    )
+
+    monkeypatch.setattr("proxy.router_helpers.time", _FrozenMonotonic())
+    monkeypatch.setattr(
+        "proxy.observability.last_known_slot_counts", lambda: (2, 2)
+    )
+    srv = _make_dispatch_srv(
+        session_slot_pool_size=2,
+        prefill_in_flight={"sess-stale": True},
+        dispatch_records={"sess-stale": _stale_finished_record(10_000.0)},
+        max_concurrent_prefills=1,
+    )
+    assert _get_live_prefill_in_flight_count(srv) == 0, (
+        "fixture: the stale record must price zero live prefills"
+    )
+
+    acquired, owner, active, _retry_after = await _try_acquire_local_dispatch(
+        srv, max_local=2, session_key="sess-new", backend="local",
+    )
+
+    assert acquired is True, (
+        "a stale/retained lease must not deny a new prefill while a physical "
+        f"slot is free: acquired={acquired}, owner={owner}, active={active}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_genuinely_concurrent_prefill_still_serialised(monkeypatch):
+    """AC3: a live streaming prefill still counts and denies a second dispatch.
+
+    Conservative guard — the same marker shape, but the backing record has a
+    live streaming credit (its terminal chunk has not been reached). The live
+    count is 1, so at the serialised cap of 1 the second dispatch is refused
+    and the denial names the live owner.
+    """
+    from proxy.router_helpers import (
+        _get_live_prefill_in_flight_count,
+        _try_acquire_local_dispatch,
+    )
+
+    clock = _FrozenMonotonic()
+    monkeypatch.setattr("proxy.router_helpers.time", clock)
+    srv = _make_dispatch_srv(
+        session_slot_pool_size=2,
+        prefill_in_flight={"sess-live": True},
+        dispatch_records={"sess-live": _live_streaming_record(clock.now)},
+        max_concurrent_prefills=1,
+    )
+
+    live = _get_live_prefill_in_flight_count(srv)
+    assert live == 1, (
+        f"fixture: a live streaming record must price 1, got {live}"
+    )
+
+    acquired, owner, active, _retry_after = await _try_acquire_local_dispatch(
+        srv, max_local=2, session_key="sess-new", backend="local",
+    )
+
+    assert acquired is False, (
+        "a genuinely concurrent prefill must still serialise: "
+        f"acquired={acquired}, active={active}"
+    )
+    assert owner == "sess-live", (
+        f"denial should name the live prefill owner, got {owner!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_and_live_records_still_serialise_against_the_cap(monkeypatch):
+    """AC3: a stale record beside a live one does not open a second slot.
+
+    One completed-but-unreleased record and one live streaming record: the
+    live one alone prices the cap at 1, so the second dispatch is still
+    refused. The decoupling discounts the stale record only — it must never
+    discount a live prefill.
+    """
+    from proxy.router_helpers import (
+        _get_live_prefill_in_flight_count,
+        _try_acquire_local_dispatch,
+    )
+
+    clock = _FrozenMonotonic()
+    monkeypatch.setattr("proxy.router_helpers.time", clock)
+    srv = _make_dispatch_srv(
+        session_slot_pool_size=2,
+        prefill_in_flight={"sess-stale": True, "sess-live": True},
+        dispatch_records={
+            "sess-stale": _stale_finished_record(clock.now),
+            "sess-live": _live_streaming_record(clock.now),
+        },
+        max_concurrent_prefills=1,
+    )
+
+    live = _get_live_prefill_in_flight_count(srv)
+    assert live == 1, (
+        f"fixture: only the live streaming record must price, got {live}"
+    )
+
+    acquired, owner, active, _retry_after = await _try_acquire_local_dispatch(
+        srv, max_local=2, session_key="sess-new", backend="local",
+    )
+
+    assert acquired is False, (
+        "a stale record beside a live one must not open a second prefill slot: "
+        f"acquired={acquired}, active={active}"
+    )

@@ -3937,6 +3937,15 @@ async def _mark_local_dispatch_stream_finished(
     cannot be removed twice. When the same request later takes a *new* dispatch
     the acquisition paths clear the guard again.
 
+    LP-0MXQ2SMT6007VI1X **AC1**: when this call removes the record's *last*
+    streaming token, the session's ``local_prefill_in_flight`` marker is
+    popped in the same critical section — the terminal chunk releases the
+    prefill hold immediately instead of waiting for the record's eventual
+    deletion, so a completed-but-unreleased lease cannot hold the prefill
+    gate. While a sibling dispatch of the same session is still streaming,
+    its token keeps the marker (AC3 — serialisation preserved). The pop is
+    followed by a contention-queue wake, like every other marker release.
+
     Best-effort (AC6): a missing registry, a legacy record without the marker,
     an unidentifiable dispatch or any unexpected error is logged and leaves the
     record counting — the conservative outcome, because a record that still
@@ -3958,6 +3967,7 @@ async def _mark_local_dispatch_stream_finished(
         token = _dispatch_token_from_request(request)
         key = _dispatch_lease_key(endpoint, session_key) if session_key else None
         marked = False
+        popped_marker = False
         async with lock:
             record = records.get(key) if key is not None else None
             if not isinstance(record, dict) and session_key is not None:
@@ -3980,9 +3990,28 @@ async def _mark_local_dispatch_stream_finished(
                 record["streaming_dispatch_tokens"] = streaming
                 _prune_streaming_dispatch_tokens(record)
                 marked = True
+                # LP-0MXQ2SMT6007VI1X AC1: the last streaming credit of this
+                # record has reached its terminal chunk, so the session has no
+                # live prefill work left. Release the prefill hold now rather
+                # than waiting for the record's deletion; a sibling dispatch's
+                # token keeps the marker (AC3). Inside the records lock so a
+                # concurrent acquisition (which re-adds its token and marker
+                # in the same critical section) cannot be misreleased.
+                if not record.get("streaming_dispatch_tokens"):
+                    popped_marker = _pop_prefill_marker(srv, session_key)
         # Idempotent either way: a token that is already absent (a repeated
         # detection, or a credit already released) also satisfies the request.
         _mark_request_stream_finished(request)
+        if popped_marker:
+            # LP-0MXQ2SMT6007VI1X AC1: releasing the marker can free a
+            # prefill slot for queued waiters (LP-0MWM8BQ5H008N3WF), so wake
+            # the contention queue like every other marker release path.
+            try:
+                from proxy.contention_queue import wake
+
+                await wake(1)
+            except Exception:
+                pass
         return marked
     except Exception as exc:
         try:
@@ -4757,6 +4786,16 @@ def _get_live_prefill_in_flight_count(srv) -> int:
     shows a single stuck marker raising ``available_slots=0`` for every other
     session while the dispatch it represented was long gone.
 
+    LP-0MXQ2SMT6007VI1X AC2 — **verified live prefill work**, not a bare
+    active record: an ``active`` record whose stream has reached its terminal
+    chunk (``streaming_dispatch_tokens`` present and empty — the
+    completed-but-not-yet-released shape, LP-0MWNHBFN6000GH2J) holds no
+    prefill work, only an unreleased credit, so it must not deny a new
+    prefill while a physical slot is free. A legacy record with no
+    ``streaming_dispatch_tokens`` marker (``None``) keeps the ``active``-only
+    shape, and a record with any live streaming token still counts, so
+    genuinely concurrent prefills stay serialised exactly as before (AC3).
+
     Never raises: a routing decision must not break on an observability gap.
     """
     try:
@@ -4767,6 +4806,13 @@ def _get_live_prefill_in_flight_count(srv) -> int:
         live_sessions: set[str] = set()
         for key, record in list(records.items()):
             if not isinstance(record, dict) or not record.get("active"):
+                continue
+            # LP-0MXQ2SMT6007VI1X AC2: discount a completed-but-unreleased
+            # record — its terminal chunk has been reached, so no prefill is
+            # running behind it. ``None`` (no marker key) keeps the legacy
+            # ``active``-only shape; a non-empty set is live work.
+            streaming = _dispatch_streaming_tokens(record)
+            if streaming is not None and not streaming:
                 continue
             session_id = _dispatch_key_session_id(key)
             if session_id is not None:

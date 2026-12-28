@@ -709,12 +709,28 @@ fallbacks captured in the 2026-08-28 window where 76% of
 
 ### Prefill-aware guard
 
-A bounded concurrent-prefill guard caps in-flight prefills at the
-remaining parallel capacity (the `max_local` / `--parallel` value). This
-prevents the proxy's internal queue from growing without bound while the
-pool gate is open during prefill. In the default 3-parallel setup the
-guard holds at 3 concurrent prefills; additional sessions fall back to
-the next provider with `reason=local_concurrency_limit`.
+A bounded concurrent-prefill guard caps in-flight prefills at
+`local_max_concurrent_prefills` (default 1 — prefills are serialised by
+default, since measured overlap halves per-request prefill throughput
+without adding aggregate capacity); the effective cap never exceeds the
+slot pool (`max_local` / `--parallel`), and `0` disables it. Additional
+sessions fall back to the next provider with
+`reason=local_concurrency_limit`.
+
+The gate prices the cap with *verified live prefill work*, not a bare
+marker or record count (LP-0MWL5KL0J006ZVDG, LP-0MXQ2SMT6007VI1X):
+
+- a `local_prefill_in_flight` marker counts only when backed by an
+  `active` dispatch record whose stream has not reached its terminal
+  chunk (`streaming_dispatch_tokens` non-empty); an orphaned marker or a
+  completed-but-unreleased record (terminal chunk seen, credit still
+  held by teardown) does not deny a dispatch while a physical slot is
+  free;
+- the marker is released at the terminal chunk when it is the record's
+  last streaming credit — not only when the record is eventually deleted
+  — as well as on first-byte (the generating slot takes over) and on
+  every dispatch-record deletion path;
+- genuinely concurrent prefills still serialise to the configured cap.
 
 ### Observability
 

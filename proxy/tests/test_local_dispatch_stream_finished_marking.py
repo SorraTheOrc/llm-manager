@@ -1163,3 +1163,75 @@ async def test_prefill_eta_abort_after_content_never_detours_and_names_the_abort
     assert b"data: [DONE]" in received, "the turn must still terminate"
 
     _assert_credit_released_exactly_once(server, PREFILL_ETA_SESSION)
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXQ2SMT6007VI1X AC1 — the terminal chunk releases the prefill marker
+#
+# The ``local_prefill_in_flight`` marker must be popped when the turn's
+# *last* streaming credit reaches its terminal chunk, not only when the
+# dispatch record is eventually deleted: a completed-but-unreleased lease must
+# not hold the prefill gate. While another dispatch of the same session is
+# still streaming, the marker stays (AC3 — serialisation preserved).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_terminal_chunk_pops_the_session_prefill_marker():
+    """AC1: the terminal chunk releases the prefill marker immediately."""
+    srv = _lease_server()
+    request = await _acquire(srv)
+    record = _record(srv)
+    assert ME in srv.local_prefill_in_flight, (
+        "fixture: acquisition must register the prefill hold"
+    )
+    assert record["streaming_dispatch_tokens"] == [request._local_dispatch_token]
+
+    marked = await helpers._mark_local_dispatch_stream_finished(
+        srv, ME, ENDPOINT, request=request
+    )
+
+    assert marked is True
+    assert record["streaming_dispatch_tokens"] == []
+    assert ME not in srv.local_prefill_in_flight, (
+        "the terminal chunk must pop the prefill marker instead of waiting "
+        "for the record's eventual deletion"
+    )
+    # The credit itself is untouched (exactly-once release, LP-0MWNHBFN6000GH2J AC3).
+    assert record["dispatch_credits"] == [request._local_dispatch_token]
+    assert record["active"] is True
+
+
+@pytest.mark.asyncio
+async def test_terminal_chunk_keeps_marker_while_another_dispatch_is_streaming():
+    """AC1/AC3: two overlapping dispatches serialise until the last finishes.
+
+    Same session, two dispatches sharing one record: the first terminal chunk
+    must keep the marker (the sibling prefill is still live), and only the
+    last streaming credit's terminal chunk releases it.
+    """
+    srv = _lease_server()
+    request_a = await _acquire(srv)
+    request_b = await _acquire(srv)
+    record = _record(srv)
+    token_a = request_a._local_dispatch_token
+    token_b = request_b._local_dispatch_token
+    assert sorted(record["streaming_dispatch_tokens"]) == sorted([token_a, token_b])
+
+    marked_a = await helpers._mark_local_dispatch_stream_finished(
+        srv, ME, ENDPOINT, request=request_a
+    )
+    assert marked_a is True
+    assert record["streaming_dispatch_tokens"] == [token_b]
+    assert ME in srv.local_prefill_in_flight, (
+        "the marker must stay while a sibling dispatch is still streaming"
+    )
+
+    marked_b = await helpers._mark_local_dispatch_stream_finished(
+        srv, ME, ENDPOINT, request=request_b
+    )
+    assert marked_b is True
+    assert record["streaming_dispatch_tokens"] == []
+    assert ME not in srv.local_prefill_in_flight, (
+        "the last streaming credit's terminal chunk must release the marker"
+    )
