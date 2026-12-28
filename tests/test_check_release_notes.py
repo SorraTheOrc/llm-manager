@@ -7,21 +7,18 @@ either the project-summary (pitch) paragraph or the change-summary
 (``> **Release focus:**``) paragraph — must fail an explicit pre-release
 check loudly instead of publishing thin notes silently.
 
-RED-FIRST phase
----------------
-``scripts/check_release_notes.sh`` does not exist yet; it is the deliverable
-of the sibling item LP-0MY63EL5U008W2BN, which this item blocks. Every
-detection case below therefore carries a ``strict`` xfail marker (the
-convention shared with ``tests/test_start_proxy_detach_shell.py``): the
-cases fail hard against today's code — the failing-first evidence is
-recorded in a work-item comment — and the marker fails the suite if the
-script lands without the markers being cleared.
+RED-FIRST phase (historical)
+----------------------------
+``scripts/check_release_notes.sh`` was the deliverable of the sibling item
+LP-0MY63EL5U008W2BN, which this item blocked; every detection case carried a
+``strict`` xfail marker (the convention shared with
+tests/test_start_proxy_detach_shell.py) and the failing-first evidence is
+recorded in a work-item comment.
 
-GREEN phase: when ``scripts/check_release_notes.sh`` lands, remove every
-``@pytest.mark.xfail`` marker from this module in the same change; these
-cases then become the permanent regression gate required by the sibling
-item's AC ("The detection tests from the test item pass against the
-script").
+GREEN phase: ``scripts/check_release_notes.sh`` has landed and the xfail
+markers were removed in the same change — these cases are the permanent
+regression gate required by the sibling item's AC ("The detection tests from
+the test item pass against the script").
 
 Pinned contract for the script (the sibling implements to this)
 ---------------------------------------------------------------
@@ -71,10 +68,6 @@ SCRIPT_MISSING = (
     "deliverable of LP-0MY63EL5U008W2BN; this test is red-first until "
     "that script lands"
 )
-
-#: Markers stay until scripts/check_release_notes.sh lands, at which point
-#: the sibling item removes them (see the module docstring, GREEN phase).
-RED_FIRST = pytest.mark.xfail(strict=True, reason=SCRIPT_MISSING)
 
 DEFAULT_DESCRIPTION = (
     "LLM Proxy is a local-first LLM gateway that routes requests to "
@@ -183,7 +176,6 @@ def _live_changelog_untouched():
     )
 
 
-@RED_FIRST
 def test_missing_release_focus_marker_fails_loudly(build_repo) -> None:
     """Case (a): notes without the focus marker → non-zero + loud report."""
     repo = build_repo(description=DEFAULT_DESCRIPTION, focus=None)
@@ -202,7 +194,6 @@ def test_missing_release_focus_marker_fails_loudly(build_repo) -> None:
     assert output.strip(), "failure produced no diagnostic output at all"
 
 
-@RED_FIRST
 def test_missing_project_summary_pitch_fails_loudly(build_repo) -> None:
     """Case (b): notes without a pitch → non-zero + loud report.
 
@@ -227,7 +218,6 @@ def test_missing_project_summary_pitch_fails_loudly(build_repo) -> None:
     assert output.strip(), "failure produced no diagnostic output at all"
 
 
-@RED_FIRST
 def test_complete_notes_pass(build_repo) -> None:
     """Case (c): pitch + focus present → exit 0."""
     repo = build_repo(
