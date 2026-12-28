@@ -1,0 +1,20 @@
+# Tracked, shareable Worklog defaults for this project (LP-0MY63EDV5003K33A).
+#
+# `.worklog/config.yaml` is local-only — it is gitignored because it carries the
+# Discord webhook secret — so a value that belongs in version control cannot live
+# there. This file is the committable counterpart: `wl` loads it as team defaults
+# and lets `config.yaml` win per key.
+#
+# `projectDescription` is the project-summary paragraph the shared ship skill
+# composes into the Discord release announcement (and the repo-local
+# release-notes pre-check) instead of asking an LLM to summarise README.md.
+# Keep it to two or three plain sentences with no secrets, URLs or internal
+# hostnames; tests/test_release_project_description.py enforces that shape.
+#
+# NOTE: the installed ship skill's `resolveProjectDescription` reads
+# `.worklog/config.private.yaml`, `.worklog/config.yaml` and the global
+# `~/.pi/agent/config.yaml` — not this file. Until it also reads
+# `config.defaults.yaml` (follow-up work item, discovered-from this one), mirror
+# this value into the local `.worklog/config.yaml` for the Discord announcement
+# to pick it up.
+projectDescription: LLM Proxy is a local-first gateway that exposes OpenAI-compatible APIs from a single endpoint and routes every request to an on-device llama-server model or to a remote provider. It manages per-session slots, falls back across models and providers when a backend is unavailable, and ships a live browser dashboard for routing, model switching and server administration.

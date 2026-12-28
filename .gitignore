@@ -2,13 +2,24 @@
 Worklog Specific Ignores
 ##################################
 
-# Ignore Worklog directory by default
-.worklog/
+# Ignore Worklog store contents by default.
+#
+# The pattern is `.worklog/*`, not `.worklog/` (LP-0MY63EDV5003K33A): a
+# directory-level ignore stops git from descending into `.worklog` at all, so a
+# negation for a single file inside it can never re-include that file — the
+# `!.worklog/config.defaults.yaml` rule that used to sit here was dead code and
+# the file stayed untracked. With `.worklog/*` the store's local state (database,
+# logs, worktrees, `config.yaml` with its webhook secret) stays ignored, while
+# `.worklog/config.defaults.yaml` — the tracked, shareable project declaration —
+# becomes committable.
+.worklog/*
 
-# Keep defaults and plugins tracked
+# Keep the tracked project defaults committable.
 !.worklog/config.defaults.yaml
-!.worklog/plugins/
-!.worklog/plugins/**
+
+# The plugins directory is local runtime state, never tracked — stated explicitly
+# because the (previously dead) negation above it used to advertise the opposite.
+.worklog/plugins/
 
 # opencode temporary files
 .opencode/tmp/
