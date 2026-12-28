@@ -4827,23 +4827,55 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                     provider="local",
                                 )
 
-                            # Restore-before-save ordering (LP-0MTIHXPP9005182I):
-                            # streaming saves previously ran outside slot_guard,
-                            # so a hot same-slot restore could race behind the
-                            # save and overwrite the candidate (~438K tokens/day).
-                            # Re-acquire the slot lock around the save so
-                            # same-slot restores (which also hold the lock at
-                            # request start) are serialized before the save.
-                            # Zero GPU footprint: same save/restore calls and
-                            # timeouts (AC4), just ordered behind the existing
-                            # SlotLockCoordinator (AC2 unchanged).
-                            if (
-                                not _pre_content_detour
-                                and slot_save_allowed
-                                and slot_enabled
-                                and slot_id is not None
-                            ):
-                                async with slot_lock_coordinator.acquire(slot_id):
+                            try:
+                                # Restore-before-save ordering (LP-0MTIHXPP9005182I):
+                                # streaming saves previously ran outside slot_guard,
+                                # so a hot same-slot restore could race behind the
+                                # save and overwrite the candidate (~438K tokens/day).
+                                # Re-acquire the slot lock around the save so
+                                # same-slot restores (which also hold the lock at
+                                # request start) are serialized before the save.
+                                # Zero GPU footprint: same save/restore calls and
+                                # timeouts (AC4), just ordered behind the existing
+                                # SlotLockCoordinator (AC2 unchanged).
+                                if (
+                                    not _pre_content_detour
+                                    and slot_save_allowed
+                                    and slot_enabled
+                                    and slot_id is not None
+                                ):
+                                    async with slot_lock_coordinator.acquire(slot_id):
+                                        await _update_session_and_slot(
+                                            srv, session_id, body_json,
+                                            is_delta_request, delta_messages,
+                                            original_message_count,
+                                            response,
+                                            llama_port, slot_id, slot_filename,
+                                            slot_timeout, slot_model_payload,
+                                            slot_enabled,
+                                            upstream_status=upstream_status,
+                                            slot_save_allowed=slot_save_allowed,
+                                            collected_content=collected_content,
+                                            llama_log_path=llama_log_path,
+                                            llama_log_offset=llama_log_offset,
+                                            endpoint=endpoint,
+                                            persist_history=not _stream_aborted,
+                                            history_skip_reason=(
+                                                "internal_discard"
+                                                if _internal_discard
+                                                else "aborted_turn"
+                                            ),
+                                        )
+                                        try:
+                                            from proxy.session import _record_hot_slot_owner
+                                            _record_hot_slot_owner(slot_id, session_id)
+                                        except Exception:
+                                            pass
+                                elif not _pre_content_detour:
+                                    # Nothing was yielded on a pre-content detour and
+                                    # the provider chain will serve this request
+                                    # elsewhere: do not persist session history or a
+                                    # slot snapshot.
                                     await _update_session_and_slot(
                                         srv, session_id, body_json,
                                         is_delta_request, delta_messages,
@@ -4865,111 +4897,114 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                                             else "aborted_turn"
                                         ),
                                     )
+
+
+                                # Wrap both cm.__aexit__ and client.aclose() with a
+                                # configurable timeout so that an unresponsive upstream
+                                # (llama-server stalled mid-stream) does not block the
+                                # generator cleanup, which would prevent session counter
+                                # and dispatch lease release (LP-0MRE7CMVZ002D2QU).
+                                disconnect_cleanup_timeout = server_config.get("disconnect_cleanup_timeout", 5.0)
+                                try:
+                                    await asyncio.wait_for(
+                                        cm.__aexit__(None, None, None),
+                                        timeout=disconnect_cleanup_timeout,
+                                    )
+                                except (TimeoutError, Exception):
+                                    pass
+                                try:
+                                    await asyncio.wait_for(client.aclose(), timeout=disconnect_cleanup_timeout)
+                                except (TimeoutError, Exception):
+                                    pass
+                                # Clean up the pending _stream_iter future if the
+                                # stream_generator used FIRST_COMPLETED waiting.
+                                # CRITICAL: NEVER cancel _stream_iter — cancelling an
+                                # in-flight httpx read would destroy the underlying HTTP
+                                # connection to llama-server (LP-0MQTHP828000JYM6).
+                                # Instead, retrieve the exception (if any) to prevent
+                                # "Task exception was never retrieved" warnings from
+                                # abandoned asyncio futures (LP-0MRCMKG9O004XE0Q).
+                                try:
+                                    if _stream_iter is not None:
+                                        if _stream_iter.done():
+                                            # Retrieve the exception (if any) to prevent
+                                            # the "never retrieved" warning.  Safe: returns
+                                            # None if the future completed successfully.
+                                            _stream_iter.exception()
+                                        else:
+                                            # Future is still pending (in-flight httpx
+                                            # read).  Do NOT cancel (CRITICAL constraint).
+                                            # Attach a done callback that retrieves the
+                                            # exception to prevent the warning when the
+                                            # future eventually completes.
+                                            def _suppress_abandoned_future(fut):
+                                                try:
+                                                    fut.exception()
+                                                except (asyncio.InvalidStateError, Exception):
+                                                    pass
+                                            _stream_iter.add_done_callback(
+                                                _suppress_abandoned_future
+                                            )
+                                except (NameError, AttributeError):
+                                    # _stream_iter may not exist in all code paths
+                                    pass
+
+                                if _generating_slot_counted:
                                     try:
-                                        from proxy.session import _record_hot_slot_owner
-                                        _record_hot_slot_owner(slot_id, session_id)
+                                        from proxy.router_helpers import _decrement_generating_only_slot
+
+                                        await _decrement_generating_only_slot(
+                                            srv, session_key=session_id
+                                        )
                                     except Exception:
                                         pass
-                            elif not _pre_content_detour:
-                                # Nothing was yielded on a pre-content detour and
-                                # the provider chain will serve this request
-                                # elsewhere: do not persist session history or a
-                                # slot snapshot.
-                                await _update_session_and_slot(
-                                    srv, session_id, body_json,
-                                    is_delta_request, delta_messages,
-                                    original_message_count,
-                                    response,
-                                    llama_port, slot_id, slot_filename,
-                                    slot_timeout, slot_model_payload,
-                                    slot_enabled,
-                                    upstream_status=upstream_status,
-                                    slot_save_allowed=slot_save_allowed,
-                                    collected_content=collected_content,
-                                    llama_log_path=llama_log_path,
-                                    llama_log_offset=llama_log_offset,
+                                # Decrement local active queries now that the stream
+                                # has finished (LP-0MR96QL8400022BW: streaming path was
+                                # not decrementing local_active_queries, causing subsequent
+                                # requests to the same session to be rejected with 503).
+                                await _cleanup_after_request(
+                                    srv, session_id,
+                                    disconnected=disconnected,
+                                    decrement_local=True,
+                                    session_explicit=session_explicit,
+                                    model_name=model_name,
+                                    request=request,
+                                    backend=endpoint,
+                                )
+                            except (asyncio.CancelledError, GeneratorExit):
+                                # LP-0MXQ2SKGF006ASEQ: the post-stream cleanup
+                                # is cancellation-proof. A client that closes
+                                # immediately after the final chunk (the
+                                # disconnect reaper cancelling this request
+                                # task) used to interrupt the awaits above —
+                                # ``except (TimeoutError, Exception)`` does not
+                                # catch ``CancelledError`` — and skip the
+                                # release, leaking the dispatch credit, lease
+                                # record, slot assignment and prefill marker.
+                                # Release synchronously (no ``await`` a second
+                                # cancellation could skip) and schedule the
+                                # per-request accounting as a detached task,
+                                # matching the pre-first-byte disconnect
+                                # release pattern; then let the cancellation
+                                # propagate like the cancelled path above.
+                                _release_client_disconnect_dispatch(
+                                    srv,
+                                    session_id,
                                     endpoint=endpoint,
-                                    persist_history=not _stream_aborted,
-                                    history_skip_reason=(
-                                        "internal_discard"
-                                        if _internal_discard
-                                        else "aborted_turn"
-                                    ),
+                                    request=request,
                                 )
-
-
-                            # Wrap both cm.__aexit__ and client.aclose() with a
-                            # configurable timeout so that an unresponsive upstream
-                            # (llama-server stalled mid-stream) does not block the
-                            # generator cleanup, which would prevent session counter
-                            # and dispatch lease release (LP-0MRE7CMVZ002D2QU).
-                            disconnect_cleanup_timeout = server_config.get("disconnect_cleanup_timeout", 5.0)
-                            try:
-                                await asyncio.wait_for(
-                                    cm.__aexit__(None, None, None),
-                                    timeout=disconnect_cleanup_timeout,
-                                )
-                            except (TimeoutError, Exception):
-                                pass
-                            try:
-                                await asyncio.wait_for(client.aclose(), timeout=disconnect_cleanup_timeout)
-                            except (TimeoutError, Exception):
-                                pass
-                            # Clean up the pending _stream_iter future if the
-                            # stream_generator used FIRST_COMPLETED waiting.
-                            # CRITICAL: NEVER cancel _stream_iter — cancelling an
-                            # in-flight httpx read would destroy the underlying HTTP
-                            # connection to llama-server (LP-0MQTHP828000JYM6).
-                            # Instead, retrieve the exception (if any) to prevent
-                            # "Task exception was never retrieved" warnings from
-                            # abandoned asyncio futures (LP-0MRCMKG9O004XE0Q).
-                            try:
-                                if _stream_iter is not None:
-                                    if _stream_iter.done():
-                                        # Retrieve the exception (if any) to prevent
-                                        # the "never retrieved" warning.  Safe: returns
-                                        # None if the future completed successfully.
-                                        _stream_iter.exception()
-                                    else:
-                                        # Future is still pending (in-flight httpx
-                                        # read).  Do NOT cancel (CRITICAL constraint).
-                                        # Attach a done callback that retrieves the
-                                        # exception to prevent the warning when the
-                                        # future eventually completes.
-                                        def _suppress_abandoned_future(fut):
-                                            try:
-                                                fut.exception()
-                                            except (asyncio.InvalidStateError, Exception):
-                                                pass
-                                        _stream_iter.add_done_callback(
-                                            _suppress_abandoned_future
-                                        )
-                            except (NameError, AttributeError):
-                                # _stream_iter may not exist in all code paths
-                                pass
-
-                            if _generating_slot_counted:
-                                try:
-                                    from proxy.router_helpers import _decrement_generating_only_slot
-
-                                    await _decrement_generating_only_slot(
-                                        srv, session_key=session_id
+                                _spawn_detached_release(
+                                    _cleanup_after_request(
+                                        srv, session_id,
+                                        disconnected=True,
+                                        decrement_local=True,
+                                        session_explicit=session_explicit,
+                                        model_name=model_name,
+                                        request=request,
+                                        backend=endpoint,
                                     )
-                                except Exception:
-                                    pass
-                            # Decrement local active queries now that the stream
-                            # has finished (LP-0MR96QL8400022BW: streaming path was
-                            # not decrementing local_active_queries, causing subsequent
-                            # requests to the same session to be rejected with 503).
-                            await _cleanup_after_request(
-                                srv, session_id,
-                                disconnected=disconnected,
-                                decrement_local=True,
-                                session_explicit=session_explicit,
-                                model_name=model_name,
-                                request=request,
-                                backend=endpoint,
-                            )
+                                )
+                                raise
 
                     _stream_iterator = stream_generator()
                     try:

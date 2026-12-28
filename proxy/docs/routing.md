@@ -1629,6 +1629,29 @@ shared record the untracked `pop(0)` fallback of
 `_claim_local_dispatch_credit` would otherwise consume a sibling dispatch's
 credit. Exactly-once release and per-dispatch token scoping are unchanged.
 
+**Post-stream cleanup is cancellation-proof (LP-0MXQ2SKGF006ASEQ).** The
+awaits after that release — the slot snapshot save
+(`_update_session_and_slot`), `cm.__aexit__`, `client.aclose()` and the final
+`_cleanup_after_request` — were only guarded by `except (TimeoutError,
+Exception)`, which does **not** catch `asyncio.CancelledError`. A client that
+closed its connection immediately after the final chunk (the disconnect
+reaper cancelling the request task, or any other cancellation of the outer
+request) therefore propagated the cancellation out of the generator's
+`finally` and skipped `_cleanup_after_request` — leaking the dispatch credit,
+lease record, slot assignment, `local_prefill_in_flight` marker and
+per-request counters until the 180 s `decode_stalled` sweep reclaimed an
+already-completed turn. The cleanup is now wrapped in a `try` whose `except
+(asyncio.CancelledError, GeneratorExit)` handler runs the same
+cancellation-proof release as the pre-first-byte disconnect path:
+`_release_client_disconnect_dispatch` synchronous (no `await` a second
+cancellation could skip: record/marker/slot-assignment free, captured upstream
+stream closed detached, contention wake) followed by a detached
+`_cleanup_after_request(..., disconnected=True)` for the per-request
+accounting, and then the cancellation is re-raised so it still propagates to
+the outer request task. On a clean completion the terminal-chunk release has
+already retired the record, so the synchronous release is a no-op and only
+the detached accounting remains.
+
 `session_id=None` (anonymous callers, and the pool-description readers behind
 `/llama/local/status` and `/llama/local/reserve`) excludes nothing, so the
 engine-capacity view and the pure-legacy global-counter path are unchanged. A
