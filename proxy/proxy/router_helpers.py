@@ -3619,11 +3619,13 @@ async def _extend_lease_during_prefill(
       ``kv_cache_tokens``) is greater than *last_progress*.
     - **Liveness** — the slot is observed processing (``is_processing``)
       while no numeric progress is reported (LP-0MUXQ5QL40027VZ4). This is
-      the only usable signal on the deployed llama.cpp b8782 build, which
-      removed the numeric per-slot fields. Without it, every prefill longer
-      than ``local_dispatch_no_progress_timeout_seconds`` was released by
-      the watchdog, its upstream stream cancelled, and the client retried
-      into a fresh full prefill — an unbounded kill/retry loop.
+      the only usable *lease* signal on the deployed llama.cpp b8782 build,
+      which removed the numeric per-slot fields. Liveness extends
+      ``expires_at`` only — it is a bounded signal, **not progress**
+      (LP-0MXQ2WW6F002HIPI): it never refreshes ``last_progress_ts``, so a
+      record whose only signal is liveness is released by the no-progress
+      watchdog after ``local_dispatch_no_progress_timeout_seconds`` and
+      bounded by the no-first-byte hold cap.
     - **In-flight request** — *prefill_in_flight* is True, i.e. the caller
       still holds an open, error-free upstream request that is awaiting its
       first byte (LP-0MUXTW4MD003TVIC). This is the *only* reliable
@@ -3651,14 +3653,21 @@ async def _extend_lease_during_prefill(
     in-flight signal alone is what sustained the 2026-10-23 ~4 h wedge:
     ``lease_extended_during_prefill progress=None alive=False in_flight=True``
     repeated every 10s defeated the watchdog while no byte was ever produced.
-    Only observed numeric progress or observed slot liveness counts as
-    progress (LP-0MUXQ5QL40027VZ4 liveness behaviour is unchanged).
+    Only observed numeric progress or delivered client bytes count as
+    progress. Liveness extends the lease but does not count as progress
+    (LP-0MXQ2WW6F002HIPI): ``/slots`` can report a pinned/queued task as
+    processing or be stale, so a liveness-only record is released by the
+    no-progress watchdog instead of surviving until the ETA or max-prefill
+    bound.
 
-    Liveness cannot hold a lease indefinitely: the
+    Liveness cannot hold a lease indefinitely: the extension is bounded by
+    the no-first-byte hold cap (LP-0MVOJ6KAW004EBV0), and because liveness
+    does not refresh ``last_progress_ts`` the no-progress watchdog releases
+    a liveness-only record after the configured timeout; the
     ``local_dispatch_max_prefill_seconds`` ceiling in
-    ``_watchdog_no_progress`` still releases a record once its total active
-    time exceeds the ceiling, so a wedged slot that keeps reporting
-    ``is_processing`` is bounded (LP-0MUCEFB8E003YVFF wedge protection).
+    ``_watchdog_no_progress`` remains the hard backstop once total active
+    time exceeds it (LP-0MUCEFB8E003YVFF wedge protection,
+    LP-0MXQ2WW6F002HIPI).
 
     Returns ``(last_progress, extended)``:
 
@@ -3693,11 +3702,12 @@ async def _extend_lease_during_prefill(
     # LP-0MUXQ5QL40027VZ4: extend on a numeric progress advance OR on
     # observed liveness during the prefill phase. On the deployed b8782
     # build numeric progress is unobservable, so liveness is the only usable
-    # signal; the max-prefill ceiling in `_watchdog_no_progress` still bounds
-    # a wedged slot. Liveness-only extension was removed in
+    # *lease* signal; the max-prefill ceiling in `_watchdog_no_progress` still
+    # bounds a wedged slot. Liveness-only extension was removed in
     # LP-0MUCEFB8E003YVFF on the assumption that numeric progress would be
     # available — it is not, so the removal turned every long prefill into a
-    # watchdog kill.
+    # watchdog kill. LP-0MXQ2WW6F002HIPI: liveness extends the lease ONLY —
+    # it is not progress and never refreshes the no-progress clock below.
     # LP-0MUXTW4MD003TVIC: extend while the upstream request is demonstrably
     # still in flight (``prefill_in_flight``), even when /slots is unobservable.
     # `/slots` blocks for the whole prompt-processing batch, so without this
@@ -3776,11 +3786,18 @@ async def _extend_lease_during_prefill(
                         # clock, otherwise a wedged in-flight prefill defeats the
                         # 180s watchdog and holds the pool for hours (2026-10-23
                         # incident; ``last_progress_ts`` was refreshed every 10s
-                        # with ``progress=None alive=False in_flight=True``). The
-                        # clock advances only on observed numeric progress or
-                        # liveness — a genuinely progress-less in-flight record is
-                        # still released by ``_watchdog_no_progress``.
-                        if advancing or alive:
+                        # with ``progress=None alive=False in_flight=True``).
+                        # LP-0MXQ2WW6F002HIPI: liveness is likewise NOT
+                        # progress — ``/slots`` can report a pinned/queued task
+                        # as processing or go stale, so a liveness-only
+                        # observation extends ``expires_at`` only (bounded by
+                        # the no-first-byte hold cap and the max-prefill
+                        # ceiling). The clock advances only on an observed
+                        # numeric progress advance (delivered client bytes
+                        # refresh it in the stream loop); a liveness-only
+                        # record is released by ``_watchdog_no_progress`` at
+                        # the no-progress timeout.
+                        if advancing:
                             record["last_progress_ts"] = now
                         extended = True
                         # LP-0MW8VOKB9002W2C1 AC1: distinguish a measured-
@@ -8973,8 +8990,9 @@ def _dispatch_backend_started(srv, record: dict, now: float | None = None) -> bo
     * a first byte has been served;
     * measured numeric prefill progress (``last_progress > 0``);
     * the record's own ``last_progress_ts`` was refreshed inside the no-progress
-      window (the prefill extension only refreshes it for *this* dispatch's
-      observed progress or slot liveness);
+      window (the prefill extension refreshes it only for *this* dispatch's
+      observed numeric progress, and delivered client bytes refresh it in the
+      stream loop; liveness no longer refreshes it — LP-0MXQ2WW6F002HIPI);
     * the record's target slot is processing and its pinned ``llama_task_id``
       matches the cached ``id_task``.
 

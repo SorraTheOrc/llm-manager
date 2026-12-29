@@ -21,7 +21,11 @@ observed slot *liveness* (``is_processing``), because the deployed
 llama.cpp b8782 exposes no numeric prefill progress; without it every
 prefill longer than ``local_dispatch_no_progress_timeout_seconds`` was
 released, its upstream stream cancelled, and the client retried into a
-full re-prefill forever. **LP-0MUXTW4MD003TVIC** adds the authoritative
+full re-prefill forever. **LP-0MXQ2WW6F002HIPI** bounds liveness: it
+extends ``expires_at`` only and never refreshes ``last_progress_ts``
+(``/slots`` can report a pinned/queued task as processing or be stale), so
+a liveness-only record is released by the no-progress watchdog at the
+configured timeout. **LP-0MUXTW4MD003TVIC** adds the authoritative
 signal: while the upstream request is still in flight awaiting its first
 byte (``prefill_in_flight``), the lease is extended even when ``/slots``
 is unobservable — which it is under load, because llama-server holds it
@@ -487,6 +491,11 @@ async def test_extend_lease_while_progress_advances(monkeypatch):
     assert remaining >= 0.45, (
         f"Lease should have ~0.5s buffer remaining after extension, got {remaining:.2f}s"
     )
+    # LP-0MXQ2WW6F002HIPI AC2: a genuinely advancing prefill refreshes the
+    # no-progress clock through its measured progress.
+    assert record["last_progress_ts"] > now - 1.0, (
+        "measured progress must refresh the no-progress clock"
+    )
     assert any("lease_extended_during_prefill" in line for line in _info_log_lines(srv.logger)), (
         "Expected lease_extended_during_prefill log event"
     )
@@ -515,14 +524,15 @@ async def test_extend_lease_does_not_extend_when_progress_stalls(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_extend_lease_on_liveness_alone(monkeypatch):
-    """LP-0MUXQ5QL40027VZ4: liveness-only extension is restored.
+    """LP-0MUXQ5QL40027VZ4 + LP-0MXQ2WW6F002HIPI AC1: liveness-only extension.
 
     llama.cpp b8782 reports no numeric progress but the slot is observed
     processing (is_processing=True). The lease IS extended on that liveness
-    signal (otherwise every prefill longer than
-    ``local_dispatch_no_progress_timeout_seconds`` was killed and retried
-    forever). The numeric progress baseline is preserved (never ``None``) and
-    ``last_progress_ts`` is refreshed so the watchdog does not fire."""
+    signal (``expires_at`` moves out, bounded by the hold cap) — but
+    liveness is NOT progress: ``last_progress_ts`` is left untouched, so a
+    liveness-only record is still released by the no-progress watchdog
+    (``/slots`` can report a pinned/queued task as processing or be stale).
+    The numeric progress baseline is preserved (never ``None``)."""
     from proxy.router_helpers import _extend_lease_during_prefill
 
     now = time.monotonic()
@@ -549,22 +559,29 @@ async def test_extend_lease_on_liveness_alone(monkeypatch):
     assert last_progress == 0, "Numeric baseline must be preserved, not set to None"
     record = srv.local_dispatch_records["sess-1"]
     assert record["expires_at"] > original_expiry
-    assert record["last_progress_ts"] > now - 1.0, (
-        "Liveness must refresh the no-progress clock"
+    assert record["last_progress_ts"] == now - 500.0, (
+        "Liveness must NOT refresh the no-progress clock (LP-0MXQ2WW6F002HIPI)"
     )
     assert any("lease_extended_during_prefill" in line for line in _info_log_lines(srv.logger))
 
 
 @pytest.mark.asyncio
-async def test_watchdog_preserves_liveness_extended_prefill_lease(monkeypatch):
-    """LP-0MUXQ5QL40027VZ4 AC1: a prefill that is alive but reports no numeric
-    progress is extended on liveness and is NOT released by the no-progress
-    watchdog, even after the no-progress timeout has elapsed."""
+async def test_watchdog_releases_liveness_only_prefill_lease(monkeypatch):
+    """LP-0MXQ2WW6F002HIPI AC3: a liveness-only prefill is released by the
+    no-progress watchdog instead of surviving until the ETA or max-prefill
+    bound.
+
+    Liveness extends ``expires_at`` (the lease stays valid) but does not
+    refresh ``last_progress_ts``, so once the no-progress timeout has elapsed
+    the sweep releases the record with ``prefill_stalled``.
+    """
     from proxy.router_helpers import (
         _cleanup_stale_local_dispatch,
         _extend_lease_during_prefill,
         _watchdog_no_progress,
+        _watchdog_release_reason,
     )
+    from test_no_progress_watchdog import _publish_slot_snapshot
 
     config = copy.deepcopy(BASE_SERVER_CONFIG)
     config["server"]["local_dispatch_no_progress_timeout_seconds"] = 180
@@ -579,9 +596,17 @@ async def test_watchdog_preserves_liveness_extended_prefill_lease(monkeypatch):
                 "expires_at": now + 10.0,
                 "last_progress": 0,
                 "last_progress_ts": now - 200.0,
+                "slot_id": 0,
+                # Positive backend-start evidence (the target slot is
+                # processing this dispatch's own task) so the queue-wait gate
+                # does not pre-empt the prefill cut.
+                "llama_task_id": 4242,
             },
         },
         config=config,
+    )
+    _publish_slot_snapshot(
+        monkeypatch, [{"slot_id": 0, "id_task": 4242, "is_processing": True}]
     )
 
     # Without a refresh the watchdog considers the record stalled.
@@ -593,15 +618,25 @@ async def test_watchdog_preserves_liveness_extended_prefill_lease(monkeypatch):
     last_progress, extended = await _extend_lease_during_prefill(
         srv, "sess-1", llama_port=8080, slot_id=0, last_progress=0
     )
-    assert extended is True
+    assert extended is True, "liveness keeps the lease valid"
     assert last_progress == 0
 
     record = srv.local_dispatch_records["sess-1"]
-    assert _watchdog_no_progress(srv, "sess-1", record) is False, (
-        "Liveness-refreshed lease must not be released by the no-progress watchdog"
+    assert record["last_progress_ts"] == now - 200.0, (
+        "liveness must not refresh the no-progress clock"
     )
-    assert await _cleanup_stale_local_dispatch(srv) == 0
-    assert "sess-1" in srv.local_dispatch_records
+    assert _watchdog_no_progress(srv, "sess-1", record) is True, (
+        "a liveness-only record must still be released by the no-progress watchdog"
+    )
+    assert _watchdog_release_reason(srv, record) == "prefill_stalled"
+
+    removed = await _cleanup_stale_local_dispatch(srv)
+    assert removed == 1
+    assert "sess-1" not in srv.local_dispatch_records
+    assert any(
+        "prefill_stalled" in call.args
+        for call in srv.logger.warning.call_args_list
+    ), "expected a prefill_stalled release line"
 
 
 @pytest.mark.asyncio
@@ -643,10 +678,12 @@ async def test_watchdog_releases_prefill_when_slot_not_alive(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_watchdog_releases_liveness_extended_lease_at_max_prefill_ceiling(monkeypatch):
-    """LP-0MUXQ5QL40027VZ4: liveness cannot hold a lease forever. A wedged slot
-    that keeps reporting ``is_processing`` is still released once the record's
-    total active time exceeds ``local_dispatch_max_prefill_seconds``."""
+async def test_watchdog_bounds_liveness_extended_lease(monkeypatch):
+    """LP-0MUXQ5QL40027VZ4 + LP-0MXQ2WW6F002HIPI: liveness cannot hold a lease
+    forever. A wedged slot that keeps reporting ``is_processing`` does not
+    refresh the no-progress clock, so the watchdog releases the record at the
+    configured timeout; the ``local_dispatch_max_prefill_seconds`` ceiling
+    remains the hard backstop."""
     from proxy.router_helpers import (
         _extend_lease_during_prefill,
         _watchdog_no_progress,
@@ -676,9 +713,11 @@ async def test_watchdog_releases_liveness_extended_lease_at_max_prefill_ceiling(
     )
     assert extended is True
     record = srv.local_dispatch_records["sess-1"]
-    assert record["last_progress_ts"] > now - 1.0
+    assert record["last_progress_ts"] == now - 1000.0, (
+        "liveness must not refresh the no-progress clock"
+    )
     assert _watchdog_no_progress(srv, "sess-1", record) is True, (
-        "The max-prefill ceiling must still bound a liveness-extended lease"
+        "A liveness-extended lease must still be bounded by the watchdog"
     )
 
 

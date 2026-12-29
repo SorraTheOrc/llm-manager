@@ -25,8 +25,11 @@ The fix introduces:
   LP-0MUCEFB8E003YVFF on the assumption numeric progress was available —
   the deployed llama.cpp b8782 exposes none, so removing it made the
   watchdog kill every prefill longer than the no-progress timeout and
-  clients retried forever (LP-0MUXQ5QL40027VZ4). The max-prefill ceiling
-  below still bounds a wedged slot that keeps reporting ``is_processing``.
+  clients retried forever (LP-0MUXQ5QL40027VZ4). LP-0MXQ2WW6F002HIPI
+  bounds liveness: it extends ``expires_at`` only and never refreshes
+  ``last_progress_ts``, so a liveness-only record is released by the
+  no-progress watchdog at the configured timeout; the max-prefill ceiling
+  below remains the hard backstop.
 
 These tests verify hermetically (fake server state, no live llama-server):
 
@@ -333,20 +336,22 @@ async def test_within_max_prefill_not_released():
 
 @pytest.mark.asyncio
 async def test_extend_lease_on_liveness_signal():
-    """LP-0MUXQ5QL40027VZ4: liveness extends the lease and preserves the
-    numeric progress baseline.
+    """LP-0MUXQ5QL40027VZ4 + LP-0MXQ2WW6F002HIPI AC1: liveness extends the
+    lease (``expires_at``) and preserves the numeric progress baseline, but
+    is NOT progress.
 
     llama.cpp b8782 reports no numeric prefill progress but still exposes
-    ``is_processing``. A slot that is alive with no progress advance MUST
-    extend the lease (the prefill is genuinely running); the watchdog's
-    max-prefill ceiling is what bounds a genuinely wedged slot. The numeric
-    baseline passed in by the caller is preserved, never overwritten with
-    ``None``.
+    ``is_processing``. A slot that is alive with no progress advance extends
+    the lease (the prefill is genuinely running), but ``last_progress_ts``
+    is left untouched, so the no-progress watchdog still releases a
+    liveness-only record at the configured timeout. The numeric baseline
+    passed in by the caller is preserved, never overwritten with ``None``.
     """
     from proxy.router_helpers import _extend_lease_during_prefill
 
     srv = _make_srv()
     initial_expires = time.monotonic() + 30
+    stale_clock = time.monotonic() - 500.0
     srv.local_dispatch_records["test-session"] = {
         "backend": "local",
         "started_at": time.monotonic(),
@@ -354,7 +359,7 @@ async def test_extend_lease_on_liveness_signal():
         "expires_at": initial_expires,
         "model_name": "test-model",
         "last_progress": 100,
-        "last_progress_ts": time.monotonic() - 500.0,
+        "last_progress_ts": stale_clock,
     }
 
     # _query_prefill_progress returns progress=None, alive=True (liveness,
@@ -382,8 +387,9 @@ async def test_extend_lease_on_liveness_signal():
         assert last_progress == 100, "numeric baseline should be preserved"
         record = srv.local_dispatch_records["test-session"]
         assert record["expires_at"] > initial_expires, "expires_at should move out"
-        assert record["last_progress_ts"] > time.monotonic() - 1.0, (
-            "liveness must refresh the watchdog's no-progress clock"
+        assert record["last_progress_ts"] == stale_clock, (
+            "liveness must NOT refresh the watchdog's no-progress clock "
+            "(LP-0MXQ2WW6F002HIPI)"
         )
     finally:
         rh._query_prefill_progress = orig_query
@@ -396,6 +402,7 @@ async def test_extend_lease_on_progress_advance():
 
     srv = _make_srv()
     initial_expires = time.monotonic() + 30
+    stale_clock = time.monotonic() - 500.0
     srv.local_dispatch_records["test-session"] = {
         "backend": "local",
         "started_at": time.monotonic(),
@@ -403,6 +410,7 @@ async def test_extend_lease_on_progress_advance():
         "expires_at": initial_expires,
         "model_name": "test-model",
         "last_progress": 100,
+        "last_progress_ts": stale_clock,
     }
 
     import proxy.router_helpers as rh
@@ -428,6 +436,11 @@ async def test_extend_lease_on_progress_advance():
         assert last_progress == 150, "last_progress should advance to 150"
         # The expires_at should have been pushed out by the buffer
         assert srv.local_dispatch_records["test-session"]["expires_at"] > initial_expires
+        # LP-0MXQ2WW6F002HIPI AC2: a genuine numeric progress advance is the
+        # evidence that refreshes the no-progress clock.
+        assert srv.local_dispatch_records["test-session"]["last_progress_ts"] > stale_clock, (
+            "measured progress must refresh the no-progress clock"
+        )
     finally:
         rh._query_prefill_progress = orig_query
 

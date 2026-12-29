@@ -28,7 +28,9 @@ Three accounting defects compose the wedge, each covered here:
 - AC4 — the 180 s no-progress watchdog must still fire for a genuinely
   progress-less but in-flight record: an open request is not progress, so the
   in-flight signal may extend ``expires_at`` but must not refresh
-  ``last_progress_ts`` (LP-0MUXQ5QL40027VZ4 liveness behaviour is unchanged).
+  ``last_progress_ts``. LP-0MXQ2WW6F002HIPI extends the same rule to slot
+  liveness: it too extends ``expires_at`` only and never refreshes
+  ``last_progress_ts``.
 
 The router-level AC1 test drives ``proxy_to_local`` with a stubbed upstream,
 so the deadline branch's release wiring is exercised end to end rather than
@@ -591,10 +593,11 @@ async def test_watchdog_fires_for_progress_less_in_flight_record(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_liveness_extension_still_refreshes_the_watchdog_clock(monkeypatch):
-    """AC4 (no regression to LP-0MUXQ5QL40027VZ4): observed slot liveness does
-    refresh the no-progress clock, so a genuinely running prefill is not
-    killed by the watchdog."""
+async def test_liveness_extension_does_not_refresh_the_watchdog_clock(monkeypatch):
+    """LP-0MXQ2WW6F002HIPI AC1/AC3: observed slot liveness extends the lease
+    but is NOT progress — it must not refresh the no-progress clock, so a
+    liveness-only record is still released by the watchdog (``/slots`` can
+    report a pinned/queued task as processing or be stale)."""
     now = time.monotonic()
     srv = _make_srv(
         records={
@@ -619,10 +622,11 @@ async def test_liveness_extension_still_refreshes_the_watchdog_clock(monkeypatch
     )
     assert extended is True
     record = srv.local_dispatch_records["sess-1"]
-    assert record["last_progress_ts"] > now - 1.0, (
-        "observed liveness IS progress evidence and must refresh the clock"
+    assert record["last_progress_ts"] == now - 200.0, (
+        "observed liveness is a bounded lease signal, not progress: the clock "
+        "must not be refreshed"
     )
-    assert helpers._watchdog_no_progress(srv, "sess-1", record) is False
+    assert helpers._watchdog_no_progress(srv, "sess-1", record) is True
 
 
 @pytest.mark.asyncio
