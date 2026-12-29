@@ -585,3 +585,153 @@ def test_existing_real_slot_id_is_never_overwritten(registry_resolution):
 
     assert line is not None
     assert _field(line, "slot_id") == "3"
+    assert "slot_id_unavailable_reason=" not in line
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXAZM94X00507Z2 — snapshot fallback + countable absence (slice C3)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_snapshot_single_processing_slot_resolves():
+    """Exactly one ``is_processing`` slot in the cached snapshot resolves."""
+    with _environment(snapshot=_SNAPSHOT_ONE_PROCESSING):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("s-snap")
+    assert slot_id == 3
+    assert reason is None
+
+
+def test_resolve_snapshot_zero_processing_slots():
+    """An all-idle snapshot names ``no_processing_slot`` — idle fossils never
+    resolve."""
+    with _environment(snapshot=_SNAPSHOT_ALL_IDLE):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("s-snap")
+    assert slot_id is None
+    assert reason == "no_processing_slot"
+
+
+def test_resolve_snapshot_ambiguous_processing_slots():
+    """More than one processing slot names ``ambiguous_processing_slots``
+    instead of guessing."""
+    with _environment(snapshot=_SNAPSHOT_TWO_PROCESSING):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("s-snap")
+    assert slot_id is None
+    assert reason == "ambiguous_processing_slots"
+
+
+def test_resolve_snapshot_unavailable_when_cache_empty():
+    """An empty cached snapshot names ``snapshot_unavailable``."""
+    with _environment(snapshot=[]):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("s-snap")
+    assert slot_id is None
+    assert reason == "snapshot_unavailable"
+
+
+def test_resolve_snapshot_not_registered_without_session():
+    """With no session to attribute there is nothing to look up:
+    ``session_not_registered``."""
+    with _environment(snapshot=_SNAPSHOT_ONE_PROCESSING):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("")
+    assert slot_id is None
+    assert reason == "session_not_registered"
+
+
+def test_resolve_snapshot_malformed_snapshot_never_raises():
+    """Malformed snapshot entries are skipped without raising: entries with a
+    non-real slot id or non-dict items never resolve."""
+    malformed = [
+        "not-a-dict",
+        {"slot_id": "seven", "is_processing": True},
+        {"slot_id": -1, "is_processing": True},
+        {"slot_id": True, "is_processing": True},
+    ]
+    with _environment(snapshot=malformed):
+        slot_id, reason = observability.resolve_eviction_slot_from_snapshot("s-bad")
+    assert slot_id is None
+    assert reason == "no_processing_slot"
+
+
+def test_closed_vocabulary_values_are_the_pinned_four():
+    """``SLOT_ID_UNAVAILABLE_REASONS`` is a closed tuple exported from the
+    observability module."""
+    vocab = observability.SLOT_ID_UNAVAILABLE_REASONS
+    assert isinstance(vocab, tuple)
+    assert set(vocab) == set(PINNED_SLOT_UNAVAILABLE_REASONS)
+
+
+def test_line_emits_no_processing_slot_reason(unavailable_reason):
+    with _environment(slot_owners={}, snapshot=_SNAPSHOT_ALL_IDLE):
+        _, line = _emit("session-zero", "prefill_stalled", _record())
+    assert line is not None
+    assert _field(line, "slot_id") == "unknown"
+    assert _field(line, "slot_id_unavailable_reason") == "no_processing_slot"
+
+
+def test_line_emits_ambiguous_processing_slots_reason(unavailable_reason):
+    with _environment(slot_owners={}, snapshot=_SNAPSHOT_TWO_PROCESSING):
+        _, line = _emit("session-amb", "prefill_stalled", _record())
+    assert line is not None
+    assert _field(line, "slot_id") == "unknown"
+    assert _field(line, "slot_id_unavailable_reason") == "ambiguous_processing_slots"
+
+
+def test_line_emits_snapshot_unavailable_reason(unavailable_reason):
+    with _environment(slot_owners={}, snapshot=[]):
+        _, line = _emit("session-empty", "prefill_stalled", _record())
+    assert line is not None
+    assert _field(line, "slot_id") == "unknown"
+    assert _field(line, "slot_id_unavailable_reason") == "snapshot_unavailable"
+
+
+def test_line_emits_session_not_registered_reason(unavailable_reason):
+    """No registry assignment and no session to look up: the line names
+    ``session_not_registered``."""
+    with _environment(slot_owners={}, snapshot=_SNAPSHOT_ONE_PROCESSING):
+        _, line = _emit("", "prefill_stalled", _record())
+    assert line is not None
+    assert _field(line, "slot_id") == "unknown"
+    assert _field(line, "slot_id_unavailable_reason") == "session_not_registered"
+
+
+def test_unavailable_reason_is_appended_after_caller_evidence(unavailable_reason):
+    """The new key follows caller ``extra_fields`` too: nothing pre-existing
+    moves and the reason stays the trailing token."""
+    with _environment(slot_owners={}, snapshot=[]):
+        _, line = _emit(
+            "session-extra",
+            "prefill_stalled",
+            _record(),
+            extra_fields={"measured_cache_deficit": 12},
+        )
+    assert line is not None
+    assert "measured_cache_deficit=12" in line
+    tokens = line.split()
+    assert tokens[-1].startswith("slot_id_unavailable_reason=")
+
+
+def test_resolved_fallback_emits_no_unavailable_reason(unavailable_reason):
+    """When the snapshot fallback resolves, the line carries no
+    ``slot_id_unavailable_reason`` key."""
+    with _environment(slot_owners={}, snapshot=_SNAPSHOT_ONE_PROCESSING):
+        _, line = _emit("session-resolved", "prefill_stalled", _record())
+    assert line is not None
+    assert _field(line, "slot_id") == "3"
+    assert "slot_id_unavailable_reason=" not in line
+
+
+def test_every_emitted_reason_is_in_the_closed_vocabulary(unavailable_reason):
+    """Every emitted ``slot_id_unavailable_reason`` is a member of the
+    closed vocabulary."""
+    scenarios = [
+        ("session-vocab", [], []),
+        ("session-vocab", [], _SNAPSHOT_ALL_IDLE),
+        ("session-vocab", [], _SNAPSHOT_TWO_PROCESSING),
+        ("", [], _SNAPSHOT_ONE_PROCESSING),
+    ]
+    vocab = observability.SLOT_ID_UNAVAILABLE_REASONS
+    for session_id, slot_owners, snapshot in scenarios:
+        with _environment(slot_owners=slot_owners, snapshot=snapshot):
+            _, line = _emit(session_id, "prefill_stalled", _record())
+        assert line is not None
+        reason = _field(line, "slot_id_unavailable_reason")
+        assert reason in vocab, f"emitted reason {reason!r} outside {vocab}"

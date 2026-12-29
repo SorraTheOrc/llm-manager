@@ -30,12 +30,16 @@ Contract:
   evicted dispatch with the llama-server slot and task it used
   (LP-0MW959RRO008AAH9, parent AC10). The slot is the candidate pinned on the
   record at admission — or, when that pin never landed, the session's live
-  registry assignment resolved at release (LP-0MXAZM61U009P655); the task id
-  is read from the already-cached ``/slots`` snapshot (never a new upstream
-  call) and re-resolved at release, because the slot is usually still idle
-  when the record is created. A record with a known
-  slot never reports a bare ``llama_task_id=unknown``: when the id cannot be
-  resolved the line carries ``llama_task_id_reason=`` naming why (AC10c).
+  registry assignment resolved at release (LP-0MXAZM61U009P655), then the
+  cached ``/slots`` snapshot's single processing slot
+  (LP-0MXAZM94X00507Z2), otherwise ``slot_id=unknown`` with a trailing
+  ``slot_id_unavailable_reason=`` from the closed
+  :data:`proxy.observability.SLOT_ID_UNAVAILABLE_REASONS` vocabulary; the
+  task id is read from the already-cached ``/slots`` snapshot (never a new
+  upstream call) and re-resolved at release, because the slot is usually
+  still idle when the record is created. A record with a known slot never
+  reports a bare ``llama_task_id=unknown``: when the id cannot be resolved
+  the line carries ``llama_task_id_reason=`` naming why (AC10c).
 - never raises: an eviction path is already an exceptional path.
 """
 
@@ -248,6 +252,13 @@ def record_eviction_after_acceptance(
     # attribution happens in one place. Registry-only and in-process — never
     # an upstream call — and observability-only: the eviction decision, the
     # counter increment and the boolean return are unchanged by resolution.
+    #
+    # LP-0MXAZM94X00507Z2 (slice C3): when the registry has no assignment, fall
+    # back to the cached ``/slots`` snapshot — exactly one ``is_processing``
+    # slot resolves; otherwise record *why* the slot is unavailable from the
+    # closed ``SLOT_ID_UNAVAILABLE_REASONS`` vocabulary, emitted as a trailing
+    # ``slot_id_unavailable_reason=`` key after every pre-existing key.
+    slot_unavailable_reason: str | None = None
     try:
         from proxy import observability as _observability
 
@@ -255,12 +266,19 @@ def record_eviction_after_acceptance(
             resolved_slot, _resolved_reason = _observability.resolve_eviction_slot(
                 session_id, endpoint
             )
+            if resolved_slot is None:
+                resolved_slot, _resolved_reason = (
+                    _observability.resolve_eviction_slot_from_snapshot(session_id)
+                )
             if resolved_slot is not None:
                 slot_id = resolved_slot
                 if isinstance(record, dict):
                     # Persist the association the line reports, so a later
                     # reader of the record sees the same attribution.
                     record["slot_id"] = resolved_slot
+            else:
+                if _resolved_reason in _observability.SLOT_ID_UNAVAILABLE_REASONS:
+                    slot_unavailable_reason = _resolved_reason
     except Exception:
         pass
 
@@ -351,11 +369,20 @@ def record_eviction_after_acceptance(
             **(extra_fields or {}),
         }
     )
+    # LP-0MXAZM94X00507Z2: the countable-absence key is appended AFTER every
+    # pre-existing key (release context and caller evidence alike), so a
+    # positional parser for the old prefix is unaffected. Emitted only when
+    # ``slot_id`` stayed ``unknown``.
+    _unavailable_suffix = (
+        f" slot_id_unavailable_reason={slot_unavailable_reason}"
+        if slot_unavailable_reason
+        else ""
+    )
     try:
         logger.error(
             "local_eviction_after_acceptance session=%s reason=%s "
             "estimated_tokens=%d new_tokens=%d eta_prefill_s=%s "
-            "elapsed_s=%.1f slot_id=%s llama_task_id=%s endpoint=%s%s%s",
+            "elapsed_s=%.1f slot_id=%s llama_task_id=%s endpoint=%s%s%s%s",
             session_id or "unknown",
             reason,
             estimated_tokens,
@@ -367,6 +394,7 @@ def record_eviction_after_acceptance(
             endpoint or "default",
             _reason_suffix,
             _suffix,
+            _unavailable_suffix,
         )
     except Exception:
         pass

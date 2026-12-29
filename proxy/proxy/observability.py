@@ -3225,8 +3225,80 @@ def _slot_id_is_real(slot_id: object) -> bool:
 #: resolver never raises, and "not registered as far as the registry shows"
 #: is the honest label for both. The value matches the ``session_not_registered``
 #: entry of the closed ``slot_id_unavailable_reason=`` vocabulary pinned by
-#: ``proxy/tests/test_eviction_slot_attribution.py``.
+#: ``proxy/tests/test_eviction_slot_attribution.py``. Reached by the
+#: snapshot fallback when there is no session id to attribute at all
+#: (LP-0MXAZM94X00507Z2).
 EVICTION_SLOT_REASON_NOT_REGISTERED = "session_not_registered"
+#: No successful ``/slots`` sample is cached to fall back on.
+EVICTION_SLOT_REASON_SNAPSHOT_UNAVAILABLE = "snapshot_unavailable"
+#: The cached ``/slots`` snapshot has no slot flagged ``is_processing``.
+EVICTION_SLOT_REASON_NO_PROCESSING_SLOT = "no_processing_slot"
+#: The cached ``/slots`` snapshot has more than one ``is_processing`` slot —
+#: ambiguous, so no guess is made.
+EVICTION_SLOT_REASON_AMBIGUOUS_PROCESSING_SLOTS = "ambiguous_processing_slots"
+
+#: The closed vocabulary of ``slot_id_unavailable_reason=`` values
+#: (LP-0MXAZM94X00507Z2 AC): every reason the eviction line may emit for an
+#: unresolved ``slot_id=unknown`` is one of these four, so the residual
+#: unattributable population is countable and diagnosable.
+SLOT_ID_UNAVAILABLE_REASONS: tuple[str, ...] = (
+    EVICTION_SLOT_REASON_NOT_REGISTERED,
+    EVICTION_SLOT_REASON_SNAPSHOT_UNAVAILABLE,
+    EVICTION_SLOT_REASON_NO_PROCESSING_SLOT,
+    EVICTION_SLOT_REASON_AMBIGUOUS_PROCESSING_SLOTS,
+)
+
+
+def resolve_eviction_slot_from_snapshot(
+    session_id: str | None,
+) -> tuple[int | None, str | None]:
+    """Resolve the evicted session's slot from the **cached** ``/slots`` snapshot.
+
+    LP-0MXAZM94X00507Z2 (epic LP-0MX92P9SU004RBO7 slice C3): step 2 of the
+    eviction-line attribution cascade, consulted when
+    :func:`resolve_eviction_slot` finds no live registry assignment. Only the
+    unambiguous single-processing-slot case resolves: exactly one slot in the
+    cached snapshot flagged ``is_processing`` names that slot's integer id.
+    Idle slots keep a stale ``id_task`` fossil and are never a resolution.
+
+    Cached/in-process state only — never an upstream ``/slots`` call (the
+    same no-upstream-call invariant as the registry step). Never raises: a
+    malformed snapshot reads as a countable reason, not an exception.
+
+    Returns:
+        ``(slot_id, None)`` when exactly one processing slot is cached;
+        otherwise ``(None, reason)`` with *reason* a member of
+        :data:`SLOT_ID_UNAVAILABLE_REASONS`:
+
+        - ``session_not_registered`` — no session id to attribute;
+        - ``snapshot_unavailable`` — the cached snapshot is empty/unreadable;
+        - ``no_processing_slot`` — the snapshot has no processing slot;
+        - ``ambiguous_processing_slots`` — more than one processing slot.
+    """
+    try:
+        if not session_id or not isinstance(session_id, str):
+            return None, EVICTION_SLOT_REASON_NOT_REGISTERED
+        snapshot = _last_slot_details_cache
+        if not snapshot:
+            return None, EVICTION_SLOT_REASON_SNAPSHOT_UNAVAILABLE
+        processing: list[int] = []
+        for item in snapshot:
+            if not isinstance(item, dict):
+                continue
+            if not bool(item.get("is_processing")):
+                continue
+            slot_id = item.get("slot_id")
+            if not _slot_id_is_real(slot_id):
+                continue
+            if int(slot_id) not in processing:
+                processing.append(int(slot_id))
+        if not processing:
+            return None, EVICTION_SLOT_REASON_NO_PROCESSING_SLOT
+        if len(processing) > 1:
+            return None, EVICTION_SLOT_REASON_AMBIGUOUS_PROCESSING_SLOTS
+        return processing[0], None
+    except Exception:  # pragma: no cover - defensive: never break eviction
+        return None, EVICTION_SLOT_REASON_SNAPSHOT_UNAVAILABLE
 
 
 def resolve_eviction_slot(
@@ -3243,8 +3315,10 @@ def resolve_eviction_slot(
     by release time (tens to hundreds of seconds later) the request has
     reached llama-server and the in-process registry (``proxy.session._slot_owners``,
     keyed ``(endpoint, slot_id)``) does know the assignment. This resolver is
-    step 1 of the eviction-line attribution cascade; step 2 (the cached
-    ``/slots`` snapshot fallback) lands with LP-0MXAZM94X00507Z2.
+    step 1 of the eviction-line attribution cascade; step 2 is
+    :func:`resolve_eviction_slot_from_snapshot` (the cached ``/slots``
+    snapshot fallback, LP-0MXAZM94X00507Z2), consulted by the eviction sink
+    when this resolver misses.
 
     Cached/in-process state only — never an upstream call: llama-server holds
     ``/slots`` for >15 s during a prefill, so the eviction path must not wait

@@ -226,7 +226,10 @@ def test_release_context_fields_are_on_the_eviction_line(caplog):
         asyncio.run(router_helpers._cleanup_stale_local_dispatch(srv))
 
     line = _eviction_lines(caplog)[0]
-    assert "task_started=no" in line
+    # The autouse fixture's cached snapshot has exactly one processing slot
+    # (slot 0, id_task 4242), so the C3 snapshot fallback resolves this
+    # slot-less record and the task-id cascade reports the started task.
+    assert "task_started=yes" in line
     assert "progress_observed=yes" in line
     assert "queue_wait_s=4.25" in line
 

@@ -341,7 +341,7 @@ may be released, with its own countable reason
    change is one read-only analyser under `proxy/scripts/`, its tests, this
    document and its dataset (AC4).
 
-## 8. Slot attribution at release time (LP-0MXAZM61U009P655, slice C2)
+## 8. Slot attribution at release time (LP-0MXAZM61U009P655 C2, LP-0MXAZM94X00507Z2 C3)
 
 Limitation 4 above measured the attribution gap: 68 of 78 never-started events
 (87.2 %) carried `slot_id=unknown`. The gap is a timing asymmetry, not missing
@@ -356,7 +356,7 @@ session's slot.
 Resolution order at release time (the eviction sink,
 `record_eviction_after_acceptance`):
 
-1. **Live registry** (this slice, LP-0MXAZM61U009P655).
+1. **Live registry** (LP-0MXAZM61U009P655).
    `observability.resolve_eviction_slot(session_id, endpoint)` scans
    `proxy.session._slot_owners` (keyed `(endpoint, slot_id)`) for the
    session's assignment and, on a hit, writes the resolved id back onto the
@@ -366,10 +366,35 @@ Resolution order at release time (the eviction sink,
    only — never an upstream `/slots` call. The resolver never raises: a
    malformed registry, a non-integer slot id or a missing assignment reads as
    a miss.
-2. **Cached-snapshot fallback** (LP-0MXAZM94X00507Z2, pending): exactly one
-   `is_processing` slot in the cached `/slots` snapshot.
-3. **Countable absence** (same item, pending): `slot_id=unknown
-   slot_id_unavailable_reason=<value>` from a closed vocabulary.
+2. **Cached-snapshot fallback** (LP-0MXAZM94X00507Z2).
+   `observability.resolve_eviction_slot_from_snapshot(session_id)` is
+   consulted only when step 1 misses. It reads the already-cached `/slots`
+   snapshot (`observability._last_slot_details_cache`) and resolves **only**
+   the unambiguous case: exactly one slot flagged `is_processing` names that
+   slot's integer id (written back onto the record like step 1, so the task
+   cascade runs against it). Idle slots are never a resolution — they keep a
+   stale `id_task` fossil from a past task. Two or more processing slots are
+   ambiguous and never guess. Still cached state only: no upstream `/slots`
+   call is made on the eviction path (llama-server holds that endpoint for
+   >15 s during a prefill). Repeated entries for the same processing slot id
+   count as one slot.
+3. **Countable absence** (LP-0MXAZM94X00507Z2). When neither source resolves,
+   the line keeps `slot_id=unknown` and appends
+   `slot_id_unavailable_reason=<value>` from the closed vocabulary
+   `observability.SLOT_ID_UNAVAILABLE_REASONS`:
 
-The full `slot_id_unavailable_reason=` vocabulary and its key position land
-with step 3 (C3); this slice adds no new key and moves no pre-existing one.
+   | Value | Meaning |
+   |---|---|
+   | `session_not_registered` | No session id to attribute and no registry assignment |
+   | `snapshot_unavailable` | The cached `/slots` snapshot is empty/unreadable |
+   | `no_processing_slot` | The snapshot has no `is_processing` slot |
+   | `ambiguous_processing_slots` | More than one `is_processing` slot in the snapshot |
+
+Key position: `slot_id_unavailable_reason=` is appended **after every
+pre-existing key** on the `local_eviction_after_acceptance` line (after the
+release-context evidence and any caller `extra_fields`), so a deployed
+positional parser for the old prefix is unaffected. A record that already
+carries a real `slot_id` (or resolves one from either step) emits no
+`slot_id_unavailable_reason` key at all. Resolution is observability-only:
+the eviction reason, outcome counter and boolean return are unchanged.
+
