@@ -389,6 +389,32 @@ if [[ -n "${LLAMA_CTX_SIZE:-}" ]]; then
 fi
 
 ##
+# Resolve the launch role from the preset's declared keys (LP-0MY6IJ0JR006FGXR).
+# The embeddings switches come from the preset's own `embeddings` / `pooling`
+# keys in models.ini, not from which branch of the script ran.
+##
+EMBEDDINGS_KEY=$(get_model_key "$model" "embeddings" "$MODELS_INI_FILE" 2>/dev/null || true)
+POOLING_VALUE=$(get_model_key "$model" "pooling" "$MODELS_INI_FILE" 2>/dev/null || true)
+if [[ "$(printf '%s' "$EMBEDDINGS_KEY" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
+  MODE="embeddings"
+else
+  MODE="generation"
+fi
+
+##
+# Resolve GPU layers explicitly (LP-0MY6IJ0JR006FGXR): LLAMA_NGL wins, else
+# [global] ngl from models.ini, else fail loudly. No silent 0 default.
+##
+NGL="${LLAMA_NGL:-}"
+if [[ -z "$NGL" ]]; then
+  NGL=$(get_global_ngl "$MODELS_INI_FILE" 2>/dev/null || true)
+fi
+if [[ -z "$NGL" ]]; then
+  echo "ERROR: cannot resolve GPU layers (-ngl): set LLAMA_NGL or add 'ngl' to models.ini [global] ngl (preset file: $MODELS_INI_FILE)" >&2
+  exit 1
+fi
+
+##
 # Override QUANTIZATION from models.ini hf-repo suffix if available (single source of truth)
 ##
 INI_HF_REPO=$(get_hf_repo "$model" "$MODELS_INI_FILE" 2>/dev/null || true)
@@ -440,6 +466,8 @@ echo "CONTEXT=$CONTEXT"
 echo "CACHE_TYPE_K=$CACHE_TYPE_K"
 echo "CACHE_TYPE_V=$CACHE_TYPE_V"
 echo "BATCH_SIZE=$BATCH_SIZE"
+echo "MODE=$MODE"
+echo "NGL=$NGL"
 echo
 echo "TEMP=$TEMP"
 echo "TOP_P=$TOP_P"
@@ -486,15 +514,20 @@ echo "Mmap flag: $MMAP_MODE"
     --batch-size $BATCH_SIZE
     --ubatch-size ${UBATCH_SIZE:-$BATCH_SIZE}
     -np "$LLAMA_PARALLEL"
-    -ngl "${GLOBAL_NGL:-0}"
+    -ngl "$NGL"
     $MMAP_MODE
     --parallel "$LLAMA_PARALLEL"
     $EXTRA_CMD_SWITCHES
-    --embeddings
-    --pooling mean
     --host 0.0.0.0
     --port $PORT
   )
+
+if [[ "$MODE" == "embeddings" ]]; then
+  LLAMA_CMD+=(--embeddings)
+fi
+if [[ -n "$POOLING_VALUE" ]]; then
+  LLAMA_CMD+=(--pooling "$POOLING_VALUE")
+fi
 
 if [[ "$CACHE_TYPE_K" != "f16 (default)" ]]; then
   LLAMA_CMD+=(--cache-type-k "$CACHE_TYPE_K")

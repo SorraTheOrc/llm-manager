@@ -20,9 +20,9 @@ in a work-item comment. The embedder positive case (``--embeddings --pooling
 mean``) is green today because the flags are hard-coded, and stays an
 unmarked permanent regression gate so the fix cannot drop it silently.
 
-GREEN phase: when the role-driven fix lands, LP-0MY6IJ0JR006FGXR removes the
-``@RED_FIRST`` markers in the same change; a strict marker XPASSes (failing
-the suite) until cleared, so the markers cannot be left behind.
+The role-driven fix has landed (LP-0MY6IJ0JR006FGXR), so the former
+``@RED_FIRST`` strict-xfail markers were removed in that same change and every
+case is now a permanent regression gate.
 
 Pinned contract for the single-model branch
 --------------------------------------------
@@ -79,19 +79,6 @@ NO_NGL_INI = """\
 [Qwen]
 ctx-size = 262144
 """
-
-#: Markers stay until the role-driven fix (LP-0MY6IJ0JR006FGXR) lands, at
-#: which point the sibling item removes them (see the module docstring).
-RED_FIRST = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "start-llama.sh's single-model branch hard-codes --embeddings --pooling "
-        "mean and never resolves -ngl outside the router branch — the "
-        "role-driven fix is the deliverable of LP-0MY6IJ0JR006FGXR; this test "
-        "is red-first until that lands"
-    ),
-)
-
 
 def _stub_binary(tmp_path):
     """A fake llama-server: --help advertises the load-mode dialect (the
@@ -162,7 +149,6 @@ def _assert_embeddings_argv(args):
     assert args[args.index("--pooling") + 1] == "mean", args
 
 
-@RED_FIRST
 def test_generation_launch_omits_embeddings_flags(tmp_path):
     """Qwen (a generation preset) must not launch as an embeddings server."""
     stub = _stub_binary(tmp_path)
@@ -185,7 +171,6 @@ def test_embedder_launch_keeps_embeddings_flags(tmp_path):
     _assert_embeddings_argv(_args(tmp_path))
 
 
-@RED_FIRST
 def test_ngl_resolved_from_models_ini_global(tmp_path):
     """[global] ngl in the temp models.ini is carried as -ngl <value>."""
     stub = _stub_binary(tmp_path)
@@ -195,7 +180,6 @@ def test_ngl_resolved_from_models_ini_global(tmp_path):
     assert _ngl_value(_args(tmp_path)) == GLOBAL_NGL, _args(tmp_path)
 
 
-@RED_FIRST
 def test_llama_ngl_env_overrides_models_ini(tmp_path):
     """LLAMA_NGL wins over the preset's [global] ngl."""
     stub = _stub_binary(tmp_path)
@@ -205,7 +189,6 @@ def test_llama_ngl_env_overrides_models_ini(tmp_path):
     assert _ngl_value(_args(tmp_path)) == "7", _args(tmp_path)
 
 
-@RED_FIRST
 def test_missing_ngl_fails_loudly(tmp_path):
     """No [global] ngl and no LLAMA_NGL → non-zero exit naming both."""
     stub = _stub_binary(tmp_path)
@@ -220,7 +203,6 @@ def test_missing_ngl_fails_loudly(tmp_path):
     assert "LLAMA_NGL" in output, output
 
 
-@RED_FIRST
 def test_qwen_launch_reports_generation_mode(tmp_path):
     """Startup output prints MODE=generation for the Qwen preset."""
     stub = _stub_binary(tmp_path)
@@ -230,7 +212,6 @@ def test_qwen_launch_reports_generation_mode(tmp_path):
     assert "MODE=generation" in proc.stdout + proc.stderr
 
 
-@RED_FIRST
 def test_embedder_launch_reports_embeddings_mode(tmp_path):
     """Startup output prints MODE=embeddings for the mxbai-embed preset."""
     stub = _stub_binary(tmp_path)

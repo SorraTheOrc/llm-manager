@@ -103,6 +103,13 @@ For single-model (non-router) startup, `start-llama.sh` reads `cache-type-k` /
 `cache-type-v` from `models.ini` and passes `--cache-type-k` / `--cache-type-v` to
 llama-server (defaulting to f16 when unset).
 
+Single-model startup also takes its role from the preset itself
+(LP-0MY6IJ0JR006FGXR): `embeddings = true` appends `--embeddings`, a declared
+`pooling` key appends `--pooling <value>`, and the launcher prints the resolved
+`MODE=generation` / `MODE=embeddings` line. GPU layers for a single-model launch
+resolve from `LLAMA_NGL`, else `[global] ngl` in `models.ini`, else the launch
+fails with a clear message naming both (no silent `-ngl 0`).
+
 ## Session context-pressure warning (LP-0MSDCLQ2W001LGWC)
 
 Sessions with contexts near the per-slot limit decode far slower (KV reads scale
