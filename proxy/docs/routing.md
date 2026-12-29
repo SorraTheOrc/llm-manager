@@ -4163,6 +4163,7 @@ every other row is a temporal (deferrable) exit and therefore refuses.
 | Router skip: per-tenant residency cap (`session_tenants`) | `tenant_limit` | refusing | `routing_skip_local ... reason=tenant_limit ...` |
 | Router skip: (session, prompt) in post-deadline prefill-thrash cooldown — enforced at provider.py's chain entry **and** at the local dispatch choke points (`proxy_to_local` and `_try_acquire_local_dispatch`). The choke point's refusal is a **deferral**, not a fault: its 503 carries the `prefill_thrash_cooldown` dispatch-reason marker, so the entry is **not** quarantined and other sessions keep their local route (LP-0MVXSSYTN001TBW5) | `prefill_thrash_cooldown` | refusing | `routing_skip_local ... reason=prefill_thrash_cooldown ...` (`entry=router_dispatch` / `entry=lease_acquire` at the choke points) and `Fallback triggered ... reason=prefill_thrash_cooldown` (attempt record `status=local_dispatch_deferral`, no `local_provider_cooldown` arm) |
 | Router skip: this request already had a local dispatch cancelled post-deadline (the request-scoped terminal marker), so local is terminal for it. Enforced at the same choke points as the cooldown row. Request-scoped by construction, so a concurrent request from the same session is unaffected. The refusal is a **deferral** carrying the `post_deadline_terminal` dispatch-reason marker, so the entry is **not** quarantined (LP-0MVXSSYTN001TBW5) | `post_deadline_terminal` | refusing | `routing_skip_local ... reason=post_deadline_terminal ...` (`entry=router_dispatch` / `entry=lease_acquire`) and `Fallback triggered ... reason=post_deadline_terminal` (attempt record `status=local_dispatch_deferral`, no `local_provider_cooldown` arm) |
+| Router skip: this request's dispatch was released by the prefill watchdog (`prefill_eta_exceeded` / `prefill_stalled` / `prefill_max_exceeded`), so local is terminal for that request/turn. Enforced at the same choke points as the cooldown row. Keyed by the dispatch token (never the session), so a new request from the same session is governed only by the existing prompt-scoped thrash cooldown (LP-0MXQ2WV9U0064JR1). The refusal is a **deferral** carrying the `watchdog_terminal` dispatch-reason marker, so the entry is **not** quarantined | `watchdog_terminal` | refusing | `routing_skip_local ... reason=watchdog_terminal ...` (`entry=router_dispatch` / `entry=lease_acquire`) and `Fallback triggered ... reason=watchdog_terminal` (attempt record `status=local_dispatch_deferral`, no `local_provider_cooldown` arm) |
 | Local dispatch released by the measured cache-deficit guard (`measured_cache_abort`): the measured prefix deficit proved this prompt would re-prefill far more than admission priced, so the accepted dispatch is released in seconds and the request detours to the next provider. It fires only when all three conditions hold — the deficit ratio floor, the token bound **and** the benefit gate (the measured cold ETA exceeds the request's prefill-deadline budget) — so a **pinned** dispatch whose measured ETA fits that budget is never aborted and never reaches this row (see [Measured cache-deficit early abort](#measured-cache-deficit-early-abort-lp-0mvr7in0o000dpxn-benefit-gate-lp-0mvwbd91z004u135)). The release is a verdict on the prompt, not on local's health: the entry is **not** quarantined, and other sessions keep their local route (LP-0MVWFKESK0005G61) | `measured_cache_deficit` | refusing | `Fallback triggered ... from=<local> to=<next> reason=measured_cache_deficit` (attempt record `status=local_dispatch_deferral`, no `local_provider_cooldown` arm) |
 | Contention-queue depth cap reached (never queued), or the wait budget expired | `fallback_after_queue` | refusing | `contention_queue_fallback_after_queue ... preference=...` |
 | Local slots busy and the request did not queue (queue disabled, non-warm `high` priority, or a non-warm `remote-ok` request; warm-cache `remote-ok` instead queues per `remote_ok_warm_queue_max_wait_seconds`) | `local_concurrency_limit` | refusing | attempt record `status=local_concurrency_limit`; the refusal line `local_only_refused reason=local_concurrency_limit ...` |
@@ -5733,6 +5734,24 @@ teardown's exactly-once claim finds nothing left to release). The existing
 `local_eviction*`, `lease_released` and `Stream finished` log grammars are
 unchanged; only the stream error text and the detour response change.
 
+**Terminal for the owning request (LP-0MXQ2WV9U0064JR1).** The sweep that
+releases a prefill-abort dispatch (`_cleanup_stale_local_dispatch`) has no
+`Request` object in scope, so it records the terminal state against the
+per-dispatch token the record and the request share (the per-turn id is
+recorded for logs only) and arms the same post-deadline thrash cooldown the
+deadline and measured-abort detours arm, scoped to the prompt's fingerprint.
+`_local_dispatch_gate` refuses that same request at the router and lease choke
+points with `routing_skip_local ... reason=watchdog_terminal`, and
+the router's pre-content watchdog detour 503 carries the same
+`watchdog_terminal` marker (`X-Local-Dispatch-Reason` and in-process
+attribute), so the provider chain classifies it as a non-quarantining deferral
+and its local retry loops (`local_slot_retry_attempts` /
+`_is_terminal_local_dispatch_response`) do not re-POST the same turn. A new
+request from the same session has no dispatch token, so it is governed only by
+the existing prompt-scoped thrash cooldown — never a permanent session lock.
+The marker is bounded (TTL 600 s, capped table) and logged as
+`local_dispatch_watchdog_terminal` beside `prefill_thrash_cooldown_started`.
+
 **Attribution and re-measurement (LP-0MX5CN15F003KJUR).**
 `scripts/explain_local_stream_readerror.py` re-derives the release → ReadError
 join for any window and lists the residual classes with counts. On the archived
@@ -5800,6 +5819,7 @@ health:
 |---|---|---|
 | `post_deadline_terminal` | `post_deadline_terminal` | This very request already had a local dispatch cancelled post-deadline; local is terminal for it. Request-scoped, so a concurrent request from the same session is unaffected |
 | `prefill_thrash_cooldown` | `prefill_thrash_cooldown` | The session's post-deadline window is armed for this prompt (`local_prefill_thrash_cooldown_seconds`) |
+| `watchdog_terminal` | `watchdog_terminal` | The prefill watchdog released this request's dispatch before its first byte; local is terminal for that request/turn (`LP-0MXQ2WV9U0064JR1`). Keyed by the dispatch token, so a new request from the same session is governed only by the thrash cooldown |
 
 The refusal `503` carries the reason twice — as `X-Local-Dispatch-Reason` on the
 wire and as an in-process attribute on the response — so the fallback loop

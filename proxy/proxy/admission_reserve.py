@@ -287,6 +287,14 @@ LOCAL_FALLBACK_REASON_TOKENS: frozenset[str] = frozenset(
         # whole entry for every session.
         "post_deadline_terminal",
         "prefill_thrash_cooldown",
+        # Watchdog-terminal refusal (LP-0MXQ2WV9U0064JR1): the prefill watchdog
+        # released this request's dispatch before a first byte
+        # (``prefill_eta_exceeded`` / ``prefill_stalled`` /
+        # ``prefill_max_exceeded``). Local is terminal for that request/turn —
+        # a verdict on the request, not on local's health — so the refusal is a
+        # non-quarantining deferral. Mirrors
+        # ``router_helpers.LOCAL_GATE_REASON_WATCHDOG_TERMINAL``.
+        "watchdog_terminal",
         # Structural refusals.
         "local_only_no_local_route",
         "local_route_unavailable",

@@ -87,6 +87,10 @@ DOCUMENTED_EXIT_TOKENS = {
     # request already had a local dispatch cancelled post-deadline, so local is
     # terminal for it. A deferral, not a fault.
     "post_deadline_terminal",
+    # Watchdog-terminal refusal (LP-0MXQ2WV9U0064JR1): the prefill watchdog
+    # released this request's dispatch before a first byte, so local is
+    # terminal for that request/turn. A deferral, not a fault.
+    "watchdog_terminal",
     # Reason-scoped local 5xx release (LP-0MVWFKESK0005G61): the measured
     # cache-deficit abort detours the request without quarantining the entry.
     "measured_cache_deficit",

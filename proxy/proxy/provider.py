@@ -12103,6 +12103,14 @@ SKIP_REASON_POST_DEADLINE_TERMINAL = _canonical_local_fallback_reason(
 SKIP_REASON_PREFILL_THRASH_COOLDOWN = _canonical_local_fallback_reason(
     "prefill_thrash_cooldown"
 )
+#: Watchdog-terminal refusal token (LP-0MXQ2WV9U0064JR1): the prefill watchdog
+#: released this request's dispatch before its first byte, so local is terminal
+#: for that request/turn. Like the thrash-gate tokens it is a verdict on the
+#: request, not on local's health; spelled as a literal here (and in
+#: router_helpers, which owns the gate) so there is no new module import edge.
+SKIP_REASON_WATCHDOG_TERMINAL = _canonical_local_fallback_reason(
+    "watchdog_terminal"
+)
 
 #: Local-dispatch markers (``X-Local-Dispatch-Reason``) that name a *deferral*
 #: rather than a local fault, mapped to the skip/canonical reason token the
@@ -12112,7 +12120,19 @@ DEFERRABLE_LOCAL_DISPATCH_REASONS: dict[str, str] = {
     MEASURED_CACHE_DEFICIT_REASON: SKIP_REASON_MEASURED_CACHE_DEFICIT,
     "post_deadline_terminal": SKIP_REASON_POST_DEADLINE_TERMINAL,
     "prefill_thrash_cooldown": SKIP_REASON_PREFILL_THRASH_COOLDOWN,
+    # LP-0MXQ2WV9U0064JR1: a watchdog release is terminal for the owning
+    # request/turn, never evidence of a local fault.
+    "watchdog_terminal": SKIP_REASON_WATCHDOG_TERMINAL,
 }
+
+#: Local-dispatch markers that are terminal for the *originating request*: once
+#: one of these is seen, the local retry loops must not re-POST the same turn
+#: (LP-0MXQ2WV9U0064JR1). Mirrors the gate constant
+#: ``router_helpers.LOCAL_GATE_REASON_WATCHDOG_TERMINAL`` (spelled as a literal
+#: here for the same import-graph reason).
+TERMINAL_LOCAL_DISPATCH_MARKERS: frozenset[str] = frozenset(
+    {"watchdog_terminal"}
+)
 
 #: Local-route exits whose retry hint is a *real* availability expiry rather
 #: than the ETA formula (LP-0MVQ23B80009OZ9V AC1–AC4). An exit records the
@@ -16030,6 +16050,27 @@ def _local_dispatch_deferral_reason(
     if marker is None:
         return None
     return DEFERRABLE_LOCAL_DISPATCH_REASONS.get(marker)
+
+
+def _is_terminal_local_dispatch_response(response, provider_type: str) -> bool:
+    """True when *response* is a local deferrable 503 terminal for this turn.
+
+    LP-0MXQ2WV9U0064JR1: the watchdog released this request's dispatch before a
+    first byte; the router detour 503 and the dispatch gate's refusal both
+    carry the ``watchdog_terminal`` marker. Re-POSTing the same turn would
+    start a fresh long prefill, so the local retry loops stop here and let the
+    chain fall through to the next provider. Reason-scoped: another provider,
+    status or marker keeps the pre-change retry behaviour.
+    """
+    if provider_type != "local":
+        return False
+    try:
+        if int(getattr(response, "status_code", 0) or 0) != 503:
+            return False
+    except Exception:
+        return False
+    marker = admission_reserve.local_dispatch_reason(response)
+    return marker in TERMINAL_LOCAL_DISPATCH_MARKERS
 
 
 def _note_local_route_arm(
@@ -21453,7 +21494,13 @@ async def _proxy_with_fallback_cycle(
                     pass
                 # Optional local retry window for startup races where router/model
                 # is loaded but slot probes briefly report 0 available.
-                elif provider_type == "local" and local_slot_retry_attempts > 0:
+                elif (
+                    provider_type == "local"
+                    and local_slot_retry_attempts > 0
+                    and not _is_terminal_local_dispatch_response(
+                        response, provider_type
+                    )
+                ):
                     resolved_after_retry = False
                     for retry_idx in range(1, local_slot_retry_attempts + 1):
                         if local_slot_retry_delay_seconds > 0:
@@ -21597,7 +21644,14 @@ async def _proxy_with_fallback_cycle(
 
                 # Local 5xx can be transient right after startup (slot routing,
                 # backend warm-up). Retry local a few times before falling back.
-                if provider_type == "local" and int(response.status_code) >= 500 and local_slot_retry_attempts > 0:
+                if (
+                    provider_type == "local"
+                    and int(response.status_code) >= 500
+                    and local_slot_retry_attempts > 0
+                    and not _is_terminal_local_dispatch_response(
+                        response, provider_type
+                    )
+                ):
                     for retry_idx in range(1, local_slot_retry_attempts + 1):
                         if local_slot_retry_delay_seconds > 0:
                             await asyncio.sleep(local_slot_retry_delay_seconds)
@@ -21617,6 +21671,12 @@ async def _proxy_with_fallback_cycle(
                         response = retry_response
                         body_text = retry_body_text
                         if not _is_http_error_status(response.status_code):
+                            break
+                        # LP-0MXQ2WV9U0064JR1: a retry that comes back with the
+                        # terminal watchdog marker must not be re-POSTed again.
+                        if _is_terminal_local_dispatch_response(
+                            response, provider_type
+                        ):
                             break
 
                     if _is_model_loading_response(response, body_text):

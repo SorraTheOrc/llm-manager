@@ -462,6 +462,7 @@ from proxy.utils import (  # noqa: E402
 
 # Imports from sibling router helpers
 from .router_helpers import (  # noqa: E402  # noqa: E402, F401
+    LOCAL_GATE_REASON_WATCHDOG_TERMINAL,
     LOCAL_OCCUPANCY_DIVERGENCE_UNEXPLAINED,
     ClientDisconnectedDuringPrefillError,
     _apply_queue_wait_to_timeout,
@@ -514,6 +515,7 @@ from .router_helpers import (  # noqa: E402  # noqa: E402, F401
     _spawn_detached_release,
     _try_acquire_local_dispatch,
     _watchdog_prefill_abort_reason,
+    _watchdog_terminal_mark_for,
     flush_pending_stream_finish,
     is_usage_only_chunk,
     log_non_stream_usage,
@@ -3489,6 +3491,17 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         return _build_backend_error_response(
                             srv, path, session_id, session_created,
                             is_delta_request, session_fallback_reason,
+                            # LP-0MXQ2WV9U0064JR1: a watchdog prefill abort is
+                            # terminal for this request/turn, so name it with
+                            # the distinct marker — the provider chain then
+                            # classifies the detour as a non-quarantining
+                            # deferral and its local retry loops stop instead
+                            # of re-POSTing the same turn.
+                            local_dispatch_reason=(
+                                LOCAL_GATE_REASON_WATCHDOG_TERMINAL
+                                if _watchdog_abort_reason
+                                else None
+                            ),
                         )
                     upstream_status = response.status_code
                     upstream_content_type = response.headers.get(
@@ -5022,6 +5035,23 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         # domains). The generator's own ``finally`` already
                         # released the dispatch and closed the upstream stream.
                         _mark_local_dispatch_terminal(request)
+                        # LP-0MXQ2WV9U0064JR1: a first-iteration death caused by
+                        # a watchdog prefill abort carries the distinct terminal
+                        # marker (release-history attribution or the sweep's
+                        # dispatch-token marker), so the provider defers this turn
+                        # instead of quarantining local or re-POSTing it.
+                        _watchdog_detour_reason = None
+                        try:
+                            _watchdog_detour_reason = (
+                                _watchdog_prefill_abort_reason(
+                                    srv,
+                                    session_id,
+                                    endpoint=endpoint,
+                                    slot_id=slot_id,
+                                )
+                            )
+                        except Exception:
+                            _watchdog_detour_reason = None
                         try:
                             srv.logger.warning(
                                 "local_stream_pre_content_detour session=%s "
@@ -5037,6 +5067,20 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
                         return _build_backend_error_response(
                             srv, path, session_id, session_created,
                             is_delta_request, session_fallback_reason,
+                            # LP-0MXQ2WV9U0064JR1: when the stream death was a
+                            # watchdog prefill abort, name it with the distinct
+                            # terminal marker so the provider classifies the
+                            # detour as a non-quarantining deferral and its
+                            # local retry loops do not re-POST the same turn.
+                            local_dispatch_reason=(
+                                LOCAL_GATE_REASON_WATCHDOG_TERMINAL
+                                if (
+                                    _watchdog_detour_reason
+                                    or _watchdog_terminal_mark_for(request)
+                                    is not None
+                                )
+                                else None
+                            ),
                         )
                     return StreamingResponse(
                         _replay_primed_stream(

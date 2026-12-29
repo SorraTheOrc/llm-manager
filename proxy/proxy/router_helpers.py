@@ -2040,6 +2040,15 @@ _LOCAL_DISPATCH_TERMINAL_ATTR = "_local_dispatch_post_deadline_ts"
 #: request instead of quarantining the whole ``local`` entry for every session.
 LOCAL_GATE_REASON_POST_DEADLINE_TERMINAL = "post_deadline_terminal"
 LOCAL_GATE_REASON_PREFILL_THRASH_COOLDOWN = "prefill_thrash_cooldown"
+#: Watchdog-terminal refusal (LP-0MXQ2WV9U0064JR1): the sweep released this
+#: request's dispatch for a prefill abort (``prefill_eta_exceeded`` /
+#: ``prefill_stalled`` / ``prefill_max_exceeded``) before any client-visible
+#: byte. The sweep has no ``Request`` object, so the terminal state is recorded
+#: against the per-dispatch token the record and the request share (the
+#: per-turn id is recorded for logs only). Canonical token and **deferral** like
+#: the other gate reasons: a verdict on this request/prompt, never on local's
+#: health.
+LOCAL_GATE_REASON_WATCHDOG_TERMINAL = "watchdog_terminal"
 #: The session's own abandonment is still draining on its pinned slot
 #: (LP-0MVVEQW5Y00962T2 AC3, mechanism (c) from
 #: ``docs/dev/abandoned-prefill-release-cancel.md``): a retry must not be
@@ -2282,6 +2291,123 @@ def _local_dispatch_terminal_at(request) -> float | None:
     return value if isinstance(value, (int, float)) else None
 
 
+#: Bounded lifetime for a watchdog-terminal marker
+#: (LP-0MXQ2WV9U0064JR1). Long enough to outlive any in-request retry loop and
+#: the 120 s thrash cooldown, short enough that a recycled id cannot be
+#: refused indefinitely. The request-scoped attribute above is still the
+#: primary marker for paths that hold the ``Request``; this registry covers the
+#: watchdog sweep, which runs with only the dispatch record.
+_WATCHDOG_TERMINAL_TTL_SECONDS = 600.0
+
+#: Hard cap on retained marks so an arm storm cannot grow memory without
+#: bound. Pruning normally keeps the table far smaller.
+_WATCHDOG_TERMINAL_MAX_ENTRIES = 1024
+
+#: ``{("token", value): entry}`` — keyed by the per-dispatch token stamped on
+#: the owning request at acquisition (``request._local_dispatch_token``). The
+#: per-turn id is recorded in the entry for logs, but deliberately NOT used as
+#: a key: it is a per-request correlation id whose context can outlive the
+#: request, whereas the dispatch token is monotonic and never reused. Never
+#: keyed by session either: a new request from the same session has no token,
+#: so it is governed only by the existing prompt-scoped thrash cooldown (AC3).
+_watchdog_terminal_marks: dict[tuple[str, str], dict] = {}
+
+
+def _reset_watchdog_terminal_marks() -> None:
+    """Forget every watchdog-terminal marker (tests and process reset)."""
+    _watchdog_terminal_marks.clear()
+
+
+def _prune_watchdog_terminal_marks(now=None) -> None:
+    """Drop expired / overflow markers (bounded, fail-open)."""
+    try:
+        _now = time.monotonic() if now is None else float(now)
+        expired = [
+            key
+            for key, entry in _watchdog_terminal_marks.items()
+            if _now - float(entry.get("at", 0.0))
+            > _WATCHDOG_TERMINAL_TTL_SECONDS
+        ]
+        for key in expired:
+            _watchdog_terminal_marks.pop(key, None)
+        while len(_watchdog_terminal_marks) > _WATCHDOG_TERMINAL_MAX_ENTRIES:
+            _watchdog_terminal_marks.pop(
+                next(iter(_watchdog_terminal_marks)), None
+            )
+    except Exception:
+        pass
+
+
+def _mark_watchdog_dispatch_terminal(
+    record, *, session_key=None, reason=None, now=None
+) -> list[tuple[str, str]]:
+    """Record that *record*'s owning request is terminal for local dispatch.
+
+    Called by :func:`_cleanup_stale_local_dispatch` when the watchdog releases
+    an accepted dispatch for a prefill abort. Mirrors
+    :func:`_mark_local_dispatch_terminal` for the sweep, which has no
+    ``Request`` object in scope: the marker is keyed by the dispatch token
+    the record and its owning request share (``record["dispatch_token"]`` /
+    ``request._local_dispatch_token``). Only the record's own latest token is
+    keyed — never its sibling credits, which belong to other in-flight
+    requests on the shared session record. Session is deliberately not a key,
+    so a new request from the same session is never refused by this marker
+    (AC3). Bounded by TTL and size; never raises.
+    """
+    if not isinstance(record, dict):
+        return []
+    _now = time.monotonic() if now is None else float(now)
+    token = record.get("dispatch_token")
+    if token is None or not str(token).strip():
+        return []
+    keys: list[tuple[str, str]] = [("token", str(token).strip())]
+    entry = {
+        "at": _now,
+        "reason": reason,
+        "session": session_key or record.get("session"),
+        "turn": record.get("turn"),
+        "dispatch_token": token,
+    }
+    for key in keys:
+        _watchdog_terminal_marks[key] = entry
+    _prune_watchdog_terminal_marks(now=_now)
+    return keys
+
+
+def _watchdog_terminal_mark_for(request=None, *, now=None) -> dict | None:
+    """Return the live watchdog-terminal marker matching *request*, or ``None``.
+
+    Consults the marker keyed by the request's dispatch token (stamped at
+    acquisition). A request with no token (a new request from the same session,
+    or one that never acquired a dispatch) never matches. Expired entries are
+    pruned on read.
+    """
+    if request is None:
+        return None
+    try:
+        _now = time.monotonic() if now is None else float(now)
+    except Exception:
+        return None
+    try:
+        token = getattr(request, "_local_dispatch_token", None)
+    except Exception:
+        token = None
+    if token is None or not str(token).strip():
+        return None
+    key = ("token", str(token).strip())
+    entry = _watchdog_terminal_marks.get(key)
+    if not isinstance(entry, dict):
+        return None
+    try:
+        age = _now - float(entry.get("at", 0.0))
+    except (TypeError, ValueError):
+        return None
+    if age > _WATCHDOG_TERMINAL_TTL_SECONDS:
+        _watchdog_terminal_marks.pop(key, None)
+        return None
+    return entry
+
+
 def _local_dispatch_gate(
     srv,
     session_key,
@@ -2337,6 +2463,26 @@ def _local_dispatch_gate(
             entry,
         )
         return (True, LOCAL_GATE_REASON_POST_DEADLINE_TERMINAL, 0.0)
+    # LP-0MXQ2WV9U0064JR1: the watchdog sweep released this request's dispatch
+    # for a prefill abort. It has no Request object in scope, so it records the
+    # terminal state keyed by the dispatch token the request carries. Refuse it
+    # here too, with a terminal reason of its own, so the same request cannot
+    # re-dispatch locally from either the router choke point or the lease
+    # acquisition choke point.
+    watchdog_terminal = _watchdog_terminal_mark_for(request)
+    if watchdog_terminal is not None:
+        _log_local_dispatch_gate_skip(
+            srv,
+            session_key,
+            LOCAL_GATE_REASON_WATCHDOG_TERMINAL,
+            0.0,
+            entry,
+            decision=(
+                " watchdog_reason="
+                f"{watchdog_terminal.get('reason') or 'unknown'}"
+            ),
+        )
+        return (True, LOCAL_GATE_REASON_WATCHDOG_TERMINAL, 0.0)
     resolved_config = config if config is not None else _server_config_of(srv)
     remaining = _prefill_thrash_cooldown_remaining(
         session_key,
@@ -6337,15 +6483,16 @@ async def _try_acquire_local_dispatch(
         # token, which is what the release paths key on).
         return (True, None, 0, 1.0)
 
+    _thrash_fp = (
+        _prefill_thrash_fingerprint(body_json)
+        if isinstance(body_json, dict)
+        else None
+    )
     _gate_refused, _gate_reason, _gate_remaining = _local_dispatch_gate(
         srv,
         session_key,
         request=request,
-        fingerprint=(
-            _prefill_thrash_fingerprint(body_json)
-            if isinstance(body_json, dict)
-            else None
-        ),
+        fingerprint=_thrash_fp,
         entry="lease_acquire",
     )
     if _gate_refused:
@@ -6582,6 +6729,11 @@ async def _try_acquire_local_dispatch(
                     _own_turn = get_turn_id(request)
                     if _own_turn:
                         own_record["turn"] = _own_turn
+                    # LP-0MXQ2WV9U0064JR1: keep the prompt-scoped thrash key on
+                    # the record so a watchdog release arms the same cooldown
+                    # window the deadline/measured-abort detours arm.
+                    if _thrash_fp:
+                        own_record["prefill_thrash_fp"] = _thrash_fp
                 else:
                     dispatch_token = _new_dispatch_token()
                     _credit_taken = True
@@ -6614,6 +6766,10 @@ async def _try_acquire_local_dispatch(
                         # request context, so the turn cannot be read there).
                         "session": session_key,
                         "turn": get_turn_id(request) or "",
+                        # LP-0MXQ2WV9U0064JR1: the prompt-scoped thrash key
+                        # the watchdog sweep uses to arm the post-deadline
+                        # cooldown (the same digest the gate consults).
+                        "prefill_thrash_fp": _thrash_fp,
                         # LP-0MVYZEYZY003IQAH: per-dispatch identity so a late
                         # teardown/release can be scoped to its own dispatch
                         # instead of the shared session record.
@@ -9241,6 +9397,83 @@ def _watchdog_no_progress(srv, session_key: str, record: dict) -> bool:
     return _watchdog_release_reason(srv, record) is not None
 
 
+def _arm_watchdog_terminal_release(srv, session_key, record, reason) -> None:
+    """Make a watchdog-released dispatch terminal for its owning request.
+
+    LP-0MXQ2WV9U0064JR1. Called from the sweep's deferred watchdog release
+    loop for a *prefill abort* release (``prefill_eta_exceeded`` /
+    ``prefill_stalled`` / ``prefill_max_exceeded``) — the sweep is the only
+    release site with no ``Request`` object in scope, so it could not call
+    ``_mark_local_dispatch_terminal`` directly. Two effects, mirroring the
+    router's deadline and measured-abort detours:
+
+    * record a dispatch-token-keyed terminal marker (consulted by
+      ``_local_dispatch_gate``) so the same request cannot re-acquire a local
+      lease;
+    * arm the existing post-deadline thrash cooldown, scoped to the prompt that
+      failed (``prefill_thrash_fp``), so a *new* request from the same session
+      is governed by the cooldown rather than a permanent lock (AC3).
+
+    Fail-soft: observability or a malformed record must never fail a release.
+    """
+    if not isinstance(record, dict):
+        return
+    try:
+        if reason not in WATCHDOG_PREFILL_ABORT_REASONS:
+            return
+    except Exception:
+        return
+    try:
+        keys = _mark_watchdog_dispatch_terminal(
+            record, session_key=session_key, reason=reason
+        )
+    except Exception:
+        keys = []
+    try:
+        config = _server_config_of(srv)
+        fingerprint = record.get("prefill_thrash_fp")
+        # Only arm the prompt-scoped window when the record carries the prompt
+        # fingerprint. Arming without one would create the session-wide
+        # fallback window and refuse unrelated prompts from this session
+        # (contradicting AC3). A legacy/hand-built record without the field
+        # keeps the pre-change behaviour (terminal marker only).
+        if fingerprint:
+            deadline = _record_prefill_thrash_cooldown(
+                session_key,
+                config,
+                tokens=record.get("estimated_tokens"),
+                fingerprint=fingerprint,
+                reason="prefill_thrash_cooldown",
+            )
+            if deadline > 0:
+                try:
+                    _turn = record.get("turn")
+                    srv.logger.info(
+                        "prefill_thrash_cooldown_started session=%s "
+                        "cooldown_s=%.0f watchdog_reason=%s%s",
+                        session_key if session_key else "unknown",
+                        _get_prefill_thrash_cooldown_seconds(config),
+                        reason,
+                        f" turn={_turn}" if _turn else "",
+                    )
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        srv.logger.info(
+            "local_dispatch_watchdog_terminal session=%s reason=%s turn=%s "
+            "markers=%d → local terminal for this request; thrash cooldown "
+            "armed",
+            session_key if session_key else "unknown",
+            reason,
+            record.get("turn") or "unknown",
+            len(keys),
+        )
+    except Exception:
+        pass
+
+
 async def _cleanup_stale_local_dispatch(srv) -> int:
     """Remove stale lease records from *local_dispatch_records*.
 
@@ -9994,6 +10227,13 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                     pass
                 _pop_prefill_marker(srv, session_key)
                 continue
+            # LP-0MXQ2WV9U0064JR1: a prefill-abort watchdog release makes the
+            # owning request terminal for local (token/turn-keyed marker, since
+            # the sweep holds no Request) and arms the post-deadline thrash
+            # cooldown the deadline/measured-abort detours arm.
+            _arm_watchdog_terminal_release(
+                srv, session_key, released_record, watchdog_reason
+            )
             _record_local_eviction(
                 srv,
                 session_key,
