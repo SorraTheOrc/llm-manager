@@ -17577,6 +17577,258 @@ def _remote_chain_has_capacity(
     return False
 
 
+# ===================================================================
+# No-remote window: bound the hold on locally-refused work
+# (LP-0MXQ2SODZ008VKNP, parent epic AC5)
+#
+# ``_residual_chain_verdict`` above answers "is this chain provably dead?" from
+# the *skip vocabulary* alone, so a chain whose remotes are unavailable for a
+# reason outside that closed set (a cooldown, a mixed shape, a request whose
+# skips were never recorded) keeps the 300 s hold. For work local admission has
+# ALREADY refused that is the wrong question: when no remote can take the
+# request and no remote reopens inside the hold budget, the next cycle re-refuses
+# locally, so every cycle costs the client 300 s of occupancy and produces the
+# same refusal (measured in the 2026-12-16 no-remote window: 3 cycles = 720 s).
+#
+# This verdict asks the narrower question the hold actually needs — can any wait
+# inside the budget restore *somewhere* to serve? — and only for the requests
+# whose local outcome no wait can heal (a property of the prompt, or a terminal
+# local abort). A healable local outcome, a remote with capacity, or a remote
+# reopening inside the budget all keep today's hold untouched.
+# ===================================================================
+
+#: ``request.state`` attribute carrying the no-remote local-refusal hold-skip
+#: verdict (LP-0MXQ2SODZ008VKNP). Deliberately separate from
+#: ``_CHAIN_FAIL_FAST_STATE_ATTR``: that verdict also REPLACES the exhaustion
+#: body with a planned-unavailable 503, while this one only refuses the hold and
+#: leaves the honest local refusal — with its own retry story — in place.
+_CHAIN_HOLD_SKIP_STATE_ATTR = "chain_hold_skip_verdict"
+
+#: The one reason token the chain-end line uses for this verdict (AC5).
+CHAIN_HOLD_SKIP_NO_REMOTE_LOCAL_REFUSAL = "no_remote_local_refusal"
+
+
+def _set_chain_hold_skip_verdict(request, verdict: dict | None) -> None:
+    """Stamp (or clear) the hold-skip verdict on the request (fail-open)."""
+    try:
+        setattr(request.state, _CHAIN_HOLD_SKIP_STATE_ATTR, verdict)
+    except Exception:
+        pass
+
+
+def _get_chain_hold_skip_verdict(request) -> dict | None:
+    """Return the hold-skip verdict stamped on *request*, or ``None``."""
+    if request is None:
+        return None
+    try:
+        verdict = getattr(request.state, _CHAIN_HOLD_SKIP_STATE_ATTR, None)
+    except Exception:
+        return None
+    return verdict if isinstance(verdict, dict) else None
+
+
+def _chain_hold_budget_seconds(config: dict | None) -> float:
+    """Longest a request can be held across all cycles (``math.inf`` = unbounded).
+
+    Mirrors the two bounds :func:`_run_chain_cycles` applies — the cycle
+    product ``chain_hold_seconds * chain_hold_max_cycles`` and the cumulative
+    ``chain_hold_total_seconds`` — taking the tighter of the two. ``max_cycles
+    == 0`` means an unbounded number of cycles, so no reopening instant can be
+    "beyond the budget" and the hold stays available.
+    """
+    config = config or {}
+    hold = _get_chain_hold_seconds(config)
+    cycles = _get_chain_hold_max_cycles(config)
+    if not cycles:
+        return math.inf
+    budget = hold * cycles
+    total = _get_chain_hold_total_seconds(config)
+    if total > 0:
+        budget = min(budget, total)
+    return float(budget)
+
+
+def _local_refusal_no_wait_can_heal(attempts: list | None) -> str | None:
+    """Return the local refusal reason when no local wait can change it.
+
+    Two shapes qualify (LP-0MXQ2SODZ008VKNP AC1):
+
+    - a **request-property refusal** — an admission reject whose reason is in
+      :data:`NOT_TIME_RETRYABLE_REFUSAL_REASONS` (the prompt is over the flat
+      cold-prefill cap, over the deadline capacity or will not fit a KV slot);
+    - a **terminal local abort** — a local attempt carrying a non-retryable 4xx
+      (the same test :func:`_attempt_is_terminal_request_scoped` applies to a
+      remote attempt).
+
+    Everything else returns ``None``: an ETA/occupancy/lease refusal is a
+    *capacity* verdict on local, and local capacity frees up on its own, so a
+    hold can still produce service (AC2).
+    """
+    reject = _local_admission_reject_payload(attempts)
+    if reject is not None:
+        reason = str(reject.get("reason") or "")
+        return reason if reason in NOT_TIME_RETRYABLE_REFUSAL_REASONS else None
+    for attempt in attempts or []:
+        if not isinstance(attempt, dict):
+            continue
+        if str(attempt.get("type", "")) != "local":
+            continue
+        if _attempt_is_terminal_request_scoped(attempt):
+            return str(
+                attempt.get("reason") or attempt.get("error") or "local_terminal_abort"
+            )
+    return None
+
+
+def _remote_reopening_seconds(
+    provider_cfg: dict, config: dict | None = None
+) -> float | None:
+    """Seconds until *provider_cfg* can serve again, or ``None`` when unknown.
+
+    The soonest of the waits this entry's own gates report — cooldown, pending
+    usage-limit reset, quota window rollover, next ``available_times`` window.
+    A gate with nothing to report contributes nothing; when no positive wait is
+    derivable the answer is ``None`` (**unknown**), because a missing timer is
+    not proof that waiting cannot help (the fail-open direction every sibling
+    verdict in this module takes).
+    """
+    waits: list[float] = []
+    try:
+        cooldown_key = _entry_cooldown_key(provider_cfg)
+        if cooldown_key is not None:
+            waits.append(float(_provider_cooldown_remaining(cooldown_key)))
+        usage_key = _usage_limit_account_key(provider_cfg)
+        if usage_key:
+            waits.append(float(_usage_reset_remaining(usage_key)))
+        quota_wait = _quota_hard_stop_wait_seconds(provider_cfg, config)
+        if quota_wait and quota_wait > 0:
+            waits.append(float(quota_wait))
+        window_wait = _seconds_until_next_window(provider_cfg, config=config)
+        if window_wait and window_wait > 0:
+            waits.append(float(window_wait))
+    except Exception:
+        return None
+    positive = [w for w in waits if w > 0]
+    return min(positive) if positive else None
+
+
+def _no_remote_local_refusal_verdict(
+    request,
+    model_config: dict | None,
+    attempts: list | None,
+    config: dict | None = None,
+    budget_seconds: float | None = None,
+) -> dict | None:
+    """Return the hold-skip verdict when no wait can restore a destination.
+
+    Fires only when ALL of the following hold (LP-0MXQ2SODZ008VKNP AC1/AC2):
+
+    1. local refused this request in a way no wait can heal
+       (:func:`_local_refusal_no_wait_can_heal`);
+    2. no remote provider of the chain can serve it **now**
+       (:func:`_remote_chain_has_capacity`, the resolver's own predicate);
+    3. no remote reopens inside the hold budget — a genuine reopening instant
+       keeps the hold, an undecidable one fails open to it, and a chain with no
+       remote at all has nothing a wait can restore.
+
+    The verdict does NOT rewrite the response: the exhaustion tail already
+    answers a locally-refused request with the honest refusal and its retry
+    story (:func:`_build_exhausted_response` →
+    :func:`_build_local_admission_reject_response`), so the client keeps the
+    same body and timer and simply stops waiting 300 s per cycle for it
+    (AC3 — the pin-local builder is untouched).
+
+    Returns ``{"local_refusal", "remotes", "earliest_reopen_seconds", "blocked"}``
+    or ``None``.
+    """
+    reason = _local_refusal_no_wait_can_heal(attempts)
+    if reason is None:
+        return None
+    remotes = [
+        entry
+        for entry in ((model_config or {}).get("providers") or [])
+        if isinstance(entry, dict) and entry.get("type", "remote") == "remote"
+    ]
+    if remotes and _remote_chain_has_capacity(request, model_config, config):
+        # Somewhere to go now: a new cycle can be served remotely, so holding
+        # (and retrying) is the right answer.
+        return None
+    budget = (
+        _chain_hold_budget_seconds(config) if budget_seconds is None
+        else float(budget_seconds)
+    )
+    blocked: list[str] = []
+    earliest: float | None = None
+    for entry in remotes:
+        reopen = _remote_reopening_seconds(entry, config)
+        if reopen is None:
+            # Blocked for a reason with no derivable timer: unknown, so the hold
+            # stands rather than a guessed "waiting cannot help".
+            return None
+        if 0 < reopen <= budget:
+            # A capacity return inside the budget — exactly what a hold is for.
+            return None
+        name = str(entry.get("name", "unknown"))
+        blocked.append(f"{name}@{int(reopen)}")
+        if earliest is None or reopen < earliest:
+            earliest = reopen
+    return {
+        "local_refusal": reason,
+        "remotes": len(remotes),
+        "earliest_reopen_seconds": earliest,
+        "blocked": blocked,
+    }
+
+
+def _stamp_chain_hold_verdict(
+    request,
+    model_config: dict | None,
+    attempts: list | None,
+    config: dict | None = None,
+) -> dict | None:
+    """Compute and stamp the no-remote hold-skip verdict at the exhaustion tail.
+
+    Both routing cycles call this once they know the request is exhausted, so
+    the streaming and non-streaming holds read the same verdict (the stamp is
+    what makes :func:`_bounded_hold_seconds` refuse the hold). Returns the
+    verdict, or ``None`` when the hold stands.
+    """
+    verdict = _no_remote_local_refusal_verdict(request, model_config, attempts, config)
+    _set_chain_hold_skip_verdict(request, verdict)
+    return verdict
+
+
+def _log_chain_hold_skipped(path: str, verdict: dict) -> None:
+    """Log the chain-end line that names a skipped hold and its reason (AC5).
+
+    Same family as ``chain_planned_unavailable`` — one line per request, and it
+    says ``hold=skipped`` so an operator can tell "we answered the refusal at
+    once" from ``Chain exhausted ... holding`` without joining other lines.
+    """
+    try:
+        earliest = verdict.get("earliest_reopen_seconds")
+        retry_at = "unknown"
+        try:
+            if earliest is not None and float(earliest) > 0:
+                retry_at = _retry_at_isoformat(int(float(earliest)))
+        except (TypeError, ValueError):
+            retry_at = "unknown"
+        logger.info(
+            "chain_hold_skipped model=%s hold=skipped "
+            "reason=%s local_refusal=%s remotes=%s "
+            "earliest_reopen_s=%s retry_at=%s blocked=%s",
+            path,
+            CHAIN_HOLD_SKIP_NO_REMOTE_LOCAL_REFUSAL,
+            verdict.get("local_refusal"),
+            int(verdict.get("remotes") or 0),
+            "none" if earliest is None else int(float(earliest)),
+            retry_at,
+            ",".join(verdict.get("blocked") or []) or "none",
+        )
+    except Exception:
+        logger.debug("chain_hold_skipped logging failed", exc_info=True)
+
+
 def _with_retry_timing(
     response: Response, retry_after: int | None, config: dict | None = None
 ) -> Response:
@@ -17897,11 +18149,17 @@ def _bounded_hold_seconds(
     - ``None`` when the request carries a fail-fast verdict
       (LP-0MW0KZR7A003UFQK AC1): every provider of the residual chain is
       deterministically skipped or terminally refused, so no wait inside the
-      budget can change the outcome. ``request`` is optional for callers (and
-      tests) that bound a hold without one; an unstamped request keeps every
-      behaviour above byte-identically.
+      budget can change the outcome.
+    - ``None`` when the request carries the no-remote local-refusal verdict
+      (LP-0MXQ2SODZ008VKNP AC1): local refused this prompt in a way no wait can
+      heal and no remote can serve it, so the next cycle would only re-refuse.
+
+    ``request`` is optional for callers (and tests) that bound a hold without
+    one; an unstamped request keeps every behaviour above byte-identically.
     """
     if _get_chain_fail_fast_verdict(request) is not None:
+        return None
+    if _get_chain_hold_skip_verdict(request) is not None:
         return None
     retry_after = _exhaustion_retry_after(response)
     if retry_after is None:
@@ -18789,6 +19047,17 @@ async def _proxy_with_remote_fallback_cycle(
             path, _fail_fast, model_config=model_config, config=config
         )
         _fail_fast_retry = _fail_fast.get("retry_after_seconds")
+
+    # No-remote hold bound (LP-0MXQ2SODZ008VKNP AC1/AC5): when local already
+    # refused this request in a way no wait can heal and no remote can serve it
+    # (or reopen inside the hold budget), the next cycle would only re-refuse --
+    # stamp the verdict so _bounded_hold_seconds refuses the hold, and name the
+    # skipped hold in the log. The response body is untouched: the exhaustion
+    # tail still answers with the honest local refusal and its retry story.
+    _hold_skip = _no_remote_local_refusal_verdict(request, model_config, attempts, config)
+    _set_chain_hold_skip_verdict(request, _hold_skip)
+    if _hold_skip is not None:
+        _log_chain_hold_skipped(path, _hold_skip)
 
     # Distinguishable exhaustion: when time windows are the *only* reason no
     # provider could be used, surface a specific message instead of the generic
@@ -21929,6 +22198,17 @@ async def _proxy_with_fallback_cycle(
             path, _fail_fast, model_config=model_config, config=config
         )
         _fail_fast_retry = _fail_fast.get("retry_after_seconds")
+
+    # No-remote hold bound (LP-0MXQ2SODZ008VKNP AC1/AC5): when local already
+    # refused this request in a way no wait can heal and no remote can serve it
+    # (or reopen inside the hold budget), the next cycle would only re-refuse --
+    # stamp the verdict so _bounded_hold_seconds refuses the hold, and name the
+    # skipped hold in the log. The response body is untouched: the exhaustion
+    # tail still answers with the honest local refusal and its retry story.
+    _hold_skip = _no_remote_local_refusal_verdict(request, model_config, attempts, config)
+    _set_chain_hold_skip_verdict(request, _hold_skip)
+    if _hold_skip is not None:
+        _log_chain_hold_skipped(path, _hold_skip)
 
     # Distinguishable exhaustion: when time windows are the *only* reason no
     # provider could be used, surface a specific message instead of the generic

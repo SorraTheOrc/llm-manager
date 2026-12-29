@@ -6118,6 +6118,41 @@ known-until blocked, the pinned client receives the same
 instant) rather than a bare `429 Local admission refused` carrying an unrelated
 local-capacity timer.
 
+### The no-remote window: bounding the hold on locally-refused work
+
+(LP-0MXQ2SODZ008VKNP, parent epic LP-0MXQ2S74L0063ED9 AC5)
+
+The known-until verdict above is driven by the *skip vocabulary* alone, so a
+chain whose remotes are unavailable for any other reason — a cooldown, a mixed
+shape, a request whose skips were never recorded — keeps the 300 s hold. For
+work local admission has **already refused** that is the wrong question.
+Measured in the 2026-12-16 no-remote window: a request refused locally as
+`prefill_budget_exceeded` reached `All providers exhausted` and was then held
+for `chain_hold_seconds` (300 s) per cycle for up to `chain_hold_max_cycles`
+cycles — 720 s of client and session occupancy during which no local capacity
+was freed or used, and every cycle re-refused the same prompt.
+
+A second, narrower verdict therefore runs at the same exhaustion tail
+(`_no_remote_local_refusal_verdict`). It skips the hold only when **all** of:
+
+1. local refused the request in a way no wait can heal — a request-property
+   refusal (`prefill_budget_exceeded`, `context_too_large`,
+   `prefill_eta_exceeds_capacity`) or a terminal local abort (a non-retryable
+   4xx from the local entry);
+2. no remote provider of the chain can serve it now (`_remote_chain_has_capacity`,
+   the resolver's own predicate);
+3. no remote reopens inside the hold budget — a genuine reopening instant keeps
+   the hold, an undecidable one fails open to it, and a local-only chain has
+   nothing a wait can restore.
+
+The response body is untouched: the exhaustion tail still answers a
+locally-refused request with the honest refusal and its retry story
+(`_build_local_admission_reject_response`), so the client keeps the same status,
+`Retry-After` and `retryable` flag and simply stops waiting 300 s per cycle for
+it. Pin-local refusals, remote cooldown/window holds with a real reopening
+instant and every healable local outcome (ETA, occupancy, lease) keep their
+existing behaviour.
+
 ### Fail-open
 
 Any unparseable `available_times` window, missing reset instant, unknown gate
@@ -6137,6 +6172,16 @@ chain_planned_unavailable model=plan retry_at=2026-10-31T10:00:00Z retry_after=6
 The `proxy-usage-analysis` report classifies this line distinctly from
 `Chain exhausted ... holding` ("Chain-end outcomes"), and never counts a
 fail-fast as hold latency.
+
+The no-remote hold bound (LP-0MXQ2SODZ008VKNP) logs its own one-line equivalent,
+naming the refusal and the soonest blocked remote:
+
+```
+chain_hold_skipped model=plan hold=skipped reason=no_remote_local_refusal local_refusal=prefill_budget_exceeded remotes=2 earliest_reopen_s=3600 retry_at=2026-12-16T09:15:24Z blocked=munitoai-free@3600,opencode-go-3@7200
+```
+
+A `chain_hold_skipped` line is the counterpart of a skipped `Chain exhausted ...
+holding` line: it must never be counted as hold latency.
 
 ### Operator decision: defer and report, never paper over the gap
 
