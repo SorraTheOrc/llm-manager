@@ -336,7 +336,8 @@ may be released, with its own countable reason
    68 of 78 never-started events (87.2 %) carry `slot_id=unknown`, so V3 cannot
    measure this fix's effect on the population it is about. Per the plan's scope
    note, that gap is raised as a `discovered-from` item on this work item rather
-   than absorbed here.
+   than absorbed here — it is epic `LP-0MX92P9SU004RBO7`, closed out by § 8 (the
+   resolver and the reason vocabulary) and § 9 (the measurement record).
 5. **No behaviour change.** `git diff --stat` over `proxy/proxy/` is empty; the
    change is one read-only analyser under `proxy/scripts/`, its tests, this
    document and its dataset (AC4).
@@ -397,4 +398,186 @@ positional parser for the old prefix is unaffected. A record that already
 carries a real `slot_id` (or resolves one from either step) emits no
 `slot_id_unavailable_reason` key at all. Resolution is observability-only:
 the eviction reason, outcome counter and boolean return are unchanged.
+
+**How the improvement is measured** — the before baseline, the exact
+post-deploy procedure and what only a post-deploy window can prove — is § 9.
+
+## 9. Slot attribution on the eviction line — the measurement record
+
+**Work item:** LP-0MXAZMGV3008GBQ7 (epic `LP-0MX92P9SU004RBO7` slice C5 — the
+terminal docs slice of the attribution chain). § 8 records **what** the
+eviction line emits now; this section records **how the improvement is
+measured**: the committed before baseline, the reproducible post-deploy
+procedure, and an explicit statement of what only a post-deploy window can
+prove. It serves the parent's AC2 (no behaviour change without its own restart)
+and AC3 (before/after figures committed).
+
+### 9.1 The append-only log contract — why the reading must be prospective
+
+Three facts fix the shape of the measurement, and none of them is a matter of
+effort:
+
+1. **Log lines are append-only.** The resolver writes the resolved slot id back
+   onto the *dispatch record* at release time and appends
+   `slot_id_unavailable_reason=` **after every pre-existing key** (§ 8), so no
+   historical line is rewritten and no historical line ever gains the key after
+   the fact. A re-run over the historical W4 corpus therefore reproduces the
+   pre-change count of **68** exactly: those events were written before the
+   change existed.
+2. **Step 1 is not back-testable offline.** The corpus carries only aggregate
+   `status_request` counts (`available_slots`, `measured_in_flight_requests`,
+   `owner_session_at_release`), not the per-slot session map
+   (`proxy.session._slot_owners`) that the registry step reads, so the
+   resolution outcome of a historical event cannot be reconstructed from the
+   log alone.
+3. **The W4 corpus has rotated out of the live log directory.** As of
+   2026-12-29 every `proxy.log*` under `/var/log/llama-proxy` begins on or after
+   **2026-12-22**; the W4 window (`2026-12-02 21:45:00` → `2026-12-03
+   21:45:00`) is no longer re-readable from live logs, so the committed dataset
+   (§ 1) is the only surviving record of the before window.
+
+The only physically valid reading of AC3 is therefore **prospective**:
+*before* = the committed W4 baseline in § 9.2; *after* = the same analyser over
+a fresh restart-free 24 h window captured after this change's **own** restart.
+This is recorded as a documented assumption on the parent (Appendix Q); if the
+producer intended a literal historical back-test, the slice changes to an
+offline-simulation item and the producer should say so at review.
+
+### 9.2 The before baseline (committed, W4 24 h)
+
+Recorded verbatim from [`never-started-mechanism-w4-24h.json`](never-started-mechanism-w4-24h.json)
+(window `2026-12-02 21:45:00` → `2026-12-03 21:45:00`, exactly 24.000 h,
+restart-free; producing command in § 1):
+
+| Before figure | Value | Dataset path |
+|---|---|---|
+| never-started events (`task_started=no`) | **78** | `population.never_started` |
+| **unattributable** (`slot_id=unknown`) | **68** — **87.2 %** of the class | `population.unattributable_never_started`, `by_bucket.unattributable_slot.events` |
+| attributable (`slot_id` 0 or 1) | **10** — 12.8 % | `population.evidenced_never_started`, `by_bucket.evidenced_never_started.events` |
+| unattributable stall | 2 641.9 s (user 1 583.3 s = 65.971 s/h) | `by_bucket.unattributable_slot` |
+| attributable stall | 1 148.9 s (user 599.4 s = 24.975 s/h) | `by_bucket.evidenced_never_started` |
+
+Reproducible from the committed dataset alone, with no log access at all:
+
+```bash
+jq '.population.never_started,
+    .population.unattributable_never_started,
+    .population.evidenced_never_started' \
+   docs/dev/never-started-mechanism-w4-24h.json
+# 78
+# 68
+# 10
+```
+
+**The baseline dataset predates the analyser's `slot_id_resolution` block**
+(C4, `LP-0MXAZMDXX000OAD7`), so it carries no such key. Deriving that block
+from the committed per-event records (`events[].slot_id`,
+`events[].facts.slot_id_unavailable_reason`) gives **10 resolved / 0 countably
+unattributable / 68 blind** — the whole unattributable population is *blind*
+(no reason key on a pre-change line), which is exactly the state the change
+removes. That is a **derivation from the committed dataset, not a fresh
+measurement**, and it is labelled as such here.
+
+### 9.3 The post-deploy procedure (exact and reproducible)
+
+Prerequisites, all of them physical:
+
+- the attribution change (C2 `LP-0MXAZM61U009P655`, C3 `LP-0MXAZM94X00507Z2`)
+  is **deployed**, and it takes **its own restart** — parent AC2 and the epic's
+  one-behaviour-change-per-restart rule (`LP-0MWM0B7IQ008W2FP`); the rule is
+  stated in `docs/dev/measurement-windows.md` § 1;
+- the window is **restart-free and exactly 24 h**, the same length and
+  definition as W4: the anchor is the restart that loaded the change, the window
+  starts at the first whole minute after it, and any subsequent
+  `Starting LLama Proxy Server` marker inside it re-anchors the window
+  (`docs/dev/measurement-windows.md` § 1);
+- no other abort-path behaviour change lands inside that window — a second
+  change would confound the before/after pair.
+
+Run the analyser over that window — the same script, the same parsers and the
+same window length as the baseline:
+
+```bash
+python3 proxy/scripts/analyse_never_started_mechanism.py \
+  --start "<window start, UTC>" --end "<window end, UTC>" \
+  --json --output docs/dev/never-started-mechanism-postdeploy-24h.json
+```
+
+Then compare the two datasets on the AC3 headline and on the resolution split:
+
+```bash
+jq '{window:              .window,
+     never_started:       .population.never_started,
+     unattributable:      .population.unattributable_never_started,
+     slot_id_resolution:  .slot_id_resolution}' \
+   docs/dev/never-started-mechanism-postdeploy-24h.json
+```
+
+| AC3 comparison | before (committed W4) | after (post-deploy run) |
+|---|---|---|
+| `population.unattributable_never_started` — **the AC3 headline** | 68 of 78 (87.2 %) | *(filled from the post-deploy dataset)* |
+| `slot_id_resolution.resolved_slot_id` | 10 (derived, § 9.2) | |
+| `slot_id_resolution.countably_unattributable` | 0 (derived) | |
+| `slot_id_resolution.blind_no_reason_emitted` | 68 (derived) | expected **0** in a post-change window |
+
+Two honesty notes bound what the headline can claim:
+
+1. **`unattributable_never_started` falls only by the *resolved* fraction.** Its
+   meaning is deliberately unchanged (events with no slot id — C4 keeps it
+   identical so the pair stays comparable). C3 makes a residual absence
+   *countable*; it does not by itself lower the count. Only steps 1 and 2 of § 8
+   — a live registry assignment, or an unambiguous single processing slot — move
+   an event out of the unattributable population. The after figure is therefore
+   reported as a **pair**: the headline count *and* the `slot_id_resolution`
+   split, where `blind_no_reason_emitted → 0` is what the change guarantees and
+   the resolved count is what the workload decides.
+2. **The after dataset is self-checking.** The analyser asserts
+   `resolved + countably unattributable + blind == never_started_total` and
+   refuses to publish an inconsistent dataset (the same assert style as the
+   budget-ordering check, § 6.2), so a post-deploy run cannot silently mix
+   pre-change and post-change lines.
+
+### 9.4 What only the post-deploy window can prove
+
+**No after figure is claimed from the pre-change corpus, and none can be.** The
+after figure requires this change's own restart (parent AC2) and belongs to the
+epic's never-started validation window **`LP-0MWM0CRPQ000E2LJ`** — the natural
+host, being a restart-free window whose anchor names the deploy. Until such a
+window closes restart-free and the analyser is run over it, the honest statement
+is:
+
+> The before baseline is **68 of 78 never-started events (87.2 %) carrying
+> `slot_id=unknown`**. The post-deploy improvement is **unmeasured** — neither
+> zero nor proven. § 8 guarantees that a post-change unattributable line now
+> states *why* it could not be attributed; whether the count itself falls
+> materially is a question only a post-restart window can answer.
+
+`LP-0MWM0CRPQ000E2LJ`'s declared 7-day arm is already **void** (truncated at
+23 h 01 m by unattributed restarts — `docs/dev/abort-class-closure-verdict.md`
+§ 0.1), so the after figure needs a **new arm** opened by this change's own
+attributed restart
+(`start-proxy.sh --restart --reason "LP-0MXAZMGV3008GBQ7: slot attribution on
+the eviction line"`, per `docs/dev/measurement-windows.md` § 1) before any after
+figure exists.
+
+### 9.5 Observability-only (parent AC2)
+
+The change is **observability-only**: it changes what the eviction *line says*,
+not what the proxy *decides*.
+
+- **No eviction decision changes.** The eviction reason, the outcome counter and
+  the boolean return of the eviction sink are untouched (§ 8); neither resolver
+  step raises, and no upstream `/slots` call is made on the eviction path.
+- **No threshold changes.** The queue-wait budget
+  (`local_dispatch_queue_wait_budget_seconds = 45`, § 6.1), the contention
+  budget, the prefill deadline and every hard backstop keep their values.
+- **No configuration value changes.** The three attribution commits
+  (`6816f4fcb`, `77a878e01`, `32b10d07d`) touch only
+  `proxy/proxy/admission_events.py`, `proxy/proxy/observability.py`,
+  `proxy/scripts/analyse_never_started_mechanism.py`, their tests and this
+  document — no `proxy/config.yaml` edit.
+- **One change per restart.** The change deploys alone, in its own attributed
+  restart, so its own measurement window can be opened — which is precisely why
+  § 9.3 cannot reuse the W4 corpus and why § 9.1's prospective reading is not a
+  shortcut but the only available one.
 
