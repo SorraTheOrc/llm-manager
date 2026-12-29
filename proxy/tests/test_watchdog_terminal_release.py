@@ -626,3 +626,66 @@ async def test_router_watchdog_detour_response_carries_the_marker(monkeypatch):
         == helpers.LOCAL_GATE_REASON_WATCHDOG_TERMINAL
     )
     assert helpers._local_dispatch_terminal_at(request) is not None
+
+
+# ---------------------------------------------------------------------------
+# AC5 — the terminal release, cooldown arm and refusal are attributable in logs
+# ---------------------------------------------------------------------------
+
+
+def _rendered_lines(logger_mock) -> list[str]:
+    lines: list[str] = []
+    for call in getattr(logger_mock, "info", MagicMock()).call_args_list:
+        args = getattr(call, "args", ())
+        if not args:
+            continue
+        template = str(args[0])
+        try:
+            lines.append(template % tuple(args[1:]))
+        except (TypeError, ValueError):
+            lines.append(template)
+    return lines
+
+
+@pytest.mark.asyncio
+async def test_watchdog_terminal_release_is_attributable_in_the_log(clock):
+    """AC5: the release, cooldown arm and gate refusal each name their cause.
+
+    The log tokens are what a post-change window measurement joins on:
+    ``local_dispatch_watchdog_terminal`` for the release, the existing
+    ``prefill_thrash_cooldown_started`` for the arming, and the gate's
+    ``routing_skip_local ... reason=watchdog_terminal watchdog_reason=...``.
+    """
+    srv = _server_stub(clock)
+    srv.local_dispatch_records[SESSION] = _active_eta_record(clock.now)
+
+    await _release_by_watchdog(srv)
+    info_lines = _rendered_lines(srv.logger)
+
+    assert any(
+        "local_dispatch_watchdog_terminal" in line
+        and "reason=prefill_eta_exceeded" in line
+        and f"turn={TURN}" in line
+        for line in info_lines
+    ), info_lines
+    assert any(
+        "prefill_thrash_cooldown_started" in line
+        and "watchdog_reason=prefill_eta_exceeded" in line
+        and f"turn={TURN}" in line
+        for line in info_lines
+    ), info_lines
+
+    helpers._local_dispatch_gate(
+        srv,
+        SESSION,
+        request=_request(),
+        config=srv.config,
+        fingerprint=_prompt_fp(),
+    )
+    info_lines = _rendered_lines(srv.logger)
+    assert any(
+        "routing_skip_local" in line
+        and "reason=watchdog_terminal" in line
+        and "watchdog_reason=prefill_eta_exceeded" in line
+        for line in info_lines
+    ), info_lines
