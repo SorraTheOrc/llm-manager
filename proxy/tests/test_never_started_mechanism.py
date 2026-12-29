@@ -17,7 +17,16 @@ admission view. The tests pin the *contract*, not the implementation:
   inferred);
 - the budget decision must satisfy the ordering the startup assert enforces
   (30 s < 45 s < 90 s < 840 s < 900 s) and record the producer's operational
-  definition of "backend started".
+  definition of "backend started";
+- the never-started population splits into *resolved* slot ids, *countably
+  unattributable* events (an explicit ``slot_id_unavailable_reason=``) and
+  *blind* events (no reason emitted — a pre-change line), the three summing
+  exactly to the never-started total (LP-0MXAZMDXX000OAD7);
+- a re-run over the committed W4 corpus (the raw eviction lines quoted in
+  ``docs/dev/never-started-mechanism-w4-24h.json``) reproduces the 78/68
+  baseline with every unattributable event still blind: the pre-change corpus
+  carries no reason field, so the analyser never retroactively "improves" a
+  historical figure.
 """
 
 from __future__ import annotations
@@ -32,6 +41,16 @@ import pytest
 
 WINDOW_START = datetime(2026, 12, 1, 0, 0, 0)
 WINDOW_END = datetime(2026, 12, 1, 1, 0, 0)
+
+#: The committed W4 window (LP-0MXAZMDXX000OAD7 AC) and its published dataset.
+W4_START = datetime(2026, 12, 2, 21, 45, 0)
+W4_END = datetime(2026, 12, 3, 21, 45, 0)
+W4_DATASET = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "dev"
+    / "never-started-mechanism-w4-24h.json"
+)
 
 
 def _view(ts, *, available="1", unknown="false", stale="false", in_flight="1",
@@ -106,6 +125,42 @@ FIXTURE_LINES = [
 ]
 
 
+#: Attribution fixture (LP-0MXAZMDXX000OAD7): one resolved slot, one
+#: *countably unattributable* eviction (slot unknown **with** an explicit
+#: ``slot_id_unavailable_reason=`` from the closed C3 vocabulary) and one
+#: *blind* eviction (slot unknown, no reason emitted — a pre-change line).
+#: The countable event's view is withheld, so only the explicit-reason
+#: preference can distinguish it from the blind one in ``facts``.
+ATTRIBUTION_FIXTURE_LINES = [
+    _view("2026-12-01 00:05:30,000", available="1", unknown="false", in_flight="1",
+          owner="u-resolved"),
+    "2026-12-01 00:06:00,000 - WARNING - lease_released session=u-resolved reason=prefill_stalled "
+    "elapsed_s=30.0 stalled_for_s=30.0",
+    "2026-12-01 00:06:00,000 - ERROR - local_eviction_after_acceptance session=u-resolved "
+    "reason=prefill_stalled estimated_tokens=1000 new_tokens=0 eta_prefill_s=unknown "
+    "elapsed_s=30.0 slot_id=2 llama_task_id=unknown endpoint=local "
+    "llama_task_id_reason=task_id_not_started task_started=no progress_observed=no "
+    "queue_wait_s=unknown",
+    _view("2026-12-01 00:10:30,000", available="0", unknown="true", stale="true",
+          in_flight="1", owner="u-countable"),
+    "2026-12-01 00:11:00,000 - WARNING - lease_released session=u-countable reason=prefill_eta_exceeded "
+    "elapsed_s=30.0 stalled_for_s=30.0",
+    "2026-12-01 00:11:00,000 - ERROR - local_eviction_after_acceptance session=u-countable "
+    "reason=prefill_eta_exceeded estimated_tokens=1000 new_tokens=1000 eta_prefill_s=10.0 "
+    "elapsed_s=30.0 slot_id=unknown llama_task_id=unknown endpoint=local "
+    "slot_id_unavailable_reason=session_not_registered task_started=no "
+    "progress_observed=no queue_wait_s=unknown",
+    _view("2026-12-01 00:15:30,000", available="0", unknown="true", stale="true",
+          in_flight="1", owner="u-blind3"),
+    "2026-12-01 00:16:00,000 - WARNING - lease_released session=u-blind3 reason=prefill_eta_exceeded "
+    "elapsed_s=30.0 stalled_for_s=30.0",
+    "2026-12-01 00:16:00,000 - ERROR - local_eviction_after_acceptance session=u-blind3 "
+    "reason=prefill_eta_exceeded estimated_tokens=1000 new_tokens=1000 eta_prefill_s=10.0 "
+    "elapsed_s=30.0 slot_id=unknown llama_task_id=unknown endpoint=local task_started=no "
+    "progress_observed=no queue_wait_s=unknown",
+]
+
+
 @pytest.fixture(name="script")
 def _script():
     """Import the analyser from ``proxy/scripts`` (no package there)."""
@@ -125,6 +180,17 @@ def _report(script):
 @pytest.fixture(name="by_session")
 def _by_session(report):
     return {row["session"]: row for row in report["events"]}
+
+
+@pytest.fixture(name="attribution_report")
+def _attribution_report(script):
+    evidence = script.parse_evidence(
+        list(ATTRIBUTION_FIXTURE_LINES), WINDOW_START, WINDOW_END
+    )
+    log = script.residual.parse_window(
+        list(ATTRIBUTION_FIXTURE_LINES), WINDOW_START, WINDOW_END
+    )
+    return script.build_report(log, evidence, WINDOW_START, WINDOW_END, ["fixture"])
 
 
 def test_each_fixture_event_classifies_to_its_mechanism(by_session):
@@ -222,6 +288,120 @@ def test_report_is_json_serialisable_and_commands_are_recorded(script, report):
     assert blob  # serialises without error
 
 
+# ---------------------------------------------------------------------------
+# Attributable vs countable vs blind absence (LP-0MXAZMDXX000OAD7)
+# ---------------------------------------------------------------------------
+
+
+def test_slot_id_resolution_block_counts_the_three_ways(script, attribution_report):
+    resolution = attribution_report["slot_id_resolution"]
+    assert resolution["never_started_total"] == 3
+    assert resolution["resolved_slot_id"] == 1
+    assert resolution["countably_unattributable"] == 1
+    assert resolution["blind_no_reason_emitted"] == 1
+    assert resolution["by_unavailable_reason"] == {"session_not_registered": 1}
+    # the consistency assertion's contract, pinned from the outside: the three
+    # ways sum exactly to the never-started total
+    assert (
+        resolution["resolved_slot_id"]
+        + resolution["countably_unattributable"]
+        + resolution["blind_no_reason_emitted"]
+    ) == resolution["never_started_total"]
+
+
+def test_every_event_record_carries_the_reason_field(attribution_report):
+    by_session = {
+        row["session"]: row for row in attribution_report["events"]
+    }
+    assert "slot_id_unavailable_reason" in by_session["u-countable"]
+    assert by_session["u-countable"]["slot_id_unavailable_reason"] == (
+        "session_not_registered"
+    )
+    # a resolved slot carries no reason, and a pre-change line carries none
+    assert by_session["u-resolved"]["slot_id_unavailable_reason"] is None
+    assert by_session["u-blind3"]["slot_id_unavailable_reason"] is None
+
+
+def test_blind_classification_prefers_the_explicit_reason(attribution_report):
+    by_session = {
+        row["session"]: row for row in attribution_report["events"]
+    }
+    countable = by_session["u-countable"]
+    blind = by_session["u-blind3"]
+    # both are blind *mechanisms* on a withheld view, but the explicit reason
+    # keeps them distinguishable in facts
+    assert countable["mechanism"] == "blind_progress_signal"
+    assert blind["mechanism"] == "blind_progress_signal"
+    assert countable["facts"]["blind_evidence"] == (
+        "explicit_unavailable_reason:session_not_registered"
+    )
+    assert countable["facts"]["slot_id_unavailable_reason"] == (
+        "session_not_registered"
+    )
+    assert blind["facts"]["blind_evidence"] == "availability_withheld"
+    assert blind["facts"]["slot_id_unavailable_reason"] is None
+
+
+def test_unattributable_never_started_meaning_is_unchanged(attribution_report):
+    # still "events whose task id could not be attributed": the countable and
+    # blind events carry no task_id_reason, the resolved one does
+    assert attribution_report["population"]["unattributable_never_started"] == 2
+    assert attribution_report["population"]["evidenced_never_started"] == 1
+
+
+def test_resolution_assertion_catches_a_reason_on_a_resolved_slot(script):
+    # the proxy contract emits a reason only for slot_id=unknown; a resolved
+    # line carrying one is a data anomaly the sum assertion must refuse.
+    lines = [
+        _view("2026-12-01 00:05:00,000", available="1", owner="u-anomaly"),
+        "2026-12-01 00:06:00,000 - WARNING - lease_released session=u-anomaly "
+        "reason=prefill_stalled elapsed_s=30.0 stalled_for_s=30.0",
+        "2026-12-01 00:06:00,000 - ERROR - local_eviction_after_acceptance "
+        "session=u-anomaly reason=prefill_stalled estimated_tokens=1000 "
+        "new_tokens=0 eta_prefill_s=unknown elapsed_s=30.0 slot_id=5 "
+        "llama_task_id=unknown endpoint=local "
+        "slot_id_unavailable_reason=ambiguous_processing_slots "
+        "llama_task_id_reason=task_id_not_started task_started=no "
+        "progress_observed=no queue_wait_s=unknown",
+    ]
+    evidence = script.parse_evidence(lines, WINDOW_START, WINDOW_END)
+    log = script.residual.parse_window(lines, WINDOW_START, WINDOW_END)
+    with pytest.raises(AssertionError):
+        script.build_report(log, evidence, WINDOW_START, WINDOW_END, ["fixture"])
+
+
+def test_w4_corpus_rerun_reproduces_the_78_68_baseline(script):
+    # The raw W4 logs have rotated out; the committed dataset is the only
+    # surviving copy of the corpus, quoting every eviction line verbatim in
+    # facts.cites. Re-running the parse + resolution pipeline over those lines
+    # must reproduce the published baseline exactly: 78 never-started, 68
+    # unattributable, 10 resolved, and — because the pre-change corpus carries
+    # no reason field — all 68 still blind.
+    assert W4_DATASET.is_file(), f"committed W4 dataset missing: {W4_DATASET}"
+    dataset = json.loads(W4_DATASET.read_text())
+    lines = [
+        row["facts"]["cites"]["local_eviction_after_acceptance"]
+        for row in dataset["events"]
+    ]
+    assert len(lines) == 78
+    evidence = script.parse_evidence(lines, W4_START, W4_END)
+    log = script.residual.parse_window(lines, W4_START, W4_END)
+    report = script.build_report(log, evidence, W4_START, W4_END, ["w4-rerun"])
+    population = report["population"]
+    assert population["never_started"] == 78
+    assert population["unattributable_never_started"] == 68
+    resolution = report["slot_id_resolution"]
+    assert resolution["never_started_total"] == 78
+    assert resolution["resolved_slot_id"] == 10
+    assert resolution["countably_unattributable"] == 0
+    assert resolution["by_unavailable_reason"] == {}
+    assert resolution["blind_no_reason_emitted"] == 68
+    # and no event was retroactively given a reason it never had
+    assert all(
+        row["slot_id_unavailable_reason"] is None for row in report["events"]
+    )
+
+
 def test_empty_population_is_well_formed(script):
     report = script.build_report(
         script.residual.parse_window([], WINDOW_START, WINDOW_END),
@@ -231,6 +411,7 @@ def test_empty_population_is_well_formed(script):
         [],
     )
     assert report["population"]["never_started"] == 0
+    assert report["slot_id_resolution"]["never_started_total"] == 0
     assert report["dominant_mechanism"] in script.MECHANISMS
     # every mechanism row is well formed on an empty population
     for name in script.MECHANISMS:

@@ -72,6 +72,19 @@ Usage
         --json --output docs/dev/never-started-mechanism-w4-24h.json
 
 Without ``--json`` a short text summary is printed.
+
+Attributable vs countable vs blind absence (LP-0MXAZMDXX000OAD7)
+-----------------------------------------------------------------
+
+The never-started population is split three ways in the ``slot_id_resolution``
+block: events whose ``slot_id`` **resolved** to a slot, events that are
+*countably unattributable* (``slot_id=unknown`` **with** an explicit
+``slot_id_unavailable_reason=`` from the closed C3 vocabulary —
+``proxy/proxy/observability.py::SLOT_ID_UNAVAILABLE_REASONS``) and *blind*
+events (``slot_id=unknown`` with **no** reason emitted — a pre-change line).
+The three sum exactly to the never-started total (asserted at build time); a
+pre-change corpus therefore reports every unattributable event as blind, so a
+re-run can never retroactively "improve" a historical figure.
 """
 
 from __future__ import annotations
@@ -380,12 +393,17 @@ def _percentiles(values, points=(10, 25, 50, 75, 90)) -> dict:
     return out
 
 
-def classify(event, evidence: Evidence) -> tuple[str, dict]:
+def classify(event, evidence: Evidence, slot_unavailable_reason: str | None = None) -> tuple[str, dict]:
     """Return ``(mechanism, facts)`` for one never-started eviction.
 
     Precedence is fixed and explicit: proven queue evidence first, then a bound
     slot that never started, then the blind view. A record is never assigned
     the queue mechanism on the strength of a *withheld* ``available_slots=0``.
+
+    ``slot_unavailable_reason`` is the explicit C3 reason parsed from the
+    eviction line when ``slot_id`` stayed unknown (LP-0MXAZMDXX000OAD7): the
+    blind classification prefers it when present, so a countably
+    unattributable event stays distinguishable from a blind one in ``facts``.
     """
     start = event.dispatch_start
     views = [v for v in evidence.views if start <= v.ts <= event.ts]
@@ -393,6 +411,7 @@ def classify(event, evidence: Evidence) -> tuple[str, dict]:
         "dispatch_start": str(start),
         "release_ts": str(event.ts),
         "slot_id": event.slot_id,
+        "slot_id_unavailable_reason": slot_unavailable_reason,
         "task_id_reason": event.task_id_reason,
         "progress_observed": event.progress_observed,
         "measured_queue_wait_s": event.queue_wait_s,
@@ -458,6 +477,12 @@ def classify(event, evidence: Evidence) -> tuple[str, dict]:
         return MECHANISM_QUEUE, facts
     if event.task_id_reason == "task_id_not_started":
         return MECHANISM_ADMISSION, facts
+    if slot_unavailable_reason:
+        # LP-0MXAZMDXX000OAD7: the line stated *why* the slot is unknown — a
+        # countable absence, not blindness. Prefer it over the availability
+        # view so the two stay distinguishable in facts and diagnostics.
+        facts["blind_evidence"] = f"explicit_unavailable_reason:{slot_unavailable_reason}"
+        return MECHANISM_BLIND, facts
     if last.withholds_availability or last.proves_free_slot:
         facts["blind_evidence"] = (
             "availability_withheld"
@@ -528,6 +553,21 @@ def queue_latency(events, evidence: Evidence, budget_s: float, horizon_s: float 
 
 def _share(part: int, total: int) -> float:
     return round(part / total, 4) if total else 0.0
+
+
+def _slot_unavailable_reason(raw_eviction_line: str) -> str | None:
+    """Parse the trailing ``slot_id_unavailable_reason=`` key (LP-0MXAZMDXX000OAD7).
+
+    The key is emitted only when ``slot_id`` stayed unknown (slice C3), so a
+    pre-change line — or a resolved one — yields ``None``. Values are counted
+    as emitted: this read-only tool does not re-validate the closed
+    ``SLOT_ID_UNAVAILABLE_REASONS`` vocabulary, it reports what the line says.
+    """
+    if not raw_eviction_line:
+        return None
+    return residual._maybe_str(
+        residual.parse_fields(raw_eviction_line).get("slot_id_unavailable_reason")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -649,6 +689,51 @@ def summarise(rows, never_started, all_events, evidence: Evidence, hours: float)
         e for e in never_started if e.task_id_reason != "task_id_not_started"
     ]
 
+    # LP-0MXAZMDXX000OAD7: attributable vs countable vs blind absence. The
+    # reason is counted over *every* never-started event (the proxy contract
+    # emits it only for slot_id=unknown), so a resolved line carrying a reason
+    # would make the three counts overshoot the total — the assertion below
+    # refuses to publish an internally inconsistent dataset (same style as the
+    # budget-ordering check: the invariant is asserted, not merely reported).
+    resolved_slot_events = sum(
+        1 for _event, _mechanism, facts in rows if facts["slot_id"] is not None
+    )
+    reason_counts = Counter(
+        facts["slot_id_unavailable_reason"]
+        for _event, _mechanism, facts in rows
+        if facts.get("slot_id_unavailable_reason")
+    )
+    countably_unattributable = sum(reason_counts.values())
+    blind_no_reason = sum(
+        1
+        for _event, _mechanism, facts in rows
+        if facts["slot_id"] is None
+        and not facts.get("slot_id_unavailable_reason")
+    )
+    assert (
+        resolved_slot_events + countably_unattributable + blind_no_reason
+        == len(never_started)
+    ), (
+        "slot_id_resolution counts do not sum to the never-started total: "
+        f"{resolved_slot_events} resolved + {countably_unattributable} "
+        f"countably unattributable + {blind_no_reason} blind != "
+        f"{len(never_started)} (a reason on a resolved slot_id would mean a "
+        "line violating the emission contract)"
+    )
+    slot_id_resolution = {
+        "never_started_total": len(never_started),
+        "resolved_slot_id": resolved_slot_events,
+        "countably_unattributable": countably_unattributable,
+        "by_unavailable_reason": dict(sorted(reason_counts.items())),
+        "blind_no_reason_emitted": blind_no_reason,
+        "note": (
+            "resolved = slot_id known; countably unattributable = slot_id "
+            "unknown with an explicit slot_id_unavailable_reason (C3 "
+            "vocabulary); blind = slot_id unknown with no reason emitted "
+            "(a pre-change line). The three sum to never_started_total."
+        ),
+    }
+
     def bucket(population):
         counts = Counter(
             mechanism for event, mechanism, _facts in rows if event in population
@@ -711,6 +796,7 @@ def summarise(rows, never_started, all_events, evidence: Evidence, hours: float)
             "observable_with_status_sample": len(observable),
         },
         "dominant_mechanism": dominant,
+        "slot_id_resolution": slot_id_resolution,
         "mechanisms": mechanisms,
         "by_bucket": {
             "evidenced_never_started": bucket(evidenced),
@@ -782,8 +868,12 @@ def build_report(log, evidence: Evidence, start: datetime, end: datetime, argv=N
     never_started = [e for e in log.evictions if e.task_started is False]
     rows = []
     for event in never_started:
-        mechanism, facts = classify(event, evidence)
         text = evidence.raw_evictions.get((str(event.ts), event.session, event.reason), "")
+        # LP-0MXAZMDXX000OAD7: the countable-absence reason lives on the raw
+        # eviction line (slice C3 appends it as a trailing key only when the
+        # slot stayed unknown); parse it into the per-event record here.
+        slot_unavailable_reason = _slot_unavailable_reason(text)
+        mechanism, facts = classify(event, evidence, slot_unavailable_reason)
         facts["cites"] = {
             "lease_released": _release_cite(event, evidence),
             "local_eviction_after_acceptance": text,
@@ -819,7 +909,10 @@ def build_report(log, evidence: Evidence, start: datetime, end: datetime, argv=N
             "blind_progress_signal": (
                 "no queue evidence, no bound slot, and the availability view was "
                 "withheld (availability_unknown / slot_counts_stale) or reported "
-                "a free slot at the release instant"
+                "a free slot at the release instant; an explicit "
+                "slot_id_unavailable_reason on the line is preferred as the "
+                "blind evidence when present, marking a countable absence "
+                "rather than blindness"
             ),
             "unclassifiable": "no status_request sample inside the dispatch window",
             "withheld_zero": (
@@ -842,6 +935,7 @@ def build_report(log, evidence: Evidence, start: datetime, end: datetime, argv=N
             "estimated_tokens": event.estimated_tokens,
             "new_tokens": event.new_tokens,
             "slot_id": event.slot_id,
+            "slot_id_unavailable_reason": facts["slot_id_unavailable_reason"],
             "task_id_reason": event.task_id_reason,
             "progress_observed": event.progress_observed,
             "mechanism": mechanism,
@@ -941,6 +1035,14 @@ def text_summary(report: dict) -> str:
         f"({population['never_started_stall_seconds_per_hour']:.3f} s/h)",
         f"  evidenced           : {population['evidenced_never_started']:,}",
         f"  unattributable      : {population['unattributable_never_started']:,}",
+        "",
+        "slot id resolution",
+        "-" * 76,
+        f"resolved              : {report['slot_id_resolution']['resolved_slot_id']:,}",
+        f"countably unattrib.   : "
+        f"{report['slot_id_resolution']['countably_unattributable']:,} "
+        f"({', '.join(f'{key}={value}' for key, value in report['slot_id_resolution']['by_unavailable_reason'].items()) or 'no reasons emitted'})",
+        f"blind (no reason)     : {report['slot_id_resolution']['blind_no_reason_emitted']:,}",
         "",
         "mechanism                                    events   share    stall s   s/h",
         "-" * 76,
