@@ -2066,6 +2066,17 @@ DECODE_STALLED_REASON = "decode_stalled"
 #: ``prefill_*`` and ``decode_stalled`` vocabulary so the class is attributable.
 ACTIVE_NO_STREAMING_TOKEN_REASON = "active_no_streaming_token"
 
+#: Distinct release reason for an ``active`` dispatch record that a **fresh**
+#: ``/slots`` snapshot positively proves physically free (LP-0MXQ2WXYP0005OA1).
+#: The ``local_occupancy_divergence reason=llama_reports_free_slots`` signal
+#: names this shape: llama-server reports free slots while the lease gate still
+#: refuses because a stale active record keeps pinning it. When the snapshot is
+#: fresh, the record's assigned slot is not processing and the record shows no
+#: live streaming credit or progress, the sweep reconciles the record under
+#: this reason instead of leaving it to expire. Never fires on inconclusive or
+#: stale evidence, and never on a record with a live streaming token.
+SLOTS_PROVE_FREE_RECONCILE_REASON = "slots_prove_free"
+
 LOCAL_GATE_REASON_ABANDONED_DRAIN = "abandoned_slot_drain"
 
 #: The measured bound on the ``abandoned_slot_drain`` session deferral
@@ -9076,6 +9087,128 @@ def _streaming_reconcile_reason(
     return None
 
 
+def _get_slots_divergence_evidence_max_age_seconds(srv) -> float:
+    """Return the /slots divergence evidence bound in seconds (default 10).
+
+    LP-0MXQ2WXYP0005OA1: one configured bound governs the free-slot
+    reconciliation — how old a ``/slots`` detail snapshot may be and still
+    count as **fresh** positive evidence, and how long a record must already
+    have shown no progress before that evidence may release it (the
+    admit-to-first-byte guard). Configurable through
+    ``server.local_slots_divergence_evidence_max_age_seconds``; a
+    non-positive, non-finite or unparseable value falls back to the default.
+    """
+    try:
+        server_cfg = srv.config.get("server", {})
+        raw = server_cfg.get(
+            "local_slots_divergence_evidence_max_age_seconds", 10
+        )
+        value = float(raw) if raw is not None else 10.0
+    except Exception:
+        return 10.0
+    if not math.isfinite(value) or value <= 0:
+        return 10.0
+    return max(0.5, value)
+
+
+def _slots_free_divergence_evidence(
+    srv, record: dict, *, now: float | None = None
+) -> dict | None:
+    """Fresh /slots evidence that *record*'s assigned slot is physically free.
+
+    LP-0MXQ2WXYP0005OA1. Returns ``{"slot_id": int, "evidence_age_s": float}``
+    only when **every** freshness and liveness condition holds, so a stale
+    record can be released on positively-free evidence alone and a live stream
+    never is:
+
+    - the record is ``active``;
+    - it holds **no live streaming credit** (``streaming_dispatch_tokens``
+      absent or empty) — a live token is never released here (AC2);
+    - its backend is the local llama-server the cached snapshot describes —
+      a record dispatched to a different port cannot be proven by it;
+    - its progress clock (``last_progress_ts``, else ``started_at``) is at
+      least one bound old — the admit-to-first-byte window of a young
+      request that has not reached the backend yet is inside the bound;
+    - the ``/slots`` detail snapshot is **fresh** (age ≤ bound) and contains
+      the record's ``slot_id`` with ``is_processing`` false — a missing
+      snapshot, a stale snapshot, an absent slot or a processing slot are all
+      inconclusive and yield ``None`` (never release on inconclusive evidence).
+
+    Reads the broadcast loop's cached snapshot only (no synchronous ``/slots``
+    HTTP under the records lock), mirroring the residency measurement's
+    age-the-cache discipline.
+    """
+    if not isinstance(record, dict) or not record.get("active"):
+        return None
+    current = time.monotonic() if now is None else float(now)
+    bound = _get_slots_divergence_evidence_max_age_seconds(srv)
+
+    # AC2: a live streaming credit is never released by this path.
+    streaming = record.get("streaming_dispatch_tokens")
+    if isinstance(streaming, list) and streaming:
+        return None
+
+    # The cached snapshot describes the local llama-server; a record on a
+    # different backend port cannot be proven by it (fail closed).
+    endpoint = _endpoint_from_record(record)
+    if endpoint:
+        try:
+            _, port = _parse_endpoint_url(endpoint)
+        except Exception:
+            return None
+        try:
+            local_port = int(
+                (srv.config.get("server") or {}).get("llama_server_port", 8080)
+            )
+        except Exception:
+            return None
+        if port != local_port:
+            return None
+
+    try:
+        slot_id = int(record.get("slot_id"))
+    except (TypeError, ValueError):
+        return None  # no assigned slot — the snapshot cannot prove anything
+
+    # No-progress window: the record must already have been idle for at least
+    # one bound before the snapshot may release it.
+    baseline = record.get("last_progress_ts")
+    if baseline is None:
+        baseline = record.get("started_at")
+    try:
+        idle_for = current - float(baseline)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(idle_for) or idle_for < bound:
+        return None
+
+    # Fresh, positively-free /slots snapshot.
+    try:
+        from proxy import observability
+
+        snapshot = list(observability._last_slot_details_cache)
+        stamp = float(
+            getattr(observability, "_last_slot_details_at", 0.0) or 0.0
+        )
+    except Exception:
+        return None
+    if not snapshot or stamp <= 0.0:
+        return None  # absence of evidence is never evidence of a free slot
+    age = current - stamp
+    if not math.isfinite(age) or age > bound:
+        return None  # stale snapshot — never release on it
+    entry = None
+    for candidate in snapshot:
+        if isinstance(candidate, dict) and candidate.get("slot_id") == slot_id:
+            entry = candidate
+            break
+    if entry is None:
+        return None  # the snapshot does not cover this record's slot
+    if entry.get("is_processing"):
+        return None  # the backend is still generating on this slot (AC2)
+    return {"slot_id": slot_id, "evidence_age_s": round(max(0.0, age), 1)}
+
+
 def _watchdog_no_progress(srv, session_key: str, record: dict) -> bool:
     """Check whether a dispatch record has exceeded the no-progress timeout.
 
@@ -9147,6 +9280,19 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
        assignment freed, its marker popped and its credits reclaimed, and
        the contention queue is woken. A record with a live streaming token
        or no marker is never reconciled here (AC3).
+
+   0c. **Active records a fresh /slots snapshot proves free**
+       (LP-0MXQ2WXYP0005OA1) — the corrective path for the
+       ``local_occupancy_divergence reason=llama_reports_free_slots`` signal:
+       when the cached ``/slots`` detail snapshot is fresh (age within
+       ``server.local_slots_divergence_evidence_max_age_seconds``, default
+       10 s), contains the record's assigned slot with ``is_processing``
+       false, and the record holds no live streaming token and no recent
+       progress, the record is released as
+       ``reason=slots_prove_free`` (same release mechanics as 0b: stream
+       cancelled, slot assignment freed, marker popped, credits reclaimed,
+       contention queue woken). Stale, missing or inconclusive snapshots never
+       release a record, and a live generating stream never does either.
 
     1. **Inactive records** whose *expires_at* has passed — these represent
        sessions that finished their request but whose idle lease timeout
@@ -9271,10 +9417,28 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                 # assignment pinning the local gate for minutes. Runs before
                 # the watchdog so the distinct reconciliation reason wins.
                 _reconcile_reason = None
+                _reconcile_diag: dict | None = None
                 if active:
                     _reconcile_reason = _streaming_reconcile_reason(
                         srv, record, now=now
                     )
+                    if not _reconcile_reason:
+                        # LP-0MXQ2WXYP0005OA1: bounded corrective path for the
+                        # ``llama_reports_free_slots`` divergence — when a fresh
+                        # /slots snapshot positively proves the record's
+                        # assigned slot free and the record shows no live
+                        # streaming credit or progress, reconcile it here
+                        # instead of leaving the stale lease to keep blocking
+                        # local admission. Mutually exclusive with the sibling
+                        # no-live-token path above (it runs first under the
+                        # same lock), so a record can never be released twice.
+                        _reconcile_diag = _slots_free_divergence_evidence(
+                            srv, record, now=now
+                        )
+                        if _reconcile_diag is not None:
+                            _reconcile_reason = (
+                                SLOTS_PROVE_FREE_RECONCILE_REASON
+                            )
                 if _reconcile_reason:
                     session_key = _dispatch_key_session_id(sid)
                     endpoint_from_record = _endpoint_from_record(record)
@@ -9361,6 +9525,27 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                         )
                     except Exception:
                         pass
+                    if _reconcile_diag is not None:
+                        try:
+                            # LP-0MXQ2WXYP0005OA1 AC3: the free-slot
+                            # reconciliation names its own evidence — session,
+                            # endpoint, slot, evidence age and outcome — beside
+                            # the shared ``lease_released`` line.
+                            srv.logger.info(
+                                "local_occupancy_reconciled "
+                                "session=%s endpoint=%s slot=%s "
+                                "evidence_age_s=%.1f outcome=released "
+                                "reason=%s",
+                                session_key if session_key else "unknown",
+                                endpoint_from_record or "default",
+                                _reconcile_diag.get("slot_id"),
+                                float(
+                                    _reconcile_diag.get("evidence_age_s") or 0.0
+                                ),
+                                _reconcile_reason,
+                            )
+                        except Exception:
+                            pass
                     # LP-0MVYWLHNI000AQ7X AC1: release attribution for the
                     # clamp.
                     _note_local_dispatch_release(

@@ -121,8 +121,9 @@ counted — not only logged:
 Extended by LP-0MXQ2SNLK007S65X (bounded stale-active reconciliation):
 - llama_local_dispatch_reconciliations_total{reason="..."} (counter) — active
   local dispatch records the sweep released for holding no live streaming
-  token (``active_no_streaming_token``), so the reconciliation class is
-  measurable separately from ``decode_stalled``.
+  token (``active_no_streaming_token``) or that a fresh ``/slots`` snapshot
+  proved physically free (``slots_prove_free``, LP-0MXQ2WXYP0005OA1), so the
+  reconciliation class is measurable separately from ``decode_stalled``.
 """
 
 from collections.abc import Iterable
@@ -671,7 +672,9 @@ def record_local_dispatch_reconciliation(
     """Increment llama_local_dispatch_reconciliations_total{reason}.
 
     LP-0MXQ2SNLK007S65X: one increment per active local dispatch record the
-    sweep releases for holding no live streaming token. Best-effort no-op when
+    sweep releases for holding no live streaming token; extended by
+    LP-0MXQ2WXYP0005OA1 for records a fresh ``/slots`` snapshot proved
+    physically free (``slots_prove_free``). Best-effort no-op when
     prometheus_client is unavailable, matching the other recorders here.
     """
     if not _enabled or llama_local_dispatch_reconciliations_total is None:

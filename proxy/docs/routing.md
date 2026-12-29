@@ -111,6 +111,24 @@ skipped, the sweep verifies liveness before freeing a lease:
   reconciled, and the count is published as
   `llama_local_dispatch_reconciliations_total{reason}` and the `/health` field
   `local_dispatch_reconciliations`.
+- **Free-slot divergence is corrected, not just logged (LP-0MXQ2WXYP0005OA1).**
+  The `local_occupancy_divergence reason=llama_reports_free_slots` signal
+  (llama-server reports free slots while the lease gate still refuses) used to
+  leave the stale active record in place until its own timeout. The cleanup
+  sweep now reconciles it when a **fresh** `/slots` detail snapshot (age within
+  `server.local_slots_divergence_evidence_max_age_seconds`, default 10 s)
+  positively proves the record's assigned slot is not processing, the record
+  holds no live streaming token, and its progress clock is at least one bound
+  old. The release uses the same mechanics as the no-live-token path (stream
+  cancelled, slot assignment freed, prefill marker popped, credits reclaimed,
+  contention queue woken), logs `local_occupancy_reconciled` with session,
+  endpoint, slot, `evidence_age_s` and `outcome=released` under
+  `reason=slots_prove_free`, and counts as
+  `llama_local_dispatch_reconciliations_total{reason="slots_prove_free"}`.
+  Stale, missing or inconclusive snapshots never release a record, a record
+  with a live streaming token or a processing slot never does, and the two
+  reconciliation paths are mutually exclusive per sweep iteration, so a record
+  can never be released twice.
 - **Bounded, not unbounded.** The no-progress watchdog
   (`reason=no_progress_watchdog`) and the max-prefill ceiling
   (`server.local_dispatch_max_prefill_seconds`, default 900 s) still release
