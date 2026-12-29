@@ -21,14 +21,13 @@ numbers (327,680 per slot / 323,584 clamp).
 from __future__ import annotations
 
 import copy
+import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-import sys
 
 sys.path.insert(0, str(REPO_ROOT / "proxy"))
 

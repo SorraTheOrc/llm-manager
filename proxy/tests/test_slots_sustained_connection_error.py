@@ -162,7 +162,7 @@ class TestSustainedConnectionErrorEscalation:
         self, tmp_path, monkeypatch, _isolate
     ):
         """The sustained escalation removes the cached port and discovery re-runs."""
-        clock = _set_clock(monkeypatch)
+        _set_clock(monkeypatch)
         # Use the real router_helpers invalidation (the LP-0MXVV1NUF008AZY3 hook).
         monkeypatch.setattr(rh, "_invalidate_child_port", _REAL_INVALIDATE)
         # Isolate the escalation from the per-failure invalidation path.

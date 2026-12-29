@@ -381,14 +381,13 @@ def _exposed_series(name: str) -> list[str]:
         children = getattr(counter, "_store", None)
     if children is None:
         return []
-    return [
-        "%s{%s} 0"
-        % (
-            name,
-            ",".join(f'{lab}="{val}"' for lab, val in zip(counter._labelnames, key)),
+    rendered = []
+    for key in children:
+        labels = ",".join(
+            f'{lab}="{val}"' for lab, val in zip(counter._labelnames, key)
         )
-        for key in children
-    ]
+        rendered.append(f"{name}{{{labels}}} 0")
+    return rendered
 
 
 class TestPersistenceFailureCounters:

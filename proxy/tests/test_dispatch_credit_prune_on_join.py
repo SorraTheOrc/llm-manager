@@ -325,7 +325,7 @@ class TestPrunedTokenLateReleaseIsNoOp:
         srv = _server()
         leaked = await _dispatch(srv)
         await _finish_stream(srv, leaked)
-        survivor = await _dispatch(srv)
+        await _dispatch(srv)
         record = _the_record(srv)
         pruned = record.get("pruned_dispatch_tokens", [])
         assert leaked._local_dispatch_token in pruned
@@ -368,7 +368,7 @@ class TestLegacyRecordNotPruned:
         record["dispatch_credits"] = [legacy_token, record["dispatch_token"]]
         srv.local_active_queries = 2
 
-        turn = await _dispatch(srv)
+        await _dispatch(srv)
         record = _the_record(srv)
         # The legacy credit survives the join untouched.
         assert legacy_token in record["dispatch_credits"]
