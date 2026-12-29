@@ -3219,6 +3219,99 @@ def _slot_id_is_real(slot_id: object) -> bool:
     )
 
 
+#: Reason returned by :func:`resolve_eviction_slot` when the live
+#: session→slot registry holds no readable assignment for the evicted
+#: session. A malformed or unreadable registry reads as the same miss — the
+#: resolver never raises, and "not registered as far as the registry shows"
+#: is the honest label for both. The value matches the ``session_not_registered``
+#: entry of the closed ``slot_id_unavailable_reason=`` vocabulary pinned by
+#: ``proxy/tests/test_eviction_slot_attribution.py``.
+EVICTION_SLOT_REASON_NOT_REGISTERED = "session_not_registered"
+
+
+def resolve_eviction_slot(
+    session_id: str | None,
+    endpoint: str | None,
+    *,
+    snapshot: dict | None = None,
+) -> tuple[int | None, str | None]:
+    """Resolve the llama-server slot the evicted *session_id* holds in the live registry.
+
+    LP-0MXAZM61U009P655 (epic LP-0MX92P9SU004RBO7 slice C2): the record-time
+    pin (``router_helpers._pin_dispatch_slot``) runs immediately before the
+    request is sent, so the dispatch record usually carries ``slot_id=None``;
+    by release time (tens to hundreds of seconds later) the request has
+    reached llama-server and the in-process registry (``proxy.session._slot_owners``,
+    keyed ``(endpoint, slot_id)``) does know the assignment. This resolver is
+    step 1 of the eviction-line attribution cascade; step 2 (the cached
+    ``/slots`` snapshot fallback) lands with LP-0MXAZM94X00507Z2.
+
+    Cached/in-process state only — never an upstream call: llama-server holds
+    ``/slots`` for >15 s during a prefill, so the eviction path must not wait
+    on it (the no-upstream-call invariant pinned by
+    ``proxy/tests/test_eviction_slot_attribution.py`` AC4).
+
+    Args:
+        session_id: The evicted session.
+        endpoint: The eviction's endpoint scope. The legacy literal ``"local"``
+            normalises to the registry's empty endpoint label (the same
+            normalisation ``router_helpers._abandoned_slot_lookup`` applies),
+            so both key shapes resolve; the exact label is preferred when a
+            session holds assignments under several.
+        snapshot: Optional ``{(endpoint, slot_id): session_id}`` mapping
+            overriding the live registry (test seam; the C3 snapshot fallback
+            passes cached state here).
+
+    Returns:
+        ``(slot_id, None)`` when the registry assigns *session_id* a real
+        slot; ``(None, reason)`` otherwise, with *reason* the
+        :data:`EVICTION_SLOT_REASON_NOT_REGISTERED`. Never raises: a malformed
+        registry, a non-integer slot id or a missing assignment all read as a
+        miss rather than propagating into the eviction path.
+    """
+    reason = EVICTION_SLOT_REASON_NOT_REGISTERED
+    try:
+        if not session_id or not isinstance(session_id, str):
+            return None, reason
+        registry = snapshot
+        if registry is None:
+            # Lazy import: ``proxy.session`` imports nothing from this module,
+            # but keeping the coupling lazy mirrors the convention
+            # ``admission_events`` uses for the reverse direction.
+            from proxy import session as _session
+
+            registry = _session._slot_owners
+        if not registry:
+            return None, reason
+        # Candidate endpoint labels, most specific first: the caller's exact
+        # label, then the registry's empty (legacy/single-pool) label when the
+        # caller used the ``"local"`` literal.
+        if endpoint:
+            candidates: list[str] = [endpoint]
+            if endpoint == "local":
+                candidates.append("")
+        else:
+            candidates = [""]
+        for want_ep in candidates:
+            for key, owner in list(registry.items()):
+                if owner != session_id:
+                    continue
+                if isinstance(key, tuple) and len(key) == 2:
+                    key_ep, key_slot = key
+                    if key_ep != want_ep:
+                        continue
+                else:
+                    # Legacy integer keys are the empty endpoint.
+                    key_slot = key
+                    if want_ep != "":
+                        continue
+                if _slot_id_is_real(key_slot):
+                    return int(key_slot), None
+        return None, reason
+    except Exception:  # pragma: no cover - defensive: never break the eviction path
+        return None, reason
+
+
 
 _slot_progress_cache: dict[int, dict] = {}
 """Per-slot progress data parsed from llama-server log lines.

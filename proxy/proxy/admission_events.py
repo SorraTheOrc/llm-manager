@@ -29,9 +29,11 @@ Contract:
 - the identity evidence (``slot_id`` / ``llama_task_id``) associates the
   evicted dispatch with the llama-server slot and task it used
   (LP-0MW959RRO008AAH9, parent AC10). The slot is the candidate pinned on the
-  record at admission; the task id is read from the already-cached ``/slots``
-  snapshot (never a new upstream call) and re-resolved at release, because the
-  slot is usually still idle when the record is created. A record with a known
+  record at admission — or, when that pin never landed, the session's live
+  registry assignment resolved at release (LP-0MXAZM61U009P655); the task id
+  is read from the already-cached ``/slots`` snapshot (never a new upstream
+  call) and re-resolved at release, because the slot is usually still idle
+  when the record is created. A record with a known
   slot never reports a bare ``llama_task_id=unknown``: when the id cannot be
   resolved the line carries ``llama_task_id_reason=`` naming why (AC10c).
 - never raises: an eviction path is already an exceptional path.
@@ -237,6 +239,30 @@ def record_eviction_after_acceptance(
     slot_id = (record or {}).get("slot_id")
     llama_task_id = (record or {}).get("llama_task_id")
     endpoint = endpoint or (record or {}).get("endpoint")
+
+    # LP-0MXAZM61U009P655 (epic LP-0MX92P9SU004RBO7 slice C2): the record-time
+    # pin (``router_helpers._pin_dispatch_slot``) runs before the request
+    # reaches llama-server, so the record usually carries no slot; by release
+    # time the live session→slot registry does. Resolve once here and write the
+    # id back onto the record *before* the task-id cascade below, so the
+    # attribution happens in one place. Registry-only and in-process — never
+    # an upstream call — and observability-only: the eviction decision, the
+    # counter increment and the boolean return are unchanged by resolution.
+    try:
+        from proxy import observability as _observability
+
+        if not _observability._slot_id_is_real(slot_id):
+            resolved_slot, _resolved_reason = _observability.resolve_eviction_slot(
+                session_id, endpoint
+            )
+            if resolved_slot is not None:
+                slot_id = resolved_slot
+                if isinstance(record, dict):
+                    # Persist the association the line reports, so a later
+                    # reader of the record sees the same attribution.
+                    record["slot_id"] = resolved_slot
+    except Exception:
+        pass
 
     # LP-0MW959RRO008AAH9 (AC10b/AC10c): attribute the eviction to the backend
     # task this dispatch used. The id is resolved from the already-cached

@@ -340,3 +340,36 @@ may be released, with its own countable reason
 5. **No behaviour change.** `git diff --stat` over `proxy/proxy/` is empty; the
    change is one read-only analyser under `proxy/scripts/`, its tests, this
    document and its dataset (AC4).
+
+## 8. Slot attribution at release time (LP-0MXAZM61U009P655, slice C2)
+
+Limitation 4 above measured the attribution gap: 68 of 78 never-started events
+(87.2 %) carried `slot_id=unknown`. The gap is a timing asymmetry, not missing
+information. `_pin_dispatch_slot` (`proxy/proxy/router_helpers.py`) pins the
+dispatch record's slot from the live registry at **record creation**,
+immediately before the request is sent — the session has usually not been
+assigned a slot yet, so the pin is a no-op and the record keeps
+`slot_id=None`. By **release** time (tens to hundreds of seconds later) the
+request has reached llama-server, so the live registry does know the
+session's slot.
+
+Resolution order at release time (the eviction sink,
+`record_eviction_after_acceptance`):
+
+1. **Live registry** (this slice, LP-0MXAZM61U009P655).
+   `observability.resolve_eviction_slot(session_id, endpoint)` scans
+   `proxy.session._slot_owners` (keyed `(endpoint, slot_id)`) for the
+   session's assignment and, on a hit, writes the resolved id back onto the
+   dispatch record before the task-id association runs, so the
+   `local_eviction_after_acceptance` line emits an integer `slot_id=` and the
+   `llama_task_id` cascade re-resolves against it. Cached/in-process state
+   only — never an upstream `/slots` call. The resolver never raises: a
+   malformed registry, a non-integer slot id or a missing assignment reads as
+   a miss.
+2. **Cached-snapshot fallback** (LP-0MXAZM94X00507Z2, pending): exactly one
+   `is_processing` slot in the cached `/slots` snapshot.
+3. **Countable absence** (same item, pending): `slot_id=unknown
+   slot_id_unavailable_reason=<value>` from a closed vocabulary.
+
+The full `slot_id_unavailable_reason=` vocabulary and its key position land
+with step 3 (C3); this slice adds no new key and moves no pre-existing one.

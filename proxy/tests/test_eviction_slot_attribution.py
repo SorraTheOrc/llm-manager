@@ -493,3 +493,95 @@ def test_suppression_paths_are_unchanged_by_resolution(registry_resolution):
         assert counters["by_reason"].get("prefill_deadline") == 1
     finally:
         admission_events.reset_eviction_after_acceptance_counters()
+
+
+# ---------------------------------------------------------------------------
+# LP-0MXAZM61U009P655 — resolver unit tests (registry resolution, slice C2)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_eviction_slot_registry_hit():
+    """The live registry's assignment for the session resolves to its slot id."""
+    with _environment(slot_owners={("local", 7): "s-hit"}):
+        slot_id, reason = observability.resolve_eviction_slot("s-hit", "local")
+    assert slot_id == 7
+    assert reason is None
+
+
+def test_resolve_eviction_slot_prefers_exact_endpoint_over_legacy_label():
+    """With assignments under several endpoint labels the evicted request's
+    own endpoint wins over the legacy empty label."""
+    with _environment(slot_owners={("", 4): "s-both", ("remote", 9): "s-both"}):
+        slot_id, _reason = observability.resolve_eviction_slot("s-both", "remote")
+    assert slot_id == 9
+
+
+def test_resolve_eviction_slot_normalises_the_local_endpoint_literal():
+    """The registry stores the empty label for the legacy single pool; the
+    ``"local"`` literal resolves against it (the same normalisation
+    ``router_helpers._abandoned_slot_lookup`` applies)."""
+    with _environment(slot_owners={("", 4): "s-legacy"}):
+        slot_id, _reason = observability.resolve_eviction_slot("s-legacy", "local")
+    assert slot_id == 4
+
+
+def test_resolve_eviction_slot_registry_miss():
+    """Another session's binding is not this session's slot: a miss returns
+    ``(None, <reason>)`` rather than an id."""
+    with _environment(slot_owners={("local", 7): "other-session"}):
+        slot_id, reason = observability.resolve_eviction_slot("s-miss", "local")
+    assert slot_id is None
+    assert reason == observability.EVICTION_SLOT_REASON_NOT_REGISTERED
+
+
+def test_resolve_eviction_slot_malformed_registry_never_raises():
+    """Non-integer / negative / boolean slot ids and malformed key components
+    are skipped, never propagated: the resolver reads them as a miss."""
+    malformed = {
+        ("local", "seven"): "s-bad",  # non-integer slot id
+        ("local", -1): "s-bad",  # negative slot id
+        ("local", True): "s-bad",  # bool is not a slot id
+        (None, 1): "s-bad",  # malformed endpoint component
+    }
+    with _environment(slot_owners=malformed):
+        slot_id, reason = observability.resolve_eviction_slot("s-bad", "local")
+    assert slot_id is None
+    assert reason is not None
+
+
+def test_resolve_eviction_slot_unreadable_registry_never_raises():
+    """A registry that explodes while being read reads as a miss: the
+    resolver never raises into the eviction path."""
+
+    class _Boom:
+        def items(self):
+            raise RuntimeError("registry exploded")
+
+    slot_id, reason = observability.resolve_eviction_slot(
+        "s-boom", "local", snapshot=_Boom()
+    )
+    assert slot_id is None
+    assert reason is not None
+
+
+def test_resolved_slot_is_written_back_to_the_record(registry_resolution):
+    """The resolved id persists on the dispatch record (``record["slot_id"]``)
+    so a later reader of the record sees the same attribution."""
+    record = _record()
+    with _environment(slot_owners={("local", 7): "session-wb"}):
+        emitted, line = _emit("session-wb", "prefill_deadline", record, endpoint="local")
+
+    assert emitted is True
+    assert line is not None
+    assert _field(line, "slot_id") == "7"
+    assert record["slot_id"] == 7
+
+
+def test_existing_real_slot_id_is_never_overwritten(registry_resolution):
+    """Resolution only fills a record whose slot is not a real id: a record
+    that already carries one keeps it even when the registry names another."""
+    with _environment(slot_owners={("local", 9): "session-keep"}):
+        _, line = _emit("session-keep", "prefill_deadline", _record(slot_id=3), endpoint="local")
+
+    assert line is not None
+    assert _field(line, "slot_id") == "3"
