@@ -577,7 +577,7 @@ router-mode llama-server. GPU offload is configured in `models.ini`:
 
 ```ini
 [global]
-ngl = 99          # GPU layers (99 = offload all layers to GPU)
+ngl = 80          # GPU layers (99 = offload all layers to GPU)
 ```
 
 ### How it works
@@ -586,7 +586,14 @@ ngl = 99          # GPU layers (99 = offload all layers to GPU)
   and passes it as `-ngl <value>` to the llama-server command.
 - This applies to ALL model workers spawned by the router (both Qwen and the
   mxbai-embed embeddings preset).
-- Single-model mode also uses `-ngl 99` for GPU offload.
+- Single-model mode resolves GPU layers with an env override on top:
+  `LLAMA_NGL` wins, else `[global] ngl` from `models.ini`, else the launch
+  fails with a clear message naming both sources (no silent CPU-only `-ngl 0`
+  default).
+- Single-model mode also takes its **role** from the preset's own keys:
+  `embeddings = true` appends `--embeddings` and a `pooling` key appends
+  `--pooling <value>`; the launcher logs the resolved
+  `MODE=generation` / `MODE=embeddings` line at startup.
 
 ### Rollback to CPU-only
 

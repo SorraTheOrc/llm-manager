@@ -103,12 +103,38 @@ For single-model (non-router) startup, `start-llama.sh` reads `cache-type-k` /
 `cache-type-v` from `models.ini` and passes `--cache-type-k` / `--cache-type-v` to
 llama-server (defaulting to f16 when unset).
 
-Single-model startup also takes its role from the preset itself
-(LP-0MY6IJ0JR006FGXR): `embeddings = true` appends `--embeddings`, a declared
-`pooling` key appends `--pooling <value>`, and the launcher prints the resolved
-`MODE=generation` / `MODE=embeddings` line. GPU layers for a single-model launch
-resolve from `LLAMA_NGL`, else `[global] ngl` in `models.ini`, else the launch
-fails with a clear message naming both (no silent `-ngl 0`).
+Single-model startup also takes its role and `-ngl` from the preset — see
+[Single-model (non-router) branch](#single-model-non-router-branch).
+
+## Single-model (non-router) branch
+
+`start-llama.sh qwen` / `start-llama.sh mxbai-embed` launches a single
+llama-server instead of the router. The model argument picks which preset is
+served (`qwen` → the `[Qwen]` chat preset, `mxbai-embed` → the `[mxbai-embed]`
+embeddings preset), but the launch **role** comes from the preset itself
+(LP-0MY6IJ0JR006FGXR):
+
+- **Role selection from `models.ini`.** `embeddings = true` in the model's
+  section appends `--embeddings`, and a declared `pooling` key appends
+  `--pooling <value>`. Both keys are read from the preset through the same
+  `get_model_key` helper the router uses — not from which branch of the script
+  ran — so a generation preset (`[Qwen]`, no `embeddings` key) launches with
+  neither flag, and the embedder preset (`[mxbai-embed]`) launches with
+  `--embeddings --pooling mean`.
+- **`MODE=` startup line.** The launcher logs the resolved role in its startup
+  banner as `MODE=generation` / `MODE=embeddings`, so the served role is
+  visible before the first request.
+- **`-ngl` resolution.** GPU layers resolve in a fixed order:
+  1. the `LLAMA_NGL` environment variable (CPU-only rollback: `LLAMA_NGL=0`),
+  2. else `ngl` in the `[global]` section of `models.ini`,
+  3. else the launch **fails loudly** with an error naming both sources.
+
+  There is no silent `-ngl 0` (CPU-only) default — an unresolvable `-ngl` is a
+  configuration error, not a performance decision.
+
+Like the router branch, single-model startup treats `models.ini` as the single
+source of truth for `ctx-size`, quantization (the `hf-repo` suffix),
+`cache-type-k` / `cache-type-v`, and the per-model launch keys above.
 
 ## Session context-pressure warning (LP-0MSDCLQ2W001LGWC)
 
