@@ -1,0 +1,443 @@
+{
+  "window_start": "2026-12-12 16:44:25",
+  "window_end": "2026-12-29 11:51:47",
+  "per_rule": {
+    "override": {
+      "admissions": 8,
+      "sessions": 7,
+      "served": 4,
+      "evicted": 0,
+      "released_other": 3,
+      "open": 1,
+      "deadline_bound": 0,
+      "evicted_share": 0.0,
+      "evicted_slot_hold_s": 0,
+      "slot_hold_total_s": 1156.0,
+      "slot_hold_p50_s": 49.0,
+      "displaced_gate_waits": 3,
+      "events": [
+        {
+          "ts": "2026-12-14 07:23:02",
+          "session": "audit-WL-0MXHSMQH40011TG4-parent-f24034df",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 634.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-18 01:15:26",
+          "session": "01a286b6-6eb6-77c1-a951-c81484bb4145",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 333.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-18 03:55:55",
+          "session": "01a2874a-2b57-737c-9637-68b2eb3f25ea",
+          "outcome": "released",
+          "release_reason": "fairness_yield",
+          "hold_s": 49.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 2,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-18 08:00:52",
+          "session": "herdr-1797580827-1670193-28085",
+          "outcome": "open",
+          "release_reason": null,
+          "hold_s": null,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-18 09:40:00",
+          "session": "01a28885-cfee-711c-95ce-540ff5c780f4",
+          "outcome": "served",
+          "release_reason": "virtual_slot_turn_end",
+          "hold_s": 20.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-18 09:40:39",
+          "session": "01a28885-cfee-711c-95ce-540ff5c780f4",
+          "outcome": "served",
+          "release_reason": "virtual_slot_turn_end",
+          "hold_s": 0.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 1,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-27 02:51:31",
+          "session": "audit-AH-0MY058T11009BCYE-verdict_reask-76506d91",
+          "outcome": "served",
+          "release_reason": "virtual_slot_turn_end",
+          "hold_s": 0.0,
+          "eviction_reason": "prefill_eta_exceeded",
+          "displaced_gate_waits": 0,
+          "preference": "remote-ok",
+          "reason": "eta_exceeds_budget_direct"
+        },
+        {
+          "ts": "2026-12-29 01:09:47",
+          "session": "herdr-1798505266-3388607-24306",
+          "outcome": "served",
+          "release_reason": "virtual_slot_turn_end",
+          "hold_s": 120.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "preference": "local-preferred",
+          "reason": "eta_exceeds_budget_direct"
+        }
+      ],
+      "slot_hold_wall_share": 0.000797
+    },
+    "last_resort": {
+      "admissions": 14,
+      "sessions": 12,
+      "served": 1,
+      "evicted": 5,
+      "released_other": 8,
+      "open": 0,
+      "deadline_bound": 0,
+      "evicted_share": 0.35714285714285715,
+      "evicted_slot_hold_s": 5.0,
+      "slot_hold_total_s": 2818.0,
+      "slot_hold_p50_s": 258.0,
+      "displaced_gate_waits": 0,
+      "events": [
+        {
+          "ts": "2026-12-13 01:01:48",
+          "session": "01a26cd3-26f9-731b-bc0d-ad0ab05ba99a",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 466.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 82534,
+          "new_tokens": 71659,
+          "idle_seconds": 305.4,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-13 02:17:24",
+          "session": "herdr-1797120293-2741515-16813",
+          "outcome": "released",
+          "release_reason": "idle_timeout",
+          "hold_s": 291.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 136006,
+          "new_tokens": 110262,
+          "idle_seconds": 1470.1,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-13 03:36:42",
+          "session": "herdr-1797119345-2255307-8914",
+          "outcome": "released",
+          "release_reason": "idle_timeout",
+          "hold_s": 265.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 118347,
+          "new_tokens": 118347,
+          "idle_seconds": 839.2,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-13 06:01:26",
+          "session": "01a26d90-af50-7254-a347-a342fb9e27ab",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 436.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 126925,
+          "new_tokens": 126925,
+          "idle_seconds": 2267.6,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-13 06:35:10",
+          "session": "herdr-1797097842-1492180-12836",
+          "outcome": "released",
+          "release_reason": "idle_timeout",
+          "hold_s": 172.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 65178,
+          "new_tokens": 65178,
+          "idle_seconds": 691.8,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-13 07:29:05",
+          "session": "audit-RISE-0MX0HVOMS0079JFA-parent-98f91a63",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 258.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 40144,
+          "new_tokens": 40144,
+          "idle_seconds": 365.8,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-14 01:12:01",
+          "session": "01a27214-5089-7032-8783-59d66d1d4005",
+          "outcome": "released",
+          "release_reason": "decode_stalled",
+          "hold_s": 457.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 132583,
+          "new_tokens": 132583,
+          "idle_seconds": 735.7,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-14 03:46:11",
+          "session": "herdr-1797178926-3240713-18221",
+          "outcome": "evicted",
+          "release_reason": "measured_cache_deficit",
+          "hold_s": 1.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 59248,
+          "new_tokens": 59248,
+          "idle_seconds": 1682.2,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-14 06:41:42",
+          "session": "01a272b9-efaa-76ee-8fb5-278cc1de6543",
+          "outcome": "evicted",
+          "release_reason": "measured_cache_deficit",
+          "hold_s": 1.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 247040,
+          "new_tokens": 217648,
+          "idle_seconds": 1162.7,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-14 07:44:46",
+          "session": "herdr-1797234283-1307-8835",
+          "outcome": "released",
+          "release_reason": "idle_timeout",
+          "hold_s": 260.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 108935,
+          "new_tokens": 108935,
+          "idle_seconds": 527.2,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-24 08:11:53",
+          "session": "herdr-1797945244-2881606-7498",
+          "outcome": "evicted",
+          "release_reason": "measured_cache_deficit",
+          "hold_s": 1.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 148043,
+          "new_tokens": 114066,
+          "idle_seconds": 413.4,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-27 08:32:29",
+          "session": "herdr-1797945244-2881606-7498",
+          "outcome": "evicted",
+          "release_reason": "measured_cache_deficit",
+          "hold_s": 1.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 96775,
+          "new_tokens": 96775,
+          "idle_seconds": 444.8,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-27 09:38:11",
+          "session": "herdr-1797945244-2881606-7498",
+          "outcome": "served",
+          "release_reason": "virtual_slot_turn_end",
+          "hold_s": 208.0,
+          "eviction_reason": null,
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 96775,
+          "new_tokens": 96775,
+          "idle_seconds": 878.3,
+          "deadline_s": 600.0
+        },
+        {
+          "ts": "2026-12-29 07:08:54",
+          "session": "herdr-1798448809-3473603-3973",
+          "outcome": "evicted",
+          "release_reason": "measured_cache_deficit",
+          "hold_s": 1.0,
+          "eviction_reason": "measured_cache_deficit",
+          "displaced_gate_waits": 0,
+          "estimated_tokens": 77658,
+          "new_tokens": 77658,
+          "idle_seconds": 382.6,
+          "deadline_s": 600.0
+        }
+      ],
+      "slot_hold_wall_share": 0.001942
+    }
+  },
+  "no_remote_windows": [
+    {
+      "start": "2026-12-13 01:01:48",
+      "end": "2026-12-13 01:01:48",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-13 02:17:24",
+      "end": "2026-12-13 02:17:24",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-13 03:36:42",
+      "end": "2026-12-13 03:36:42",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-13 06:01:26",
+      "end": "2026-12-13 07:29:05",
+      "duration_s": 5259.0,
+      "markers": 3
+    },
+    {
+      "start": "2026-12-14 01:12:01",
+      "end": "2026-12-14 01:12:01",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-14 03:46:11",
+      "end": "2026-12-14 03:46:11",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-14 06:41:42",
+      "end": "2026-12-14 07:44:46",
+      "duration_s": 3784.0,
+      "markers": 3
+    },
+    {
+      "start": "2026-12-18 01:15:26",
+      "end": "2026-12-18 01:15:26",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-18 03:55:55",
+      "end": "2026-12-18 03:55:55",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-18 08:00:52",
+      "end": "2026-12-18 08:00:52",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-18 09:40:00",
+      "end": "2026-12-18 09:40:39",
+      "duration_s": 39.0,
+      "markers": 2
+    },
+    {
+      "start": "2026-12-24 08:11:53",
+      "end": "2026-12-24 08:11:53",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-27 02:51:31",
+      "end": "2026-12-27 02:51:31",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-27 08:32:29",
+      "end": "2026-12-27 08:32:29",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-27 09:38:11",
+      "end": "2026-12-27 09:38:11",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-29 01:09:47",
+      "end": "2026-12-29 01:09:47",
+      "duration_s": 0.0,
+      "markers": 1
+    },
+    {
+      "start": "2026-12-29 07:08:54",
+      "end": "2026-12-29 07:08:54",
+      "duration_s": 0.0,
+      "markers": 1
+    }
+  ],
+  "baseline": {
+    "local_dispatches": 34620,
+    "guard_rejections": {
+      "prefill_budget_exceeded": 15469,
+      "prefill_eta_exceeds_safety_budget": 16,
+      "eta_exceeds_budget_direct": 303,
+      "eta_exceeds_budget": 699,
+      "prefill_eta_exceeds_deadline": 173
+    },
+    "release_reasons": {
+      "idle_timeout": 358,
+      "decode_stalled": 563,
+      "prefill_eta_exceeded": 1570,
+      "session_evicted": 2530,
+      "history_mismatch": 44,
+      "measured_cache_deficit": 159,
+      "non_explicit": 98,
+      "virtual_slot_turn_end": 23077,
+      "fairness_yield": 24,
+      "client_disconnect": 2,
+      "prefill_queue_wait_exceeded": 2
+    }
+  },
+  "params": {
+    "lookback_s": 900.0,
+    "gap_s": 3600.0,
+    "min_events_for_strong_verdict": 10,
+    "meaningful_slot_hold_s": 600.0
+  }
+}
