@@ -592,6 +592,66 @@ def test_relabelling_run_is_not_labelled_an_improvement(tmp_path):
     assert "improvement" not in scrubbed.lower()
 
 
+def test_all_reason_figures_pinned_across_summary_detail_and_json(tmp_path):
+    """AC4: summary, detail and JSON all publish the all-reasons user figures.
+
+    One test pins the invariant end-to-end so a future change cannot make the
+    all-reasons total silently disappear from any of the three surfaces.
+    """
+    log_dir = _write_relabel_window(tmp_path)
+    baseline_path = _write_baseline(tmp_path)
+    result = wasted_compute.analyse_window(
+        log_dir,
+        WINDOW_START,
+        WINDOW_END,
+        llama_log_dir=log_dir,
+        stall_baseline=baseline_path,
+    )
+
+    markdown = reporting.build_report(_empty_summary(), None, wasted=result)
+    summary = _summary_section(markdown)
+    detail = markdown[
+        markdown.index("## Wasted GPU compute\n") :
+        markdown.index("## Appendix: wasted GPU compute")
+    ]
+    stall = reporting.summary_to_json(
+        _empty_summary(), None, None, wasted=result
+    )["wasted_compute"]["stall_cost"]
+
+    # Summary scorecard: both all-abort-reason rows, with counts and delta.
+    assert (
+        "| User-class stall, all abort reasons (Σ elapsed s/h) | "
+        "45.0 s/h (450 s over 10 events, 2 reasons); baseline "
+        "2026-10-01 00:00:00 → 2026-10-01 10:00:00: "
+        "24.0 s/h → 45.0 s/h (×1.88, +87.5 %) | minimise | — |"
+    ) in summary
+    assert (
+        "| User-class stall event rate, all abort reasons (events/h) | "
+        "1.00/h (10 events across 2 reasons); baseline "
+        "2026-10-01 00:00:00 → 2026-10-01 10:00:00: "
+        "0.40/h → 1.00/h (×2.50, +150.0 %) | minimise | — |"
+    ) in summary
+
+    # Detail honest-split line: user-only total beside the composite.
+    user_line = next(
+        line
+        for line in detail.splitlines()
+        if line.startswith("**User-class, every abort reason**")
+    )
+    assert "450.1 s of user waiting" in user_line
+    assert "**45.0 s/h**" in user_line
+    assert "event rate **1.00/h** across 2 reason(s)" in user_line
+
+    # JSON parity: the same figures and baseline delta are machine-readable.
+    assert stall["all_user_events"] == 10
+    assert stall["all_user_events_per_hour"] == pytest.approx(1.0, abs=1e-3)
+    assert stall["all_user_stall_seconds"] == pytest.approx(450.1, abs=0.01)
+    assert stall["all_user_stall_seconds_per_hour"] == pytest.approx(45.01, abs=0.01)
+    assert stall["reason_count"] == 2
+    assert stall["baseline"]["stall_ratio"] == pytest.approx(1.875, abs=1e-2)
+    assert stall["baseline"]["event_rate_ratio"] == pytest.approx(2.5, abs=1e-2)
+
+
 def test_json_carries_all_reason_figures_and_baseline_delta(tmp_path):
     """AC6: --json parity — the same two figures, counts and baseline block."""
     log_dir = _write_relabel_window(tmp_path)
