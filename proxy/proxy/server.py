@@ -112,6 +112,11 @@ per_model_queries_lock = asyncio.Lock()
 local_active_queries: int = 0
 local_active_queries_lock = asyncio.Lock()
 
+# Process-lifetime count of active dispatch records reconciled by the cleanup
+# sweep for holding no live streaming token (LP-0MXQ2SNLK007S65X). Published on
+# /health; resets on proxy restart.
+local_dispatch_reconciliations: int = 0
+
 # Generating-only pool occupancy (LP-0MTH7JX82000YS5N)
 # Slots are counted only during the generating phase (first-byte onward)
 # and released immediately on stream end — prefill time does NOT count
@@ -383,16 +388,21 @@ async def _dispatch_cleanup_loop() -> None:
     """
     while True:
         try:
-            await asyncio.sleep(10.0)
             # Import via _srv() to get the current module state
             import proxy.server as _srv
             from proxy.router_helpers import (
                 _cleanup_stale_local_dispatch,
+                _get_dispatch_cleanup_interval_seconds,
                 _reclaim_orphaned_prefill_markers,
                 _recover_stuck_generating_queries,
                 _recover_stuck_global_active_queries,
                 _recover_stuck_local_active_queries,
             )
+            # LP-0MXQ2SNLK007S65X AC1: the sweep interval is configured
+            # (default 10 s); the same value is the threshold above which the
+            # sweep reconciles an active record that holds no live streaming
+            # token, so the two can never drift.
+            await asyncio.sleep(_get_dispatch_cleanup_interval_seconds(_srv))
             removed = await _cleanup_stale_local_dispatch(_srv)
             if removed:
                 try:

@@ -95,6 +95,22 @@ skipped, the sweep verifies liveness before freeing a lease:
   finished) or that carries no marker cannot be extended by `recent_progress`:
   it falls through to the prompt orphan-path release, so a completed turn
   never ends as `decode_stalled` and a finished stream never keeps its lease.
+- **Finished-but-unreleased records are reconciled within one sweep
+  interval (LP-0MXQ2SNLK007S65X).** An `active` record whose
+  `streaming_dispatch_tokens` marker is present and empty (every dispatch
+  reached its terminal chunk, but the lease release was never claimed) still
+  pinned its credit and slot assignment until the next expiry or the ~180 s
+  `decode_stalled` watchdog. The cleanup sweep now reconciles it once that
+  state has persisted for one configured sweep interval
+  (`local_dispatch_cleanup_interval_seconds`, default 10 s, capped at 30 s),
+  logging `lease_released … reason=active_no_streaming_token` with session,
+  endpoint, record age (`elapsed_s`) and token evidence (`streaming_tokens=0`,
+  `idle_s`, `held_credits`), cancelling the upstream stream, freeing the slot
+  assignment, popping the prefill marker, reclaiming the held credits and
+  waking the contention queue. A record with a live streaming token is never
+  reconciled, and the count is published as
+  `llama_local_dispatch_reconciliations_total{reason}` and the `/health` field
+  `local_dispatch_reconciliations`.
 - **Bounded, not unbounded.** The no-progress watchdog
   (`reason=no_progress_watchdog`) and the max-prefill ceiling
   (`server.local_dispatch_max_prefill_seconds`, default 900 s) still release

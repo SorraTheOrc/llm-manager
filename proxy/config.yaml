@@ -1899,6 +1899,14 @@ server:
   # local backend.  The lease is released when the timeout expires,
   # allowing other sessions to use the local backend.
   #
+  # local_dispatch_cleanup_interval_seconds: Interval between local-dispatch
+  #   cleanup sweeps (default 10s). The same value is the no-live-streaming-token
+  #   threshold for bounded reconciliation (LP-0MXQ2SNLK007S65X): an ``active``
+  #   dispatch record whose ``streaming_dispatch_tokens`` set has been empty for
+  #   longer than this is released by the sweep as
+  #   ``reason=active_no_streaming_token`` (waking the contention queue) instead
+  #   of waiting for the ~180 s no-progress/decode watchdog. Capped at 30 s for
+  #   the reconciliation threshold so the bound always holds.
   # local_dispatch_lease_per_token_seconds: Additional lease time (seconds)
   #   added per estimated prompt token for large-context requests, reused from
   #   llama_adaptive_timeout_per_token_seconds (0.015) if not explicitly set.

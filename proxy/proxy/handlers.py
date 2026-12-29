@@ -2838,6 +2838,13 @@ async def health_check():
         # the proxy's own cgroup *and* process group, i.e. inside the proxy's
         # kill set. Advisory (fail-open), never an error.
         "supervision_boundary": _supervision_boundary_health(srv),
+        # LP-0MXQ2SNLK007S65X: process-lifetime count of active local dispatch
+        # records the cleanup sweep reconciled for holding no live streaming
+        # token (``lease_released reason=active_no_streaming_token``). Resets
+        # on restart; additive field.
+        "local_dispatch_reconciliations": int(
+            getattr(srv, "local_dispatch_reconciliations", 0) or 0
+        ),
     }
 
 

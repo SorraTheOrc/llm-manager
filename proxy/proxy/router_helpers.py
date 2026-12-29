@@ -1183,6 +1183,34 @@ def _get_prefill_lease_config(srv) -> tuple[float, float]:
         return 10.0, 30.0
 
 
+def _get_dispatch_cleanup_interval_seconds(srv) -> float:
+    """Return the local-dispatch cleanup sweep interval in seconds (default 10).
+
+    LP-0MXQ2SNLK007S65X AC1: ``_dispatch_cleanup_loop`` sleeps for this
+    interval between sweeps. A positive floor keeps a misconfigured ``0`` from
+    turning the sweep into a busy loop. Never raises.
+    """
+    try:
+        server_cfg = srv.config.get("server", {})
+        raw = server_cfg.get("local_dispatch_cleanup_interval_seconds", 10)
+        value = float(raw) if raw is not None else 10.0
+    except Exception:
+        return 10.0
+    if not math.isfinite(value) or value <= 0:
+        return 10.0
+    return max(0.1, value)
+
+
+def _get_streaming_reconcile_seconds(srv) -> float:
+    """Return the no-live-token reconciliation threshold (<= 30 s, AC1).
+
+    LP-0MXQ2SNLK007S65X: one configured sweep interval, capped at 30 s so a
+    longer sweep interval cannot delay the reconciliation past the bounded
+    ``<= 30 s`` window the item requires.
+    """
+    return min(_get_dispatch_cleanup_interval_seconds(srv), 30.0)
+
+
 def _get_no_progress_timeout_seconds(srv) -> float:
     """Return the no-progress watchdog timeout in seconds (default 180).
 
@@ -2027,6 +2055,16 @@ LOCAL_GATE_REASON_PREFILL_THRASH_COOLDOWN = "prefill_thrash_cooldown"
 #: reason tokens so every consumer (the served-release bookkeeping below
 #: included) can reference it at import time.
 DECODE_STALLED_REASON = "decode_stalled"
+
+#: Distinct release reason for an ``active`` dispatch record that holds **no
+#: live streaming token** (``streaming_dispatch_tokens`` present and empty) for
+#: more than one sweep interval (LP-0MXQ2SNLK007S65X). A record in that shape
+#: is a finished-but-unreleased lease — every dispatch that took a credit has
+#: already emitted its terminal chunk — so the sweep reconciles it instead of
+#: leaving it (and its credit and slot assignment) pinning the gate until the
+#: ~180 s no-progress/decode watchdog fires. Deliberately outside the
+#: ``prefill_*`` and ``decode_stalled`` vocabulary so the class is attributable.
+ACTIVE_NO_STREAMING_TOKEN_REASON = "active_no_streaming_token"
 
 LOCAL_GATE_REASON_ABANDONED_DRAIN = "abandoned_slot_drain"
 
@@ -3872,6 +3910,32 @@ def _prune_streaming_dispatch_tokens(record) -> None:
     record["streaming_dispatch_tokens"] = [
         token for token in streaming if token in held
     ]
+    # LP-0MXQ2SNLK007S65X AC1: stamp the moment the streaming set became
+    # empty so the sweep can reconcile a finished-but-unreleased record after
+    # one sweep interval. Every mutation of the streaming set routes through
+    # here (or calls :func:`_sync_streaming_idle_stamp` directly).
+    _sync_streaming_idle_stamp(record)
+
+
+def _sync_streaming_idle_stamp(record) -> None:
+    """Maintain ``streaming_idle_since`` from the streaming-token set.
+
+    LP-0MXQ2SNLK007S65X AC1/AC3: ``streaming_idle_since`` is the monotonic time
+    a record last held **no** live streaming token (marker present and empty),
+    the clock the sweep's bounded reconciliation reads. Cleared the moment any
+    token is live again, so a record with a real streaming credit can never be
+    reconciled. A record without a ``streaming_dispatch_tokens`` marker (legacy
+    or hand-built) keeps no stamp — there is no evidence either way.
+    """
+    if not isinstance(record, dict):
+        return
+    streaming = record.get("streaming_dispatch_tokens")
+    if not isinstance(streaming, list):
+        return
+    if streaming:
+        record.pop("streaming_idle_since", None)
+    else:
+        record.setdefault("streaming_idle_since", time.monotonic())
 
 
 def _prune_finished_dispatch_credits(
@@ -6485,6 +6549,10 @@ async def _try_acquire_local_dispatch(
                             own_record["streaming_dispatch_tokens"] = [
                                 dispatch_token
                             ]
+                            # LP-0MXQ2SNLK007S65X AC3: a resumed turn's token is
+                            # live again, so any idle stamp on the record is
+                            # cleared (the record must not reconcile).
+                            _sync_streaming_idle_stamp(own_record)
                     else:
                         dispatch_token = _new_dispatch_token()
                         _credit_taken = True
@@ -8969,6 +9037,45 @@ def _watchdog_release_reason(srv, record: dict) -> str | None:
     return None
 
 
+def _streaming_reconcile_reason(
+    srv, record: dict, *, now: float | None = None
+) -> str | None:
+    """Return why the sweep should reconcile *record* now, or ``None``.
+
+    LP-0MXQ2SNLK007S65X. An ``active`` record whose
+    ``streaming_dispatch_tokens`` marker is present and **empty** holds no live
+    streaming dispatch: every dispatch that took a credit has already emitted
+    its terminal chunk, so the record is a finished-but-unreleased lease.
+    Once that state has persisted for more than one sweep interval
+    (``streaming_idle_since``, capped at 30 s) the sweep releases it as
+    :data:`ACTIVE_NO_STREAMING_TOKEN_REASON` instead of waiting for the ~180 s
+    no-progress/decode watchdog.
+
+    Never reconciles a live generating record (non-empty streaming set, AC3),
+    a legacy/unmarked record (``None`` marker — no evidence either way), or a
+    record whose idle stamp is missing or still inside the interval.
+    """
+    if not isinstance(record, dict) or not record.get("active"):
+        return None
+    streaming = record.get("streaming_dispatch_tokens")
+    if not isinstance(streaming, list) or streaming:
+        return None
+    idle_since = record.get("streaming_idle_since")
+    if idle_since is None:
+        return None
+    current = time.monotonic() if now is None else float(now)
+    try:
+        idle_for = current - float(idle_since)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(idle_for):
+        return None
+    threshold = _get_streaming_reconcile_seconds(srv)
+    if threshold > 0 and idle_for > threshold:
+        return ACTIVE_NO_STREAMING_TOKEN_REASON
+    return None
+
+
 def _watchdog_no_progress(srv, session_key: str, record: dict) -> bool:
     """Check whether a dispatch record has exceeded the no-progress timeout.
 
@@ -9029,6 +9136,18 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
        adaptive lease can be far out). Logged at WARNING level with
        ``reason=no_progress_watchdog``.
 
+    0b. **Active records with no live streaming token**
+       (LP-0MXQ2SNLK007S65X) — an active record whose
+       ``streaming_dispatch_tokens`` marker is present and empty has reached
+       every dispatch's terminal chunk without its release being claimed.
+       Once that state has lasted more than one sweep interval
+       (``streaming_idle_since``, capped at 30 s) it is released promptly as
+       ``reason=active_no_streaming_token`` instead of waiting for the ~180 s
+       no-progress/decode watchdog. Its stream is cancelled, its slot
+       assignment freed, its marker popped and its credits reclaimed, and
+       the contention queue is woken. A record with a live streaming token
+       or no marker is never reconciled here (AC3).
+
     1. **Inactive records** whose *expires_at* has passed — these represent
        sessions that finished their request but whose idle lease timeout
        has expired. Logged at INFO level with ``reason=idle_timeout``.
@@ -9065,6 +9184,11 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
     # LP-0MUGQHPJ50046LV8: deferred watchdog-released records (stream_cm, slot
     # freeing, preflight tracking) — processed after releasing the lock.
     deferred_watchdog: list[
+        tuple[str, str, str | None, object, dict, str]
+    ] = []
+    # LP-0MXQ2SNLK007S65X: deferred no-live-token reconciled records (upstream
+    # stream close, slot assignment free) — processed after releasing the lock.
+    deferred_reconciled: list[
         tuple[str, str, str | None, object, dict, str]
     ] = []
 
@@ -9136,6 +9260,126 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
                         record=record,
                         record_key=sid,
                         endpoint=endpoint_from_record,
+                    )
+                    continue
+
+                # LP-0MXQ2SNLK007S65X: bounded reconciliation of an `active`
+                # record that holds no live streaming token. Its terminal
+                # chunk has already been seen, so the record is a
+                # finished-but-unreleased lease; leaving it to the ~180 s
+                # no-progress/decode watchdog keeps its credit and slot
+                # assignment pinning the local gate for minutes. Runs before
+                # the watchdog so the distinct reconciliation reason wins.
+                _reconcile_reason = None
+                if active:
+                    _reconcile_reason = _streaming_reconcile_reason(
+                        srv, record, now=now
+                    )
+                if _reconcile_reason:
+                    session_key = _dispatch_key_session_id(sid)
+                    endpoint_from_record = _endpoint_from_record(record)
+                    try:
+                        _elapsed_s = max(
+                            0.0,
+                            float(now) - float(record.get("started_at") or now),
+                        )
+                    except (TypeError, ValueError):
+                        _elapsed_s = 0.0
+                    try:
+                        _stalled_s = max(
+                            0.0,
+                            float(now)
+                            - float(record.get("last_progress_ts") or now),
+                        )
+                    except (TypeError, ValueError):
+                        _stalled_s = 0.0
+                    try:
+                        _idle_s = max(
+                            0.0,
+                            float(now)
+                            - float(record.get("streaming_idle_since") or now),
+                        )
+                    except (TypeError, ValueError):
+                        _idle_s = 0.0
+                    # Each held credit took one ``local_active_queries``
+                    # increment that was never released; reclaim them all so
+                    # the counter keeps matching the record set. A legacy
+                    # record without a credit list is accounted as one.
+                    _held_credits = _dispatch_credit_tokens(record)
+                    _credit_count = (
+                        len(_held_credits)
+                        if isinstance(_held_credits, list)
+                        else 1
+                    )
+                    stream_cm = record.pop("stream_cm", None)
+                    del srv.local_dispatch_records[sid]
+                    removed += 1
+                    released_record = dict(record)
+                    try:
+                        srv.local_active_queries = max(
+                            0,
+                            int(getattr(srv, "local_active_queries", 0) or 0)
+                            - _credit_count,
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        srv.local_dispatch_reconciliations = (
+                            int(
+                                getattr(
+                                    srv, "local_dispatch_reconciliations", 0
+                                )
+                                or 0
+                            )
+                            + 1
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        from proxy.metrics import (
+                            record_local_dispatch_reconciliation,
+                        )
+
+                        record_local_dispatch_reconciliation(_reconcile_reason)
+                    except Exception:
+                        pass
+                    try:
+                        # AC2: distinct reason plus session, endpoint, record
+                        # age (``elapsed_s``) and token evidence
+                        # (``streaming_tokens=0`` / ``held_credits``).
+                        srv.logger.warning(
+                            "lease_released session=%s reason=%s "
+                            "endpoint=%s elapsed_s=%.1f stalled_for_s=%.1f "
+                            "streaming_tokens=0 idle_s=%.1f held_credits=%d",
+                            session_key if session_key else "unknown",
+                            _reconcile_reason,
+                            endpoint_from_record or "default",
+                            _elapsed_s,
+                            _stalled_s,
+                            _idle_s,
+                            _credit_count,
+                        )
+                    except Exception:
+                        pass
+                    # LP-0MVYWLHNI000AQ7X AC1: release attribution for the
+                    # clamp.
+                    _note_local_dispatch_release(
+                        srv,
+                        session_key,
+                        reason=_reconcile_reason,
+                        record=released_record,
+                        record_key=sid,
+                        endpoint=endpoint_from_record,
+                    )
+                    deferred_reconciled.append(
+                        (
+                            sid,
+                            session_key,
+                            endpoint_from_record,
+                            stream_cm,
+                            released_record,
+                            _reconcile_reason,
+                        )
                     )
                     continue
 
@@ -9617,6 +9861,35 @@ async def _cleanup_stale_local_dispatch(srv) -> int:
             )
             # Pop from preflight tracking (AC LP-0MWL5KLN1003E990: every
             # record deletion pops the marker).
+            _pop_prefill_marker(srv, session_key)
+    # LP-0MXQ2SNLK007S65X: close upstream streams and free slot assignments
+    # for records reconciled for holding no live streaming token (deferred
+    # past the lock). A completed stream has already finished on the backend,
+    # so this is normal churn — no eviction event, no abandoned-slot entry.
+    if deferred_reconciled:
+        for (
+            sid,
+            session_key,
+            endpoint_from_record,
+            stream_cm,
+            released_record,
+            reconcile_reason,
+        ) in deferred_reconciled:
+            if stream_cm is not None:
+                try:
+                    await stream_cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            try:
+                from proxy.session import _free_slot_assignment
+
+                _free_slot_assignment(
+                    session_key,
+                    endpoint=endpoint_from_record,
+                )
+            except Exception:
+                pass
+            # AC4: every record deletion pops the session marker.
             _pop_prefill_marker(srv, session_key)
     # Removed stale leases frees slots — wake the cross-session contention
     # queue (LP-0MSORQVK50012Q4D AC2).

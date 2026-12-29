@@ -117,6 +117,12 @@ counted — not only logged:
   increment per save/restore suppressed by the per-slot failure circuit
   breaker, so a slot stuck in cooldown is visible without raising the log
   level
+
+Extended by LP-0MXQ2SNLK007S65X (bounded stale-active reconciliation):
+- llama_local_dispatch_reconciliations_total{reason="..."} (counter) — active
+  local dispatch records the sweep released for holding no live streaming
+  token (``active_no_streaming_token``), so the reconciliation class is
+  measurable separately from ``decode_stalled``.
 """
 
 from collections.abc import Iterable
@@ -277,6 +283,13 @@ proxy_contention_queue_loss_total = None
 # aggregate metrics.
 llama_local_evictions_after_acceptance_total = None
 
+# Bounded reconciliation of active local dispatch records that hold no live
+# streaming token (LP-0MXQ2SNLK007S65X): a finished-but-unreleased lease the
+# sweep releases after one interval instead of waiting for the ~180 s
+# no-progress/decode watchdog. Counted by reason so the reconciliation class is
+# alertable and distinguishable from ``decode_stalled``.
+llama_local_dispatch_reconciliations_total = None
+
 #: Label names shared by every quota gauge.
 _QUOTA_GAUGE_LABELS = ['account', 'entry']
 
@@ -302,6 +315,12 @@ if _enabled:
         llama_local_evictions_after_acceptance_total = Counter(
             'llama_local_evictions_after_acceptance_total',
             'Accepted local dispatches evicted before their first byte, by reason',
+            ['reason'],
+        )
+        llama_local_dispatch_reconciliations_total = Counter(
+            'llama_local_dispatch_reconciliations_total',
+            'Active local dispatch records reconciled for holding no live '
+            'streaming token, by reason',
             ['reason'],
         )
         # Contention-queue observability (LP-0MVWPJW2700966ZU). One unlabelled
@@ -642,6 +661,23 @@ def record_local_eviction_after_acceptance(reason: str):
         return
     try:
         llama_local_evictions_after_acceptance_total.labels(reason=reason).inc()
+    except Exception:
+        pass
+
+
+def record_local_dispatch_reconciliation(
+    reason: str = 'active_no_streaming_token',
+):
+    """Increment llama_local_dispatch_reconciliations_total{reason}.
+
+    LP-0MXQ2SNLK007S65X: one increment per active local dispatch record the
+    sweep releases for holding no live streaming token. Best-effort no-op when
+    prometheus_client is unavailable, matching the other recorders here.
+    """
+    if not _enabled or llama_local_dispatch_reconciliations_total is None:
+        return
+    try:
+        llama_local_dispatch_reconciliations_total.labels(reason=reason).inc()
     except Exception:
         pass
 
