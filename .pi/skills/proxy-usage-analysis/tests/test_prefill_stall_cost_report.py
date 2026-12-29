@@ -551,6 +551,66 @@ def test_baseline_delta_shows_both_figures_against_a_named_window(tmp_path):
     assert "24.0 s/h → 45.0 s/h (×1.88, +87.5 %)" in user_line
 
 
+@pytest.mark.parametrize("kind", ["missing", "unreadable", "no-stall-block"])
+def test_unusable_baseline_file_degrades_and_exits_zero(
+    tmp_path, capsys, kind
+):
+    """AC3: missing/unreadable/stall-block-less baseline degrades, exit 0."""
+    import json
+
+    import analyze_proxy_usage as cli
+
+    log_dir = _write_relabel_window(tmp_path)
+    baseline_path = tmp_path / "baseline.json"
+    if kind == "missing":
+        baseline_path = tmp_path / "absent.json"
+    elif kind == "unreadable":
+        baseline_path.write_text("{not valid json", encoding="utf-8")
+    else:
+        baseline_path.write_text(
+            json.dumps(
+                {
+                    "window": {
+                        "hours": 10,
+                        "start": "2026-10-01 00:00:00",
+                        "end": "2026-10-01 10:00:00",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    rc = cli.main(
+        [
+            "--log-dir", str(log_dir),
+            "--start", "2026-11-04 16:00:00",
+            "--end", "2026-11-05 02:00:00",
+            "--output-dir", str(tmp_path / "out"),
+            "--no-discord",
+            "--no-metrics-update",
+            "--stall-baseline", str(baseline_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    stall = payload["wasted_compute"]["stall_cost"]
+    assert stall["baseline"] is None
+    # The absolute figures are still published, never zeroed.
+    assert stall["all_user_events"] == 10
+    assert stall["all_user_stall_seconds"] == pytest.approx(450.1, abs=0.01)
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    row = next(
+        line
+        for line in report.splitlines()
+        if line.startswith(
+            "| User-class stall, all abort reasons (Σ elapsed s/h) |"
+        )
+    )
+    assert "no baseline" in row
+    assert "×" not in row
+
+
 def test_relabelling_run_is_not_labelled_an_improvement(tmp_path):
     """AC5: composite falls while all-reasons user stall rises -> no 'improvement'."""
     log_dir = _write_relabel_window(tmp_path)
