@@ -15,14 +15,15 @@ recording the window, and ``--seed-metrics-history [DIR]`` runs the one-off
 backfill from archived reports instead of analysing logs.
 
 Delivery (LP-0MW2BD6G8001E960, LP-0MXBW7HZ1003WXD6) is on by default and
-needs no flag either: a successful run posts the report to the Discord webhook
-in ``.worklog/config.yaml`` (``discord.webhook_url``) as an ordered sequence —
-the performance-metrics summary table, one part per unmet metric's data
-section, the summary-by-hour table, and the complete ``report.md`` attached to
-the final message — and a failed run posts a short failure notice to the same
-webhook. ``--no-discord`` suppresses both, ``--discord-webhook-url`` overrides
-the credential and ``--discord-config`` relocates the worklog config.
-``--json`` carries a ``discord_delivery`` block with the outcome.
+needs no flag either: a successful run posts a concise summary digest to the
+Discord webhook in ``.worklog/config.yaml`` (``discord.webhook_url``) — the
+performance-metrics scorecard tally, one bullet per unmet metric with actual
+vs target, and the worst hour, drawn from the rendered ``report.md`` — then
+the complete ``report.md`` attached to the final message, and a failed run
+posts a short failure notice to the same webhook. ``--no-discord`` suppresses
+both, ``--discord-webhook-url`` overrides the credential and
+``--discord-config`` relocates the worklog config. ``--json`` carries a
+``discord_delivery`` block with the outcome.
 
 See SKILL.md for the full usage and interpretation guide.
 """
@@ -279,16 +280,15 @@ def _deliver_report(
     args: argparse.Namespace,
     run: reporting.AnalysisRun,
     out_dir: Path,
-    data: dict,
 ) -> discord_notify.DeliveryResult:
-    """Post the ordered report parts to Discord and record the outcome.
+    """Post the report digest and attachment to Discord and record the outcome.
 
-    The parts are extracted from the rendered ``report.md`` by
-    ``discord_notify.build_parts``, with the unmet-metric verdicts taken from
-    the ``--json`` summary's ``performance_metrics`` block (the same derivation
-    the rendered scorecard uses). The report is already on disk, so every
-    failure here is fail-soft: the outcome is reported through the returned
-    result (and the report's own ``- Discord delivery:`` bullet), never raised
+    ``discord_notify.deliver`` draws the summary digest from the rendered
+    ``report.md`` (the scorecard table and a worst-hour line), so the channel
+    can never disagree with the artefact on disk, and attaches the full report
+    to the final message. The report is already on disk, so every failure here
+    is fail-soft: the outcome is reported through the returned result (and the
+    report's own ``- Discord delivery:`` bullet), never raised
     (LP-0MW2BD6G8001E960, LP-0MXBW7HZ1003WXD6).
     """
     report_path = out_dir / "report.md"
@@ -298,7 +298,6 @@ def _deliver_report(
         enabled=not args.no_discord,
         webhook_url=args.discord_webhook_url,
         config_path=args.discord_config,
-        performance_metrics=data.get("performance_metrics"),
     )
     if delivery.error:
         print(
@@ -434,7 +433,7 @@ def _run(args: argparse.Namespace) -> int:
     # so a run that produced one is a run that ships it (LP-0MW2BD6G8001E960).
     # ``--no-discord`` is the only way to keep it local, and it is recorded in
     # the report's own delivery bullet.
-    delivery = _deliver_report(args, run, out_dir, data)
+    delivery = _deliver_report(args, run, out_dir)
     data["discord_delivery"] = delivery.to_json()
 
     if args.json:

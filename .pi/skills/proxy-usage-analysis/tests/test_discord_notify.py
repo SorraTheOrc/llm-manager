@@ -4,12 +4,14 @@ LP-0MXBW7HZ1003WXD6).
 The nightly report is only useful if it reaches the operator, so these tests
 pin the delivery behaviours the work items ask for:
 
-- a successful run posts the report as a **sequence of parts** — the scorecard
-  summary table, one detail part per unmet metric's report data section (in
-  report order, deduplicated by anchor), the by-hour table, and finally the
-  full ``report.md`` as an attachment on the last message;
-- no posted message body exceeds Discord's 2000-character limit, oversized
-  parts split at line boundaries and table headers repeat on continuation;
+- a successful run posts a concise **summary digest** drawn from the scorecard
+  table at the start of ``report.md`` (the Met/Unmet tally, one bullet per
+  unmet metric with actual vs target and tolerance, and the worst hour), then
+  the full ``report.md`` as an attachment on the final message — never the
+  whole report body inline;
+- no posted message body exceeds Discord's 2000-character limit; an oversized
+  digest splits at line boundaries in order with no content dropped or
+  duplicated;
 - delivery is fail-soft and partially reported when a later part fails;
 - a missing webhook is *noted in the report* rather than failing silently;
 - a failed run announces itself on the same webhook;
@@ -59,18 +61,40 @@ def _report(tmp_path: Path, name: str = "report.md") -> Path:
     return path
 
 
+DEFAULT_SCORECARD_ROWS = [
+    ("Fallback rate", "10.0 %", "12.0 %", "±10 %", "20.0 %", "Unmet"),
+    ("Decode speed", "30.0 tok/s", "32.0 tok/s", "±10 %", "32.0 tok/s", "Met"),
+    ("Time to first token", "1.0 s", "1.0 s", "±10 %", "n/a", "Insufficient history"),
+    ("Contention denials per hour", "5.0", "5.0", "±10 %", "9.0", "Unmet"),
+    ("Prefill ETA accuracy", "10 %", "10 %", "±10 %", "20 %", "Unmet"),
+]
+
+
 def _rich_report(
     tmp_path: Path,
     *,
+    scorecard_rows: list[tuple[str, str, str, str, str, str]] | None = None,
     by_hour_rows: list[str] | None = None,
     name: str = "report.md",
 ) -> Path:
-    """A report carrying every section the delivery sequence extracts."""
+    """A report carrying every section the delivery layer reads.
+
+    The scorecard table is the source of the delivery digest; the data
+    sections and extra tables are present to prove they are *not* posted.
+    """
+    if scorecard_rows is None:
+        scorecard_rows = DEFAULT_SCORECARD_ROWS
     if by_hour_rows is None:
         by_hour_rows = [
-            "| 2026-11-03 15:00-16:00 | serving | 12.5 % | 4 |",
-            "| 2026-11-03 16:00-17:00 | idle | 0.0 % | 0 |",
+            "| 2026-11-03 15:00-16:00 | serving | 12.5 % | 12 | 4 |",
+            "| 2026-11-03 16:00-17:00 | idle | 0.0 % | 9 | 0 |",
+            "| Totals | serving | 6.0 % | 21 | 4 |",
         ]
+    scorecard = "\n".join(
+        ["| Metric | Baseline | Target | Tolerance | Actual | Result |"]
+        + ["|---|---|---|---|---|---|"]
+        + ["| " + " | ".join(row) + " |" for row in scorecard_rows]
+    )
     rows = "\n".join(by_hour_rows)
     path = tmp_path / name
     path.write_text(
@@ -78,19 +102,14 @@ def _rich_report(
         "\n"
         "- Generated: 2026-11-04 15:35:01\n"
         "- Window: 2026-11-03 15:00:00 → 2026-11-04 15:00:00 (24.0h)\n"
+        "- Sessions in window: **3** | Requests: **100** (local 60 / remote 40)\n"
         "- Lines parsed: 100 | lines skipped: 0\n"
         "\n"
         "## Performance metrics summary\n"
         "\n"
         "**Baseline** is the best recorded value; **Result** is the verdict.\n"
         "\n"
-        "| Metric | Baseline | Target | Tolerance | Actual | Result |\n"
-        "|---|---|---|---|---|---|\n"
-        "| Fallback rate | 10.0 % | 12.0 % | ±10 % | 20.0 % | Unmet |\n"
-        "| Decode speed | 30.0 tok/s | 32.0 tok/s | ±10 % | 32.0 tok/s | Met |\n"
-        "| Time to first token | 1.0 s | 1.0 s | ±10 % | n/a | Insufficient history |\n"
-        "| Contention denials per hour | 5.0 | 5.0 | ±10 % | 9.0 | Unmet |\n"
-        "| Prefill ETA accuracy | 10 % | 10 % | ±10 % | 20 % | Unmet |\n"
+        f"{scorecard}\n"
         "\n"
         "## Performance metric details\n"
         "\n"
@@ -100,8 +119,8 @@ def _rich_report(
         "\n"
         "## Summary by hour\n"
         "\n"
-        "| Hour | State | GPU computing (attributable) | Requests started |\n"
-        "|---|---|---|---|\n"
+        "| Hour | State | GPU computing (attributable) | Requests started | Fallbacks |\n"
+        "|---|---|---|---|---|\n"
         f"{rows}\n"
         "\n"
         "The state vocabulary is defined after the table.\n"
@@ -140,21 +159,6 @@ def _rich_report(
         encoding="utf-8",
     )
     return path
-
-
-def _metrics(**verdicts: str) -> dict[str, dict]:
-    """A ``performance_metrics`` block keyed by metric id."""
-    return {metric_id: {"verdict": verdict} for metric_id, verdict in verdicts.items()}
-
-
-def _unmet_metrics() -> dict[str, dict]:
-    return _metrics(
-        fallback_rate="Unmet",
-        decode_speed="Met",
-        time_to_first_token="Insufficient history",
-        contention_denials_per_hour="Unmet",
-        prefill_eta_accuracy="Unmet",
-    )
 
 
 def _config(tmp_path: Path, webhook: str | None = WEBHOOK, name: str = "config.yaml") -> Path:
@@ -351,100 +355,58 @@ class TestMultipartPayload:
 # ---------------------------------------------------------------------------
 
 
-class TestPartBuilding:
-    def test_parts_follow_the_report_delivery_sequence(self, tmp_path):
+class TestSummaryDigest:
+    def test_digest_is_drawn_from_the_scorecard_table_not_the_full_report(self, tmp_path):
         report = _rich_report(tmp_path)
 
-        parts = discord_notify.build_parts(
-            report.read_text(encoding="utf-8"), _unmet_metrics()
-        )
+        summary = discord_notify.build_summary(report.read_text(encoding="utf-8"))
 
-        assert [part.kind for part in parts] == [
-            "summary",
-            "detail",
-            "detail",
-            "by_hour",
-        ]
-        assert "Performance metrics summary" in parts[0].content
-        assert "| Metric | Baseline | Target | Tolerance | Actual | Result |" in parts[0].content
-        # Unmet metrics only, in report order, deduplicated by anchor.
-        assert "Fallback reasons" in parts[1].content
-        assert "context_overflow" in parts[1].content
-        assert "Local contention prediction vs reality" in parts[2].content
-        assert "| busy | 9.0 |" in parts[2].content
-        assert "Summary by hour" in parts[3].content
-        assert "2026-11-03 15:00-16:00" in parts[3].content
+        assert (
+            "**Proxy usage report — 2026-11-03 15:00:00 → "
+            "2026-11-04 15:00:00 (24.0h)**"
+        ) in summary
+        assert "Sessions in window: **3** · Requests: **100** (local 60 / remote 40)" in summary
+        assert "1 Met" in summary
+        assert "3 Unmet" in summary
+        assert "1 insufficient history" in summary
+        # Every Unmet row contributes exactly one bullet, actual against target.
+        assert "• Fallback rate — 20.0 % vs target 12.0 % (±10 %)" in summary
+        assert "• Contention denials per hour — 9.0 vs target 5.0 (±10 %)" in summary
+        assert "• Prefill ETA accuracy — 20 % vs target 10 % (±10 %)" in summary
+        assert summary.count("Fallback rate —") == 1
+        # Met and insufficient-history rows contribute no unmet bullet.
+        assert "• Decode speed" not in summary
+        assert "• Time to first token" not in summary
+        # Whole report sections and raw tables are never posted.
+        assert "context_overflow" not in summary
+        assert "unique-error-analysis-marker" not in summary
+        assert "| Metric | Baseline |" not in summary
+        assert "| Hour | State |" not in summary
 
-    def test_shared_anchor_and_met_metrics_are_not_duplicated_or_posted(self, tmp_path):
+    def test_digest_names_the_worst_hour_from_the_by_hour_table(self, tmp_path):
         report = _rich_report(tmp_path)
 
-        parts = discord_notify.build_parts(
-            report.read_text(encoding="utf-8"), _unmet_metrics()
+        summary = discord_notify.build_summary(report.read_text(encoding="utf-8"))
+
+        assert (
+            "Worst hour: 2026-11-03 15:00-16:00 — 4 fallbacks of 12 requests "
+            "(GPU computing 12.5 %)" in summary
         )
 
-        detail_text = "\n".join(part.content for part in parts if part.kind == "detail")
-        assert detail_text.count("Local contention prediction vs reality") == 1
-        assert "Decode speed" not in detail_text
-        assert "Time to first token" not in detail_text
-        assert "Error analysis" not in detail_text
-        assert "unique-error-analysis-marker" not in detail_text
-
-    def test_no_unmet_metrics_yields_no_detail_part(self, tmp_path):
-        report = _rich_report(tmp_path)
-
-        parts = discord_notify.build_parts(
-            report.read_text(encoding="utf-8"),
-            _metrics(fallback_rate="Met", decode_speed="Insufficient history"),
-        )
-
-        assert [part.kind for part in parts] == ["summary", "by_hour"]
-        assert all(part.content.strip() for part in parts)
-
-    def test_anchorless_or_unknown_metrics_do_not_break_part_building(self, tmp_path):
-        report = _rich_report(tmp_path)
-
-        parts = discord_notify.build_parts(
-            report.read_text(encoding="utf-8"),
-            _metrics(unknown_metric="Unmet", decode_speed="Unmet"),
-        )
-
-        # decode_speed resolves; context_pressure's registered anchor is not
-        # rendered in this synthetic report, so an absent section is skipped.
-        assert [part.kind for part in parts] == ["summary", "detail", "by_hour"]
-        assert "Decode speed" in parts[1].content
-
-
-class TestChunking:
-    def test_oversized_table_splits_at_line_boundaries_without_losing_or_duplicating_rows(self):
+    def test_no_unmet_metrics_digest_has_no_unmet_bullets(self, tmp_path):
         rows = [
-            f"| 2026-11-03 15:{i % 60:02d}-16:00 | serving | 12.5 % | "
-            f"row-{i:03d}-{'x' * 30} |"
-            for i in range(80)
+            ("Decode speed", "30.0 tok/s", "32.0 tok/s", "±10 %", "31.0 tok/s", "Met"),
+            ("Fallback rate", "10.0 %", "12.0 %", "±10 %", "11.0 %", "Met"),
         ]
-        text = (
-            "**Summary by hour**\n\n"
-            "| Hour | State | GPU computing (attributable) | Requests started |\n"
-            "|---|---|---|---|\n"
-            + "\n".join(rows)
-        )
+        report = _rich_report(tmp_path, scorecard_rows=rows)
 
-        chunks = discord_notify.chunk_content(text)
+        summary = discord_notify.build_summary(report.read_text(encoding="utf-8"))
 
-        assert len(chunks) > 1
-        assert all(len(chunk) <= discord_notify.MAX_CONTENT_CHARS for chunk in chunks)
-        joined = "\n".join(chunks)
-        # Every row traverses whole (never mid-line, never mid-row) and once.
-        for index, row in enumerate(rows):
-            marker = f"row-{index:03d}"
-            assert joined.count(marker) == 1
-            assert any(row in chunk for chunk in chunks), f"row {marker} was split"
-        # A continued table repeats its header pair so the rows stay readable.
-        header = "| Hour | State | GPU computing (attributable) | Requests started |"
-        assert sum(1 for chunk in chunks if header in chunk) > 1
-        assert sum(1 for chunk in chunks if "|---|---|---|---|" in chunk) > 1
-
-    def test_a_part_under_the_limit_is_one_message(self):
-        assert discord_notify.chunk_content("short body") == ["short body"]
+        assert "2 Met" in summary
+        assert "0 Unmet" in summary
+        assert "•" not in summary
+        assert "No unmet metrics this window." in summary
+        assert summary.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -453,93 +415,103 @@ class TestChunking:
 
 
 class TestDeliver:
-    def test_success_posts_the_sequence_and_attachment_on_the_final_message(self, tmp_path):
+    def test_success_posts_the_digest_then_the_attachment(self, tmp_path):
         report = _rich_report(tmp_path)
         recorder = Recorder()
 
         result = discord_notify.deliver(
             report,
-            "**report**",
             window_start=WINDOW_START,
             config_path=_config(tmp_path),
             poster=recorder,
-            performance_metrics=_unmet_metrics(),
         )
 
         assert result.configured is True
         assert result.sent is True
         assert result.attachment_name == "proxy-usage-report-2026-11-03.md"
-        assert result.parts == 5  # summary + 2 detail parts + by_hour + attachment
+        assert result.parts == 2  # digest + attachment
         payloads = recorder.payloads()
         contents = recorder.contents()
-        assert len(payloads) == 4
-        assert "Performance metrics summary" in contents[0]
-        assert "| Metric | Baseline | Target | Tolerance | Actual | Result |" in contents[0]
-        assert "Fallback reasons" in contents[1]
-        assert "Local contention prediction vs reality" in contents[2]
-        assert "Summary by hour" in contents[3]
-        # Non-unmet sections never get a part of their own.
-        for content in contents[1:]:
-            assert "Decode speed" not in content
-            assert "Time to first token" not in content
-            assert "unique-error-analysis-marker" not in content
+        assert len(payloads) == 2
+        assert "Scorecard:" in contents[0]
+        assert "• Fallback rate — 20.0 % vs target 12.0 % (±10 %)" in contents[0]
+        # The digest is a summary, not the report body.
+        assert "context_overflow" not in contents[0]
+        assert "unique-error-analysis-marker" not in contents[0]
+        assert "| Metric | Baseline |" not in contents[0]
+        assert contents[1] == "Full report attached (`proxy-usage-report-2026-11-03.md`)."
         # The attachment rides only on the final message and carries the report.
-        assert all(b'name="files[0]"' not in call[1] for call in recorder.calls[:-1])
+        assert b'name="files[0]"' not in recorder.calls[0][1]
         assert b'name="files[0]"; filename="proxy-usage-report-2026-11-03.md"' in recorder.calls[-1][1]
         assert b"# Proxy Usage Analysis Report" in recorder.calls[-1][1]
         text = report.read_text()
-        assert "- Discord delivery: report sent as " in text
-        assert "(5 of 5 parts) + attachment (`proxy-usage-report-2026-11-03.md`)" in text
-        assert "proxy-usage-report-2026-11-03.md" in text
+        assert "- Discord delivery: report sent as 2 messages (2 of 2 parts) + attachment " in text
+        assert "(`proxy-usage-report-2026-11-03.md`)" in text
 
-    def test_no_unmet_metrics_posts_summary_and_by_hour_plus_attachment(self, tmp_path):
-        report = _rich_report(tmp_path)
+    def test_no_unmet_metrics_posts_digest_and_attachment_without_empty_part(self, tmp_path):
+        rows = [
+            ("Decode speed", "30.0 tok/s", "32.0 tok/s", "±10 %", "31.0 tok/s", "Met"),
+            ("Fallback rate", "10.0 %", "12.0 %", "±10 %", "11.0 %", "Met"),
+        ]
+        report = _rich_report(tmp_path, scorecard_rows=rows)
         recorder = Recorder()
 
         result = discord_notify.deliver(
             report,
-            "",
             config_path=_config(tmp_path),
             poster=recorder,
-            performance_metrics=_metrics(decode_speed="Met"),
         )
 
         assert result.sent is True
-        assert result.parts == 3  # summary + by_hour + attachment
+        assert result.parts == 2
         contents = recorder.contents()
         assert len(contents) == 2
-        assert "Performance metrics summary" in contents[0]
-        assert "Summary by hour" in contents[1]
+        assert "0 Unmet" in contents[0]
+        assert "No unmet metrics this window." in contents[0]
+        assert "•" not in contents[0]
         assert all(content.strip() for content in contents)
-        assert "Fallback reasons" not in "\n".join(contents)
         assert b'name="files[0]"' in recorder.calls[-1][1]
 
-    def test_no_message_exceeds_the_discord_limit_for_an_oversized_by_hour_table(self, tmp_path):
+    def test_oversized_digest_splits_at_line_boundaries_without_loss_or_duplication(self, tmp_path):
         rows = [
-            f"| 2026-11-03 15:{i % 60:02d}-16:00 | serving | 12.5 % | "
-            f"oversized-{i:03d}-{'y' * 30} |"
-            for i in range(80)
+            (
+                f"Metric {i:02d} with a descriptive name",
+                "10.0 %",
+                "12.0 %",
+                "±10 %",
+                f"actual-{i:03d}-{'z' * 40} %",
+                "Unmet",
+            )
+            for i in range(60)
         ]
-        report = _rich_report(tmp_path, by_hour_rows=rows)
+        report = _rich_report(tmp_path, scorecard_rows=rows)
         recorder = Recorder()
 
         result = discord_notify.deliver(
             report,
-            "",
             config_path=_config(tmp_path),
             poster=recorder,
-            performance_metrics=_metrics(decode_speed="Met"),
         )
 
         assert result.sent is True
         contents = recorder.contents()
+        assert len(contents) > 2  # digest splits; the attachment message is final
         assert all(len(content) <= discord_notify.MAX_CONTENT_CHARS for content in contents)
-        by_hour_text = "\n".join(contents[1:])
-        for index, row in enumerate(rows):
-            marker = f"oversized-{index:03d}"
-            assert by_hour_text.count(marker) == 1
-            assert any(row in content for content in contents[1:])
+        bullets = [
+            f"• Metric {i:02d} with a descriptive name — actual-{i:03d}-{'z' * 40} % "
+            "vs target 12.0 % (±10 %)"
+            for i in range(60)
+        ]
+        for index, bullet in enumerate(bullets):
+            assert sum(content.count(bullet) for content in contents) == 1, (
+                f"bullet {index} was lost, split or duplicated"
+            )
+        joined = "\n".join(contents)
+        positions = [joined.index(f"actual-{i:03d}-") for i in range(60)]
+        assert positions == sorted(positions)
+        assert b'name="files[0]"' not in recorder.calls[-2][1]
         assert b'name="files[0]"' in recorder.calls[-1][1]
+        assert result.parts == 2
 
     def test_partial_failure_keeps_earlier_parts_and_reports_the_count(self, tmp_path):
         report = _rich_report(tmp_path)
@@ -550,21 +522,19 @@ class TestDeliver:
 
         result = discord_notify.deliver(
             report,
-            "",
             config_path=_config(tmp_path),
             poster=recorder,
-            performance_metrics=_unmet_metrics(),
         )
 
         assert result.configured is True
         assert result.sent is False
         assert "HTTP 500" in (result.error or "")
-        assert result.parts == 1  # only the summary part completed before the failure
+        assert result.parts == 1  # the digest completed; the attachment failed
         assert len(recorder.posted) == 1
-        assert "Performance metrics summary" in recorder.contents()[0]
-        assert "(1 of 5 parts)" in result.note
+        assert "Scorecard:" in recorder.contents()[0]
+        assert "(1 of 2 parts)" in result.note
         assert "- Discord delivery: " in report.read_text()
-        assert "(1 of 5 parts)" in report.read_text()
+        assert "(1 of 2 parts)" in report.read_text()
         for key in (
             "configured",
             "sent",
@@ -583,7 +553,6 @@ class TestDeliver:
 
         result = discord_notify.deliver(
             report,
-            "**report**",
             config_path=_config(tmp_path, webhook=None),
             poster=recorder,
         )
@@ -602,13 +571,14 @@ class TestDeliver:
         recorder = Recorder(error=discord_notify.DiscordDeliveryError("HTTP 500 from the Discord webhook"))
 
         result = discord_notify.deliver(
-            report, "**report**", config_path=_config(tmp_path), poster=recorder
+            report, config_path=_config(tmp_path), poster=recorder
         )
 
         assert result.configured is True
         assert result.sent is False
         assert result.parts == 0
         assert result.note.startswith("failed — ")
+        assert "(0 of 2 parts sent)" in result.note
         assert "HTTP 500" in (result.error or "")
         assert "- Discord delivery: failed —" in report.read_text()
 
@@ -617,7 +587,7 @@ class TestDeliver:
         recorder = Recorder()
 
         result = discord_notify.deliver(
-            report, "**report**", enabled=False, config_path=_config(tmp_path), poster=recorder
+            report, enabled=False, config_path=_config(tmp_path), poster=recorder
         )
 
         assert result.sent is False
@@ -631,7 +601,6 @@ class TestDeliver:
 
         discord_notify.deliver(
             report,
-            "**report**",
             config_path=_config(tmp_path),
             poster=Recorder(error=RuntimeError("boom")),
         )
@@ -749,11 +718,12 @@ class TestCliWiring:
 
         summary = json.loads(capsys.readouterr().out)
         assert summary["discord_delivery"]["sent"] is True
-        assert summary["discord_delivery"]["parts"] >= 3
+        assert summary["discord_delivery"]["parts"] == 2
+        assert "Scorecard:" in recorder.contents()[0]
         assert b"# Proxy Usage Analysis Report" in recorder.body
         report = (tmp_path / "out" / "report.md").read_text()
         assert "- Discord delivery: report sent as " in report
-        assert "parts)" in report
+        assert "(2 of 2 parts)" in report
 
     def test_a_partial_delivery_failure_does_not_change_the_exit_code(
         self, tmp_path, monkeypatch, capsys
@@ -768,9 +738,9 @@ class TestCliWiring:
 
         summary = json.loads(capsys.readouterr().out)
         assert summary["discord_delivery"]["sent"] is False
-        assert summary["discord_delivery"]["parts"] >= 1
+        assert summary["discord_delivery"]["parts"] == 1
         assert "429" in summary["discord_delivery"]["error"]
-        assert len(recorder.posted) >= 1
+        assert len(recorder.posted) == 1
 
     def test_no_discord_flag_keeps_the_report_local(self, tmp_path, monkeypatch, capsys):
         recorder = Recorder()

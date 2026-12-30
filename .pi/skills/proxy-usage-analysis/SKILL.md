@@ -99,45 +99,44 @@ artifact and stays at the root, untouched by archival.
 
 ## Discord delivery (LP-0MW2BD6G8001E960, LP-0MXBW7HZ1003WXD6)
 
-The report is pushed to the operator instead of being parked on disk, as an
-ordered **sequence of messages** readable on a phone without opening the
-attachment:
+The report is pushed to the operator instead of being parked on disk, as a
+concise **summary digest** readable on a phone without opening the attachment,
+followed by the report file:
 
-1. **Summary** — the `## Performance metrics summary` scorecard table (its
-   heading, introductory line and table).
-2. **Detail** — for each `Unmet` metric (and only `Unmet`: `Met` and
-   `Insufficient history` contribute nothing), the report data section named
-   by its `data_section_anchor` in
-   `metrics/performance_metrics.yaml`, deduplicated by anchor (two metrics can
-   share one section) and kept in report order.
-3. **By hour** — the `## Summary by hour` table.
-4. **Attachment** — the complete `report.md` as a multipart **file
+1. **Summary digest** — composed from the rendered report (never re-computed):
+   the window and sessions/requests headline, the `## Performance metrics
+   summary` scorecard tally (`Met` / `Unmet`, plus `Insufficient history` when
+   present), one bullet per `Unmet` metric giving its actual value against
+   target and tolerance (from the summary table), and a single worst-hour line
+   drawn from the `## Summary by hour` table (most fallbacks, with requests
+   started and GPU computing share). `Met` and `Insufficient history` metrics
+   add no bullet; a window with no unmet metrics says so explicitly.
+2. **Attachment** — the complete `report.md` as a multipart **file
    attachment** (`proxy-usage-report-YYYY-MM-DD.md`) carried on the **final**
-   message, so nothing previously delivered is lost and the channel reads
-   top-to-bottom.
+   message, so nothing previously delivered is lost.
 
-Every part is extracted from the rendered `report.md` (plus the metric
-verdicts from the `--json` `performance_metrics` block), never re-computed, so
-the channel cannot disagree with the artefact on disk. Each message body stays
-within Discord's 2000-character limit: an oversized part is split across
-sequential messages at line boundaries (never mid-line or mid-table-row), in
-order and without dropping content; a table continued into another message
-repeats its header row so the rows remain readable.
+The full data sections and raw hourly tables are **not** posted as messages —
+manual review of LP-0MXBW7HZ1003WXD6 rejected that as a regression (13
+messages, effectively the whole report); they travel in the attachment. Each
+message body stays within Discord's 2000-character limit: an oversized digest
+is split across sequential messages at line boundaries (never mid-line), in
+order and without dropping or duplicating content.
 
 Outcomes are recorded in the report's own `- Discord delivery:` header bullet
 so the artefact says how it travelled:
 
 | Situation | What happens | The report says |
 |---|---|---|
-| Webhook configured | The parts are posted in order with `report.md` attached to the final message | `report sent as N messages (P of P parts) + attachment (…)` |
+| Webhook configured | The digest is posted, then `report.md` is attached on the final message | `report sent as N messages (P of P parts) + attachment (…)` |
 | No webhook configured | Nothing is sent | `not configured — no \`discord.webhook_url\` in <path searched>; report not sent to Discord` |
 | A later part failed | Already-posted parts remain posted, further sends stop, and delivery stays fail-soft (the analysis result is never lost and the exit code is unchanged) | `report sent as N messages (P of T parts) — <reason>` |
 | The first send failed | Nothing was posted | `failed — <reason> (0 of T parts sent)` |
 | `--no-discord` | Nothing is sent | `disabled (--no-discord)` |
 
-`P` counts the logical parts actually sent (summary, each detail section, the
-by-hour table and the attachment) out of all `T` logical parts, so a partial
-delivery never claims to be complete.
+`P` counts the logical parts actually sent (the digest and the attachment) out
+of the two logical parts, so a partial delivery never claims to be complete
+(for example `report sent as 1 message (1 of 2 parts) — …` when the digest
+posted but the attachment failed).
 
 **Where the credential comes from.** `--discord-webhook-url`, else
 `discord.webhook_url` in `.worklog/config.yaml` — auto-discovered by walking
@@ -173,7 +172,8 @@ figures as `provider_context_skips`. The report's header carries one
 `- Discord delivery:` bullet describing how it was delivered, and `--json`
 exposes the same outcome as `discord_delivery` (`configured`, `sent`, `note`,
 `error`, `report_path`, `attachment_name`, `webhook_source`, `parts`) where
-`parts` is the number of logical parts sent.
+`parts` is the number of logical parts sent (the digest and the attachment;
+`2` on a complete delivery, `0` when nothing was sent).
 
 See [REFERENCE.md](REFERENCE.md#outputs) for the full schema of each
 artifact and the archival behaviour.

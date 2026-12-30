@@ -673,23 +673,19 @@ unchanged 05:00 cron line ships the report without a new flag. The module is
 (auto-discovered upward from the working directory, then from the repository
 root derived from the script path), else `--discord-config PATH`.
 
-**Report delivery.** The report is posted as an ordered sequence of logical
-parts extracted from the rendered `report.md` (never re-computed):
+**Report delivery.** The channel receives a concise summary digest composed
+from the rendered `report.md` (never re-computed), then the report file:
 
 | # | Part | Content |
 |---|---|---|
-| 1 | `summary` | The `## Performance metrics summary` scorecard table with its heading and introductory line |
-| 2 | `detail` | One part per `Unmet` metric's report data section, named by its `data_section_anchor` in `metrics/performance_metrics.yaml`, deduplicated by anchor and kept in report order. `Met` and `Insufficient history` metrics contribute nothing. |
-| 3 | `by_hour` | The `## Summary by hour` table |
-| 4 | `attachment` | The complete `report.md` as a multipart attachment (`files[0]`, named `proxy-usage-report-YYYY-MM-DD.md` from the window start), carried on the **final** message |
+| 1 | `summary` | The summary digest: window and sessions/requests headline, the `## Performance metrics summary` scorecard tally (`Met` / `Unmet` / `Insufficient history`), one bullet per `Unmet` metric with its actual value against target and tolerance, and a single worst-hour line from the `## Summary by hour` table (most fallbacks). No full data sections or raw tables are posted. |
+| 2 | `attachment` | The complete `report.md` as a multipart attachment (`files[0]`, named `proxy-usage-report-YYYY-MM-DD.md` from the window start), carried on the **final** message |
 
 Every `payload_json` message body is at most 2000 characters. An oversized
-part is split across sequential messages at line boundaries — never mid-line
-or mid-table-row — in order and with no content dropped; when a table continues
-into another message its header row and separator are repeated so the rows
-stay readable. Delivery is fail-soft: if a later part fails, already-posted
-parts remain, further sends stop, the run does not raise and its exit code is
-unchanged.
+digest is split across sequential messages at line boundaries — never
+mid-line — in order and with no content dropped or duplicated. Delivery is
+fail-soft: if a later message fails, already-posted messages remain, further
+sends stop, the run does not raise and its exit code is unchanged.
 
 **The report records its own delivery.** Exactly one `- Discord delivery:`
 bullet is written into the header (replaced in place, never duplicated). The
@@ -701,8 +697,8 @@ bullet the run had at that moment (normally none, or the `not configured` /
 
 | Value | Meaning |
 |---|---|
-| `report sent as N messages (P of P parts) + attachment (…)` | Every part and the attachment were posted (`P` = total logical parts) |
-| `report sent as N messages (P of T parts) — <reason>` | A later part failed after `N` messages; `P` of `T` logical parts were sent and earlier parts remain posted |
+| `report sent as N messages (P of P parts) + attachment (…)` | The digest and the attachment were posted (`P` = 2 logical parts; `N` counts digest chunks plus the attachment message) |
+| `report sent as N messages (P of T parts) — <reason>` | A later part failed after `N` messages; `P` of `T` logical parts were sent (e.g. `(1 of 2 parts)` when the digest posted and the attachment failed) and earlier messages remain posted |
 | `failed — <reason> (0 of T parts sent)` | The first POST raised; nothing was posted |
 | `not configured — no \`discord.webhook_url\` in <searched>` | No credential found; nothing was sent |
 | `disabled (--no-discord)` | Delivery was switched off for this run |
@@ -732,19 +728,18 @@ never masks the original failure and never changes the exit code.
 "discord_delivery": {
   "configured": true,
   "sent": true,
-  "note": "report sent as 5 messages (5 of 5 parts) + attachment (`proxy-usage-report-2026-11-03.md`) at 05:00:12",
+  "note": "report sent as 2 messages (2 of 2 parts) + attachment (`proxy-usage-report-2026-11-03.md`) at 05:00:12",
   "error": null,
   "report_path": "/home/user/proxy-usage-reports/report.md",
   "attachment_name": "proxy-usage-report-2026-11-03.md",
   "webhook_source": "`/home/user/projects/llm/.worklog/config.yaml`",
-  "parts": 5
+  "parts": 2
 }
 ```
 
-`parts` is the number of logical parts actually sent — the summary, each
-unmet-metric detail section, the by-hour table and the attachment (so it is
-lower than the total on a partial failure, and `0` when nothing was sent).
-The other keys keep their original meaning.
+`parts` is the number of logical parts actually sent — the summary digest and
+the attachment, so `2` on a complete delivery, `1` if only the digest posted,
+and `0` when nothing was sent. The other keys keep their original meaning.
 
 **Tests never post.** `tests/conftest.py` replaces the network seam
 (`discord_notify._post_multipart`) for the whole suite, so a test reaches
