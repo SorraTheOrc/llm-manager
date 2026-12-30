@@ -24,6 +24,11 @@
 #   Segment D (R_d -> task 42): launch -> 2 progress -> CANCEL -> prompt eval
 #       time (the cancelled task still emitted an eval) -> immediate stop
 #       processing (0 tokens evaluated after the cancel => 0.0 s latency).
+#   Segment E (R_e -> task 44, watchdog class): launch -> 1 progress -> CANCEL
+#       -> 1 progress (16000 -> 18000, so 2000 tokens after the cancel) ->
+#       stop processing. The proxy release carries the explicit
+#       llama_task_id=44 (the production shape since the eviction line gained
+#       slot/task identity), so this release joins by task id.
 [54819] slot launch_slot_: id  0 | task -1 | sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> ?temp-ext -> dist
 [54819] slot launch_slot_: id  0 | task 41 | processing task, is_child = 0
 [54819] slot update_slots: id  0 | task 41 | prompt processing progress, n_tokens = 20000, batch.n_tokens = 8192, progress = 0.357143
@@ -44,3 +49,9 @@ srv    operator(): http client error: Connection handling canceled
 [54819] srv          stop: cancel task, id_task = 42
 [54819] prompt eval time =   32000.00 ms / 20000 tokens (    1.60 ms per token,   625.00 tokens per second)
 [54819] slot      release: id  0 | task 42 | stop processing: n_tokens = 20000, truncated = 0
+[54819] slot launch_slot_: id  2 | task -1 | sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> min-p -> ?xtc -> ?temp-ext -> dist
+[54819] slot launch_slot_: id  2 | task 44 | processing task, is_child = 0
+[54819] slot update_slots: id  2 | task 44 | prompt processing progress, n_tokens = 16000, batch.n_tokens = 8192, progress = 0.285714
+[54819] srv          stop: cancel task, id_task = 44
+[54819] slot update_slots: id  2 | task 44 | prompt processing progress, n_tokens = 18000, batch.n_tokens = 8192, progress = 0.321429
+[54819] slot      release: id  2 | task 44 | stop processing: n_tokens = 18000, truncated = 0

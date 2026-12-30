@@ -56,7 +56,12 @@ post-deploy measurement recorded for its certified window.)
 file covers exactly the analysed window (its lines carry no wall-clock
 timestamp): the release→backend-cancel joiner
 (:func:`release_cancel_accounting`), which attributes every proxy release of an
-accepted local dispatch to a backend task lifecycle segment, and the window
+accepted local dispatch to a backend task lifecycle segment and publishes the
+post-release **occupancy tail per interruption class**
+(:func:`tail_by_interruption_class`: ``deadline`` / ``watchdog`` /
+``measured_cache`` / ``other`` — tokens evaluated after the cancel, progress
+lines after the cancel and the cancel→stop seconds distribution, every class
+always emitted including a zero row), and the window
 accounting cross-check in :func:`backend_prefill_accounting`, which compares the
 number of completed prefills in ``llama-server`` with the number of local
 streams the proxy actually consumed. The joiner's seconds basis
@@ -462,6 +467,41 @@ LLAMA_PORT_SOURCE_NONE = "none"
 UNJOINED_NO_LLAMA_LOG = "no_llama_log"
 UNJOINED_NO_BACKEND_SEGMENT = "no_backend_segment"
 UNJOINED_CANCEL_WITHOUT_TASK_ID = "cancel_without_task_id"
+
+#: Interruption classes for the post-release backend occupancy tail
+#: (LP-0MXQ2WX2L003PVEO AC1): a release reason grouped by the abort mechanism
+#: that cut the dispatch. Every class is emitted in the report — including an
+#: explicit zero row — so "no releases of this class in the window" is a
+#: stated number, never an omitted key.
+INTERRUPTION_CLASS_DEADLINE = "deadline"
+INTERRUPTION_CLASS_WATCHDOG = "watchdog"
+INTERRUPTION_CLASS_MEASURED_CACHE = "measured_cache"
+INTERRUPTION_CLASS_OTHER = "other"
+
+#: Stable emission order of the interruption classes.
+INTERRUPTION_CLASS_ORDER = (
+    INTERRUPTION_CLASS_DEADLINE,
+    INTERRUPTION_CLASS_WATCHDOG,
+    INTERRUPTION_CLASS_MEASURED_CACHE,
+    INTERRUPTION_CLASS_OTHER,
+)
+
+#: Release reason -> interruption class. The watchdog reasons mirror
+#: ``WATCHDOG_PREFILL_ABORT_REASONS`` plus its umbrella label
+#: (``no_progress_watchdog``); any reason not listed falls into ``other``.
+RELEASE_REASON_TO_INTERRUPTION_CLASS = {
+    "prefill_deadline": INTERRUPTION_CLASS_DEADLINE,
+    "prefill_eta_exceeded": INTERRUPTION_CLASS_WATCHDOG,
+    "prefill_stalled": INTERRUPTION_CLASS_WATCHDOG,
+    "prefill_max_exceeded": INTERRUPTION_CLASS_WATCHDOG,
+    "no_progress_watchdog": INTERRUPTION_CLASS_WATCHDOG,
+    "measured_cache_deficit": INTERRUPTION_CLASS_MEASURED_CACHE,
+}
+
+
+def interruption_class_for_reason(reason: str | None) -> str:
+    """Return the interruption class for a release *reason* (``other`` if unknown)."""
+    return RELEASE_REASON_TO_INTERRUPTION_CLASS.get(reason or "", INTERRUPTION_CLASS_OTHER)
 
 #: Coverage caveat for every llama-server-derived surface (the log has no clock).
 LLAMA_COVERAGE_NOTE = (
@@ -2482,6 +2522,13 @@ def parse_llama_lifecycle(lines: list[str], source: str | None = None) -> LlamaL
     """
     lifecycle = LlamaLifecycle(source=source, lines=len(lines))
     current: LlamaTaskLifecycle | None = None
+    # LP-0MXQ2WX2L003PVEO: parallel slots interleave their log lines, so a
+    # task's progress / cancel / stop line can arrive after another slot's
+    # ``launch_slot_`` line. Attribute every task-id-bearing line to the
+    # segment that owns that task id (falling back to ``current`` for legacy
+    # task-id-less shapes); otherwise the earlier task's stop is lost and its
+    # release looks unexplained.
+    by_task: dict[int, LlamaTaskLifecycle] = {}
     for index, line in enumerate(lines):
         if line.lstrip().startswith("#"):
             continue
@@ -2494,6 +2541,7 @@ def parse_llama_lifecycle(lines: list[str], source: str | None = None) -> LlamaL
                 line_index=index,
             )
             lifecycle.segments.append(current)
+            by_task[current.task_id] = current
             continue
         if LLAMA_OPERATOR_CANCEL.search(line):
             lifecycle.operator_cancels.append(index)
@@ -2502,20 +2550,23 @@ def parse_llama_lifecycle(lines: list[str], source: str | None = None) -> LlamaL
             continue
         progress = LLAMA_PROGRESS.search(line)
         if progress:
-            current.progress.append(int(progress.group(3)))
+            segment = by_task.get(int(progress.group(2)), current)
+            segment.progress.append(int(progress.group(3)))
             continue
         cancel = LLAMA_TASK_CANCEL.search(line)
         if cancel:
-            current.cancel_seen = True
+            segment = by_task.get(int(cancel.group(1)), current)
+            segment.cancel_seen = True
             # The tokens already evaluated at the cancel position: the last
             # progress line before the cancel (the tokens-after-cancel count is
             # ``final n_tokens − this``).
-            current.cancel_after_n_tokens = current.progress[-1] if current.progress else 0
+            segment.cancel_after_n_tokens = segment.progress[-1] if segment.progress else 0
             continue
         stop = LLAMA_STOP.search(line)
         if stop:
-            current.stop_seen = True
-            current.stop_n_tokens = int(stop.group(3))
+            segment = by_task.get(int(stop.group(2)), current)
+            segment.stop_seen = True
+            segment.stop_n_tokens = int(stop.group(3))
             continue
         eval_line = LLAMA_EVAL_TIME.search(line)
         if eval_line:
@@ -2712,10 +2763,12 @@ def release_cancel_accounting(
             cancel_to_stop_s = None
         if cancel_to_stop_s is not None:
             cancel_to_stop.append(cancel_to_stop_s)
+        explained_stop = bool(segment is not None and segment.stop_seen)
         rows.append(
             {
                 "session": event.session,
                 "reason": event.reason,
+                "interruption_class": interruption_class_for_reason(event.reason),
                 "released_at": event.ts.isoformat(sep=" ", timespec="seconds"),
                 "task_id": segment.task_id if segment is not None else None,
                 "slot_id": segment.slot_id if segment is not None else None,
@@ -2723,6 +2776,7 @@ def release_cancel_accounting(
                 "unjoined": unjoined,
                 "unjoined_reason": unjoined_reason,
                 "cancel_observed": cancel_observed,
+                "backend_stop_explained": explained_stop,
                 "progress_lines_after_cancel": (
                     len(segment.progress_after_cancel) if segment is not None else 0
                 ),
@@ -2755,6 +2809,7 @@ def release_cancel_accounting(
                 row["session"]: row["tokens_evaluated_after_cancel"] for row in rows
             },
         },
+        "tail_by_interruption_class": tail_by_interruption_class(rows),
         "measured_available": any(
             join.segment is not None and join.segment.stop_seen for join in joins
         ),
@@ -2765,6 +2820,71 @@ def release_cancel_accounting(
         "note": LLAMA_COVERAGE_NOTE,
         "releases": rows,
     }
+
+
+def tail_by_interruption_class(rows: list[dict]) -> dict[str, dict]:
+    """Aggregate the post-release backend occupancy tail per interruption class.
+
+    LP-0MXQ2WX2L003PVEO AC1: quantifies how much backend occupancy (tokens still
+    evaluated after the cancel, progress lines after the cancel, and the
+    cancel→stop latency) outlives the proxy's logical release, for the
+    ``deadline``, ``watchdog`` and ``measured_cache`` abort classes (and any
+    ``other`` reason). Every class in :data:`INTERRUPTION_CLASS_ORDER` is always
+    emitted, including a zero row with explicit zero counts and ``None``
+    percentiles (``_percentiles`` on an empty sample).
+
+    The tail comes from the paired ``llama-server.log`` lifecycle: without one
+    every release is unjoined, so the token and progress tails are zero and the
+    latency sample is empty — ``measured_available`` on the parent block says
+    so. The split itself is still complete (every release counted once).
+    """
+    grouped: dict[str, list[dict]] = {name: [] for name in INTERRUPTION_CLASS_ORDER}
+    for row in rows:
+        name = row.get("interruption_class") or INTERRUPTION_CLASS_OTHER
+        if name not in grouped:
+            name = INTERRUPTION_CLASS_OTHER
+        grouped[name].append(row)
+    result: dict[str, dict] = {}
+    for name in INTERRUPTION_CLASS_ORDER:
+        class_rows = grouped[name]
+        releases = len(class_rows)
+        unexplained = sum(
+            1 for row in class_rows if not row.get("backend_stop_explained")
+        )
+        tokens = [row["tokens_evaluated_after_cancel"] for row in class_rows]
+        progress_lines = [row["progress_lines_after_cancel"] for row in class_rows]
+        latencies = [
+            row["cancel_to_stop_s"]
+            for row in class_rows
+            if row["cancel_to_stop_s"] is not None
+        ]
+        result[name] = {
+            "releases": releases,
+            "joined": sum(1 for row in class_rows if not row["unjoined"]),
+            "unjoined": sum(1 for row in class_rows if row["unjoined"]),
+            "cancel_observed": sum(
+                1 for row in class_rows if row["cancel_observed"]
+            ),
+            "backend_stop_explained": sum(
+                1 for row in class_rows if row.get("backend_stop_explained")
+            ),
+            "releases_without_explained_backend_stop": {
+                "count": unexplained,
+                "share": round(unexplained / releases, 3) if releases else 0.0,
+            },
+            "tail": {
+                "tokens_evaluated_after_cancel": {
+                    "total": sum(tokens),
+                    **_percentiles(tokens),
+                },
+                "progress_lines_after_cancel": {
+                    "total": sum(progress_lines),
+                    **_percentiles(progress_lines),
+                },
+                "cancel_to_stop_seconds": _percentiles(latencies),
+            },
+        }
+    return result
 
 
 def _llama_log_paths(value: str | None) -> list[Path]:
@@ -4413,6 +4533,20 @@ def _text_summary(report: dict) -> str:
             f"p90={stop['p90']} (n={stop['count']}); "
             f"tokens evaluated after cancel: {tokens['total']}"
         )
+        by_class = accounting.get("tail_by_interruption_class") or {}
+        for name in INTERRUPTION_CLASS_ORDER:
+            entry = by_class.get(name)
+            if not entry:
+                continue
+            class_tokens = entry["tail"]["tokens_evaluated_after_cancel"]
+            class_stop = entry["tail"]["cancel_to_stop_seconds"]
+            lines.append(
+                f"  class={name}: {entry['releases']} releases, "
+                f"{entry['cancel_observed']} with an observed cancel, "
+                f"tokens after cancel={class_tokens['total']}, "
+                f"cancel→stop s p50={class_stop['p50']} p90={class_stop['p90']} "
+                f"(n={class_stop['count']})"
+            )
     attribution = report["attribution"]["totals"]
     lines.append(
         "Attribution: " + ", ".join(f"{name}={count}" for name, count in sorted(attribution.items()))

@@ -402,6 +402,40 @@ def test_single_server_windows_keep_the_previously_published_basis(script):
     assert lifecycle.rate_unavailable_reason is None
 
 
+def test_parse_llama_lifecycle_attributes_interleaved_slots_by_task_id(script):
+    """AC1 (LP-0MXQ2WX2L003PVEO): llama-server interleaves parallel slots.
+
+    A task's ``release: ... stop processing`` line can land *after* another
+    slot's ``launch_slot_`` line. The lifecycle parser must attach each
+    progress / cancel / stop line to the segment named by its task id, not to
+    whichever task launched most recently — otherwise the stop is lost for the
+    earlier task and the tail measurement reports a phantom "no explained
+    backend stop".
+    """
+    lines = [
+        "[1] slot launch_slot_: id  0 | task 10 | processing task, is_child = 0",
+        "[1] slot update_slots: id  0 | task 10 | prompt processing progress, n_tokens = 1000, batch.n_tokens = 512, progress = 0.5",
+        "[1] srv          stop: cancel task, id_task = 10",
+        "[1] slot launch_slot_: id  1 | task 11 | processing task, is_child = 0",
+        "[1] slot update_slots: id  1 | task 11 | prompt processing progress, n_tokens = 2000, batch.n_tokens = 512, progress = 0.5",
+        "[1] slot      release: id  0 | task 10 | stop processing: n_tokens = 1200, truncated = 0",
+        "[1] slot      release: id  1 | task 11 | stop processing: n_tokens = 2000, truncated = 0",
+    ]
+    lifecycle = script.parse_llama_lifecycle(lines)
+    by_task = {segment.task_id: segment for segment in lifecycle.segments}
+
+    task10 = by_task[10]
+    task11 = by_task[11]
+    assert task10.cancel_seen is True
+    assert task10.stop_seen is True, "task 10's release line landed after task 11 launched"
+    assert task10.stop_n_tokens == 1200
+    assert task10.progress == [1000]
+    assert task11.cancel_seen is False
+    assert task11.stop_seen is True
+    assert task11.stop_n_tokens == 2000
+    assert task11.progress == [2000]
+
+
 def test_seconds_basis_without_a_llama_log_explains_itself(script, report):
     """No backend log supplied: the payload says so instead of looking absent."""
     basis = report["seconds_basis"]

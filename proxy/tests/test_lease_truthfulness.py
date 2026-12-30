@@ -241,6 +241,55 @@ async def test_deadline_release_handles_endpoint_scoped_keys():
 
 
 @pytest.mark.asyncio
+async def test_deadline_release_removes_lease_before_closing_upstream_stream(monkeypatch):
+    """AC4 (LP-0MXQ2WX2L003PVEO): the logical lease release happens before the
+    backend cancellation.
+
+    The dispatch record and the prefill marker must already be gone and the
+    ``lease_released reason=prefill_deadline`` log emitted *before*
+    ``stream_cm.__aexit__`` is awaited to cancel the llama-server task. A
+    release that waited for (or happened after) backend cleanup would hold the
+    logical slot for the drain instead of freeing it immediately.
+    """
+    now = time.monotonic()
+    record = _record(now)
+    srv = _make_srv(records={"sess-ord": record}, markers={"sess-ord": True})
+    observed: dict[str, bool] = {}
+
+    class _ObservingStream:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            observed["record_gone"] = "sess-ord" not in srv.local_dispatch_records
+            observed["marker_gone"] = "sess-ord" not in srv.local_prefill_in_flight
+            observed["lease_released_logged"] = any(
+                "lease_released" in line and "reason=prefill_deadline" in line
+                for line in _log_lines(srv.logger)
+            )
+
+    record["stream_cm"] = _ObservingStream()
+    monkeypatch.setattr("proxy.contention_queue.wake", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "proxy.session._free_slot_assignment", lambda *a, **k: None
+    )
+
+    removed = await helpers._release_prefill_deadline_dispatch(srv, "sess-ord")
+
+    assert removed is True
+    assert observed == {
+        "record_gone": True,
+        "marker_gone": True,
+        "lease_released_logged": True,
+    }, (
+        "the logical lease release must precede the backend stream close: "
+        f"observed at stream close: {observed}"
+    )
+    assert "sess-ord" not in srv.local_dispatch_records
+    assert "sess-ord" not in srv.local_prefill_in_flight
+
+
+@pytest.mark.asyncio
 async def test_router_deadline_detour_releases_lease_and_marker(monkeypatch):
     """AC1 (end-to-end): when ``prefill_deadline_exceeded`` fires inside
     ``proxy_to_local``, the dispatch record and in-flight marker are released

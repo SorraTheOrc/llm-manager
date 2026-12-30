@@ -164,6 +164,62 @@ async def test_watchdog_closes_upstream_stream():
     assert aexit_called, "Stream __aexit__ should be called to cancel upstream"
 
 
+@pytest.mark.asyncio
+async def test_watchdog_removes_lease_before_closing_upstream_stream():
+    """AC4 (LP-0MXQ2WX2L003PVEO): the watchdog's logical lease release comes
+    before the backend cancellation.
+
+    The sweep deletes the dispatch record and emits ``lease_released`` under
+    the records lock; the upstream stream is closed later, outside the lock,
+    in the deferred loop. At the moment ``__aexit__`` runs the record and the
+    ``lease_released`` log must already be in place — otherwise the logical
+    slot would stay held for the backend drain.
+    """
+    from proxy.router_helpers import (
+        _cleanup_stale_local_dispatch,
+    )
+
+    srv = _make_srv()
+    observed: dict[str, bool] = {}
+
+    class ObservingCM:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            observed["record_gone"] = "session-order" not in srv.local_dispatch_records
+            lines = []
+            for call in srv.logger.warning.call_args_list:
+                template = str(call.args[0]) if call.args else ""
+                try:
+                    lines.append(template % call.args[1:] if call.args[1:] else template)
+                except (TypeError, ValueError):
+                    lines.append(template)
+            observed["lease_released_logged"] = any(
+                "lease_released" in line and "session-order" in line
+                for line in lines
+            )
+
+    record = _create_dispatch_record(
+        srv, "session-order", "local",
+        elapsed_since_start=200,
+        progress_at_start=0,
+    )
+    record["stream_cm"] = ObservingCM()
+
+    removed = await _cleanup_stale_local_dispatch(srv)
+
+    assert removed == 1
+    assert observed == {
+        "record_gone": True,
+        "lease_released_logged": True,
+    }, (
+        "the watchdog must release the logical lease before closing the "
+        f"upstream stream: observed at stream close: {observed}"
+    )
+    assert "session-order" not in srv.local_dispatch_records
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # AC3: counter cleanliness on watchdog release
 # ═══════════════════════════════════════════════════════════════════════════════
