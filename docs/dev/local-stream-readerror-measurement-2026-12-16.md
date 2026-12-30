@@ -185,3 +185,66 @@ proxy logs:
 | Post-restart, `2026-12-26T14:22:12Z →` | 34 | **0** |
 
 No local ReadError line in either window carries `tokens=missing`.
+
+## 4. Window disposition and substitute post-detour 24 h window (LP-0MXQ9M4PH008PANP) — 2026-12-23 13:00 → 2026-12-24 13:00
+
+### Pre-registered window unavailable
+
+The originally pre-registered window `2026-12-22 00:53:00 → 2026-12-23 00:53:00`
+(running proxy pid `2702940`, started `2026-12-22T00:52:49Z`, loaded build
+`0e09f2e57`, with all three detour commits `aacf6b4c5`, `75e6cfe06` and
+`5cbff5048` confirmed ancestors of that build, and restart-free per the restart
+ledger and §3) could not be measured: its raw proxy-log segments were pruned by
+the 7-day retention before this follow-up ran on 2026-12-30. The earliest
+surviving proxy-log segment starts `2026-12-23 12:52:56Z`
+(`proxy.log.2026-12-23_12.gz`), after the window end; both harnesses return
+0 turns for the pre-registered window (empty coverage, not zero activity).
+
+### Substitute window
+
+The earliest fully covered, restart-free post-detour 24 h window on the same
+loaded build `0e09f2e57` is **`2026-12-23 13:00:00 → 2026-12-24 13:00:00`**.
+No proxy restart falls inside it (the next restart is `2026-12-26T14:22:12Z`,
+build `0bd1cb460`; zero startup/attribution markers in the covering segments).
+
+Commands:
+
+```bash
+python3 proxy/scripts/analyse_prefill_deadline_residual.py --log-dir /var/log/llama-proxy \
+    --start "2026-12-23 13:00:00" --end "2026-12-24 13:00:00" --markdown
+python3 scripts/explain_local_stream_readerror.py --log-dir /var/log/llama-proxy \
+    --since "2026-12-23 13:00:00" --until "2026-12-24 12:59:59"
+```
+
+Residual harness (Local turn outcomes):
+
+- Local turns: **4,014** (167.25/h)
+- Local `Stream finished` turns (AC4 denominator): **3,851** (160.46/h)
+- Answered: **3,842 (99.8 %)** — unanswered **9 (0.2 %)**
+- Answered elsewhere (remote terminal for the same turn): **112**
+- **Client-visible unanswered (reported separately): 60 (1.5 % of all local turns)** —
+  error terminal 9, no terminal 51
+- Turns that saw a `lease_released`: 3,166 (answered 3,114 = local 3,002 + elsewhere 112,
+  unanswered 52)
+
+| release reason | turns | answered | local answer | elsewhere | unanswered |
+|---|---:|---:|---:|---:|---:|
+| decode_stalled | 131 | 125 | 125 | 0 | 6 |
+| measured_cache_deficit | 4 | 4 | 0 | 4 | 0 |
+| non_explicit | 2 | 2 | 2 | 0 | 0 |
+| prefill_eta_exceeded | 192 | 149 | 41 | 108 | 43 |
+| session_evicted | 432 | 412 | 366 | 46 | 20 |
+| virtual_slot_turn_end | 2,837 | 2,834 | 2,834 | 0 | 3 |
+
+Local ReadError attribution (`explain_local_stream_readerror.py`, same window):
+
+- local turns (`Stream finished … provider=local`): **3,858**
+- local `Stream error … error=ReadError`: **4 (0.1 % of local turns)**
+- median gap, release → ReadError: **0 ms**
+- `prefill_eta_exceeded`: **4 (100 %)**; no other class present
+
+Unanswered local turns: **0.2 %** beside the 0.17 % baseline (3 of 1,811) and the
+10.8 % regression (329 of 3,051); client-visible unanswered reported separately at
+**1.5 %** (60 of 4,014). This confirms the §3 result
+(`2026-12-23 05:00 → 2026-12-24 05:00`: 0.2 % unanswered, 1.6 % client-visible)
+on a second, independent post-detour window.
