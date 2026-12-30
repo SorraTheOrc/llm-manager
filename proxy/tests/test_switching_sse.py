@@ -3,9 +3,25 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 
+def _make_port_inspection_hermetic(monkeypatch):
+    """Keep the launch-authority gate hermetic (LP-0MW3EE9Y1001Q65O).
+
+    ``ensure_model_loaded`` now inspects the live listener on the configured
+    port before adopting or spawning. Without this the suite would depend on
+    whatever happens to hold port 8080 on the test host.
+    """
+    import proxy.backend_rss as backend_rss
+    import proxy.lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, "_find_pid_on_port", lambda port: None)
+    monkeypatch.setattr(backend_rss, "discover_llama_pids", lambda port=None: [])
+
+
 @pytest.mark.asyncio
 async def test_ensure_model_loaded_emits_switching_then_ready(monkeypatch):
     from proxy import server
+
+    _make_port_inspection_hermetic(monkeypatch)
 
     events = []
 
@@ -48,6 +64,8 @@ async def test_ensure_model_loaded_emits_switching_then_ready(monkeypatch):
 @pytest.mark.asyncio
 async def test_ensure_model_loaded_does_not_update_current_model_on_failure(monkeypatch):
     from proxy import server
+
+    _make_port_inspection_hermetic(monkeypatch)
 
     events = []
 
@@ -124,6 +142,7 @@ async def _run_switch(
 ):
     from proxy import server
 
+    _make_port_inspection_hermetic(monkeypatch)
     monkeypatch.setattr(server, "llama_process", llama_process)
     monkeypatch.setattr(server, "current_model", current_model)
 

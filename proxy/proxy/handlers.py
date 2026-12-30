@@ -2038,6 +2038,16 @@ async def get_llama_local_status(request: Request):
         "model_switch_in_progress": bool(switch_in_progress),
         "current_model": cm,
         "llama_server_running": bool(llama_running),
+        # LP-0MW3EE9Y1001Q65O: launch-authority verdict from the last live
+        # listener inspection (``absent`` | ``lifecycle`` | ``foreign``) and
+        # the container name when a container holds the port.
+        "llama_backend_source": getattr(srv, "llama_backend_source", None),
+        "llama_backend_container": getattr(
+            srv, "llama_backend_container", None
+        ),
+        "local_backend_foreign": bool(
+            getattr(srv, "local_backend_foreign", False)
+        ),
         "available_slots": available_slots,
         "availability_unknown": bool(availability_unknown),
         "total_slots": total_slots,
@@ -2806,6 +2816,16 @@ async def health_check():
         "current_model": srv.current_model,
         "loaded_models": loaded_models,
         "llama_server_running": llama_running,
+        # LP-0MW3EE9Y1001Q65O: launch-authority verdict from the last live
+        # listener inspection (``absent`` | ``lifecycle`` | ``foreign``) and
+        # the container name when a container holds the port.
+        "llama_backend_source": getattr(srv, "llama_backend_source", None),
+        "llama_backend_container": getattr(
+            srv, "llama_backend_container", None
+        ),
+        "local_backend_foreign": bool(
+            getattr(srv, "local_backend_foreign", False)
+        ),
         "backend_reachable": backend_reachable,
         # LP-0MVZT9L3N001XABB AC2 (additive): True when the running backend is
         # owned by this proxy (live process handle), False when it is reachable

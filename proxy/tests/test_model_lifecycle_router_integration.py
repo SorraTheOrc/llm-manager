@@ -96,6 +96,13 @@ async def test_stub_router_integration(monkeypatch):
     # Ensure initial state
     server.current_model = None
     monkeypatch.setattr(server, 'llama_process', None)
+    # Keep the launch-authority port inspection hermetic (LP-0MW3EE9Y1001Q65O):
+    # without this the gate would probe whatever holds port 8080 on the host.
+    import proxy.backend_rss as backend_rss
+    import proxy.lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, '_find_pid_on_port', lambda port: None)
+    monkeypatch.setattr(backend_rss, 'discover_llama_pids', lambda port=None: [])
 
     ok = await server.ensure_model_loaded('embed')
 

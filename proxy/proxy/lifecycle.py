@@ -2782,6 +2782,28 @@ async def ensure_model_loaded(requested_model: str | None) -> bool:
     server_config = srv.config.get("server", {})
     router_mode = server_config.get("llama_router_mode", False)
 
+    # LP-0MW3EE9Y1001Q65O: launch-authority gate — inspect the LIVE listener
+    # before any adopt-or-spawn decision. A foreign backend (a container or
+    # otherwise untracked listener, or a signature that cannot prove ownership)
+    # is refused and reported; the proxy never spawns against it.
+    _llama_process = getattr(srv, "llama_process", None)
+    _needs_spawn_decision = _llama_process is None
+    if not _needs_spawn_decision:
+        try:
+            _needs_spawn_decision = _llama_process.poll() is not None
+        except Exception:
+            _needs_spawn_decision = False
+    if _needs_spawn_decision:
+        try:
+            from proxy import launch_authority
+
+            if not launch_authority.check_launch_authority(srv):
+                srv.backend_ready = False
+                return False
+        except Exception:
+            # Fail-open: an inspection error must never block startup.
+            pass
+
     # LP-0MUCEFCL6001ZXYN: reuse a llama-server preserved across a proxy-only
     # restart instead of spawning a duplicate (which would discard the warm
     # KV / prompt cache and risk a port-bind conflict).

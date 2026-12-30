@@ -1,0 +1,342 @@
+"""Launch authority: inspect the live backend before any adopt-or-spawn.
+
+LP-0MW3EE9Y1001Q65O (2026-11-04 incident). ``_try_adopt_running_llama_server``
+decided ownership from ``proxy/.llama_server_signature.json`` alone, and
+``start_llama_server`` spawned unconditionally. When a container started
+outside the lifecycle held port 8080 the proxy adopted a server it did not
+start and then spawned doomed host-side processes against the busy port (six
+``<defunct> llama-server`` entries).
+
+This module is the single authority check: :func:`inspect_running_backend`
+reads the **live** listener (host or container) and classifies it as
+``absent``, ``lifecycle`` or ``foreign``; :func:`check_launch_authority` is
+the gate the adopt-or-spawn call sites consult. A *foreign* backend — a
+container-launched or otherwise untracked listener, or a recorded signature /
+merged-config-hash disagreement that cannot prove lifecycle ownership — is
+never adopted and never taken over: the proxy refuses to spawn, logs one
+ERROR naming the port, pid/container, physical slot pool and live
+``--parallel``, sets the sticky ``local_backend_foreign`` flag and leaves the
+running process untouched. Remote providers keep serving; the local tier
+fails closed.
+
+Reuses the existing container-aware helpers (``proxy.backend_rss`` and
+``proxy.lifecycle._find_pid_on_port``) rather than duplicating them: the
+container shares the host pid namespace, so the effective flags are read from
+the process ``cmdline`` for both host and container backends.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+SOURCE_ABSENT = "absent"
+SOURCE_LIFECYCLE = "lifecycle"
+SOURCE_FOREIGN = "foreign"
+
+
+@dataclass
+class BackendInspection:
+    """Verdict of the live-listener inspection.
+
+    ``source`` is ``"absent"`` (nothing listening on the port), ``"lifecycle"``
+    (this proxy spawned it or a matching signature plus agreeing live flags
+    prove ownership) or ``"foreign"`` (anything else — refused).
+    """
+
+    present: bool
+    pids: list[int] = field(default_factory=list)
+    container: str | None = None
+    parallel: int | None = None
+    slot_save_path: str | None = None
+    lifecycle_owned: bool = False
+    source: str = SOURCE_ABSENT
+    # Reporting context (port + configured pool sizes).
+    port: int | None = None
+    physical_slot_count: int | None = None
+    virtual_slot_enabled: bool = False
+    virtual_slot_pool_size: int | None = None
+
+
+def _server_config(srv) -> dict:
+    config = getattr(srv, "config", None)
+    if not isinstance(config, dict):
+        return {}
+    server = config.get("server", {})
+    return server if isinstance(server, dict) else {}
+
+
+def _flag_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
+    """Value of the first flag in *names*, supporting ``--flag value`` and
+    ``--flag=value`` forms. ``None`` when absent."""
+    for i, token in enumerate(tokens):
+        for name in names:
+            if token == name:
+                if i + 1 < len(tokens):
+                    return tokens[i + 1]
+                return None
+            if token.startswith(name + "="):
+                return token[len(name) + 1 :]
+    return None
+
+
+def _flag_int(tokens: list[str], names: tuple[str, ...]) -> int | None:
+    raw = _flag_value(tokens, names)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _discover_port_pids(port: int) -> list[int]:
+    """Union of the port-holder lookup and llama-server discovery (deduped)."""
+    import proxy.backend_rss as backend_rss
+    import proxy.lifecycle as lifecycle
+
+    candidates: list = []
+    try:
+        held = lifecycle._find_pid_on_port(port)
+    except Exception:
+        held = None
+    if isinstance(held, list):
+        candidates.extend(held)
+    elif held is not None:
+        candidates.append(held)
+    try:
+        candidates.extend(backend_rss.discover_llama_pids(port))
+    except Exception:
+        pass
+
+    pids: list[int] = []
+    for pid in candidates:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            continue
+        if pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def _resolve_container(srv) -> str | None:
+    try:
+        import proxy.backend_rss as backend_rss
+
+        name = backend_rss.container_name(srv)
+    except Exception:
+        return None
+    if not name:
+        return None
+    name = str(name).strip()
+    return name or None
+
+
+def _signature_matches_live(
+    server_config: dict,
+    cmdline_tokens: list[str],
+    parallel: int | None,
+) -> bool:
+    """True when a recorded signature plus agreeing live flags prove ownership.
+
+    A signature match alone is never enough: the live process flags (model and
+    ``--parallel``) must agree with the recorded launch, and the recorded
+    merged-config hash must still match the effective config.
+    """
+    import proxy.lifecycle as lifecycle
+
+    try:
+        signature = lifecycle._read_llama_server_signature()
+    except Exception:
+        signature = None
+    if not isinstance(signature, dict):
+        return False
+
+    router_cfg = bool(server_config.get("llama_router_mode", False))
+    if bool(signature.get("router_mode")) != router_cfg:
+        return False
+
+    recorded_sha = signature.get("config_sha256")
+    if recorded_sha is not None:
+        try:
+            current_sha = lifecycle._config_file_sha256()
+        except Exception:
+            return False
+        if recorded_sha != current_sha:
+            return False
+
+    if parallel is None:
+        return False
+    try:
+        recorded_parallel = int(signature.get("parallel") or 0)
+    except (TypeError, ValueError):
+        return False
+    if recorded_parallel != parallel:
+        return False
+
+    if not router_cfg:
+        recorded_model = str(signature.get("model") or "").strip()
+        live_model = _flag_value(cmdline_tokens, ("--model", "--model-alias"))
+        if not recorded_model or not live_model or recorded_model != live_model:
+            return False
+    return True
+
+
+def _is_lifecycle_owned(
+    srv,
+    server_config: dict,
+    pids: list[int],
+    cmdline_tokens: list[str],
+    parallel: int | None,
+) -> bool:
+    """Ownership is proven by the tracked handle or signature + live flags."""
+    proc = getattr(srv, "llama_process", None)
+    if proc is not None:
+        try:
+            pid = int(getattr(proc, "pid", 0) or 0)
+            adopted = bool(getattr(proc, "adopted", False))
+            alive = pid > 0 and not adopted and proc.poll() is None
+        except Exception:
+            alive = False
+        if alive and pid in pids:
+            return True
+    return _signature_matches_live(server_config, cmdline_tokens, parallel)
+
+
+def inspect_running_backend(srv) -> BackendInspection:
+    """Inspect the live listener on the configured llama-server port.
+
+    Never raises for a missing/unreadable process: an absent listener yields
+    ``present=False, source="absent"``.
+    """
+    server_config = _server_config(srv)
+    try:
+        port = int(server_config.get("llama_server_port", 8080) or 8080)
+    except (TypeError, ValueError):
+        port = 8080
+    try:
+        physical = int(server_config.get("session_slot_pool_size", 1) or 1)
+    except (TypeError, ValueError):
+        physical = None
+    virtual_enabled = bool(server_config.get("session_virtual_slot_enabled", False))
+    virtual_pool = server_config.get("session_virtual_slot_pool_size")
+    try:
+        virtual_pool = int(virtual_pool) if virtual_pool is not None else None
+    except (TypeError, ValueError):
+        virtual_pool = None
+
+    pids = _discover_port_pids(port)
+    if not pids:
+        return BackendInspection(
+            present=False,
+            pids=[],
+            container=None,
+            parallel=None,
+            slot_save_path=None,
+            lifecycle_owned=False,
+            source=SOURCE_ABSENT,
+            port=port,
+            physical_slot_count=physical,
+            virtual_slot_enabled=virtual_enabled,
+            virtual_slot_pool_size=virtual_pool,
+        )
+
+    import proxy.backend_rss as backend_rss
+
+    cmdline = ""
+    try:
+        cmdline = backend_rss._cmdline(pids[0]) or ""
+    except Exception:
+        cmdline = ""
+    tokens = cmdline.split()
+    parallel = _flag_int(tokens, ("--parallel", "-np"))
+    slot_save_path = _flag_value(tokens, ("--slot-save-path",))
+    container = _resolve_container(srv)
+
+    lifecycle_owned = _is_lifecycle_owned(
+        srv, server_config, pids, tokens, parallel
+    )
+    return BackendInspection(
+        present=True,
+        pids=pids,
+        container=container,
+        parallel=parallel,
+        slot_save_path=slot_save_path,
+        lifecycle_owned=lifecycle_owned,
+        source=SOURCE_LIFECYCLE if lifecycle_owned else SOURCE_FOREIGN,
+        port=port,
+        physical_slot_count=physical,
+        virtual_slot_enabled=virtual_enabled,
+        virtual_slot_pool_size=virtual_pool,
+    )
+
+
+def record_verdict(srv, inspection: BackendInspection) -> None:
+    """Publish the latest inspection verdict on *srv* (for /health + status).
+
+    ``local_backend_foreign`` is sticky: once a foreign backend has been
+    detected it is never cleared without a proxy restart.
+    """
+    try:
+        srv.llama_backend_source = inspection.source
+        srv.llama_backend_container = inspection.container
+        if inspection.source == SOURCE_FOREIGN:
+            srv.local_backend_foreign = True
+    except Exception:
+        pass
+
+
+def report_foreign_backend(srv, inspection: BackendInspection) -> None:
+    """Log one ERROR naming the foreign holder and set the sticky flag."""
+    record_verdict(srv, inspection)
+    port = inspection.port
+    if port is None:
+        try:
+            port = int(_server_config(srv).get("llama_server_port", 8080) or 8080)
+        except (TypeError, ValueError):
+            port = 8080
+    holder = (
+        f"container {inspection.container}"
+        if inspection.container
+        else "host process"
+    )
+    pid_text = ",".join(str(p) for p in inspection.pids) or "unknown"
+    parallel_text = (
+        "unknown" if inspection.parallel is None else str(inspection.parallel)
+    )
+    parts = [
+        f"Foreign llama-server backend on port {port} ({holder}, pid {pid_text}):",
+        "refusing to adopt or spawn (launch authority); local tier disabled.",
+        f"physical slot pool={inspection.physical_slot_count}",
+        f"live --parallel={parallel_text}",
+        f"--slot-save-path={inspection.slot_save_path or 'unset'}",
+    ]
+    if inspection.virtual_slot_enabled:
+        parts.append(
+            f"virtual slot pool={inspection.virtual_slot_pool_size}"
+        )
+    message = " ".join(parts)
+    logger = getattr(srv, "logger", None)
+    if logger is None or not hasattr(logger, "error"):
+        logger = logging.getLogger("llama-proxy")
+    try:
+        logger.error(message)
+    except Exception:
+        pass
+
+
+def check_launch_authority(srv) -> bool:
+    """Adopt-or-spawn gate. Returns True when the lifecycle may proceed.
+
+    Inspects the live listener; records the verdict on *srv*; a foreign
+    backend is reported (one ERROR, sticky flag) and refused. Fail-open only
+    when the inspection itself cannot run.
+    """
+    try:
+        inspection = inspect_running_backend(srv)
+    except Exception:
+        return True
+    if inspection.source == SOURCE_FOREIGN:
+        report_foreign_backend(srv, inspection)
+        return False
+    record_verdict(srv, inspection)
+    return True

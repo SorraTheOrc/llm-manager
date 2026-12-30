@@ -187,7 +187,6 @@ def _install_adoption_probe(monkeypatch) -> None:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@pytest.mark.xfail(strict=True, reason=RED_FOREIGN)
 def test_inspect_reports_foreign_host_listener(monkeypatch):
     from proxy.launch_authority import inspect_running_backend
 
@@ -217,7 +216,6 @@ def test_inspect_reports_foreign_host_listener(monkeypatch):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@pytest.mark.xfail(strict=True, reason=RED_FOREIGN)
 def test_inspect_reports_container_holder_and_in_container_flags(monkeypatch):
     from proxy.launch_authority import inspect_running_backend
 
@@ -249,7 +247,6 @@ def test_inspect_reports_container_holder_and_in_container_flags(monkeypatch):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@pytest.mark.xfail(strict=True, reason=RED_FOREIGN)
 def test_inspect_reports_absent_when_nothing_listens(monkeypatch):
     from proxy.launch_authority import inspect_running_backend
 
@@ -371,7 +368,6 @@ async def test_parallel_mismatch_refuses_adoption_and_sets_sticky_flag(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_FOREIGN)
 async def test_startup_spawns_nothing_when_port_is_held_by_foreign_backend(
     sig_path, tmp_path, monkeypatch, caplog
 ):

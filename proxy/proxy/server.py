@@ -1079,6 +1079,20 @@ def _startup_launch_default_model_loader() -> asyncio.Task:
                 return
             try:
                 if router_mode:
+                    # LP-0MW3EE9Y1001Q65O: launch-authority gate before the
+                    # router adopt-or-spawn decision — a foreign backend is
+                    # reported and refused, never adopted or spawned against.
+                    if llama_process is None or llama_process.poll() is not None:
+                        try:
+                            import proxy.server as _authority_srv
+                            from proxy import launch_authority as _launch_authority
+
+                            if not _launch_authority.check_launch_authority(
+                                _authority_srv
+                            ):
+                                return
+                        except Exception:
+                            pass
                     _adopted_router = False
                     if llama_process is None:
                         # LP-0MUCEFCL6001ZXYN: adopt a router-mode
