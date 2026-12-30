@@ -256,11 +256,23 @@ if [[ "$router_mode" -eq 1 ]]; then
   : "${GLOBAL_NGL:=0}"
   echo "GPU layers (ngl): $GLOBAL_NGL"
 
-  # Default parallelism. Can be overridden via LLAMA_PARALLEL env var (set
-  # by the proxy lifecycle from server.session_slot_pool_size in config.yaml).
-  # Keeping these values aligned is critical: mismatch causes slot exhaustion
-  # or restore failures at runtime.
-  : "${LLAMA_PARALLEL:=1}"
+  # Launch-authority guard (router branch) — LP-0MW3EEAJ9002HQMQ: the proxy
+  # lifecycle is the ONLY launch authority and exports LLAMA_PARALLEL from
+  # server.session_slot_pool_size in proxy/config.yaml. Keeping these values
+  # aligned is critical: a silent default of 1 would start a 1-slot server
+  # while the proxy believes it has N, causing slot exhaustion and restore
+  # failures at runtime with no error. Fail fast instead; the values must
+  # come from the lifecycle (or an explicit operator setting).
+  if [[ -z "${LLAMA_PARALLEL:-}" ]]; then
+    if [[ "${LLAMA_PARALLEL_DEFAULT_OK:-}" == "1" ]]; then
+      # Documented escape hatch for deliberate manual debugging only.
+      echo "WARNING: LLAMA_PARALLEL unset; defaulting to 1 via LLAMA_PARALLEL_DEFAULT_OK=1 (manual debugging only — the proxy lifecycle is the only launch authority)" >&2
+      LLAMA_PARALLEL=1
+    else
+      echo "FATAL: LLAMA_PARALLEL is unset (router branch). The proxy lifecycle is the only launch authority and exports LLAMA_PARALLEL from server.session_slot_pool_size in proxy/config.yaml. Launching with a guessed slot count causes slot exhaustion / restore failures at runtime. Launch via the proxy lifecycle, set LLAMA_PARALLEL explicitly, or — for deliberate manual debugging only — set LLAMA_PARALLEL_DEFAULT_OK=1." >&2
+      exit 1
+    fi
+  fi
   # Batch window defaults — override via LLAMA_BATCH_SIZE / LLAMA_UBATCH_SIZE.
   : "${LLAMA_BATCH_SIZE:=8192}"
   # Prompt-processing micro-batch. LP-0MVIQ0FSX006HQOS tried 2048 and REVERTED
@@ -499,11 +511,23 @@ echo "Using llama-server binary: $LLAMA_BIN"
 MMAP_MODE="$(mmap_switch "$LLAMA_BIN")"
 echo "Mmap flag: $MMAP_MODE"
 
-  # Default parallelism. Can be overridden via LLAMA_PARALLEL env var (set
-  # by the proxy lifecycle from server.session_slot_pool_size in config.yaml).
-  # Keeping these values aligned is critical: mismatch causes slot exhaustion
-  # or restore failures at runtime.
-  : "${LLAMA_PARALLEL:=1}"
+  # Launch-authority guard (single-model branch) — LP-0MW3EEAJ9002HQMQ: the
+  # proxy lifecycle is the ONLY launch authority and exports LLAMA_PARALLEL
+  # from server.session_slot_pool_size in proxy/config.yaml. A silent default
+  # of 1 would start a 1-slot server while the proxy believes it has N,
+  # causing slot exhaustion and restore failures at runtime with no error.
+  # Fail fast instead; the values must come from the lifecycle (or an
+  # explicit operator setting).
+  if [[ -z "${LLAMA_PARALLEL:-}" ]]; then
+    if [[ "${LLAMA_PARALLEL_DEFAULT_OK:-}" == "1" ]]; then
+      # Documented escape hatch for deliberate manual debugging only.
+      echo "WARNING: LLAMA_PARALLEL unset; defaulting to 1 via LLAMA_PARALLEL_DEFAULT_OK=1 (manual debugging only — the proxy lifecycle is the only launch authority)" >&2
+      LLAMA_PARALLEL=1
+    else
+      echo "FATAL: LLAMA_PARALLEL is unset (single-model branch). The proxy lifecycle is the only launch authority and exports LLAMA_PARALLEL from server.session_slot_pool_size in proxy/config.yaml. Launching with a guessed slot count causes slot exhaustion / restore failures at runtime. Launch via the proxy lifecycle, set LLAMA_PARALLEL explicitly, or — for deliberate manual debugging only — set LLAMA_PARALLEL_DEFAULT_OK=1." >&2
+      exit 1
+    fi
+  fi
   # Env overrides (same names as router branch).
   BATCH_SIZE="${LLAMA_BATCH_SIZE:-$BATCH_SIZE}"
   UBATCH_SIZE="${LLAMA_UBATCH_SIZE:-$UBATCH_SIZE}"

@@ -2048,6 +2048,12 @@ async def get_llama_local_status(request: Request):
         "local_backend_foreign": bool(
             getattr(srv, "local_backend_foreign", False)
         ),
+        # LP-0MW3EEAJ9002HQMQ: sticky verdict — the live backend's
+        # ``--parallel`` disagreed with ``server.session_slot_pool_size``;
+        # local dispatch is refused until the proxy is restarted.
+        "local_backend_parallel_mismatch": bool(
+            getattr(srv, "local_backend_parallel_mismatch", False)
+        ),
         "available_slots": available_slots,
         "availability_unknown": bool(availability_unknown),
         "total_slots": total_slots,
@@ -2825,6 +2831,11 @@ async def health_check():
         ),
         "local_backend_foreign": bool(
             getattr(srv, "local_backend_foreign", False)
+        ),
+        # LP-0MW3EEAJ9002HQMQ: sticky live-``--parallel`` vs
+        # ``session_slot_pool_size`` disagreement; local dispatch refused.
+        "local_backend_parallel_mismatch": bool(
+            getattr(srv, "local_backend_parallel_mismatch", False)
         ),
         "backend_reachable": backend_reachable,
         # LP-0MVZT9L3N001XABB AC2 (additive): True when the running backend is

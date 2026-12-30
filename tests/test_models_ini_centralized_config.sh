@@ -6,6 +6,9 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$SCRIPT_DIR/start-llama.sh"
 MODELS_INI="$SCRIPT_DIR/models.ini"
+# LP-0MW3EEAJ9002HQMQ: start-llama.sh fails fast when LLAMA_PARALLEL is unset;
+# these tests exercise models.ini configuration reading, not the guard.
+export LLAMA_PARALLEL="${LLAMA_PARALLEL:-4}"
 PASS=0
 FAIL=0
 TESTS_TMPDIR=""

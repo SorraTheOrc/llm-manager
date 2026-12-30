@@ -168,6 +168,27 @@ async def _try_adopt_running_llama_server(
     Returns False when there is no matching running server, in which case the
     caller proceeds with a normal start. Fail-open: any error returns False.
     """
+    # LP-0MW3EEAJ9002HQMQ: assert the LIVE ``--parallel`` against the physical
+    # slot pool before any adoption decision. A matching signature proves the
+    # launch was recorded, not that the running server's slot geometry still
+    # agrees with ``server.session_slot_pool_size``; a disagreement refuses
+    # adoption with the sticky ``local_backend_parallel_mismatch`` flag (one
+    # ERROR, local dispatch refused) instead of adopting a contradictory
+    # backend. Checked before the signature gates so a slot-geometry
+    # contradiction is reported as such, never silently reclassified.
+    from proxy import launch_authority as _launch_authority_mod
+
+    try:
+        if not _launch_authority_mod.check_parallel_authority(srv):
+            return False
+    except RuntimeError:
+        # Policy ``abort`` (operator opt-in): fail the backend startup phase
+        # instead of merely disabling the local tier. Re-raised past the
+        # function-wide fail-open handler below.
+        raise
+    except Exception:
+        # Fail-open: an inspection error must never block startup.
+        pass
     try:
         signature = _read_llama_server_signature()
         if not signature:

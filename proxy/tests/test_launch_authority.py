@@ -55,7 +55,6 @@ import proxy.lifecycle as lifecycle
 import pytest
 
 RED_FOREIGN = "red phase: launch_authority lands in LP-0MW3EE9Y1001Q65O"
-RED_PARALLEL = "red phase: live --parallel assertion lands in LP-0MW3EEAJ9002HQMQ"
 RED_LOG_LIVENESS = "red phase: ensure_log_liveness lands in LP-0MW3EEBX5008YA82"
 
 SLOT_SAVE_PATH = "/tmp/llama-slots"
@@ -273,7 +272,6 @@ def test_inspect_reports_absent_when_nothing_listens(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_PARALLEL)
 async def test_adoption_allowed_when_live_parallel_matches_slot_pool(
     sig_path, tmp_path, monkeypatch
 ):
@@ -324,7 +322,6 @@ async def test_adoption_allowed_when_live_parallel_matches_slot_pool(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_PARALLEL)
 async def test_parallel_mismatch_refuses_adoption_and_sets_sticky_flag(
     sig_path, tmp_path, monkeypatch, caplog
 ):
@@ -512,3 +509,190 @@ async def test_frozen_log_is_reported_by_liveness_check_and_exposed_in_health(
     assert health["llama_log_source_healthy"] is False
     assert health.get("llama_log_source_error") == error
     assert "no samples" not in str(health.get("llama_log_source_error", "")).lower()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 8. Pure slot-geometry assertion (LP-0MW3EEAJ9002HQMQ)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _inspection(**overrides):
+    from proxy.launch_authority import BackendInspection
+
+    base = dict(
+        present=True,
+        pids=[4242],
+        container=None,
+        parallel=4,
+        slot_save_path=SLOT_SAVE_PATH,
+        lifecycle_owned=True,
+        source="lifecycle",
+        port=8080,
+        physical_slot_count=4,
+        virtual_slot_enabled=False,
+        virtual_slot_pool_size=None,
+    )
+    base.update(overrides)
+    return BackendInspection(**base)
+
+
+def _pool_config(pool=4, **server_overrides):
+    server = {"session_slot_pool_size": pool}
+    server.update(server_overrides)
+    return {"server": server}
+
+
+def test_parallel_mismatch_is_none_when_values_agree():
+    from proxy.launch_authority import parallel_mismatch
+
+    assert parallel_mismatch(_inspection(parallel=4), _pool_config(pool=4)) is None
+
+
+def test_parallel_mismatch_names_both_values_pid_and_port():
+    from proxy.launch_authority import parallel_mismatch
+
+    message = parallel_mismatch(_inspection(parallel=1), _pool_config(pool=4))
+    assert message is not None
+    assert "parallel=1" in message
+    assert "session_slot_pool_size=4" in message
+    assert "4242" in message
+    assert "8080" in message
+
+
+def test_parallel_mismatch_is_none_for_absent_or_unknown_live_parallel():
+    from proxy.launch_authority import parallel_mismatch
+
+    assert (
+        parallel_mismatch(
+            _inspection(present=False, parallel=None), _pool_config(pool=4)
+        )
+        is None
+    )
+    assert parallel_mismatch(_inspection(parallel=None), _pool_config(pool=4)) is None
+    assert (
+        parallel_mismatch(
+            _inspection(parallel=1, physical_slot_count=None),
+            _pool_config(pool=None),
+        )
+        is None
+    )
+
+
+def test_parallel_mismatch_never_compares_against_the_virtual_pool():
+    """LP-0MXNUGC3H006THEC: 8 logical slots over 4 physical; ``--parallel``
+    encodes only the physical pool (re-scoped 2026-12-30)."""
+    from proxy.launch_authority import parallel_mismatch
+
+    config = _pool_config(
+        pool=4,
+        session_virtual_slot_enabled=True,
+        session_virtual_slot_pool_size=8,
+    )
+    aligned = _inspection(
+        parallel=4, virtual_slot_enabled=True, virtual_slot_pool_size=8
+    )
+    assert parallel_mismatch(aligned, config) is None
+    # The virtual size is never the reference: live 8 still disagrees.
+    virtual_sized = _inspection(
+        parallel=8, virtual_slot_enabled=True, virtual_slot_pool_size=8
+    )
+    message = parallel_mismatch(virtual_sized, config)
+    assert message is not None and "session_slot_pool_size=4" in message
+
+
+def test_parallel_mismatch_policy_defaults_to_fail_local_and_rejects_unknown():
+    from proxy.launch_authority import llama_parallel_mismatch_policy
+
+    assert llama_parallel_mismatch_policy(_pool_config(pool=4)) == "fail_local"
+    assert (
+        llama_parallel_mismatch_policy(
+            {"server": {"llama_parallel_mismatch_policy": "abort"}}
+        )
+        == "abort"
+    )
+    # No 'adopt' value, and an invalid knob must not widen to abort.
+    for invalid in ("adopt", "", None, "bogus"):
+        assert (
+            llama_parallel_mismatch_policy(
+                {"server": {"llama_parallel_mismatch_policy": invalid}}
+            )
+            == "fail_local"
+        )
+
+
+def test_report_parallel_mismatch_sets_sticky_flag_and_logs_one_error(caplog):
+    from proxy.launch_authority import parallel_mismatch, report_parallel_mismatch
+
+    logger = logging.getLogger("llama-proxy")
+    caplog.set_level(logging.ERROR, logger="llama-proxy")
+    srv = _make_srv(logger=logger)
+    inspection = _inspection(parallel=1)
+    report_parallel_mismatch(
+        srv, inspection, parallel_mismatch(inspection, srv.config)
+    )
+
+    assert srv.local_backend_parallel_mismatch is True
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "parallel=1" in errors[0]
+    assert "session_slot_pool_size=4" in errors[0]
+    assert "4242" in errors[0] and "8080" in errors[0]
+
+
+def test_check_parallel_authority_fail_local_returns_false_and_abort_raises():
+    from proxy.launch_authority import check_parallel_authority
+
+    srv = _make_srv()
+    srv.config["server"]["llama_parallel_mismatch_policy"] = "fail_local"
+    inspection = _inspection(parallel=1)
+    import proxy.launch_authority as launch_authority
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(launch_authority, "inspect_running_backend", lambda s: inspection)
+        assert check_parallel_authority(srv) is False
+        assert srv.local_backend_parallel_mismatch is True
+
+        abort_srv = _make_srv()
+        abort_srv.config["server"]["llama_parallel_mismatch_policy"] = "abort"
+        with pytest.raises(RuntimeError):
+            check_parallel_authority(abort_srv)
+        assert abort_srv.local_backend_parallel_mismatch is True
+
+
+def test_check_launch_authority_refuses_lifecycle_owned_parallel_mismatch(monkeypatch):
+    """The spawn gate asserts the live --parallel too, not only adoption."""
+    import proxy.launch_authority as launch_authority
+
+    srv = _make_srv()
+    inspection = _inspection(parallel=1, lifecycle_owned=True, source="lifecycle")
+    monkeypatch.setattr(
+        launch_authority, "inspect_running_backend", lambda s: inspection
+    )
+
+    assert launch_authority.check_launch_authority(srv) is False
+    assert srv.local_backend_parallel_mismatch is True
+    assert not getattr(srv, "local_backend_foreign", False)
+
+
+@pytest.mark.asyncio
+async def test_health_exposes_parallel_mismatch_flag(tmp_path, monkeypatch):
+    import proxy.handlers as handlers
+
+    srv = _make_srv(
+        log_dir=tmp_path,
+        llama_process=None,
+        backend_ready=True,
+        current_model="qwen",
+        local_backend_parallel_mismatch=True,
+        tts_process=None,
+        backend_signal_counts={},
+        _backend_recovery_snapshot=lambda: {},
+        _is_self_healing_active=lambda: False,
+        _probe_backend_reachable=AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(handlers, "_srv", lambda: srv)
+
+    health = await handlers.health_check()
+
+    assert health["local_backend_parallel_mismatch"] is True
+    assert health["local_backend_foreign"] is False

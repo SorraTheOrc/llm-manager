@@ -66,6 +66,10 @@ def _run(tmp_path, stub, model="router"):
             "LLAMA_MODELS_MAX": "1",
             "LLAMA_SLOT_SAVE_PATH": str(tmp_path / "slots"),
             "PORT": "18080",
+            # LP-0MW3EEAJ9002HQMQ: start-llama.sh now fails fast when
+            # LLAMA_PARALLEL is unset; these tests exercise the launch flags,
+            # not the launch-authority guard.
+            "LLAMA_PARALLEL": "4",
         },
     )
 

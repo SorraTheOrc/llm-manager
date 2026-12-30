@@ -113,6 +113,9 @@ def _run(tmp_path, stub, model, ini_text, *, llama_ngl=None):
         "LLAMA_MODELS_MAX": "1",
         "LLAMA_SLOT_SAVE_PATH": str(tmp_path / "slots"),
         "PORT": "18080",
+        # LP-0MW3EEAJ9002HQMQ: start-llama.sh fails fast when LLAMA_PARALLEL
+        # is unset; these tests exercise the role-driven flags.
+        "LLAMA_PARALLEL": "4",
     }
     # Determinism: the ambient environment must not supply or leak an ngl.
     env.pop("LLAMA_NGL", None)

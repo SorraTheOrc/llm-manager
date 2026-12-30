@@ -2140,6 +2140,24 @@ server:
   # ever restarts the proxy or llama-server again (LP-0MVDT94F0003VHUA AC4).
   session_slot_pool_size: 4
 
+  # What happens when the LIVE llama-server's ``--parallel`` disagrees with
+  # the physical pool above (LP-0MW3EEAJ9002HQMQ). The proxy asserts the live
+  # value (read from /proc/<pid>/cmdline) against the PHYSICAL pool at the
+  # adopt-or-spawn gate and on restart adoption — never against the virtual
+  # slot pool, which multiplexes logical slots over the physical ones and is
+  # not what ``--parallel`` encodes.
+  #   fail_local (default, producer-confirmed 2026-11-05): one ERROR naming
+  #     both values, the pid and the port; the sticky
+  #     ``local_backend_parallel_mismatch`` flag refuses local dispatch (the
+  #     flag is visible in /health) and the proxy keeps serving remote
+  #     providers — aborting the whole proxy would take remote routing down
+  #     too, the exact availability loss the 2026-11-04 incident exposed.
+  #   abort (explicit operator opt-in): additionally raises RuntimeError at
+  #     the assertion, failing the backend startup phase.
+  # There is no ``adopt`` value: a server whose slot geometry contradicts the
+  # configured pool cannot be made correct at runtime.
+  llama_parallel_mismatch_policy: fail_local
+
   # Idle-holder TTL for the slot-ownership registry (LP-0MXHNBSR0001E88G).
   #
   # ``proxy.session._slot_owners`` binds a session to a slot for the duration

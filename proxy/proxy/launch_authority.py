@@ -19,6 +19,14 @@ ERROR naming the port, pid/container, physical slot pool and live
 running process untouched. Remote providers keep serving; the local tier
 fails closed.
 
+LP-0MW3EEAJ9002HQMQ adds the slot-geometry assertion: the live ``--parallel``
+must equal the configured PHYSICAL pool ``server.session_slot_pool_size``
+(never the virtual pool). A disagreement sets the sticky
+``local_backend_parallel_mismatch`` flag, logs one ERROR naming both values,
+the pid and the port, and refuses local dispatch; the
+``server.llama_parallel_mismatch_policy`` knob selects ``fail_local``
+(default) or ``abort``.
+
 Reuses the existing container-aware helpers (``proxy.backend_rss`` and
 ``proxy.lifecycle._find_pid_on_port``) rather than duplicating them: the
 container shares the host pid namespace, so the effective flags are read from
@@ -33,6 +41,18 @@ from dataclasses import dataclass, field
 SOURCE_ABSENT = "absent"
 SOURCE_LIFECYCLE = "lifecycle"
 SOURCE_FOREIGN = "foreign"
+
+#: ``server.llama_parallel_mismatch_policy`` values (LP-0MW3EEAJ9002HQMQ).
+#: ``fail_local`` (the default, producer-confirmed 2026-11-05) fails the local
+#: tier — sticky flag + one ERROR + local dispatch refused — and keeps the
+#: proxy up for remote routing. ``abort`` additionally raises ``RuntimeError``
+#: at the assertion site to fail the backend startup phase; it is an explicit
+#: operator opt-in only. There is no ``adopt`` value: adopting a server whose
+#: slot geometry contradicts the configured pool cannot be made correct at
+#: runtime, so it is never offered.
+POLICY_FAIL_LOCAL = "fail_local"
+POLICY_ABORT = "abort"
+POLICY_VALID = (POLICY_FAIL_LOCAL, POLICY_ABORT)
 
 
 @dataclass
@@ -270,6 +290,109 @@ def inspect_running_backend(srv) -> BackendInspection:
     )
 
 
+def _server_section(config) -> dict:
+    """The ``server`` section of an effective config dict ({} when absent)."""
+    if not isinstance(config, dict):
+        return {}
+    server = config.get("server", {})
+    return server if isinstance(server, dict) else {}
+
+
+def llama_parallel_mismatch_policy(config) -> str:
+    """Resolved ``server.llama_parallel_mismatch_policy`` (default ``fail_local``).
+
+    Unknown or missing values fall back to ``fail_local`` — an invalid knob
+    must never widen the blast radius to a proxy abort.
+    """
+    raw = _server_section(config).get("llama_parallel_mismatch_policy")
+    policy = str(raw or "").strip().lower()
+    return policy if policy in POLICY_VALID else POLICY_FAIL_LOCAL
+
+
+def parallel_mismatch(inspection: BackendInspection, config) -> str | None:
+    """Pure check: the live ``--parallel`` vs the PHYSICAL slot pool.
+
+    Returns a human-readable mismatch description naming the live value, the
+    configured ``session_slot_pool_size``, the live pid(s) and the port — or
+    ``None`` when there is nothing to assert (no listener, unknown live
+    ``--parallel`` or unknown pool) or when the values agree.
+
+    The comparison is against the **physical** pool
+    ``server.session_slot_pool_size`` only: since LP-0MXNUGC3H006THEC the
+    virtual-slot scheduler multiplexes 8 logical slots over the 4 physical
+    ones and ``--parallel`` encodes only the physical pool — the virtual pool
+    size is never compared (re-scoped 2026-12-30).
+    """
+    if not inspection.present or inspection.parallel is None:
+        return None
+    physical: int | None = None
+    raw = _server_section(config).get("session_slot_pool_size")
+    try:
+        physical = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        physical = None
+    if physical is None or inspection.parallel == physical:
+        return None
+    pid_text = ",".join(str(p) for p in inspection.pids) or "unknown"
+    port = inspection.port if inspection.port is not None else "unknown"
+    return (
+        f"live llama-server --parallel={inspection.parallel} (pid {pid_text}, "
+        f"port {port}) differs from configured session_slot_pool_size="
+        f"{physical}"
+    )
+
+
+def report_parallel_mismatch(
+    srv, inspection: BackendInspection, message: str
+) -> None:
+    """Set the sticky ``local_backend_parallel_mismatch`` flag + one ERROR.
+
+    The local tier fails closed: local dispatch is refused until the proxy is
+    restarted with an agreeing backend. Remote providers keep serving
+    (policy ``fail_local``, the shipped default).
+    """
+    try:
+        srv.local_backend_parallel_mismatch = True
+    except Exception:
+        pass
+    logger = getattr(srv, "logger", None)
+    if logger is None or not hasattr(logger, "error"):
+        logger = logging.getLogger("llama-proxy")
+    full = (
+        f"llama-server slot-geometry mismatch: {message}; sticky flag "
+        "local_backend_parallel_mismatch set — local dispatch refused "
+        "(launch authority)"
+    )
+    try:
+        logger.error(full)
+    except Exception:
+        pass
+
+
+def check_parallel_authority(srv) -> bool:
+    """Assert the live backend's ``--parallel`` equals the physical pool.
+
+    Returns True when there is nothing to assert (absent listener, unknown
+    live ``--parallel`` or unknown pool) or when the values agree. On
+    disagreement: one ERROR, the sticky ``local_backend_parallel_mismatch``
+    flag and False (local dispatch refused). Under policy ``abort`` a
+    ``RuntimeError`` is raised instead of returning False, failing the
+    backend startup phase (operator opt-in). Inspection errors propagate —
+    the caller decides whether to fail open.
+    """
+    inspection = inspect_running_backend(srv)
+    message = parallel_mismatch(inspection, getattr(srv, "config", None))
+    if message is None:
+        return True
+    report_parallel_mismatch(srv, inspection, message)
+    if (
+        llama_parallel_mismatch_policy(getattr(srv, "config", None))
+        == POLICY_ABORT
+    ):
+        raise RuntimeError(message)
+    return False
+
+
 def record_verdict(srv, inspection: BackendInspection) -> None:
     """Publish the latest inspection verdict on *srv* (for /health + status).
 
@@ -339,4 +462,11 @@ def check_launch_authority(srv) -> bool:
         report_foreign_backend(srv, inspection)
         return False
     record_verdict(srv, inspection)
+    # LP-0MW3EEAJ9002HQMQ: a lifecycle-owned backend must also agree with the
+    # configured PHYSICAL slot pool — ownership proves the launch was recorded,
+    # not that the live ``--parallel`` still matches ``session_slot_pool_size``.
+    message = parallel_mismatch(inspection, getattr(srv, "config", None))
+    if message is not None:
+        report_parallel_mismatch(srv, inspection, message)
+        return False
     return True
