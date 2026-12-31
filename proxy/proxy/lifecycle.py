@@ -275,6 +275,17 @@ async def _try_adopt_running_llama_server(
                 _apply_backend_oom_protection(SimpleNamespace(pid=_backend_pid))
         except Exception:
             pass
+        # LP-0MW3EECKY0083S7L: assert the adopted backend carries
+        # --slot-save-path while server.session_slot_save_path is configured.
+        # A backend launched outside the lifecycle may lack the flag; make
+        # that an explicit one-shot WARNING + disabled latch instead of
+        # per-request 501 warnings. Adoption itself still succeeds (the warm
+        # prompt cache is deliberate); only slot save/restore are gated.
+        try:
+            _launch_authority_mod.check_slot_persistence_authority(srv)
+        except Exception:
+            # Fail-open: an inspection error must never block startup.
+            pass
         return True
     except Exception:
         return False

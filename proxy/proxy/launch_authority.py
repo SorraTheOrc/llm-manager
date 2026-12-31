@@ -393,6 +393,73 @@ def check_parallel_authority(srv) -> bool:
     return False
 
 
+def check_slot_persistence_authority(srv) -> bool:
+    """Assert the live backend carries ``--slot-save-path`` when configured.
+
+    LP-0MW3EECKY0083S7L: a launch outside the lifecycle (the 2026-11-04
+    container) may skip ``LLAMA_SLOT_SAVE_PATH``, so the server comes up
+    without ``--slot-save-path`` and every ``slot_save`` answers 501. The
+    decided behaviour keeps slot persistence **enabled** and makes a backend
+    without the flag an explicit, one-shot condition instead of a
+    per-request warning: when ``server.session_slot_save_path`` is configured
+    and the live backend's ``--slot-save-path`` is absent (or disagrees), set
+    ``srv.slot_persistence_disabled`` and log exactly one WARNING naming the
+    backend and the expected path; save/restore are then never attempted for
+    that backend generation. A matching flag leaves persistence enabled.
+
+    Returns True when persistence stays enabled — nothing configured, no live
+    listener yet (the spawn path forwards the env var), or a matching flag.
+    Inspection errors fail open (True): an unreadable backend must never
+    disable persistence on assumption.
+    """
+    server_config = _server_config(srv)
+    configured = server_config.get("session_slot_save_path")
+    if not configured:
+        return True
+    try:
+        inspection = inspect_running_backend(srv)
+    except Exception:
+        return True
+    if not inspection.present:
+        return True
+    if inspection.slot_save_path is not None and str(
+        inspection.slot_save_path
+    ) == str(configured):
+        return True
+    # Absent or mismatched flag: make the condition explicit and visible.
+    try:
+        srv.slot_persistence_disabled = True
+    except Exception:
+        pass
+    pid_text = ",".join(str(p) for p in inspection.pids) or "unknown"
+    holder = (
+        f"container {inspection.container}"
+        if inspection.container
+        else "host process"
+    )
+    condition = (
+        "was launched without --slot-save-path"
+        if inspection.slot_save_path is None
+        else f"was launched with --slot-save-path="
+        f"{inspection.slot_save_path} (expected {configured})"
+    )
+    message = (
+        f"slot persistence disabled: live llama-server (port={inspection.port}, "
+        f"{holder}, pid {pid_text}) {condition} while "
+        f"server.session_slot_save_path={configured} is configured — "
+        f"--slot-save-path must be passed at llama-server launch; slot "
+        f"save/restore will not be attempted for this backend generation"
+    )
+    logger = getattr(srv, "logger", None)
+    if logger is None or not hasattr(logger, "warning"):
+        logger = logging.getLogger("llama-proxy")
+    try:
+        logger.warning(message)
+    except Exception:
+        pass
+    return False
+
+
 def record_verdict(srv, inspection: BackendInspection) -> None:
     """Publish the latest inspection verdict on *srv* (for /health + status).
 

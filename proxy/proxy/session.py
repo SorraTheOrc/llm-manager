@@ -842,6 +842,13 @@ async def _call_slot_endpoint(
     (LP-0MRPILSMW004T4H8). Otherwise the legacy
     ``http://localhost:{llama_port}`` URL is used.
 
+    Slot-persistence latch (LP-0MW3EECKY0083S7L): when
+    ``srv.slot_persistence_disabled`` is set (the live backend was adopted
+    without ``--slot-save-path``, or it answered 501 for a slot action), the
+    call returns False without contacting the server. A 501 is reported as
+    exactly one WARNING carrying the remediation and latches the flag — it is
+    never logged as a routine per-request warning.
+
     Improved logging (LP-0MQWXX17C005BX1E):
     - Exceptions include the exception type name in the warning message so
       empty __str__ values never produce empty error fields.
@@ -885,18 +892,57 @@ async def _call_slot_endpoint(
 
     if not filename:
         return False
+    srv = _srv()
+    # Explicit ``is True``: the latch is only ever set to a real ``True``;
+    # an explicit identity check keeps mock/sentinel srv objects (which may
+    # auto-generate arbitrary attributes) from tripping the guard.
+    if getattr(srv, "slot_persistence_disabled", False) is True:
+        # LP-0MW3EECKY0083S7L: the live backend cannot persist slots — it was
+        # adopted without --slot-save-path or answered 501 for a slot action.
+        # The condition was already reported once as a single WARNING; never
+        # issue another save/restore call for this backend generation.
+        return False
     url = f"http://localhost:{llama_port}/slots/{slot_id}?action={action}"
     if endpoint:
         url = f"{endpoint.rstrip('/')}/slots/{slot_id}?action={action}"
     payload = {"filename": Path(filename).name}
     if model:
         payload["model"] = model
-    srv = _srv()
     client = srv._http_client if srv._http_client else httpx.AsyncClient(timeout=timeout)
     start = time.monotonic()
     try:
         response = await client.post(url, json=payload, timeout=timeout)
         elapsed = time.monotonic() - start
+        if getattr(response, "status_code", None) == 501:
+            # LP-0MW3EECKY0083S7L: 501 means "server does not support slot
+            # actions" — the launch omitted --slot-save-path. Latch slot
+            # persistence off with exactly one WARNING carrying the
+            # remediation; every further save/restore returns early. A 501 is
+            # never logged as a routine per-request warning again.
+            try:
+                srv.slot_persistence_disabled = True
+            except Exception:
+                pass
+            try:
+                record_slot_persistence_failure(action, "http_501")
+                record_slot_persistence_attempt(
+                    action, SLOT_PERSISTENCE_OUTCOME_FAILURE
+                )
+            except Exception:
+                pass
+            _set_last_slot_call_failure(action, slot_id, "http_501")
+            srv.logger.warning(
+                "slot_%s rejected with 501: server does not support slot "
+                "actions — slot persistence disabled; --slot-save-path must "
+                "be passed at llama-server launch; further save/restore "
+                "attempts skipped for this backend generation (slot=%s "
+                "source=%s session=%s)",
+                action,
+                slot_id,
+                source,
+                session_id or "unknown",
+            )
+            return False
         if getattr(response, "status_code", None) != 200:
             body = getattr(response, "text", "")
             busy = _slot_busy_state_snapshot(slot_id)

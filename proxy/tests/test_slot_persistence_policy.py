@@ -19,15 +19,22 @@ Covered matrix:
   persistence stays enabled (the decided behaviour).
 
 All tests are hermetic: the HTTP client is mocked and no real llama-server is
-contacted. Red-phase expectations are marked ``xfail(strict=True)`` so the
-suite stays green until LP-0MW3EECKY0083S7L lands.
+contacted. The red-phase expectations landed green with LP-0MW3EECKY0083S7L
+(the xfail markers were removed at that point).
+
+The launch-wrapper coverage (AC3) asserts ``LLAMA_SLOT_SAVE_PATH`` stays in
+the podman wrapper's forwarded env-var set and that ``start-llama.sh``
+still turns it into ``--slot-save-path``, so a future edit cannot silently
+drop the flag from either launch path.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -138,7 +145,6 @@ def _install_adoption_probe(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_SLOT_POLICY)
 async def test_501_logs_exactly_one_warning_and_skips_further_attempts(
     monkeypatch, caplog
 ):
@@ -215,7 +221,6 @@ async def test_200_keeps_slot_persistence_enabled(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_SLOT_POLICY)
 async def test_live_backend_without_slot_save_path_disables_saves_at_startup(
     sig_path, tmp_path, monkeypatch, caplog
 ):
@@ -306,3 +311,41 @@ async def test_live_backend_with_matching_slot_save_path_keeps_persistence_enabl
 
     assert ok is True
     assert getattr(srv, "slot_persistence_disabled", False) is False
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Launch wrappers forward LLAMA_SLOT_SAVE_PATH (AC3)
+# ═══════════════════════════════════════════════════════════════════════════
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_podman_wrapper_forwards_slot_save_path_env_var():
+    """The container launch path must keep forwarding ``LLAMA_SLOT_SAVE_PATH``.
+
+    A future edit that drops the variable from the wrapper's forwarded set
+    would silently reproduce the 2026-11-04 incident inside the container.
+    """
+    script = REPO_ROOT / "scripts" / "podman_start_llama.sh"
+    text = script.read_text(encoding="utf-8")
+    match = re.search(r"env_vars=\(([^)]*)\)", text)
+    assert match is not None, "podman wrapper must define an env_vars list"
+    forwarded = match.group(1).split()
+    assert "LLAMA_SLOT_SAVE_PATH" in forwarded, (
+        "LLAMA_SLOT_SAVE_PATH must stay in the podman wrapper's "
+        f"forwarded env-var set, got {forwarded}"
+    )
+
+
+def test_start_llama_wrapper_maps_slot_save_path_to_flag():
+    """``start-llama.sh`` must still turn ``LLAMA_SLOT_SAVE_PATH`` into
+    ``--slot-save-path`` — the host launch path the proxy relies on."""
+    script = REPO_ROOT / "start-llama.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "LLAMA_SLOT_SAVE_PATH" in text, (
+        "start-llama.sh must read LLAMA_SLOT_SAVE_PATH"
+    )
+    assert re.search(
+        r"--slot-save-path\s+\"?\$\{?LLAMA_SLOT_SAVE_PATH",
+        text,
+    ), "start-llama.sh must pass --slot-save-path $LLAMA_SLOT_SAVE_PATH"

@@ -153,3 +153,35 @@ silently).
 **Wiring.** The check runs at startup after the backend is ready (both the
 router and default-model paths of `_load_default_model`) and after adoption
 (`_try_adopt_running_llama_server`, after `_verify_adopted_log_relay`).
+
+## Slot-persistence assertion (LP-0MW3EECKY0083S7L)
+
+The 2026-11-04 container was launched outside the lifecycle: it skipped
+`LLAMA_SLOT_SAVE_PATH`, so llama-server came up without `--slot-save-path`
+and every `slot_save` answered 501 — fifteen times, each swallowed at debug
+level. Slot persistence stays **enabled**; a backend without the flag is now
+an explicit, one-shot, visible condition rather than a per-request warning.
+
+- `check_slot_persistence_authority(srv) -> bool` — inspects the live
+  backend (container-aware, via `inspect_running_backend`). When
+  `server.session_slot_save_path` is configured and the live `--slot-save-path`
+  is absent (or disagrees with the configured path): one WARNING naming the
+  backend (port, holder, pid) and the expected path, and the
+  `slot_persistence_disabled` latch is set. A matching flag leaves
+  persistence enabled — the decided behaviour, pinned by a test. No live
+  listener or no configured path means nothing to assert (the spawn path
+  forwards the env var through `start_llama_server` → `start-llama.sh` /
+  `scripts/podman_start_llama.sh`).
+- **Wiring.** Consulted on the adoption path
+  (`_try_adopt_running_llama_server`, after the OOM-protection re-apply).
+  Adoption itself still succeeds — only slot save/restore are gated.
+- **501 latch (`session._call_slot_endpoint`).** A 501 from a slot endpoint
+  means "server does not support slot actions": exactly one WARNING carrying
+  the remediation (`--slot-save-path` must be passed at launch),
+  `slot_persistence_disabled` set, and every further save/restore returns
+  `False` without contacting the server. A 501 is never logged as a routine
+  per-request warning again.
+- **Launch-path guard.** `tests/test_slot_persistence_policy.py` asserts
+  `LLAMA_SLOT_SAVE_PATH` stays in `scripts/podman_start_llama.sh`'s
+  forwarded `env_vars` set and that `start-llama.sh` still maps it to
+  `--slot-save-path`, so a future edit cannot silently drop the flag.
