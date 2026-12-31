@@ -402,7 +402,13 @@ async def test_zero_config_disables_warm_queue(caplog):
 
 
 def test_warm_queue_config_default_custom_zero_and_docs():
-    """AC4: default 45, custom bound, zero disable, documented + restart."""
+    """AC4: both keys, both defaults, zero disable, documented + restart.
+
+    LP-0MXZAT28K004EK7O extends the single-mode docs contract to the
+    two-mode budget: both keys and defaults pinned in config.yaml, the
+    mode predicate, the entry-fixed budget and both rollback paths
+    documented in routing.md and the config comments.
+    """
     assert (
         router._get_remote_ok_warm_queue_max_wait_seconds({}) == 45.0
     )
@@ -410,12 +416,39 @@ def test_warm_queue_config_default_custom_zero_and_docs():
     assert router._get_remote_ok_warm_queue_max_wait_seconds({WARM_WAIT_KEY: 0}) == 0.0
 
     root = Path(__file__).resolve().parents[2]
-    shipped = yaml.safe_load((root / "proxy" / "config.yaml").read_text())
+    config_text = (root / "proxy" / "config.yaml").read_text()
+    shipped = yaml.safe_load(config_text)
     assert shipped["server"][WARM_WAIT_KEY] == 45
+    assert shipped["server"][LOW_WARM_WAIT_KEY] == 300
     docs = (root / "proxy" / "docs" / "routing.md").read_text()
     lowered = docs.lower()
-    for token in (WARM_WAIT_KEY, "45", "restart", "rollback", "high"):
+    for token in (
+        WARM_WAIT_KEY,
+        LOW_WARM_WAIT_KEY,
+        "45",
+        "300",
+        "restart",
+        "rollback",
+        "high",
+        # Mode predicate: the cheap window, its half-open semantics and
+        # the entry-fixed budget (LP-0MXZASTRD000SYOG).
+        "priority_window",
+        "half-open",
+        "fixed at",
+        # A daytime ``X-Priority: low`` header does not select the low
+        # budget — only the window does.
+        "x-priority: low",
+    ):
         assert token in lowered
+    # Both rollback paths are documented, in the config comments and in
+    # the routing docs.
+    for rollback in (
+        f"Rollback: {WARM_WAIT_KEY}: 0",
+        f"Rollback: {LOW_WARM_WAIT_KEY}: 0",
+    ):
+        assert rollback in config_text
+    for rollback in (f"{WARM_WAIT_KEY}: 0", f"{LOW_WARM_WAIT_KEY}: 0"):
+        assert rollback in lowered
 
 
 def test_warm_budget_is_independent_of_global_queue_wait_cap():

@@ -47,7 +47,10 @@ re-entry can never turn the promotion back into a refusal). Consequences:
 - **`high` priority keeps its never-queue semantics** for `local-preferred` and
   non-warm requests (`priority_routing_profile` returns `queue: false` for
   `high`). The one exception is a warm-cache `remote-ok` request, which may
-  wait up to `remote_ok_warm_queue_max_wait_seconds` (shipped 45 s; LP-0MXW0AKJB000VA4E).
+  wait up to the mode-selected warm budget — `remote_ok_warm_queue_max_wait_seconds`
+  (standard mode, shipped 45 s) or `remote_ok_warm_queue_max_wait_seconds_low`
+  (low mode inside `server.priority_window`, shipped 300 s, fixed at queue
+  entry); LP-0MXW0AKJB000VA4E, LP-0MXZASTRD000SYOG.
   Pinned by `proxy/tests/test_local_deferral_escalation_policy.py`.
 
 ## Baseline measurement
@@ -193,7 +196,8 @@ completed normally (no failure surfaced).
 | `server.contention_queue_policy` | `proxy/config.yaml` | `queue` | Medium-priority queue entry only; `fallback` restores immediate remote fall-through for medium. Server restart required. |
 | `server.contention_queue_max_wait_seconds` | `proxy/config.yaml` | `30` | Bounds the per-refusal wait; lower to cap latency, raise only with the dispatch rate measured. Server restart required. |
 | `server.contention_queue_max_depth` | `proxy/config.yaml` | `2` | Queue depth cap; `1` disables queueing behind one waiter. Server restart required. |
-| `server.remote_ok_warm_queue_max_wait_seconds` | `proxy/config.yaml` | `45` | Warm-cache `remote-ok` wait budget (applies at every priority, including `high`; independent of `contention_queue_max_wait_seconds`); `0` disables and restores immediate remote fall-through. Server restart required. |
+| `server.remote_ok_warm_queue_max_wait_seconds` | `proxy/config.yaml` | `45` | Warm-cache `remote-ok` wait budget — standard mode (outside `server.priority_window`); applies at every priority, including `high`; independent of `contention_queue_max_wait_seconds`; `0` disables and restores immediate remote fall-through. Server restart required. |
+| `server.remote_ok_warm_queue_max_wait_seconds_low` | `proxy/config.yaml` | `300` | Warm-cache `remote-ok` wait budget — low mode (inside `server.priority_window`, default local 01:00–10:00 half-open; fixed at queue entry); `0` disables the warm queue in low mode only. Server restart required. |
 
 Observability for the rollout (all from `proxy.log`):
 `local_preference_resolved preference=… outcome=… reason=…` (one line per

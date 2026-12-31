@@ -2815,7 +2815,8 @@ configured policy. The caps bound the queue for every priority:
 | `contention_queue_policy` | ``queue`` or ``fallback`` (applies to ``medium``) | — |
 | `contention_queue_max_depth` | Max queued requests | `[1, 16]` |
 | `contention_queue_max_wait_seconds` | Max seconds to wait for a local slot | `[1, session_guardrail_max_runtime_seconds]` |
-| `remote_ok_warm_queue_max_wait_seconds` | Warm-cache `remote-ok` wait budget (default `45`; `0` disables; independent of `contention_queue_max_wait_seconds`) | `(0, session_guardrail_max_runtime_seconds]` |
+| `remote_ok_warm_queue_max_wait_seconds` | Warm-cache `remote-ok` wait budget — **standard mode** (outside `server.priority_window`; default `45`; `0` disables; independent of `contention_queue_max_wait_seconds`) | `(0, session_guardrail_max_runtime_seconds]` |
+| `remote_ok_warm_queue_max_wait_seconds_low` | Warm-cache `remote-ok` wait budget — **low mode** (inside `server.priority_window`; default `300`; `0` disables the warm queue in low mode only; independent of `contention_queue_max_wait_seconds`) | `(0, session_guardrail_max_runtime_seconds]` |
 
 **Shipped values (unified config, slot pool fixed at 2):**
 
@@ -2823,7 +2824,7 @@ configured policy. The caps bound the queue for every priority:
 |---|---|---|---|---|
 | **low** | ``queue`` (always) | `2` | `30s` | Straggler net — recover the seconds-scale gaps, never park a request |
 | **medium** | ``queue`` (config-driven) | `2` | `30s` | Shipped default; a wait is only worth taking when it can win inside 30 s |
-| **high** | never queues (except warm-cache `remote-ok`) | — | `45s` for warm `remote-ok` | Immediate remote fallback under local contention; a warm-cache `remote-ok` request waits up to `remote_ok_warm_queue_max_wait_seconds` (work sessions log `priority=high`) |
+| **high** | never queues (except warm-cache `remote-ok`) | — | `45s` standard / `300s` low for warm `remote-ok` | Immediate remote fallback under local contention; a warm-cache `remote-ok` request waits up to the mode-selected warm budget — `remote_ok_warm_queue_max_wait_seconds` in standard mode, `remote_ok_warm_queue_max_wait_seconds_low` in low mode (work sessions log `priority=high`) |
 
 History: the per-mode overlays declared their own queue caps (a deeper depth
 and a longer wait, unified in LP-0MV881O5C007PSL4 and LP-0MVIQ0EXV00673HO);
@@ -2922,7 +2923,8 @@ server:
   contention_queue_policy: queue
   contention_queue_max_wait_seconds: 30    # clamped to [1, max_runtime_seconds]
   contention_queue_max_depth: 2            # clamped to [1, 16]
-  remote_ok_warm_queue_max_wait_seconds: 45 # warm-cache remote-ok wait; 0 disables
+  remote_ok_warm_queue_max_wait_seconds: 45 # warm-cache remote-ok wait, standard mode; 0 disables
+  remote_ok_warm_queue_max_wait_seconds_low: 300 # warm-cache remote-ok wait, low mode (inside priority_window); 0 disables
 ```
 
 The queue engages only when ``contention_queue_policy`` is ``queue``. Absent
@@ -2948,6 +2950,26 @@ Cold, unmeasured, restored-only and `too_large` (`prefill_budget_exceeded`,
 the immediate remote fall-through. **Restart required** after changing the
 key; **rollback** is `remote_ok_warm_queue_max_wait_seconds: 0` plus a proxy
 restart.
+
+**Mode-dependent wait budget (LP-0MXZASTRD000SYOG).** The warm-queue wait
+budget is selected at warm-queue entry from the cheap priority window
+(`server.priority_window`, default local time `01:00`–`10:00`, half-open
+`[start, end)` with an overnight wrap when `start > end`): **standard mode**
+(outside the window) waits up to `remote_ok_warm_queue_max_wait_seconds`
+(shipped `45`); **low mode** (inside the window) waits up to
+`remote_ok_warm_queue_max_wait_seconds_low` (shipped `300`). The mode comes
+from the window alone — a daytime `X-Priority: low` header does **not**
+select the low budget. The selected mode and budget are **fixed at first
+warm-queue entry** (stamped on the request), so a wait that crosses the
+window boundary — or a second queue gate in the same turn — keeps the
+entry-selected budget. `0` on the low key disables the warm queue in low
+mode only; the standard budget is unaffected, and `0` there still disables in
+standard mode. The queue-entry log carries the attribution
+`warm_queue_mode=<standard|low> warm_queue_budget_s=<seconds>` beside
+`queued=true queued_duration_s=`. **Restart required** after changing either
+key; **rollback** is `remote_ok_warm_queue_max_wait_seconds_low: 0` (low
+mode only) or `remote_ok_warm_queue_max_wait_seconds: 0` (standard mode),
+plus a proxy restart.
 
 ### Evidence, flip criteria and rollback for the 30 s / depth 2 sweep (LP-0MVIKPRMD000Y97R)
 
@@ -3960,7 +3982,7 @@ any routing (see the migration notes below).
 
 | Value | Behaviour |
 |-------|-----------|
-| `remote-ok` (default) | **Local allowed, remote acceptable.** The local route stays in the chain and is attempted; when local cannot serve **right now** a non-warm request steps straight to the next provider — no queue, no deferral, no local-capacity `429`. **Warm-cache exception:** with measured warm local-cache evidence it waits in the contention queue up to `remote_ok_warm_queue_max_wait_seconds` (default 45 s, `0` disables) before falling through remote — including at `high` priority (LP-0MXW0AKJB000VA4E). This is what an absent header (and any unknown value) resolves to |
+| `remote-ok` (default) | **Local allowed, remote acceptable.** The local route stays in the chain and is attempted; when local cannot serve **right now** a non-warm request steps straight to the next provider — no queue, no deferral, no local-capacity `429`. **Warm-cache exception:** with measured warm local-cache evidence it waits in the contention queue up to the mode-selected warm budget — `remote_ok_warm_queue_max_wait_seconds` (standard mode, default 45 s) or `remote_ok_warm_queue_max_wait_seconds_low` (low mode inside `server.priority_window`, default 300 s; each `0` disables its mode) — before falling through remote — including at `high` priority (LP-0MXW0AKJB000VA4E, LP-0MXZASTRD000SYOG). This is what an absent header (and any unknown value) resolves to |
 | `local-preferred` | **Local while the request fits local capacity, remote beyond it.** Pin local **while the request can still fit**. A *deferrable* request — the block is temporal, so waiting can help — waits for local capacity and, when the wait budget runs out, receives the retryable `429` deferral (`X-Local-Route: refused`, `X-Local-Fallback-Reason: <exit token>`, `Retry-After` / `retry_at`) instead of being moved to a paid provider. A *too-large* request — one that outgrows the local serving envelope, so waiting cannot help — is **never deferred and never refused for local capacity**: the local entry leaves the chain and a remote tier serves it (`200`, `X-Local-Route: remote`, no `Retry-After`). See [`local-preferred`: pinned while deferrable, promoted when too large](#local-preferred-pinned-while-deferrable-promoted-when-too-large) and the [per-reason retry contract](#per-reason-retry-contract-lp-0mvntt4x8009io2x) |
 The `remote-ok` row above is the *historic* name for "local allowed, remote
 acceptable": it once meant "remove the local route from the chain", which is the
@@ -3972,9 +3994,12 @@ excludes it — the request normally **steps straight to the next provider**: it
 does **not** enter the contention queue, does not defer, and never receives a
 local-capacity `429`, so its queue wait is `0`. The one exception is a
 warm-cache `remote-ok` request (measured warm evidence and a non-zero
-`remote_ok_warm_queue_max_wait_seconds`): it waits up to that budget for local
-capacity (including at `high` priority and at a full queue depth), then steps
-remote if the wait expires, logging `queued=true` and the measured duration.
+mode-selected warm budget): it waits up to that budget — the standard
+`remote_ok_warm_queue_max_wait_seconds` (45 s) outside `server.priority_window`,
+or the low `remote_ok_warm_queue_max_wait_seconds_low` (300 s) inside it,
+fixed at first queue entry — for local capacity (including at `high` priority
+and at a full queue depth), then steps remote if the wait expires, logging
+`queued=true`, the measured duration and the `warm_queue_mode=` attribution.
 
 Wire compatibility: **`prefer-local` is retired** (LP-0MVUH9PUU005HVS4). It
 was the default until the two-value vocabulary; it meant "wait for local while
@@ -4042,10 +4067,12 @@ is a local-serving defect** — they are the intended contract:
   `contention_queue_fallback_after_queue` lines disappear for non-warm
   headerless traffic, so the measured `queued_duration` median drops to ~0 and
   the remote share rises whenever the GPU is busy at request time. Warm-cache
-  headerless requests are the exception: they wait up to
-  `remote_ok_warm_queue_max_wait_seconds` (default 45 s) and log
-  `queued=true` / `queued_duration_s=` on `local_preference_resolved`. The
-  deferral/retry surface remains `local-preferred`-only.
+  headerless requests are the exception: they wait up to the mode-selected
+  warm budget — `remote_ok_warm_queue_max_wait_seconds` (default 45 s, standard
+  mode) or `remote_ok_warm_queue_max_wait_seconds_low` (default 300 s, low mode
+  inside `server.priority_window`) — and log `queued=true` /
+  `queued_duration_s=` on `local_preference_resolved`. The deferral/retry
+  surface remains `local-preferred`-only.
 - **Local serving is opportunistic.** A headerless request is served locally
   only when a slot is free at that instant, so local utilisation falls under
   contention and `X-Local-Route: remote` with a fall-through reason becomes the
