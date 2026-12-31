@@ -33,11 +33,12 @@ All tests are hermetic: tmp_path fixtures only, no real llama-server, no real
 podman call (``subprocess.run`` mocked), no network. The phase 5 contract
 (LP-0MW3EEBX5008YA82) is implemented: the strict xfail markers for the
 liveness and container-resolution tests were removed once
-``lifecycle.ensure_log_liveness`` landed. The remaining red-phase
-expectation (phase 7 report wording, LP-0MW3EED6R007NQUW) stays marked
-``xfail(strict=True)`` until that child lands. The healthy-source control
-test is expected to pass against current code and must keep passing (it
-pins that phase 7 adds no noise to a healthy source).
+``lifecycle.ensure_log_liveness`` landed. The phase 7 report wording
+(LP-0MW3EED6R007NQUW) is implemented too: the red-phase xfail on
+``test_report_sections_name_dead_log_source_instead_of_no_samples`` was
+removed when the parser-side log-source diagnosis (``skipped_log_source_dead``)
+and the report/rendering blocks landed. The healthy-source control test
+pins that phase 7 adds no noise to a healthy source.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ import logging
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -55,10 +57,6 @@ from unittest.mock import AsyncMock, MagicMock
 import proxy.backend_rss as backend_rss
 import proxy.lifecycle as lifecycle
 import pytest
-
-RED_REPORT_LOG_SOURCE = (
-    "red phase: report log-source naming lands in LP-0MW3EED6R007NQUW"
-)
 
 # The 2026-11-04 incident paths: the unmounted host path and the in-container
 # log the repo mount exposes at the project root.
@@ -441,7 +439,8 @@ _USAGE_SCRIPTS = (
 if str(_USAGE_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_USAGE_SCRIPTS))
 
-import llama_log_parser  # noqa: E402  (skill script, path installed above)
+import bucketing  # noqa: E402  (skill script, path installed above)
+import llama_log_parser  # noqa: E402
 import reporting  # noqa: E402
 
 DEAD_SOURCE_STATUS = "skipped_log_source_dead"
@@ -494,7 +493,6 @@ def _render(fn, *args) -> str:
     return "\n".join(lines)
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REPORT_LOG_SOURCE)
 def test_report_sections_name_dead_log_source_instead_of_no_samples():
     """When the log source is dead, ``## Decode speed``, ``## Prompt eval
     speed`` and ``## Engine cross-check`` render a named *log source
@@ -569,3 +567,292 @@ def test_healthy_speed_source_renders_table_without_log_source_block():
     )
     assert DEAD_SOURCE_STATUS not in text
     assert SILENT_NO_SAMPLES not in text
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 4. Parser-side log-source diagnosis (phase 7, LP-0MW3EED6R007NQUW)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_SPAWN_LINE = (
+    "srv          load: spawning server instance with name=Qwen3 on port 32999"
+)
+_DECODE_LINE = (
+    "[32999]        eval time =    3776.71 ms /   153 tokens "
+    "(   24.68 ms per token,    40.51 tokens per second)"
+)
+
+
+def _write_with_mtime(path: Path, content: str, mtime: datetime) -> None:
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, (mtime.timestamp(), mtime.timestamp()))
+
+
+def _schedule() -> bucketing.SlotSchedule:
+    return bucketing.schedule_from_entries([("23:59", 8), ("10:00", 6)])
+
+
+def test_diagnose_log_source_classifies_absent_stale_and_live_writer(
+    tmp_path, monkeypatch
+):
+    now = datetime(2026, 12, 5, 12, 0, 0)
+    live = tmp_path / "llama-server.log"
+
+    # Absent → unhealthy, names the resolved path, no age available.
+    verdict = llama_log_parser.diagnose_log_source(live, now=now)
+    assert verdict.healthy is False
+    assert str(live) in verdict.reason
+    assert verdict.age_seconds is None
+
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    # Stale beyond the liveness window with no live writer → unhealthy.
+    _write_with_mtime(live, "stale\n", now - timedelta(hours=8, minutes=6))
+    verdict = llama_log_parser.diagnose_log_source(
+        live, now=now, liveness_window_seconds=90.0
+    )
+    assert verdict.healthy is False
+    assert "no live writer" in verdict.reason
+    assert "8.1 h" in verdict.reason
+    assert "liveness window 90 s" in verdict.reason
+    assert verdict.path == str(live)
+    assert verdict.age_seconds == pytest.approx(8.1 * 3600, rel=1e-3)
+
+    # A live writer holding the log → healthy even when the log is idle.
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: True
+    )
+    verdict = llama_log_parser.diagnose_log_source(live, now=now)
+    assert verdict.healthy is True
+
+    # Last growth inside the liveness window → healthy without a writer.
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    _write_with_mtime(live, "fresh\n", now - timedelta(seconds=30))
+    verdict = llama_log_parser.diagnose_log_source(live, now=now)
+    assert verdict.healthy is True
+
+    # Container-aware: the unhealthy reason names the container.
+    _write_with_mtime(live, "stale\n", now - timedelta(hours=2))
+    verdict = llama_log_parser.diagnose_log_source(
+        live, now=now, container="llama"
+    )
+    assert verdict.healthy is False
+    assert "container 'llama'" in verdict.reason
+
+
+def test_build_speed_stats_flags_dead_live_source_and_keeps_rotated_samples(
+    tmp_path, monkeypatch
+):
+    now = datetime(2026, 12, 5, 12, 0, 0)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    live = log_dir / "llama-server.log"
+    rotated = log_dir / "llama-server.1.log"
+    # Frozen live log (the incident shape): present, no writer, 8 h stale.
+    _write_with_mtime(live, _SPAWN_LINE + "\n", now - timedelta(hours=8))
+    # In-window rotated file still attributes its samples.
+    _write_with_mtime(
+        rotated,
+        _SPAWN_LINE + "\n" + _DECODE_LINE + "\n",
+        now - timedelta(hours=2),
+    )
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    stats = llama_log_parser.build_speed_stats(
+        [live, rotated],
+        now - timedelta(hours=24),
+        now,
+        _schedule(),
+        log_dir=log_dir,
+        now=now,
+    )
+    assert stats.decode[llama_log_parser.TOTAL].count == 1
+    dead = [
+        d for d in stats.file_diagnostics if d.status == DEAD_SOURCE_STATUS
+    ]
+    assert len(dead) == 1
+    assert dead[0].name == str(live)
+    assert "no live writer" in dead[0].reason
+    assert any(
+        "log source unhealthy" in r
+        for r in llama_log_parser.empty_window_reasons(stats)
+    )
+
+
+def test_build_speed_stats_absent_live_log_marks_source_dead(
+    tmp_path, monkeypatch
+):
+    now = datetime(2026, 12, 5, 12, 0, 0)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    live = log_dir / "llama-server.log"
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    stats = llama_log_parser.build_speed_stats(
+        [],
+        now - timedelta(hours=24),
+        now,
+        _schedule(),
+        log_dir=log_dir,
+        now=now,
+    )
+    dead = [
+        d for d in stats.file_diagnostics if d.status == DEAD_SOURCE_STATUS
+    ]
+    assert len(dead) == 1
+    assert dead[0].name == str(live)
+    assert "absent" in dead[0].reason
+
+
+def test_build_speed_stats_healthy_live_source_adds_no_dead_diagnostic(
+    tmp_path, monkeypatch
+):
+    """AC2: a healthy source is unchanged — fresh growth, no dead block."""
+    now = datetime(2026, 12, 5, 12, 0, 0)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    live = log_dir / "llama-server.log"
+    _write_with_mtime(
+        live,
+        _SPAWN_LINE + "\n" + _DECODE_LINE + "\n",
+        now - timedelta(seconds=20),
+    )
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    stats = llama_log_parser.build_speed_stats(
+        [live],
+        now - timedelta(hours=24),
+        now,
+        _schedule(),
+        log_dir=log_dir,
+        now=now,
+    )
+    assert stats.decode[llama_log_parser.TOTAL].count == 1
+    assert [
+        d for d in stats.file_diagnostics if d.status == DEAD_SOURCE_STATUS
+    ] == []
+    text = _render(reporting._append_speed_section, "Decode speed", "decode", stats)
+    assert "log source" not in text.lower()
+
+
+def test_build_speed_stats_does_not_judge_past_windows_on_todays_source(
+    tmp_path, monkeypatch
+):
+    """A backfill window months old is not judged on the live source now."""
+    now = datetime(2026, 12, 5, 12, 0, 0)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    live = log_dir / "llama-server.log"
+    _write_with_mtime(
+        live,
+        _SPAWN_LINE + "\n" + _DECODE_LINE + "\n",
+        datetime(2026, 8, 2, 14, 30),
+    )
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    stats = llama_log_parser.build_speed_stats(
+        [live],
+        datetime(2026, 8, 2, 14, 0),
+        datetime(2026, 8, 2, 15, 0),
+        _schedule(),
+        log_dir=log_dir,
+        now=now,
+    )
+    assert [
+        d for d in stats.file_diagnostics if d.status == DEAD_SOURCE_STATUS
+    ] == []
+    assert stats.decode[llama_log_parser.TOTAL].count == 1
+
+
+def test_iter_eval_timings_reports_dead_source_status(tmp_path, monkeypatch):
+    live = tmp_path / "llama-server.log"
+    _write_with_mtime(
+        live,
+        _SPAWN_LINE + "\n" + _DECODE_LINE + "\n",
+        datetime(2026, 8, 2, 13, 0, 0),
+    )
+    rotated = tmp_path / "llama-server.1.log"
+    _write_with_mtime(
+        rotated,
+        _SPAWN_LINE + "\n" + _DECODE_LINE + "\n",
+        datetime(2026, 8, 2, 13, 0, 0),
+    )
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    skipped: list[str] = []
+    timings = list(
+        llama_log_parser.iter_eval_timings(
+            live,
+            32999,
+            datetime(2026, 8, 2, 14, 0, 0),
+            datetime(2026, 8, 2, 15, 0, 0),
+            skip_report=skipped,
+        )
+    )
+    assert timings == []
+    assert skipped == [DEAD_SOURCE_STATUS]
+
+    rotated_skipped: list[str] = []
+    list(
+        llama_log_parser.iter_eval_timings(
+            rotated,
+            32999,
+            datetime(2026, 8, 2, 14, 0, 0),
+            datetime(2026, 8, 2, 15, 0, 0),
+            skip_report=rotated_skipped,
+        )
+    )
+    assert rotated_skipped == [llama_log_parser.STATUS_OUTSIDE_WINDOW]
+
+
+def test_dead_source_flows_through_the_report_and_recommendations(
+    tmp_path, monkeypatch
+):
+    now = datetime.now().replace(microsecond=0)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    live = log_dir / "llama-server.log"
+    _write_with_mtime(live, _SPAWN_LINE + "\n", now - timedelta(hours=8))
+    start = now - timedelta(hours=24)
+    started = start.strftime("%Y-%m-%d %H:%M:%S")
+    finished = (start + timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
+    (log_dir / "proxy.log").write_text(
+        f"{started},000 - INFO - Stream started: provider=local model=Qwen3 "
+        "session=s1 request=[{'type': 'text', 'text': 'hi'}]\n"
+        f"{finished},000 - INFO - Stream finished: reason=stop tokens=10/5/15 "
+        "session=s1 provider=local model=Qwen3 "
+        "request=[{'type': 'text', 'text': 'hi'}]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        llama_log_parser, "_log_has_writable_holder", lambda p: False
+    )
+    out_dir = tmp_path / "out"
+    reporting.run_analysis(
+        log_dir=log_dir,
+        window_start=start,
+        window_end=now,
+        output_dir=out_dir,
+        config=None,
+    )
+    md = (out_dir / "report.md").read_text(encoding="utf-8")
+    decode_section = md.split("## Decode speed", 1)[1].split(
+        "## Prompt eval speed", 1
+    )[0]
+    prompt_section = md.split("## Prompt eval speed", 1)[1].split("\n## ", 1)[0]
+    cross_section = md.split("## Engine cross-check", 1)[1].split("\n## ", 1)[0]
+    for section in (decode_section, prompt_section, cross_section):
+        assert "log source" in section.lower()
+        assert "unhealthy" in section.lower()
+        assert str(live) in section
+    assert SILENT_NO_SAMPLES not in decode_section
+    recs_section = md.split("## Recommendations", 1)[1]
+    assert "log source" in recs_section.lower()
+    assert str(live) in recs_section

@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -5570,6 +5571,10 @@ def _append_engine_cross_check_section(
         ap("")
         for phase, entry in unavailable:
             ap(f"_Unavailable — {phase}: {entry['reason']}._")
+    dead = _dead_source_diagnostics(getattr(summary, "speed", None))
+    if dead:
+        ap("")
+        _append_log_source_unhealthy_block(ap, dead)
     if check["divergent_phases"]:
         ap("")
         ap(
@@ -6441,6 +6446,39 @@ def _speed_cell(value: float | None) -> str:
     return f"{value:.1f}" if value is not None else "-"
 
 
+def _dead_source_diagnostics(
+    speed: llama_log_parser.SpeedStats | None,
+) -> list[llama_log_parser.FileDiagnostic]:
+    """Diagnostics marking the live llama-server log source as dead."""
+    if speed is None:
+        return []
+    return [
+        d
+        for d in (getattr(speed, "file_diagnostics", None) or [])
+        if d.status == llama_log_parser.STATUS_LOG_SOURCE_DEAD
+    ]
+
+
+def _append_log_source_unhealthy_block(ap, dead: list[llama_log_parser.FileDiagnostic]) -> None:
+    """Render the ``log source unhealthy`` block (LP-0MW3EED6R007NQUW).
+
+    Names the resolved log path, its age (last write) and the reason, in the
+    same vocabulary as ``/health``'s ``llama_log_source_error`` — so a dead
+    engine log source is never reported as an unqualified "no samples" (which
+    means "a healthy source saw no traffic in the window").
+    """
+    ap(
+        "**Log source unhealthy** (the same vocabulary as `/health`'s "
+        "`llama_log_source_error`)"
+    )
+    ap("")
+    for d in dead:
+        age = f" — last write {d.mtime}" if d.mtime else " — no usable mtime"
+        ap(f"- Resolved log path: `{d.name}`{age}")
+        ap(f"- Status: `{d.status}` — {d.reason}")
+    ap("")
+
+
 def _append_speed_diagnostic(ap, speed: llama_log_parser.SpeedStats) -> None:
     """Render the named, self-diagnosing reason for an empty eval-timing
     window (LP-0MVJNIZRO008S031): the log path scanned, the files found, the
@@ -6500,7 +6538,10 @@ def _append_speed_section(
     self-diagnosing reason (log path, files scanned, lines matched and the
     cause) instead of an unattributed blank (LP-0MVJNIZRO008S031); the
     diagnostic is additive and the table layout is unchanged when samples do
-    exist.
+    exist. When the live llama-server log source is dead the section renders
+    a ``Log source unhealthy`` block (resolved path + reason) instead of the
+    silent "no samples" line, or after the table if frozen samples still
+    exist (LP-0MW3EED6R007NQUW).
     """
     ap("")
     ap(f"## {title}")
@@ -6508,10 +6549,14 @@ def _append_speed_section(
     if speed is None:
         ap("_No llama-server eval timing samples in window._")
         return
+    dead = _dead_source_diagnostics(speed)
     buckets = speed.decode if kind == "decode" else speed.prompt_eval
     total = buckets[TOTAL]
     if total.count == 0:
-        ap("_No llama-server eval timing samples in window._")
+        if dead:
+            _append_log_source_unhealthy_block(ap, dead)
+        else:
+            ap("_No llama-server eval timing samples in window._")
         _append_speed_diagnostic(ap, speed)
         return
     ap("| Model | Bucket | Samples | Median (tok/s) | p90 (tok/s) | p10 (tok/s) |")
@@ -6525,6 +6570,9 @@ def _append_speed_section(
         label = {"total": "Total", "fast": "Fast", "cheap": "Cheap"}[bucket_key]
         ap(f"| Qwen | {label} | {b.count} | {_speed_cell(b.median)} | "
            f"{_speed_cell(b.p90)} | {_speed_cell(b.p10)} |")
+    if dead:
+        ap("")
+        _append_log_source_unhealthy_block(ap, dead)
     if speed.files_skipped:
         ap("")
         ap(f"_Note: {speed.files_skipped} llama-server log file(s) skipped "
@@ -6696,8 +6744,22 @@ def run_analysis(
     summary = aggregation.aggregate(events, window_start, window_end, schedule, mode_map)
 
     llama_files = llama_log_parser.discover_llama_logs(llama_log_dir, window_start)
+    liveness_window = float(
+        (config or {}).get("llama_log_liveness_window_seconds")
+        or llama_log_parser.DEFAULT_LIVENESS_WINDOW_SECONDS
+    )
+    container = (config or {}).get("llama_container_name") or os.environ.get(
+        "PODMAN_LC_CONTAINER"
+    )
     summary.speed = llama_log_parser.build_speed_stats(
-        llama_files, window_start, window_end, schedule, mode_map, log_dir=llama_log_dir
+        llama_files,
+        window_start,
+        window_end,
+        schedule,
+        mode_map,
+        log_dir=llama_log_dir,
+        liveness_window_seconds=liveness_window,
+        container=container,
     )
 
     # Attributable GPU-activity share via the single producer

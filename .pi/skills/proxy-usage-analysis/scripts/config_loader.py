@@ -29,11 +29,16 @@ SCALAR_KEYS = (
 # Scalar keys that are naturally fractional (percentage thresholds). They are
 # coerced with ``float`` rather than ``int`` so a value such as ``12.5`` is not
 # silently truncated to ``12`` (LP-0MVNWULLI006ZYXX).
-FLOAT_SCALAR_KEYS = ("local_engine_cross_check_threshold_pct",)
+FLOAT_SCALAR_KEYS = (
+    "local_engine_cross_check_threshold_pct",
+    "llama_log_liveness_window_seconds",
+)
 # Path-valued keys: read as strings so a config file can name the optional
 # all-reasons stall baseline (LP-0MWNRB3E2006AJ7L AC4), mirroring the
-# --stall-baseline flag.
-STRING_KEYS = ("stall_baseline",)
+# --stall-baseline flag. ``llama_container_name`` carries the containerised
+# backend's container name (report-side container-aware log-source verdict,
+# LP-0MW3EED6R007NQUW), mirroring ``proxy.backend_rss.container_name``.
+STRING_KEYS = ("stall_baseline", "llama_container_name")
 
 
 def _find_nested(cfg: dict, key: str):

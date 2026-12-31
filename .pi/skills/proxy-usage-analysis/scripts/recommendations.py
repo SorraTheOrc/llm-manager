@@ -45,6 +45,7 @@ from dataclasses import dataclass
 
 import bucketing
 import engine_cross_check
+import llama_log_parser
 from aggregation import (
     CONTEXT_PRESSURE_THRESHOLD_RATIO,
     FALLBACK_ATTRIBUTION_LEASE_DENIED,
@@ -296,6 +297,7 @@ def generate_recommendations(
 
     recs.extend(_error_recommendations(result))
     recs.extend(_engine_cross_check_recommendations(result, config))
+    recs.extend(_log_source_recommendations(result))
 
     # --- 1. Slot pool contention ------------------------------------------
     contention = sum(reason_counts[r] for r in SLOT_CONTENTION_REASONS)
@@ -956,6 +958,51 @@ def _engine_cross_check_recommendations(
                 f"{threshold:.1f}% threshold "
                 "(`local_engine_cross_check_threshold_pct`)."
             ),
+        )
+    ]
+
+
+def _log_source_recommendations(result: AnalysisResult) -> list[Recommendation]:
+    """Warn when the llama-server log source is dead (LP-0MW3EED6R007NQUW).
+
+    The Decode speed / Prompt eval speed / Engine cross-check sections are fed
+    by llama-server's eval-timing log. When that live log source is absent,
+    stale beyond the liveness window, or has no live writer, the parser
+    records it under ``skipped_log_source_dead``; the recommendation names the
+    resolved path and the reason in the same vocabulary as ``/health``'s
+    ``llama_log_source_error``, so an empty report is never mistaken for a
+    quiet window.
+    """
+    speed = getattr(result, "speed", None)
+    dead = [
+        d
+        for d in (getattr(speed, "file_diagnostics", None) or [])
+        if d.status == llama_log_parser.STATUS_LOG_SOURCE_DEAD
+    ]
+    if not dead:
+        return []
+    rows = [f"{d.name}: {d.reason}" for d in dead]
+    return [
+        Recommendation(
+            severity="high",
+            title=(
+                "Log source unhealthy: the llama-server log source is dead — "
+                "the speed and cross-check sections cannot carry samples"
+            ),
+            detail=(
+                "The Decode speed / Prompt eval speed / Engine cross-check "
+                "sections are fed by llama-server's eval-timing log; the live "
+                "log is absent, stale beyond the liveness window, or has no "
+                "live writer, so 'no samples' means the source is dead, not "
+                "that the window was quiet. This is the same condition "
+                "/health reports as `llama_log_source_error` "
+                "(`llama_log_source_unhealthy`). Check where llama-server's "
+                "output actually goes (for a containerised backend resolve it "
+                "with `podman exec <container> readlink /proc/<pid>/fd/1`), "
+                "re-attach the log relay, and confirm `/health` clears the "
+                "error before trusting the next speed window."
+            ),
+            evidence=("; ".join(rows) + " — status `skipped_log_source_dead`."),
         )
     ]
 

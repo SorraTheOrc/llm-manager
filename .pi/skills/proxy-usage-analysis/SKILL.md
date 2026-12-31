@@ -419,6 +419,31 @@ Qwen-attributed eval lines for the window, the section renders an explicit
 diagnostics) with `-` deltas — never a misleading `0` or `100 %`. `--json` exposes the same
 comparison additively under `engine_cross_check`.
 
+**Log source unhealthy (report-side).** `llama_log_parser.diagnose_log_source`
+checks the live `llama-server.log` *source* the same way `/health` does
+(`llama_log_source_error`): healthy when a live writable writer holds the file
+(an idle backend still counts) or the last write is within
+`server.llama_log_liveness_window_seconds` (default 90 s); unhealthy when the
+live log is **absent**, **stale beyond the liveness window with no live
+writer**, or unreadable. A dead source is recorded as the distinct per-file
+status `skipped_log_source_dead` (`FileDiagnostic.status`) naming the resolved
+path, its age and the reason — container-aware via
+`server.llama_container_name` / `PODMAN_LC_CONTAINER`, pointing at the same
+`podman exec readlink /proc/<pid>/fd/1` resolution `/health` uses. `--json`
+carries the status in `decode_speed.file_diagnostics` /
+`prompt_eval_speed.file_diagnostics` and in `empty_window_reasons`. The verdict describes the source *now*, so it is only
+applied to a window ending near the run time (the 05:00 cron's last-24h run);
+a backfill of an old window is never judged on today's live source.
+
+When the source is dead, **Decode speed**, **Prompt eval speed** and **Engine
+cross-check** render a `Log source unhealthy` block (resolved path + age +
+reason) instead of the unqualified `_No llama-server eval timing samples in
+window._` line — and `## Recommendations` raises a `high` **Log source
+unhealthy** recommendation — so "no samples" always means a healthy source
+saw no traffic, never that the engine log could not be read. A healthy source
+renders unchanged (no block, no new noise). In-window samples a frozen file
+still holds keep aggregating (only the diagnostic changes).
+
 ## Post-acceptance evictions (alert threshold + triage rule)
 
 `local_eviction_after_acceptance` (parent AC7, LP-0MVN4LCQJ0034S5S) is an
