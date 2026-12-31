@@ -11945,6 +11945,21 @@ def _log_local_preference_resolved(
                 f"{extra} queued=true "
                 f"queued_duration_s={float(_queued_duration_s):.2f}"
             )
+            # Warm-queue mode/budget attribution (LP-0MXZASXZQ003I6QM): the
+            # queued stamp only exists when a warm-cache remote-ok request
+            # really entered the queue, so the entry-selected mode/budget
+            # stamp is always present beside it. Additive: a missing/corrupt
+            # stamp simply omits both fields.
+            try:
+                _warm_mode = getattr(request, WARM_QUEUE_MODE_ATTR, None)
+                _warm_budget = getattr(request, WARM_QUEUE_BUDGET_ATTR, None)
+                if _warm_mode is not None and _warm_budget is not None:
+                    extra = (
+                        f"{extra} warm_queue_mode={_warm_mode} "
+                        f"warm_queue_budget_s={float(_warm_budget):.2f}"
+                    )
+            except Exception:
+                pass
         session_id = "unknown"
         try:
             from proxy.session import _resolve_session_id_header
@@ -13665,10 +13680,21 @@ async def _maybe_queue_for_local_slot(
         _max_wait_seconds = _contention_queue_wait_budget_seconds(
             config, _spent_wait_seconds
         )
+    # Warm-queue mode/budget attribution (LP-0MXZASXZQ003I6QM): only the
+    # warm-cache ``remote-ok`` exception entry names the two additive fields;
+    # an ordinary contention-queue waiter's line stays byte-for-byte unchanged.
+    # ``_warm_mode``/``_warm_budget`` are the entry-selected values fixed at
+    # first warm-queue entry (the request stamp when a second gate re-enters).
+    _warm_attr_suffix = ""
+    if _warm_remote_ok:
+        _warm_attr_suffix = (
+            f" warm_queue_mode={_warm_mode} "
+            f"warm_queue_budget_s={_warm_budget:.2f}"
+        )
     logger.info(
         "contention_queue_wait max_wait=%.1fs max_depth=%d saturation=%s "
         "session=%s new_tokens=%s rate_bucket=%s trigger=%s "
-        "spent_wait=%.1fs budget=%.1fs",
+        "spent_wait=%.1fs budget=%.1fs%s",
         float(cq["max_wait_seconds"]),
         cq["max_depth"],
         _saturation or "none",
@@ -13678,6 +13704,7 @@ async def _maybe_queue_for_local_slot(
         trigger,
         _spent_wait_seconds,
         _max_wait_seconds,
+        _warm_attr_suffix,
     )
 
     _wait_started = _time.monotonic()

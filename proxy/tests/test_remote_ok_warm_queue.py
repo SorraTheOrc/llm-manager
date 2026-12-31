@@ -515,25 +515,11 @@ def test_priority_profile_exposes_warm_remote_ok_exception():
 # ═════════════════════════════════════════════════════════════════════════════
 # Mode-dependent warm-queue budgets — parent LP-0MXW1GQPZ004MCRN AC1-AC6
 #
-# Red-first: the assertions below pin the mode selection, the boundary
-# semantics, the low-mode config keys and the mode/budget attribution that
-# LP-0MXZASTRD000SYOG (budget + config) and LP-0MXZASXZQ003I6QM (logging)
-# land. They are ``xfail(strict=True)`` today; the markers come off when the
-# implementation children make them pass. LP-0MXZASTRD000SYOG has landed
-# (budget selection + config keys): the config/mode-budget/zero-disable
-# markers are off; the markers that also assert the mode/budget log
-# attribution stay until LP-0MXZASXZQ003I6QM lands.
+# The assertions below pin the mode selection, the boundary semantics, the
+# low-mode config keys and the mode/budget attribution that LP-0MXZASTRD000SYOG
+# (budget + config) and LP-0MXZASXZQ003I6QM (logging) land. Both children have
+# landed, so all markers are off and every assertion is pinned green.
 # ═════════════════════════════════════════════════════════════════════════════
-
-_MODE_XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "mode-dependent warm-queue budget is not implemented yet "
-        "(LP-0MXZASTRD000SYOG owns the budget/config keys; "
-        "LP-0MXZASXZQ003I6QM owns the mode/budget log attribution)"
-    ),
-)
-
 
 class _FreeSlots:
     """``_get_local_concurrency_info`` stand-in with a free local slot."""
@@ -689,7 +675,6 @@ def test_mode_budget_defaults_are_45_standard_and_300_low():
 
 
 @pytest.mark.asyncio
-@_MODE_XFAIL
 @pytest.mark.parametrize(
     ("hour", "minute", "request_priority", "expected_mode", "expected_budget"),
     [
@@ -728,7 +713,6 @@ async def test_warm_remote_ok_default_budget_follows_the_window_mode(
 
 
 @pytest.mark.asyncio
-@_MODE_XFAIL
 @pytest.mark.parametrize(
     ("hour", "minute", "second", "expected_mode"),
     [
@@ -772,7 +756,6 @@ async def test_warm_queue_mode_boundary_selection(
 
 
 @pytest.mark.asyncio
-@_MODE_XFAIL
 @pytest.mark.parametrize(
     (
         "entry_time",
@@ -849,7 +832,6 @@ async def test_warm_queue_wait_crossing_a_window_boundary_keeps_the_entry_budget
 
 
 @pytest.mark.asyncio
-@_MODE_XFAIL
 async def test_low_mode_expiry_falls_remote_without_429(caplog):
     """AC1/AC3: low-mode expiry falls through remote as remote-ok, never 429."""
     caplog.set_level(logging.INFO, logger="llama-proxy.provider")

@@ -1977,9 +1977,8 @@ async def test_remote_only_cycle_refuses_a_pin_local_client_before_the_ceiling(c
 # is measurable, and a remote-ok remote move that never queued must claim
 # none of those fields.
 #
-# Red-first: the lines that add ``warm_queue_mode`` / ``warm_queue_budget_s``
-# are ``xfail(strict=True)`` until LP-0MXZASXZQ003I6QM lands the attribution;
-# the non-queued and ordinary-waiter controls already hold and stay green.
+# LP-0MXZASXZQ003I6QM has landed the attribution: the mode/budget lines are
+# pinned green alongside the non-queued and ordinary-waiter controls.
 # ═════════════════════════════════════════════════════════════════════════════
 
 #: Model the warm-queue seeding records measured-prefill evidence against.
@@ -1991,14 +1990,6 @@ MODE_LOW = "low"
 
 #: The two additive attribution fields this contract adds.
 _WARM_ATTR_KEYS = ("warm_queue_mode", "warm_queue_budget_s")
-
-_WARM_ATTR_XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "mode-dependent warm-queue log attribution is not implemented yet "
-        "(LP-0MXZASXZQ003I6QM)"
-    ),
-)
 
 _WARM_WINDOW = {"priority_window": {"start": "01:00", "end": "10:00"}}
 
@@ -2115,7 +2106,6 @@ _WARM_MODE_CASES = (
 @pytest.mark.parametrize(
     ("clock_at", "expected_mode", "budget_overrides", "budget"), _WARM_MODE_CASES
 )
-@_WARM_ATTR_XFAIL
 async def test_warm_queue_entry_line_carries_mode_and_budget(
     caplog, clock_at, expected_mode, budget_overrides, budget
 ):
@@ -2155,7 +2145,6 @@ async def test_warm_queue_entry_line_carries_mode_and_budget(
 @pytest.mark.parametrize(
     ("clock_at", "expected_mode", "budget_overrides", "budget"), _WARM_MODE_CASES
 )
-@_WARM_ATTR_XFAIL
 async def test_queued_remote_move_line_carries_mode_and_budget(
     caplog, clock_at, expected_mode, budget_overrides, budget
 ):
