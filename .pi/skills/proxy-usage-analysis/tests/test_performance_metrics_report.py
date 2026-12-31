@@ -596,7 +596,7 @@ class TestDefaultRun:
 # *unchanged cron invocation* end to end — the real CLI entry point, over a real
 # fixture log directory, twice over the same window — to prove the shipped
 # behaviour still holds when every capability runs together: history is
-# idempotent per window, the target is recomputed from the retained best three,
+# idempotent per window, the target is recomputed from the rolling 28-day window,
 # and a metric with no samples stays ``n/a`` rather than becoming a ``0`` or a
 # false Met/Unmet.
 
@@ -610,7 +610,7 @@ def _seed_history(state_path: Path, values_by_metric: dict[str, list[float]]) ->
     state = pm.new_state()
     for metric_id, values in values_by_metric.items():
         for index, value in enumerate(values):
-            day = f"2026-07-{index + 1:02d}"
+            day = f"2026-07-{20 + index:02d}"
             pm.record_measurement(
                 state, metric_id, window=day, value=value, date=day
             )
@@ -658,12 +658,14 @@ class TestEndToEndDefaultRuns:
             for metric_id in METRIC_IDS
         }
 
-        # 5.0 / 10.0 / 20.0 seeded plus this window's 0.0 -> best three are
-        # 0.0, 5.0, 10.0, so the target moves to their mean.
+        # 5.0 / 10.0 / 20.0 seeded plus this window's 0.0 are four
+        # measurements in the rolling window, so the target is their mean and
+        # the trend points down from the previous day's three-seed mean.
         assert first_rows["stream_error_rate"][4] == "0.0 %"
-        assert first_rows["stream_error_rate"][2] == f"{sum([0.0, 5.0, 10.0]) / 3:.1f} %"
-        # 10.0 / 20.0 / 30.0 stay the best three behind a 33.3% window.
-        assert first_rows["fallback_rate"][2] == f"{sum([10.0, 20.0, 30.0]) / 3:.1f} % of requests"
+        assert first_rows["stream_error_rate"][2] == "8.8 % ↓ -2.9"
+        # 10.0 / 20.0 / 30.0 seeded plus this window's 33.3: mean 23.3 %, up
+        # from the previous day's 20.0 % three-seed mean.
+        assert first_rows["fallback_rate"][2] == "23.3 % of requests ↑ +3.3"
 
         assert _run_cli(log_dir, out_dir, "--quiet") == 0
         second_rows = _rows_by_metric_id((out_dir / "report.md").read_text())
@@ -707,9 +709,9 @@ class TestEndToEndDefaultRuns:
         # Nothing is fabricated into the history: no measurement for this window.
         state = pm.load_state(state_path)
         assert [m["window"] for m in _measurements(state, "gpu_busy")] == [
-            "2026-07-01",
-            "2026-07-02",
-            "2026-07-03",
+            "2026-07-20",
+            "2026-07-21",
+            "2026-07-22",
         ]
 
 
@@ -882,7 +884,7 @@ class TestMetricsConfigOverride:
         out_dir = tmp_path / "usage"
         config_path = tmp_path / "custom_metrics.yaml"
         seeded = pm.new_state()
-        for value, window in ((94.0, "2026-07-01"), (90.0, "2026-07-15"), (92.0, "2026-07-29")):
+        for value, window in ((94.0, "2026-07-20"), (90.0, "2026-07-15"), (92.0, "2026-07-29")):
             pm.record_measurement(
                 seeded,
                 "fallback_rate",
@@ -983,7 +985,7 @@ class TestJsonBlock:
         # target = mean of the three best (lowest). Seeded values are far above
         # this window's actual, so the verdict is Met under either the ratio or
         # the percentage convention.
-        for value, window in ((94.0, "2026-07-01"), (90.0, "2026-07-15"), (92.0, "2026-07-29")):
+        for value, window in ((94.0, "2026-07-20"), (90.0, "2026-07-15"), (92.0, "2026-07-29")):
             pm.record_measurement(
                 seeded,
                 "fallback_rate",

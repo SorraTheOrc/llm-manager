@@ -1262,12 +1262,37 @@ def _fmt_metric_value(value: float | None, unit: str) -> str:
 
 
 def _fmt_metric_baseline(baseline: dict | None, unit: str) -> str:
-    """The baseline cell: best recorded value with its measurement date."""
+    """The baseline cell: best rolling-window value with its measurement date."""
     if not baseline:
         return performance_metrics.NOT_AVAILABLE
     rendered = _fmt_metric_value(baseline.get("value"), unit)
     date = baseline.get("date")
     return f"{rendered} ({date})" if date else rendered
+
+
+#: Arrow per target-trend direction (rendered beside the target value).
+_TREND_ARROWS = {"up": "↑", "down": "↓", "flat": "→"}
+
+
+def _fmt_metric_target(
+    target: float | None, trend: dict | None, unit: str
+) -> str:
+    """The target cell: the rolling-window target plus its trend indicator.
+
+    A computable trend appends an arrow and the signed move from the previous
+    calculation (``↑ +0.4``, ``↓ -0.2``, ``→ 0.0``); an unavailable transition
+    leaves the target alone rather than inventing a direction.
+    """
+    rendered = _fmt_metric_value(target, unit)
+    if target is None or not trend:
+        return rendered
+    arrow = _TREND_ARROWS.get(str(trend.get("direction")), "")
+    if not arrow:
+        return rendered
+    decimals = _METRIC_UNIT_DECIMALS.get(unit, 1)
+    delta = float(trend.get("delta") or 0.0)
+    sign = "+" if delta > 0 else ("" if delta < 0 else "")
+    return f"{rendered} {arrow} {sign}{delta:.{decimals}f}"
 
 
 def _metrics_window_id(summary: AnalysisResult) -> str:
@@ -1319,9 +1344,12 @@ def _performance_metric_actuals(
     return aggregation.performance_metric_inputs(summary, config, mode_map)
 
 
-def _cross_era_fingerprints(measurements: list[dict], direction: str) -> list[str]:
-    """Configuration eras the retained best-3 span (empty when not cross-era)."""
-    best = performance_metrics.retained(measurements, direction)
+def _cross_era_fingerprints(
+    measurements: list[dict], direction: str, *, as_of: object = None
+) -> list[str]:
+    """Configuration eras the rolling-window measurements span."""
+    recent = performance_metrics.recent_measurements(measurements, as_of=as_of)
+    best = performance_metrics.retained(recent, direction)
     if not performance_metrics.is_cross_era(best):
         return []
     return sorted(
@@ -1333,8 +1361,8 @@ def _cross_era_fingerprints(measurements: list[dict], direction: str) -> list[st
     )
 
 
-def _append_cross_era_note(ap, state: dict) -> None:
-    """Flag targets whose best three measurements span configuration eras.
+def _append_cross_era_note(ap, state: dict, *, as_of: object = None) -> None:
+    """Flag targets whose rolling-window measurements span configuration eras.
 
     A target averaging across slot/context geometries compares unlike things,
     so the section names the metric and every fingerprint involved instead of
@@ -1343,7 +1371,9 @@ def _append_cross_era_note(ap, state: dict) -> None:
     lines: list[str] = []
     for metric in performance_metrics.METRIC_REGISTRY:
         measurements = state["metrics"][metric.id]["measurements"]
-        fingerprints = _cross_era_fingerprints(measurements, metric.direction)
+        fingerprints = _cross_era_fingerprints(
+            measurements, metric.direction, as_of=as_of
+        )
         if not fingerprints:
             continue
         named = ", ".join(f"`{fingerprint}`" for fingerprint in fingerprints)
@@ -1352,10 +1382,10 @@ def _append_cross_era_note(ap, state: dict) -> None:
         return
     ap("")
     ap(
-        "**Cross-era note:** the retained best three measurements behind these "
-        "targets span more than one configuration era (slot count / per-slot "
-        "context), so the target averages unlike geometries and the comparison "
-        "is indicative rather than like-for-like:"
+        "**Cross-era note:** the measurements inside the rolling target window "
+        "behind these targets span more than one configuration era (slot count "
+        "/ per-slot context), so the target averages unlike geometries and the "
+        "comparison is indicative rather than like-for-like:"
     )
     ap("")
     for line in lines:
@@ -1376,6 +1406,8 @@ def _scorecard_rows(
     state: dict,
     actuals: dict[str, float | None],
     defaults: Mapping | None = None,
+    *,
+    as_of: object = None,
 ) -> list[dict]:
     """Per-metric baseline/target/tolerance/actual/verdict, in registry order.
 
@@ -1403,17 +1435,24 @@ def _scorecard_rows(
             performance_metrics.INSUFFICIENT
             if actual is None
             else performance_metrics.derive_verdict(
-                actual, measurements, metric.direction, tolerance_pct=tolerance_pct
+                actual,
+                measurements,
+                metric.direction,
+                tolerance_pct=tolerance_pct,
+                as_of=as_of,
             )
         )
         rows.append(
             {
                 "metric": metric,
                 "baseline": performance_metrics.baseline_from(
-                    measurements, metric.direction
+                    measurements, metric.direction, as_of=as_of
                 ),
                 "target": performance_metrics.target_from(
-                    measurements, metric.direction
+                    measurements, metric.direction, as_of=as_of
+                ),
+                "target_trend": performance_metrics.target_trend(
+                    measurements, metric.direction, as_of=as_of
                 ),
                 "tolerance_pct": tolerance_pct,
                 "actual": actual,
@@ -1508,34 +1547,40 @@ def _append_performance_metrics_section(
             )
         performance_metrics.save_state(state, metrics_state)
 
+    as_of = summary.window_start.date()
     ap("")
     ap("## Performance metrics summary")
     ap("")
     ap(
-        "**Baseline** is the best recorded value and the date it was measured; "
-        "**Target** is the mean of the three best measurements (direction-aware); "
-        "**Tolerance** is the relative band around the target that the verdict "
-        "was judged against (default ±10 %, overridable per metric — a metric "
-        "may set a zero band for a strict one-sided verdict, rendered `±0 %`); "
-        "**Actual** is this window; **Result** compares the actual against the "
-        "target and reads `Met` when the actual is within the tolerance band of "
-        "the target (any actual better than the target is also `Met`), `Unmet` "
-        "when it is outside the band, or `Insufficient history`."
+        "**Baseline** is the best value recorded in the last "
+        f"{performance_metrics.TARGET_WINDOW_DAYS} days and the date it was "
+        "measured; **Target** is the mean of the measurements in that rolling "
+        f"{performance_metrics.TARGET_WINDOW_DAYS}-day window (direction-aware), "
+        "followed by its trend arrow and signed move from the previous day's "
+        "calculation (`↑` up, `↓` down, `→` unchanged, omitted when either "
+        "target is unavailable); **Tolerance** is the relative band around the "
+        "target that the verdict was judged against (default ±10 %, overridable "
+        "per metric — a metric may set a zero band for a strict one-sided "
+        "verdict, rendered `±0 %`); **Actual** is this window; **Result** "
+        "compares the actual against the target and reads `Met` when the actual "
+        "is within the tolerance band of the target (any actual better than the "
+        "target is also `Met`), `Unmet` when it is outside the band, or "
+        "`Insufficient history`."
     )
     ap("")
     ap("| Metric | Baseline | Target | Tolerance | Actual | Result |")
     ap("|---|---|---|---|---|---|")
-    for row in _scorecard_rows(state, actuals, defaults):
+    for row in _scorecard_rows(state, actuals, defaults, as_of=as_of):
         metric = row["metric"]
         ap(
             f"| {metric.label} | {_fmt_metric_baseline(row['baseline'], metric.unit)} | "
-            f"{_fmt_metric_value(row['target'], metric.unit)} | "
+            f"{_fmt_metric_target(row['target'], row.get('target_trend'), metric.unit)} | "
             f"{_fmt_metric_tolerance(row['tolerance_pct'])} | "
             f"{_fmt_metric_value(row['actual'], metric.unit)} | {row['verdict']} |"
         )
 
     _append_prompt_cache_na_reason(ap, summary, actuals)
-    _append_cross_era_note(ap, state)
+    _append_cross_era_note(ap, state, as_of=as_of)
 
 
 def _append_prompt_cache_na_reason(
@@ -1592,23 +1637,31 @@ def _section_anchor(heading: str) -> str:
     return "#" + kept.replace(" ", "-")
 
 
-def _append_metric_era_flag(ap, metric: performance_metrics.Metric, state: dict) -> None:
-    """Flag a metric whose retained best three span configuration eras.
+def _append_metric_era_flag(
+    ap,
+    metric: performance_metrics.Metric,
+    state: dict,
+    *,
+    as_of: object = None,
+) -> None:
+    """Flag a metric whose rolling-window measurements span configuration eras.
 
     A target averaging across slot/context geometries compares unlike things,
     so the caveat sits in the metric's own subsection — the place an operator
     reads before acting on that metric — and names every era involved.
     """
     measurements = state["metrics"][metric.id]["measurements"]
-    fingerprints = _cross_era_fingerprints(measurements, metric.direction)
+    fingerprints = _cross_era_fingerprints(
+        measurements, metric.direction, as_of=as_of
+    )
     if not fingerprints:
         return
     named = ", ".join(f"`{fingerprint}`" for fingerprint in fingerprints)
     ap("")
     ap(
-        f"{_ERA_FLAG} the retained best three measurements behind this target "
-        f"span more than one configuration era ({named}), so the target "
-        "averages unlike configurations and the comparison is indicative "
+        f"{_ERA_FLAG} the measurements inside the rolling target window behind "
+        f"this target span more than one configuration era ({named}), so the "
+        "target averages unlike configurations and the comparison is indicative "
         "rather than like-for-like."
     )
 
@@ -1618,6 +1671,7 @@ def _append_performance_metric_details(
     *,
     metrics_config: str | Path | None = None,
     metrics_state: str | Path | None = None,
+    as_of: object = None,
 ) -> None:
     """Render the per-metric detail block after the scorecard.
 
@@ -1668,7 +1722,7 @@ def _append_performance_metric_details(
         ap(f"**Levers:** {copy.get('levers', _MISSING_DETAIL_COPY)}")
         ap("")
         ap(f"**Trade-offs:** {copy.get('trade_offs', _MISSING_DETAIL_COPY)}")
-        _append_metric_era_flag(ap, metric, state)
+        _append_metric_era_flag(ap, metric, state, as_of=as_of)
 
 
 def _verdict_counts(block: dict[str, dict]) -> dict[str, int]:
@@ -1713,11 +1767,14 @@ def performance_metrics_json(
         row["metric"].id: {
             "baseline": row["baseline"],
             "target": row["target"],
+            "target_trend": row.get("target_trend"),
             "tolerance_pct": row["tolerance_pct"],
             "actual": row["actual"],
             "verdict": row["verdict"],
         }
-        for row in _scorecard_rows(state, actuals, defaults)
+        for row in _scorecard_rows(
+            state, actuals, defaults, as_of=summary.window_start.date()
+        )
     }
 
 
@@ -1814,7 +1871,10 @@ def build_report(
     # The per-metric detail block follows the scorecard immediately
     # (LP-0MW1BUAEG006FMHX), before the data sections it links to.
     _append_performance_metric_details(
-        ap, metrics_config=metrics_config, metrics_state=metrics_state
+        ap,
+        metrics_config=metrics_config,
+        metrics_state=metrics_state,
+        as_of=summary.window_start.date(),
     )
 
     # Wasted-GPU-compute summary (LP-0MW2SQNHJ0044PV6): the operator's headline

@@ -143,25 +143,25 @@ def registry_entry(metric_id: str):
 # Five measurements per direction. The three best are deliberately not the three
 # most recent, so retention cannot pass by keeping the newest three.
 HIGHER_MEASUREMENTS = [
-    measurement(25.8, "2026-08-07"),
-    measurement(41.2, "2026-09-02"),
-    measurement(33.3, "2026-09-14"),
-    measurement(47.9, "2026-10-06"),
-    measurement(30.1, "2026-10-21"),
+    measurement(25.8, "2026-10-01"),
+    measurement(41.2, "2026-10-02"),
+    measurement(33.3, "2026-10-03"),
+    measurement(47.9, "2026-10-04"),
+    measurement(30.1, "2026-10-05"),
 ]
-HIGHER_BEST_THREE = [(47.9, "2026-10-06"), (41.2, "2026-09-02"), (33.3, "2026-09-14")]
-HIGHER_TARGET = (47.9 + 41.2 + 33.3) / 3
+HIGHER_BEST_THREE = [(47.9, "2026-10-04"), (41.2, "2026-10-02"), (33.3, "2026-10-03")]
+HIGHER_TARGET = (25.8 + 41.2 + 33.3 + 47.9 + 30.1) / 5
 
 
 LOWER_MEASUREMENTS = [
-    measurement(670.0, "2026-08-07"),
-    measurement(412.0, "2026-09-02"),
-    measurement(900.0, "2026-09-14"),
-    measurement(355.0, "2026-10-06"),
-    measurement(800.0, "2026-10-21"),
+    measurement(670.0, "2026-10-01"),
+    measurement(412.0, "2026-10-02"),
+    measurement(900.0, "2026-10-03"),
+    measurement(355.0, "2026-10-04"),
+    measurement(800.0, "2026-10-05"),
 ]
-LOWER_BEST_THREE = [(355.0, "2026-10-06"), (412.0, "2026-09-02"), (670.0, "2026-08-07")]
-LOWER_TARGET = (355.0 + 412.0 + 670.0) / 3
+LOWER_BEST_THREE = [(355.0, "2026-10-04"), (412.0, "2026-10-02"), (670.0, "2026-10-01")]
+LOWER_TARGET = (670.0 + 412.0 + 900.0 + 355.0 + 800.0) / 5
 
 DEFAULTS_YAML = """\
 # Committed performance-metrics defaults: read-only at runtime.
@@ -250,7 +250,9 @@ def test_retention_keeps_every_measurement_below_the_limit():
         (LOWER_MEASUREMENTS, LOWER, LOWER_TARGET),
     ],
 )
-def test_target_is_the_mean_of_the_retained_three(measurements, direction, expected):
+def test_target_is_the_mean_of_the_rolling_window_measurements(
+    measurements, direction, expected
+):
     assert pm.target_from(measurements, direction) == pytest.approx(expected)
 
 
@@ -265,8 +267,8 @@ def test_target_is_unavailable_below_three_measurements(direction, count):
 @pytest.mark.parametrize(
     ("measurements", "direction", "value", "date"),
     [
-        (HIGHER_MEASUREMENTS, HIGHER, 47.9, "2026-10-06"),
-        (LOWER_MEASUREMENTS, LOWER, 355.0, "2026-10-06"),
+        (HIGHER_MEASUREMENTS, HIGHER, 47.9, "2026-10-04"),
+        (LOWER_MEASUREMENTS, LOWER, 355.0, "2026-10-04"),
     ],
 )
 def test_baseline_is_the_single_best_value_with_its_date(measurements, direction, value, date):
@@ -290,8 +292,8 @@ def test_higher_is_better_is_met_within_the_tolerance_band(actual, expected):
 @pytest.mark.parametrize(
     ("actual", "expected"),
     [
-        (400.0, "Met"),
-        (600.0, "Unmet"),
+        (600.0, "Met"),
+        (800.0, "Unmet"),
     ],
 )
 def test_lower_is_better_is_met_within_the_tolerance_band(actual, expected):
@@ -519,7 +521,7 @@ PREFILL_ERROR_MEASUREMENTS = [
     measurement(1100.0, "2026-11-14"),
 ]
 PREFILL_ERROR_BEST_THREE = [(980.0, "2026-11-11"), (1010.0, "2026-11-13"), (1041.0, "2026-11-10")]
-PREFILL_ERROR_TARGET = (980.0 + 1010.0 + 1041.0) / 3
+PREFILL_ERROR_TARGET = (1041.0 + 980.0 + 1200.0 + 1010.0 + 1100.0) / 5
 
 
 def prefill_direction() -> str:
@@ -541,7 +543,7 @@ def test_prefill_eta_best_three_keeps_the_smallest_errors():
     assert [(entry["value"], entry["date"]) for entry in retained] == PREFILL_ERROR_BEST_THREE
 
 
-def test_prefill_eta_target_is_the_mean_of_the_three_smallest_errors():
+def test_prefill_eta_target_is_the_mean_of_the_rolling_window_errors():
     assert pm.target_from(PREFILL_ERROR_MEASUREMENTS, prefill_direction()) == pytest.approx(
         PREFILL_ERROR_TARGET
     )

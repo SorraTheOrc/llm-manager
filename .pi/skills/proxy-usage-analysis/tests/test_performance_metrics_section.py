@@ -186,7 +186,7 @@ class TestRecording:
         _seed(
             state_path,
             "fallback_rate",
-            [("2026-07-01", 20.0, FINGERPRINT), ("2026-07-15", 22.0, FINGERPRINT)],
+            [("2026-07-20", 20.0, FINGERPRINT), ("2026-07-25", 22.0, FINGERPRINT)],
         )
 
         _report(metrics_state=state_path, update=True)
@@ -195,11 +195,11 @@ class TestRecording:
             measurement["window"]
             for measurement in _measurements(pm.load_state(state_path), "fallback_rate")
         ]
-        assert windows == ["2026-07-01", "2026-07-15", WINDOW_ID]
+        assert windows == ["2026-07-20", "2026-07-25", WINDOW_ID]
 
     def test_no_update_leaves_the_live_state_file_untouched(self, tmp_path):
         state_path = tmp_path / STATE_FILENAME
-        _seed(state_path, "fallback_rate", [("2026-07-01", 20.0, FINGERPRINT)])
+        _seed(state_path, "fallback_rate", [("2026-07-20", 20.0, FINGERPRINT)])
         before = state_path.read_bytes()
 
         _report(metrics_state=state_path, update=False)
@@ -247,7 +247,7 @@ class TestRenderedHistory:
         _seed(
             state_path,
             "fallback_rate",
-            [("2026-07-01", 20.0, FINGERPRINT), ("2026-07-15", 22.0, FINGERPRINT)],
+            [("2026-07-20", 20.0, FINGERPRINT), ("2026-07-25", 22.0, FINGERPRINT)],
         )
 
         report = _report(metrics_state=state_path, update=True)
@@ -257,7 +257,7 @@ class TestRenderedHistory:
             _measurements(state, "fallback_rate")[index]["value"] for index in (0, 1)
         ]
 
-        assert cells[BASELINE] == "20.0 % of requests (2026-07-01)"
+        assert cells[BASELINE] == "20.0 % of requests (2026-07-20)"
         assert cells[TARGET] == f"{(20.0 + 22.0 + 33.3) / 3:.1f} % of requests"
         assert cells[ACTUAL] == "33.3 % of requests"
         assert cells[RESULT] == "Unmet", "33.3 % is above the best-3 target and its band"
@@ -270,7 +270,7 @@ class TestRenderedHistory:
         _seed(
             state_path,
             "fallback_rate",
-            [("2026-07-01", 60.0, FINGERPRINT), ("2026-07-15", 64.0, FINGERPRINT)],
+            [("2026-07-20", 60.0, FINGERPRINT), ("2026-07-25", 64.0, FINGERPRINT)],
         )
 
         report = _report(metrics_state=state_path, update=True)
@@ -307,16 +307,16 @@ class TestRenderedHistory:
 
 
 class TestCrossEraNote:
-    def test_note_names_every_fingerprint_the_best_three_span(self, tmp_path):
+    def test_note_names_every_fingerprint_the_window_spans(self, tmp_path):
         state_path = tmp_path / STATE_FILENAME
         other = pm.configuration_fingerprint(1, 262144)
         _seed(
             state_path,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, FINGERPRINT),
-                ("2026-07-02", 42.0, FINGERPRINT),
-                ("2026-07-03", 39.0, other),
+                ("2026-07-20", 41.2, FINGERPRINT),
+                ("2026-07-21", 42.0, FINGERPRINT),
+                ("2026-07-22", 39.0, other),
             ],
         )
 
@@ -334,9 +334,9 @@ class TestCrossEraNote:
             same_era,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, FINGERPRINT),
-                ("2026-07-02", 42.0, FINGERPRINT),
-                ("2026-07-03", 39.0, FINGERPRINT),
+                ("2026-07-20", 41.2, FINGERPRINT),
+                ("2026-07-21", 42.0, FINGERPRINT),
+                ("2026-07-22", 39.0, FINGERPRINT),
             ],
         )
         backfilled = tmp_path / "backfilled.yaml"
@@ -344,9 +344,9 @@ class TestCrossEraNote:
             backfilled,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, pm.UNKNOWN_FINGERPRINT),
-                ("2026-07-02", 42.0, pm.UNKNOWN_FINGERPRINT),
-                ("2026-07-03", 39.0, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-20", 41.2, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-21", 42.0, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-22", 39.0, pm.UNKNOWN_FINGERPRINT),
             ],
         )
 
@@ -451,9 +451,9 @@ class TestToleranceColumn:
             inside,
             "contention_denials_per_hour",
             [
-                ("2026-07-01", 0.95, FINGERPRINT),
-                ("2026-07-02", 0.95, FINGERPRINT),
-                ("2026-07-03", 0.95, FINGERPRINT),
+                ("2026-07-20", 0.95, FINGERPRINT),
+                ("2026-07-21", 0.95, FINGERPRINT),
+                ("2026-07-22", 0.95, FINGERPRINT),
             ],
         )
         outside = tmp_path / "outside.yaml"
@@ -461,9 +461,9 @@ class TestToleranceColumn:
             outside,
             "contention_denials_per_hour",
             [
-                ("2026-07-01", 0.90, FINGERPRINT),
-                ("2026-07-02", 0.90, FINGERPRINT),
-                ("2026-07-03", 0.90, FINGERPRINT),
+                ("2026-07-20", 0.90, FINGERPRINT),
+                ("2026-07-21", 0.90, FINGERPRINT),
+                ("2026-07-22", 0.90, FINGERPRINT),
             ],
         )
 
@@ -521,9 +521,9 @@ class TestStrictFallbackRateRow:
             state_path,
             "fallback_rate",
             [
-                ("2026-07-01", 30.9, FINGERPRINT),
-                ("2026-07-02", 30.9, FINGERPRINT),
-                ("2026-07-03", 30.9, FINGERPRINT),
+                ("2026-07-20", 30.9, FINGERPRINT),
+                ("2026-07-21", 30.9, FINGERPRINT),
+                ("2026-07-22", 30.9, FINGERPRINT),
             ],
         )
 
@@ -542,9 +542,9 @@ class TestStrictFallbackRateRow:
             state_path,
             "fallback_rate",
             [
-                ("2026-07-01", 40.0, FINGERPRINT),
-                ("2026-07-02", 42.0, FINGERPRINT),
-                ("2026-07-03", 44.0, FINGERPRINT),
+                ("2026-07-20", 40.0, FINGERPRINT),
+                ("2026-07-21", 42.0, FINGERPRINT),
+                ("2026-07-22", 44.0, FINGERPRINT),
             ],
         )
 

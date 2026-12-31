@@ -776,10 +776,20 @@ exists.)
 
 ### Reading the summary table
 
-- **Baseline** — the single best recorded value with the date it was measured
-  (best per the metric's direction). `n/a` when nothing is recorded yet.
-- **Target** — the mean of the **three best** recorded measurements. `n/a`
-  below three, because there is no evidence base to average.
+- **Baseline** — the best value recorded inside the rolling 28-day window
+  with the date it was measured (best per the metric's direction). `n/a` when
+  nothing is recorded in the window yet.
+- **Target** — the mean of the measurements recorded in the **rolling 28-day
+  window** ending at the report window date (`TARGET_WINDOW_DAYS = 28`). `n/a`
+  below three measurements in the window, because there is no evidence base
+  to average. Measurements older than the window are kept in the state file
+  as history but never move a current baseline or target, so retired proxy
+  behaviour ages out instead of anchoring the scorecard. The cell carries a
+  **trend indicator** (arrow and signed delta) against the previous
+  calculation — the same rolling window anchored one day earlier: `↑` up,
+  `↓` down, `→` unchanged, omitted when either target is unavailable;
+  `--json` exposes the same figure as `target_trend` (`direction`, `delta`,
+  `previous_target`).
 - **Tolerance** — the relative band around the target the verdict was judged
   against, rendered as `±10 %` for the default. It is a *relative* band
   (`tolerance × target`) because the ten metrics carry different units, and a
@@ -800,15 +810,16 @@ exists.)
   Met/Unmet; a metric with no measurable actual also reports `Insufficient
   history` (its actual is `n/a`).
 - **Retention rules.** All measurements are stored (they are the evidence
-  behind the target); the best three are *derived* per direction, at most one
-  per window, so a re-run of the same window replaces that window's value
-  rather than appending a duplicate. Higher-is-better keeps the largest
-  values, lower-is-better the smallest.
+  behind the target). The rolling 28-day window selects the measurements that
+  count, at most one per window, so a re-run of the same window replaces that
+  window's value rather than appending a duplicate; the retained best three
+  remain *derived* per direction for the baseline and cross-era check.
+  Higher-is-better keeps the largest values, lower-is-better the smallest.
 - **Configuration era.** Each measurement records the slot geometry it was
   taken under, `slots=<slot count>,ctx=<per-slot context>` (the total
   `server.local_model_ctx_size` split equally across
-  `server.session_slot_pool_size` slots). When a metric's retained best three
-  span more than one fingerprint the section prints a **cross-era note**
+  `server.session_slot_pool_size` slots). When a metric's rolling-window
+  measurements span more than one fingerprint the section prints a **cross-era note**
   naming the metric and every era involved: such a target averages unlike
   geometries and the comparison is indicative rather than like-for-like.
   Measurements with an unknown era (backfilled from archived reports, which
@@ -850,9 +861,9 @@ not reported as a regression. The band is relative and direction-aware
 - **A zero target has a zero-width band.** 10 % of zero is zero, so a
   lower-is-better metric whose target is 0 is `Met` only at an actual of 0.
   This is stated rather than replaced by an invented absolute epsilon.
-- **No other rule changes.** Retention (best three, one per window), the target
-  maths (mean of the retained three) and history recording are unchanged —
-  only the comparison band moved.
+- **No other rule changes.** History recording (one measurement per window)
+  and the verdict band are unchanged; the target maths was later moved to the
+  rolling 28-day window (LP-0MYBOOEPT004HZEA).
 
 ### Metric definitions
 

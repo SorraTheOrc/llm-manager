@@ -177,9 +177,9 @@ class TestCrossEraFlag:
             state_path,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, FINGERPRINT),
-                ("2026-07-02", 42.0, FINGERPRINT),
-                ("2026-07-03", 39.0, other),
+                ("2026-07-20", 41.2, FINGERPRINT),
+                ("2026-07-21", 42.0, FINGERPRINT),
+                ("2026-07-22", 39.0, other),
             ],
         )
 
@@ -198,9 +198,9 @@ class TestCrossEraFlag:
             same_era,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, FINGERPRINT),
-                ("2026-07-02", 42.0, FINGERPRINT),
-                ("2026-07-03", 39.0, FINGERPRINT),
+                ("2026-07-20", 41.2, FINGERPRINT),
+                ("2026-07-21", 42.0, FINGERPRINT),
+                ("2026-07-22", 39.0, FINGERPRINT),
             ],
         )
         backfilled = tmp_path / "backfilled.yaml"
@@ -208,9 +208,9 @@ class TestCrossEraFlag:
             backfilled,
             "decode_speed",
             [
-                ("2026-07-01", 41.2, pm.UNKNOWN_FINGERPRINT),
-                ("2026-07-02", 42.0, pm.UNKNOWN_FINGERPRINT),
-                ("2026-07-03", 39.0, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-20", 41.2, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-21", 42.0, pm.UNKNOWN_FINGERPRINT),
+                ("2026-07-22", 39.0, pm.UNKNOWN_FINGERPRINT),
             ],
         )
 

@@ -190,8 +190,8 @@ still learns whether the proxy improved in this window.
 | Column | Meaning |
 |---|---|
 | Metric | The registry label; row order is the registry order, which never changes between runs |
-| Baseline | The single best recorded value and the date it was measured |
-| Target | The mean of the three best recorded measurements (direction-aware) |
+| Baseline | The best value recorded in the rolling 28-day window and the date it was measured |
+| Target | The mean of the measurements in the rolling 28-day window (direction-aware), with a trend arrow (`↑`/`↓`/`→`) and signed move from the previous day's calculation |
 | Tolerance | The relative band around the target the verdict was judged against — `±10 %` by default, overridable per metric |
 | Actual | This window's measurement, `n/a` when it cannot be measured |
 | Result | `Met` (within the tolerance band of the target), `Unmet`, or `Insufficient history` below three measurements |
@@ -202,11 +202,18 @@ The rules behind those numbers:
   lower-is-better, and every comparison respects it — a decoding speed of
   33.1 tok/s against a 32.4 tok/s target is `Met`, a 9.7 denials/h against
   9.1 denials/h is `Unmet`.
-- **Retention.** The three best *windows* are retained behind each target,
-  one measurement per window, so a re-run of the same day replaces that day's
-  value instead of appending a duplicate.
-- **Target.** The mean of those three retained measurements; below three the
-  target is `n/a`.
+- **Rolling 28-day window.** Only measurements dated inside the last
+  **28 calendar days** relative to the report window decide the current
+  baseline and target; older measurements age out so retired proxy behaviour
+  no longer anchors the scorecard. One measurement per window is counted, so
+  a re-run of the same day replaces that day's value instead of appending a
+  duplicate.
+- **Target.** The mean of the measurements in that rolling window; below
+  three the target is `n/a`. **Trend** compares the target with the previous
+  day's calculation (the same window anchored one day earlier): `↑` up, `↓`
+  down, `→` unchanged with the signed delta, omitted when either target is
+  unavailable. `--json` exposes it as `target_trend`
+  (`direction`, `delta`, `previous_target`).
 - **Verdict.** The actual is compared with the target inside the metric's
   **tolerance band**: a metric is `Met` when the actual is within the
   tolerance band of the target, and any actual better than the target is also
@@ -232,8 +239,8 @@ The rules behind those numbers:
   zero is `Met` there; this is stated rather than replaced by an invented
   absolute epsilon.
 - **Configuration era.** Every measurement records the slot geometry it was
-  taken under (`slots=<n>,ctx=<per-slot context>`). When a metric's retained
-  best three span more than one era the section prints a **cross-era note**
+  taken under (`slots=<n>,ctx=<per-slot context>`). When a metric's rolling-window
+  measurements span more than one era the section prints a **cross-era note**
   naming the metric and the eras, because such a target averages unlike
   configurations.
 - **Definition-change resets.** A metric whose *definition* changed has its

@@ -34,9 +34,11 @@ proxy.log + llama-server.log
 ```
 
 - **Scorecard.** `report.md` opens with `## Performance metrics summary`: the
-  ten metrics the proxy is held to, each with its best recorded baseline, an
-  evidence-based target (the mean of the three best measurements) and this
-  window's `Met` / `Unmet` / `Insufficient history` result — followed by a
+  ten metrics the proxy is held to, each with its best rolling-window
+  baseline, an evidence-based target (the mean of the measurements in the
+  rolling 28-day window, with a trend arrow against the previous day's
+  calculation) and this window's `Met` / `Unmet` / `Insufficient history`
+  result — followed by a
   `## Performance metric details` block with one subsection per metric
   (importance, calculation, levers, trade-offs). Three rows are read against
   explicit semantics: Fallback rate is judged **strictly** (`Met` only at or

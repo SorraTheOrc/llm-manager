@@ -21,15 +21,26 @@ Retention, target and verdict rules
 - **Direction** — ``Metric.direction`` decides which way improvement points:
   ``higher`` keeps the largest values, ``lower`` the smallest. Every rule
   below is direction-aware.
+- **Rolling window** — only measurements dated inside the last
+  ``TARGET_WINDOW_DAYS`` (28) calendar days relative to the report window
+  (``as_of``) count. Older measurements stay in the state file as evidence but
+  never move a current baseline or target, so retired proxy behaviour ages
+  out instead of anchoring the scorecard (LP-0MYBOOEPT004HZEA).
 - **Retention** — :func:`retained` returns the best ``RETENTION_LIMIT`` (3)
   measurements, best first, at most one per window
   (:func:`_dedupe_by_window` keeps that window's better value), so recording
   the same window twice can never inflate a target.
-- **Baseline** — :func:`baseline_from` is the single best retained value plus
-  its measurement date. It is the report's context column, not the target.
-- **Target** — :func:`target_from` is the mean of the retained best three, or
-  ``None`` below three. With less evidence there is no target, and the report
-  says ``Insufficient history`` rather than inventing one.
+- **Baseline** — :func:`baseline_from` is the single best value in the rolling
+  window plus its measurement date. It is the report's context column, not the
+  target.
+- **Target** — :func:`target_from` is the mean of the measurements in the
+  rolling 28-day window (one per window), or ``None`` below three. With less
+  evidence there is no target, and the report says ``Insufficient history``
+  rather than inventing one.
+- **Trend** — :func:`target_trend` compares the current target against the
+  previous calculation (the same rolling window anchored one day earlier):
+  ``up``, ``down`` or ``flat`` with the numeric delta, or ``None`` when either
+  target is unavailable.
 - **Verdict** — :func:`derive_verdict` compares this window's actual against
   that target inside the metric's tolerance band
   (:func:`tolerance_for`, default :data:`DEFAULT_TOLERANCE_PCT` = 10 % of the
@@ -55,9 +66,9 @@ The state is a plain mapping, YAML round-trippable::
 
 Every registry metric has a ``measurements`` list, ordered by first recording.
 All recorded measurements are kept (they are the evidence behind the target);
-the best three are *derived* per direction by :func:`retained`. A repeat
-recording for a window replaces that window's measurement, so a re-run never
-double-counts history.
+the rolling window and best-three retention are *derived* per direction. A
+repeat recording for a window replaces that window's measurement, so a re-run
+never double-counts history.
 
 Two files exist, with different ownership:
 
@@ -90,6 +101,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import config_loader
@@ -102,8 +114,13 @@ UNMET = "Unmet"
 INSUFFICIENT = "Insufficient history"
 NOT_AVAILABLE = "n/a"
 
-#: Measurements retained behind a target (best 3, direction-aware).
+#: Measurements retained behind a baseline / cross-era check (best 3,
+#: direction-aware). Also the minimum rolling-window samples a target needs.
 RETENTION_LIMIT = 3
+
+#: Rolling window (calendar days, inclusive) whose measurements decide the
+#: current baseline and target; older measurements age out.
+TARGET_WINDOW_DAYS = 28
 
 #: Default relative tolerance band around a target, as a percentage. A metric
 #: may override it with ``tolerance_pct`` in the committed defaults file; an
@@ -290,21 +307,123 @@ def retained(
     return [dict(measurement) for measurement in ordered[: max(limit, 0)]]
 
 
-def target_from(measurements: Iterable[Mapping], direction: str) -> float | None:
-    """Mean of the best three measurements, or ``None`` below three."""
-    best = retained(measurements, direction)
-    if len(best) < RETENTION_LIMIT:
+def _parse_date(value: object) -> date | None:
+    """Parse a ``YYYY-MM-DD`` date (or datetime string) to a :class:`date`."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None:
         return None
-    return sum(_measurement_value(measurement) for measurement in best) / len(best)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
 
 
-def baseline_from(measurements: Iterable[Mapping], direction: str) -> dict | None:
-    """The single best value with its measurement date (``None`` when empty)."""
-    best = retained(measurements, direction, limit=1)
+def _measurement_date(measurement: Mapping) -> date | None:
+    return _parse_date(measurement.get("date") or measurement.get("window"))
+
+
+def _window_anchor(measurements: Sequence[Mapping], as_of: object = None) -> date | None:
+    """The date a rolling window ends at: *as_of*, else the latest measurement."""
+    explicit = _parse_date(as_of)
+    if explicit is not None:
+        return explicit
+    dates = [d for d in (_measurement_date(m) for m in measurements) if d is not None]
+    return max(dates) if dates else None
+
+
+def recent_measurements(
+    measurements: Iterable[Mapping],
+    *,
+    as_of: object = None,
+    days: int = TARGET_WINDOW_DAYS,
+) -> list[Mapping]:
+    """Measurements dated inside the rolling ``days``-day window ending *as_of*.
+
+    The window is inclusive of both edges: ``[as_of - (days - 1), as_of]``.
+    When *as_of* is omitted the latest measurement date anchors the window, so
+    the same history always yields the same target. Measurements with no
+    parseable date are excluded once an anchor exists (they cannot prove
+    recency); when no anchor exists at all the input is returned unchanged.
+    """
+    items = list(measurements)
+    anchor = _window_anchor(items, as_of)
+    if anchor is None:
+        return items
+    start = anchor - timedelta(days=max(int(days), 1) - 1)
+    recent: list[Mapping] = []
+    for measurement in items:
+        measured_on = _measurement_date(measurement)
+        if measured_on is not None and start <= measured_on <= anchor:
+            recent.append(measurement)
+    return recent
+
+
+def target_from(
+    measurements: Iterable[Mapping], direction: str, *, as_of: object = None
+) -> float | None:
+    """Mean of the rolling-window measurements, or ``None`` below three.
+
+    The window is anchored at *as_of* (the report window date) spanning the
+    last :data:`TARGET_WINDOW_DAYS` days, one measurement per window. Older
+    measurements never move the target.
+    """
+    _validate_direction(direction)
+    recent = recent_measurements(measurements, as_of=as_of)
+    unique = _dedupe_by_window(recent, direction)
+    if len(unique) < RETENTION_LIMIT:
+        return None
+    return sum(_measurement_value(measurement) for measurement in unique) / len(
+        unique
+    )
+
+
+def baseline_from(
+    measurements: Iterable[Mapping], direction: str, *, as_of: object = None
+) -> dict | None:
+    """The single best rolling-window value with its date (``None`` when empty)."""
+    _validate_direction(direction)
+    recent = recent_measurements(measurements, as_of=as_of)
+    best = retained(recent, direction, limit=1)
     if not best:
         return None
     measurement = best[0]
     return {"value": _measurement_value(measurement), "date": measurement.get("date")}
+
+
+def target_trend(
+    measurements: Iterable[Mapping], direction: str, *, as_of: object = None
+) -> dict | None:
+    """Direction of the target move versus the previous day's calculation.
+
+    The previous calculation is the same rolling window anchored one day
+    earlier (``as_of - 1 day``). Returns ``{"direction": "up"|"down"|"flat",
+    "delta": float, "previous_target": float}`` or ``None`` when either the
+    current or previous target is unavailable.
+    """
+    _validate_direction(direction)
+    items = list(measurements)
+    anchor = _window_anchor(items, as_of)
+    if anchor is None:
+        return None
+    current = target_from(items, direction, as_of=anchor)
+    previous = target_from(items, direction, as_of=anchor - timedelta(days=1))
+    if current is None or previous is None:
+        return None
+    delta = current - previous
+    if abs(delta) < 1e-9:
+        label = "flat"
+        delta = 0.0
+    elif delta > 0:
+        label = "up"
+    else:
+        label = "down"
+    return {"direction": label, "delta": delta, "previous_target": previous}
 
 
 def derive_verdict(
@@ -312,8 +431,10 @@ def derive_verdict(
     measurements: Iterable[Mapping],
     direction: str,
     tolerance_pct: float = DEFAULT_TOLERANCE_PCT,
+    *,
+    as_of: object = None,
 ) -> str:
-    """Direction-aware verdict of *actual* against the best-3 target.
+    """Direction-aware verdict of *actual* against the rolling-window target.
 
     The target is met when the actual lies **inside the tolerance band**
     around it, not only when it beats the target exactly, so run-to-run
@@ -335,8 +456,10 @@ def derive_verdict(
     second comparison surface.
 
     Returns ``"n/a"`` when the window has no actual value, ``"Insufficient
-    history"`` when fewer than three measurements are recorded (never a
-    misleading Met/Unmet), and otherwise ``"Met"``/``"Unmet"``.
+    history"`` when fewer than three measurements fall inside the rolling
+    window (never a misleading Met/Unmet), and otherwise ``"Met"``/
+    ``"Unmet"``. *as_of* anchors the rolling window (default: the latest
+    measurement date).
 
     *tolerance_pct* is the metric's relative band width (see
     :func:`tolerance_for`); an absent, non-numeric or negative value falls
@@ -346,7 +469,7 @@ def derive_verdict(
     if actual is None:
         return NOT_AVAILABLE
     _validate_direction(direction)
-    target = target_from(measurements, direction)
+    target = target_from(measurements, direction, as_of=as_of)
     if target is None:
         return INSUFFICIENT
     shift = _normalise_tolerance(tolerance_pct) / 100.0
