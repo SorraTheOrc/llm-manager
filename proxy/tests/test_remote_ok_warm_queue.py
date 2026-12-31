@@ -519,7 +519,10 @@ def test_priority_profile_exposes_warm_remote_ok_exception():
 # semantics, the low-mode config keys and the mode/budget attribution that
 # LP-0MXZASTRD000SYOG (budget + config) and LP-0MXZASXZQ003I6QM (logging)
 # land. They are ``xfail(strict=True)`` today; the markers come off when the
-# implementation children make them pass.
+# implementation children make them pass. LP-0MXZASTRD000SYOG has landed
+# (budget selection + config keys): the config/mode-budget/zero-disable
+# markers are off; the markers that also assert the mode/budget log
+# attribution stay until LP-0MXZASXZQ003I6QM lands.
 # ═════════════════════════════════════════════════════════════════════════════
 
 _MODE_XFAIL = pytest.mark.xfail(
@@ -638,7 +641,6 @@ def test_cheap_window_disabled_never_selects_low_mode():
 # ── Config contract: the low-mode key ────────────────────────────────────────
 
 
-@_MODE_XFAIL
 def test_low_mode_warm_queue_config_default_custom_zero_and_clamp():
     """AC3: low key default 300, custom bound, 0 disables, guardrail clamp."""
     resolve_low = router._get_remote_ok_warm_queue_max_wait_seconds_low
@@ -656,7 +658,6 @@ def test_low_mode_warm_queue_config_default_custom_zero_and_clamp():
     )
 
 
-@_MODE_XFAIL
 def test_shipped_config_carries_the_low_mode_key():
     """AC3: config.yaml ships the low-mode key beside the standard one."""
     root = Path(__file__).resolve().parents[2]
@@ -668,7 +669,6 @@ def test_shipped_config_carries_the_low_mode_key():
 # ── Mode budget defaults: 45 s standard, 300 s low ───────────────────────────
 
 
-@_MODE_XFAIL
 def test_mode_budget_defaults_are_45_standard_and_300_low():
     """AC1/AC2: the resolved budget follows the window mode.
 
@@ -886,7 +886,6 @@ async def test_low_mode_expiry_falls_remote_without_429(caplog):
 
 
 @pytest.mark.asyncio
-@_MODE_XFAIL
 async def test_low_mode_zero_disables_the_warm_queue_in_low_mode_only(caplog):
     """AC3: ``0`` in the active mode disables the warm queue there only."""
     caplog.set_level(logging.INFO, logger="llama-proxy.provider")

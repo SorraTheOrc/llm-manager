@@ -2435,6 +2435,20 @@ server:
   # 2026-12-20. Server restart required to change.
   # Rollback: remote_ok_warm_queue_max_wait_seconds: 0
   remote_ok_warm_queue_max_wait_seconds: 45
+  # Low-mode warm-cache remote-ok queue wait (LP-0MXZASTRD000SYOG). MODE
+  # PREDICATE: this budget is selected at warm-queue entry while the cheap
+  # window (``priority_window`` below) is active — the SAME half-open
+  # [start, end) determination (overnight wrap) that caps a request's
+  # priority to ``low``. Outside the window the standard budget above
+  # applies. A daytime ``X-Priority: low`` header does NOT select this
+  # budget — only the window does. FIXED AT ENTRY: the selected mode and
+  # budget are stamped on the request at first warm-queue entry, so a wait
+  # that crosses the window boundary (or a second queue gate in the same
+  # turn) keeps the entry-selected budget. ``0`` disables the warm queue in
+  # low mode only; the standard budget above is unaffected and ``0`` there
+  # still disables in standard mode. Server restart required to change.
+  # Rollback: remote_ok_warm_queue_max_wait_seconds_low: 0
+  remote_ok_warm_queue_max_wait_seconds_low: 300
   # Bounded deferral for pin-local clients (LP-0MVUH9PL0005PW90). A
   # ``local-preferred`` request that keeps being told "retry later" used to be
   # told that for ever: refusals 1, 2 and 3 are unchanged (retryable 429 with

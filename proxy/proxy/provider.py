@@ -12297,42 +12297,109 @@ def _contention_queue_wait_budget_seconds(
     return max(0.0, window - spent)
 
 
-def _remote_ok_warm_queue_max_wait_seconds(config: dict | None) -> float:
-    """Resolve the configured warm-cache ``remote-ok`` wait budget (AC4)."""
+#: Warm-queue mode labels and the request stamp that fixes the entry-selected
+#: mode/budget (LP-0MXZASTRD000SYOG AC2/AC4). A stamp survives a wait that
+#: crosses the window boundary and a second queue gate in the same turn.
+WARM_QUEUE_MODE_STANDARD = "standard"
+WARM_QUEUE_MODE_LOW = "low"
+WARM_QUEUE_MODE_ATTR = "_warm_queue_mode"
+WARM_QUEUE_BUDGET_ATTR = "_warm_queue_budget_seconds"
+
+
+def _warm_queue_mode_and_budget(
+    config: dict | None, request=None
+) -> tuple[str, float]:
+    """Mode + full wait budget fixed at first warm-queue entry (LP-0MXZASTRD000SYOG).
+
+    A stamped *request* (a second queue gate in the same turn, or a wait that
+    crossed the window boundary since entry) reuses its entry-selected mode
+    and budget. Otherwise the mode comes from the existing cheap-window
+    determination — ``proxy.priority.in_cheap_window(server_config)``, the
+    same half-open ``[start, end)`` window (with overnight wrap) that caps a
+    request's priority to ``low``: inside the window selects the low-mode
+    budget key, outside it the standard key. A daytime ``X-Priority: low``
+    header does NOT select the low budget — only the window does. Resolution
+    failure fails safe to a ``0`` budget (warm queue disabled).
+    """
+    if request is not None:
+        stamped_mode = getattr(request, WARM_QUEUE_MODE_ATTR, None)
+        stamped_budget = getattr(request, WARM_QUEUE_BUDGET_ATTR, None)
+        if stamped_mode is not None and stamped_budget is not None:
+            try:
+                return str(stamped_mode), max(0.0, float(stamped_budget))
+            except (TypeError, ValueError):
+                pass  # corrupt stamp: re-select from the window below
     try:
-        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
+        from proxy.priority import in_cheap_window
+        from proxy.router import (
+            _get_remote_ok_warm_queue_max_wait_seconds,
+            _get_remote_ok_warm_queue_max_wait_seconds_low,
+        )
 
         server_cfg = (
             config.get("server", config) if isinstance(config, dict) else {}
         )
-        return float(_get_remote_ok_warm_queue_max_wait_seconds(server_cfg))
+        low_mode = bool(in_cheap_window(server_cfg))
+        mode = WARM_QUEUE_MODE_LOW if low_mode else WARM_QUEUE_MODE_STANDARD
+        if low_mode:
+            budget = float(_get_remote_ok_warm_queue_max_wait_seconds_low(server_cfg))
+        else:
+            budget = float(_get_remote_ok_warm_queue_max_wait_seconds(server_cfg))
     except Exception:  # pragma: no cover - defensive
-        return 0.0
+        return WARM_QUEUE_MODE_STANDARD, 0.0
+    return mode, max(0.0, budget)
+
+
+def _stamp_warm_queue_mode_budget(request, mode: str, budget: float) -> None:
+    """Stamp the entry-selected mode/budget on *request* (best-effort).
+
+    The stamp is what fixes the mode at first warm-queue entry: the ``> 0``
+    eligibility check and the queue wait of any later gate in the same turn
+    read it instead of re-evaluating the window.
+    """
+    try:
+        setattr(request, WARM_QUEUE_MODE_ATTR, mode)
+        setattr(request, WARM_QUEUE_BUDGET_ATTR, float(budget))
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _remote_ok_warm_queue_max_wait_seconds(
+    config: dict | None, request=None
+) -> float:
+    """Resolve the configured warm-cache ``remote-ok`` wait budget (AC4).
+
+    Mode-aware (LP-0MXZASTRD000SYOG): inside the cheap window the low-mode
+    key's budget (shipped default 300 s), outside it the standard key's
+    (shipped default 45 s); a stamped *request* reuses its entry-selected
+    budget. ``0`` disables the warm queue in the selected mode.
+    """
+    return _warm_queue_mode_and_budget(config, request)[1]
 
 
 def _remote_ok_warm_queue_budget_seconds(
-    config: dict | None, already_waited_seconds: float | None
+    config: dict | None,
+    already_waited_seconds: float | None,
+    request=None,
 ) -> float:
     """Wait budget left for a warm-cache ``remote-ok`` request (AC4/AC1).
 
-    Resolves ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 45 s,
-    ``0`` disables). The warm remote-ok budget is independent of
-    ``contention_queue_max_wait_seconds`` so raising it for warm work sessions
-    does not widen every other queue waiter's wait. The turn's already-spent
-    queue wait is deducted so one turn still spends at most one budget.
+    Resolves the mode-selected warm budget —
+    ``remote_ok_warm_queue_max_wait_seconds_low`` inside the cheap window
+    (shipped default 300 s), ``remote_ok_warm_queue_max_wait_seconds`` outside
+    it (shipped default 45 s); ``0`` in the selected mode disables. The warm
+    remote-ok budget is independent of ``contention_queue_max_wait_seconds``
+    so raising it for warm work sessions does not widen every other queue
+    waiter's wait. The turn's already-spent queue wait is deducted so one turn
+    still spends at most one budget. A stamped *request* (LP-0MXZASTRD000SYOG)
+    deducts the remainder against its entry-selected budget, never a budget
+    re-chosen from a later window.
     """
     try:
-        from proxy.router import _get_remote_ok_warm_queue_max_wait_seconds
-
-        server_cfg = (
-            config.get("server", config) if isinstance(config, dict) else {}
-        )
-        window = float(
-            _get_remote_ok_warm_queue_max_wait_seconds(server_cfg)
-        )
-        if window <= 0:
-            return 0.0
+        window = _warm_queue_mode_and_budget(config, request)[1]
     except Exception:  # pragma: no cover - defensive
+        return 0.0
+    if window <= 0:
         return 0.0
     try:
         spent = max(0.0, float(already_waited_seconds or 0.0))
@@ -13380,11 +13447,17 @@ async def _maybe_queue_for_local_slot(
     state is written, so no ticket is spent and no local-capacity ``429`` is
     produced. **Warm-cache exception** (LP-0MXW0AKJB000VA4E): when the session
     has measured warm local-cache evidence (``_has_measured_warm_local_cache``)
-    and ``remote_ok_warm_queue_max_wait_seconds`` is non-zero (shipped default
-    30 s), the request DOES enter the queue and waits up to that budget —
-    including at ``high`` priority (the never-queue rule is superseded for this
-    case only) and even when the configured queue depth is full. A wait that
-    expires falls through remote as usual (never a 429).
+    and the mode-selected warm budget is non-zero (standard mode:
+    ``remote_ok_warm_queue_max_wait_seconds``, shipped default 45 s; low mode
+    inside the cheap window: ``remote_ok_warm_queue_max_wait_seconds_low``,
+    shipped default 300 s — LP-0MXZASTRD000SYOG), the request DOES enter the
+    queue and waits up to that budget — including at ``high`` priority (the
+    never-queue rule is superseded for this case only) and even when the
+    configured queue depth is full. The mode and budget are fixed at first
+    warm-queue entry (stamped on the request), so a wait that crosses the
+    window boundary or a second queue gate in the same turn keeps the
+    entry-selected budget. A wait that expires falls through remote as usual
+    (never a 429).
 
     A valid ``X-Local-Reservation`` ticket is consumed first: a reservation is
     a pre-granted admission, so the follow-up request dispatches without
@@ -13407,13 +13480,23 @@ async def _maybe_queue_for_local_slot(
             if isinstance(provider_cfg, dict)
             else ""
         )
-        _warm_budget_enabled = _remote_ok_warm_queue_max_wait_seconds(config) > 0.0
+        # Mode-aware eligibility (LP-0MXZASTRD000SYOG): the budget is selected
+        # from the cheap window at this entry — or reused from the request's
+        # entry stamp when a second gate re-enters the same turn. A ``0``
+        # budget in the selected mode disables the warm queue here only.
+        _warm_budget_enabled = (
+            _remote_ok_warm_queue_max_wait_seconds(config, request) > 0.0
+        )
+        _warm_mode, _warm_budget = _warm_queue_mode_and_budget(config, request)
         _warm_remote_ok = bool(
             _warm_budget_enabled
             and _has_measured_warm_local_cache(_warm_model, session_id)
         )
         if not _warm_remote_ok:
             return ("fallback_policy", None, None)
+        # Fix the mode/budget at first warm-queue entry: later gates and any
+        # window crossing keep this stamp (AC2/AC4).
+        _stamp_warm_queue_mode_budget(request, _warm_mode, _warm_budget)
 
     # Atomic local-admission reservation (LP-0MVIKPCSG002B0NL): a ticket
     # claimed via POST /llama/local/reserve is a pre-granted admission. It is
@@ -13576,7 +13659,7 @@ async def _maybe_queue_for_local_slot(
     _spent_wait_seconds = max(0.0, float(already_waited_seconds or 0.0))
     if _warm_remote_ok:
         _max_wait_seconds = _remote_ok_warm_queue_budget_seconds(
-            config, _spent_wait_seconds
+            config, _spent_wait_seconds, request
         )
     else:
         _max_wait_seconds = _contention_queue_wait_budget_seconds(

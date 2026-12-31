@@ -5381,36 +5381,36 @@ async def proxy_to_local(request: Request, path: str, endpoint: str | None = Non
 #: restores the immediate remote fall-through.
 DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS = 45.0
 
+#: Shipped default for the LOW-MODE warm-cache ``remote-ok`` contention-queue
+#: wait budget (LP-0MXZASTRD000SYOG): selected while the proxy's cheap window
+#: is active (inside the window), so overnight idle local capacity can serve
+#: warm sessions locally instead of sending them remote after the standard
+#: budget. ``0`` disables the warm queue in low mode only.
+DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS_LOW = 300.0
 
-def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
-    """Resolve ``remote_ok_warm_queue_max_wait_seconds`` (LP-0MXW0AKJB000VA4E).
 
-    A warm-cache ``remote-ok`` request may wait up to this budget for a local
-    slot before falling through remote. The shipped default is 45 seconds; a
-    non-zero value bounds the wait (clamped to the session guardrail ceiling)
-    and ``0`` (or negative) disables the warm-queue behaviour (today's
-    immediate remote fall-through). Unparseable values fail safe to the
-    default.
+def _resolve_remote_ok_warm_queue_max_wait_seconds(
+    server_config: dict, key: str, default: float
+) -> float:
+    """Shared parse/clamp rules for a warm-cache ``remote-ok`` wait budget.
+
+    A non-zero value bounds the wait (clamped to the session guardrail
+    ceiling) and ``0`` (or negative) disables the warm-queue behaviour
+    (immediate remote fall-through). Unparseable values fail safe to the
+    shipped *default* for this *key*. Used by both the standard and the
+    low-mode resolvers so the two budgets behave identically apart from
+    their shipped defaults.
     """
     server_config = server_config if isinstance(server_config, dict) else {}
-    raw = server_config.get(
-        "remote_ok_warm_queue_max_wait_seconds",
-        DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS,
-    )
+    raw = server_config.get(key, default)
     try:
-        value = float(raw) if raw is not None else DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+        value = float(raw) if raw is not None else default
     except (TypeError, ValueError):
-        logger.warning(
-            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
-            raw,
-        )
-        value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+        logger.warning("Invalid %s=%r — using default %s", key, raw, default)
+        value = default
     if value != value or value in (float("inf"), float("-inf")):  # NaN / inf
-        logger.warning(
-            "Invalid remote_ok_warm_queue_max_wait_seconds=%r — using default 45",
-            raw,
-        )
-        value = DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS
+        logger.warning("Invalid %s=%r — using default %s", key, raw, default)
+        value = default
     if value <= 0:
         return 0.0
     try:
@@ -5422,11 +5422,46 @@ def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
     bounded = min(value, float(max(1, max_runtime)))
     if bounded != value:
         logger.warning(
-            "remote_ok_warm_queue_max_wait_seconds=%r clamped to %s "
+            "%s=%r clamped to %s "
             "(bounds (0, session_guardrail_max_runtime_seconds=%s])",
-            raw, bounded, max_runtime,
+            key, raw, bounded, max_runtime,
         )
     return bounded
+
+
+def _get_remote_ok_warm_queue_max_wait_seconds(server_config: dict) -> float:
+    """Resolve ``remote_ok_warm_queue_max_wait_seconds`` (LP-0MXW0AKJB000VA4E).
+
+    A warm-cache ``remote-ok`` request may wait up to this budget for a local
+    slot before falling through remote. The shipped default is 45 seconds; a
+    non-zero value bounds the wait (clamped to the session guardrail ceiling)
+    and ``0`` (or negative) disables the warm-queue behaviour (today's
+    immediate remote fall-through). Unparseable values fail safe to the
+    default. This is the STANDARD-mode budget; inside the cheap window the
+    low-mode key below is selected instead (LP-0MXZASTRD000SYOG).
+    """
+    return _resolve_remote_ok_warm_queue_max_wait_seconds(
+        server_config,
+        "remote_ok_warm_queue_max_wait_seconds",
+        DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS,
+    )
+
+
+def _get_remote_ok_warm_queue_max_wait_seconds_low(server_config: dict) -> float:
+    """Resolve ``remote_ok_warm_queue_max_wait_seconds_low`` (LP-0MXZASTRD000SYOG).
+
+    The LOW-MODE warm-cache ``remote-ok`` wait budget, selected at warm-queue
+    entry while the proxy's cheap window is active (``in_cheap_window``). The
+    shipped default is 300 seconds; the same parse/clamp rules as the standard
+    key apply (clamped to the session guardrail ceiling) and ``0`` (or
+    negative) disables the warm queue in low mode only — the standard budget
+    is unaffected. Unparseable values fail safe to the default.
+    """
+    return _resolve_remote_ok_warm_queue_max_wait_seconds(
+        server_config,
+        "remote_ok_warm_queue_max_wait_seconds_low",
+        DEFAULT_REMOTE_OK_WARM_QUEUE_MAX_WAIT_SECONDS_LOW,
+    )
 
 
 # Backward-compatibility re-exports for tests
