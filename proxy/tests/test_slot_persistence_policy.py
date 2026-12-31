@@ -313,6 +313,52 @@ async def test_live_backend_with_matching_slot_save_path_keeps_persistence_enabl
     assert getattr(srv, "slot_persistence_disabled", False) is False
 
 
+@pytest.mark.asyncio
+async def test_live_backend_with_mismatched_slot_save_path_disables_saves(
+    monkeypatch, caplog
+):
+    """A live ``--slot-save-path`` disagreeing with the configured path is
+    treated like an absent flag: one WARNING naming the expected path and
+    persistence disabled for that backend generation (documented
+    assumption in the work item — persisting to an unexpected path is not a
+    trustworthy backend generation)."""
+    import proxy.launch_authority as launch_authority
+
+    caplog.set_level(logging.WARNING, logger="llama-proxy")
+    logger = logging.getLogger("llama-proxy")
+    client = AsyncMock()
+    srv = _make_srv(logger=logger, client=client)
+    inspection = launch_authority.BackendInspection(
+        present=True,
+        pids=[4242],
+        container=None,
+        parallel=4,
+        slot_save_path="/tmp/some-other-slot-dir",
+        lifecycle_owned=True,
+        source=launch_authority.SOURCE_LIFECYCLE,
+        port=8080,
+        physical_slot_count=4,
+    )
+    monkeypatch.setattr(
+        launch_authority, "inspect_running_backend", lambda s: inspection
+    )
+
+    assert launch_authority.check_slot_persistence_authority(srv) is False
+    assert getattr(srv, "slot_persistence_disabled", False) is True
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    text = warnings[0].getMessage()
+    assert "--slot-save-path" in text
+    assert SLOT_SAVE_PATH in text, "must name the configured expected path"
+
+    monkeypatch.setattr(session_mod, "_srv", lambda: srv)
+    saved = await session_mod._call_slot_endpoint(
+        8080, 0, "save", "/tmp/slot.bin", timeout=1.0
+    )
+    assert saved is False
+    client.post.assert_not_called()
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Launch wrappers forward LLAMA_SLOT_SAVE_PATH (AC3)
 # ═══════════════════════════════════════════════════════════════════════════
