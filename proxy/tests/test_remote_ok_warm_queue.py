@@ -5,6 +5,25 @@ local-cache evidence enters the contention queue and waits up to
 ``remote_ok_warm_queue_max_wait_seconds`` (shipped default 45 s) before
 falling back remote. Cold, unmeasured, oversized and queue-depth-exempt rows
 keep their existing behaviour.
+
+**Mode-dependent budgets** (parent LP-0MXW1GQPZ004MCRN, test child
+LP-0MXZASPYG003QBNC): the wait budget is selected at warm-queue entry from
+the existing cheap-window determination — standard mode (outside
+``server.priority_window``) keeps the shipped 45 s
+``remote_ok_warm_queue_max_wait_seconds`` budget, low mode (inside the
+window) uses the shipped 300 s ``remote_ok_warm_queue_max_wait_seconds_low``
+budget. The mode and budget are fixed at first entry: a wait that crosses a
+window boundary keeps the entry-selected budget.
+
+Red-first encoding (the repository convention — see
+``test_abandoned_local_dispatch.py``): every assertion pinning behaviour that
+does not exist yet is marked ``pytest.mark.xfail(strict=True)`` so this
+test-only item lands on ``dev`` with a green suite. ``strict`` makes the
+assertion fail the suite the moment it starts passing, so the paired
+implementation items (LP-0MXZASTRD000SYOG budget/config keys,
+LP-0MXZASXZQ003I6QM log attribution) cannot forget to remove the marker.
+Controls that already hold run unmarked and keep the never-wait / regression
+rows green.
 """
 
 from __future__ import annotations
@@ -22,12 +41,21 @@ import pytest
 import yaml
 from proxy.measured_prefill import MeasuredPrefill
 
-from proxy import contention_queue, measured_prefill, prefill_eta
+from proxy import contention_queue, measured_prefill, prefill_eta, priority
 
 MODEL = "Qwen3"
 LOCAL_PREFERRED = "local-preferred"
 REMOTE_OK = "remote-ok"
 WARM_WAIT_KEY = "remote_ok_warm_queue_max_wait_seconds"
+LOW_WARM_WAIT_KEY = "remote_ok_warm_queue_max_wait_seconds_low"
+
+#: The mode labels the attribution contract logs (LP-0MXZASXZQ003I6QM).
+MODE_STANDARD = "standard"
+MODE_LOW = "low"
+
+#: The explicit window every mode test configures (the shipped default is
+#: the same 01:00-10:00 window, but the boundary cases pin it explicitly).
+_WINDOW_01_10 = {"priority_window": {"start": "01:00", "end": "10:00"}}
 
 _KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)")
 _QUEUED_DURATION_RE = re.compile(r"queued_duration=([\d.]+)s")
@@ -482,3 +510,492 @@ def test_priority_profile_exposes_warm_remote_ok_exception():
     prof = priority_routing_profile("high", {})
     assert prof["queue"] is False
     assert prof.get("warm_remote_ok_queue") is True
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Mode-dependent warm-queue budgets — parent LP-0MXW1GQPZ004MCRN AC1-AC6
+#
+# Red-first: the assertions below pin the mode selection, the boundary
+# semantics, the low-mode config keys and the mode/budget attribution that
+# LP-0MXZASTRD000SYOG (budget + config) and LP-0MXZASXZQ003I6QM (logging)
+# land. They are ``xfail(strict=True)`` today; the markers come off when the
+# implementation children make them pass.
+# ═════════════════════════════════════════════════════════════════════════════
+
+_MODE_XFAIL = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "mode-dependent warm-queue budget is not implemented yet "
+        "(LP-0MXZASTRD000SYOG owns the budget/config keys; "
+        "LP-0MXZASXZQ003I6QM owns the mode/budget log attribution)"
+    ),
+)
+
+
+class _FreeSlots:
+    """``_get_local_concurrency_info`` stand-in with a free local slot."""
+
+    def __call__(self, config, endpoint=None):
+        return (0, 1)
+
+
+def _warm_queue_entry_line(caplog) -> dict:
+    """The ``contention_queue_wait`` entry line's ``key=value`` fields."""
+    lines = [
+        m for m in _messages(caplog) if m.startswith("contention_queue_wait ")
+    ]
+    assert len(lines) == 1, (
+        f"expected exactly one warm-queue entry line, got {lines!r}"
+    )
+    return dict(_KV_RE.findall(lines[0]))
+
+
+def _assert_warm_attribution(fields: dict, *, mode: str, budget_s: float) -> None:
+    """Pin the two attribution fields a warm-queue line must carry."""
+    assert fields.get("warm_queue_mode") == mode, (
+        f"expected warm_queue_mode={mode!r}, got {fields!r}"
+    )
+    assert "warm_queue_budget_s" in fields, f"missing warm_queue_budget_s: {fields!r}"
+    assert abs(float(fields["warm_queue_budget_s"]) - budget_s) < 0.011, (
+        f"expected warm_queue_budget_s≈{budget_s}, got {fields!r}"
+    )
+
+
+async def _issue_warm_wait_then_local(row, session: str, cfg: dict, *, priority: str = "high"):
+    """Issue a warm remote-ok request; free the slot once it has queued.
+
+    The request enters the contention queue (depth 1), then the busy slot is
+    released, so the wait-then-local path serves it without spending the
+    budget — the mode/budget selection is observable on the entry line at
+    any budget size.
+    """
+    controller = support.matrix._MutableConcurrency(1, 1)
+    with patch.object(support.matrix, "_MutableConcurrency", lambda *a: controller):
+        task = asyncio.create_task(
+            support.issue(
+                row,
+                preference=REMOTE_OK,
+                session_id=session,
+                config=cfg,
+                priority=priority,
+            )
+        )
+        for _ in range(200):
+            if contention_queue.queue_depth() > 0:
+                break
+            await asyncio.sleep(0.005)
+        assert contention_queue.queue_depth() == 1, "warm remote-ok must queue"
+        controller.active = 0
+        await contention_queue.wake_all()
+        return await asyncio.wait_for(task, timeout=10)
+
+
+# ── Window-boundary controls (existing in_cheap_window semantics) ────────────
+# These pin the half-open ``[start, end)`` / overnight-wrap semantics the
+# warm-queue mode selection must reuse — green today, unchanged by the mode
+# children (parent assumption: "the wait budget is chosen from the proxy's
+# existing low-mode determination; no second clock/window mechanism").
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "second", "in_window"),
+    [
+        (0, 59, 59, False),  # just before window start
+        (1, 0, 0, True),  # at window start (inclusive)
+        (5, 30, 0, True),  # inside the window
+        (9, 59, 59, True),  # just before window end
+        (10, 0, 0, False),  # at window end (exclusive)
+    ],
+)
+def test_cheap_window_boundary_semantics_are_half_open(hour, minute, second, in_window):
+    # ``in_cheap_window`` takes the server section directly, the same shape
+    # the warm-queue mode selection will pass it.
+    server_cfg = dict(_WINDOW_01_10)
+    with support.frozen_window_clock(hour, minute, second):
+        assert priority.in_cheap_window(server_cfg) is in_window
+
+
+def test_cheap_window_wraps_across_midnight():
+    server_cfg = {"priority_window": {"start": "22:00", "end": "06:00"}}
+    with support.frozen_window_clock(23, 0) as clock:
+        assert priority.in_cheap_window(server_cfg) is True
+        clock.move_to(3, 0)
+        assert priority.in_cheap_window(server_cfg) is True
+        clock.move_to(6, 0)
+        assert priority.in_cheap_window(server_cfg) is False
+        clock.move_to(21, 59)
+        assert priority.in_cheap_window(server_cfg) is False
+
+
+def test_cheap_window_disabled_never_selects_low_mode():
+    server_cfg = {
+        "priority_window": {"enabled": False, "start": "01:00", "end": "10:00"}
+    }
+    with support.frozen_window_clock(5, 0):
+        assert priority.in_cheap_window(server_cfg) is False
+
+
+# ── Config contract: the low-mode key ────────────────────────────────────────
+
+
+@_MODE_XFAIL
+def test_low_mode_warm_queue_config_default_custom_zero_and_clamp():
+    """AC3: low key default 300, custom bound, 0 disables, guardrail clamp."""
+    resolve_low = router._get_remote_ok_warm_queue_max_wait_seconds_low
+    assert resolve_low({}) == 300.0
+    assert resolve_low({LOW_WARM_WAIT_KEY: 120.0}) == 120.0
+    assert resolve_low({LOW_WARM_WAIT_KEY: 0}) == 0.0
+    assert resolve_low({LOW_WARM_WAIT_KEY: -5}) == 0.0
+    # Same parse/clamp rules as the standard key: bounded to the session
+    # guardrail ceiling.
+    assert (
+        resolve_low(
+            {LOW_WARM_WAIT_KEY: 99_999, "session_guardrail_max_runtime_seconds": 600}
+        )
+        == 600.0
+    )
+
+
+@_MODE_XFAIL
+def test_shipped_config_carries_the_low_mode_key():
+    """AC3: config.yaml ships the low-mode key beside the standard one."""
+    root = Path(__file__).resolve().parents[2]
+    shipped = yaml.safe_load((root / "proxy" / "config.yaml").read_text())
+    assert shipped["server"][WARM_WAIT_KEY] == 45
+    assert shipped["server"][LOW_WARM_WAIT_KEY] == 300
+
+
+# ── Mode budget defaults: 45 s standard, 300 s low ───────────────────────────
+
+
+@_MODE_XFAIL
+def test_mode_budget_defaults_are_45_standard_and_300_low():
+    """AC1/AC2: the resolved budget follows the window mode.
+
+    Standard mode (outside the window) keeps the shipped 45 s budget —
+    including the already-spent remainder deduction — and low mode (inside)
+    uses the shipped 300 s budget.
+    """
+    cfg = {"server": {}}
+    with support.frozen_window_clock(12, 0):
+        assert provider._remote_ok_warm_queue_budget_seconds(cfg, 0.0) == 45.0
+        assert provider._remote_ok_warm_queue_budget_seconds(cfg, 10.0) == 35.0
+    with support.frozen_window_clock(5, 0):
+        assert provider._remote_ok_warm_queue_budget_seconds(cfg, 0.0) == 300.0
+        assert provider._remote_ok_warm_queue_budget_seconds(cfg, 10.0) == 290.0
+
+
+# ── End-to-end mode selection through the dispatch path ──────────────────────
+
+
+@pytest.mark.asyncio
+@_MODE_XFAIL
+@pytest.mark.parametrize(
+    ("hour", "minute", "request_priority", "expected_mode", "expected_budget"),
+    [
+        # Shipped defaults: 45 s outside the window, 300 s inside it.
+        (12, 0, "high", MODE_STANDARD, 45.0),
+        (5, 0, "high", MODE_LOW, 300.0),
+        # A daytime ``low`` header does not select the low budget: the mode
+        # comes from the window, not the request priority.
+        (12, 0, "low", MODE_STANDARD, 45.0),
+    ],
+)
+async def test_warm_remote_ok_default_budget_follows_the_window_mode(
+    caplog, hour, minute, request_priority, expected_mode, expected_budget
+):
+    """AC1/AC2: wait-then-local serve with the shipped per-mode default."""
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = f"sess-mode-{expected_mode}-{request_priority}-{hour:02d}"
+    _seed_measured_warm(session)
+    cfg = _config(row)  # shipped defaults for both keys
+
+    with support.frozen_window_clock(hour, minute):
+        result, calls, request = await _issue_warm_wait_then_local(
+            row, session, cfg, priority=request_priority
+        )
+
+    assert result.status_code == 200
+    assert calls == ["local"], f"expected local serve, got {calls}"
+    assert support.route_of(result) == "local"
+    assert support.queue_wait_of(request) > 0.0
+    _assert_warm_attribution(
+        _warm_queue_entry_line(caplog),
+        mode=expected_mode,
+        budget_s=expected_budget,
+    )
+
+
+@pytest.mark.asyncio
+@_MODE_XFAIL
+@pytest.mark.parametrize(
+    ("hour", "minute", "second", "expected_mode"),
+    [
+        (0, 59, 59, MODE_STANDARD),  # just before window start
+        (1, 0, 0, MODE_LOW),  # at window start (inclusive)
+        (5, 30, 0, MODE_LOW),  # inside the window
+        (9, 59, 59, MODE_LOW),  # just before window end
+        (10, 0, 0, MODE_STANDARD),  # at window end (exclusive)
+    ],
+)
+async def test_warm_queue_mode_boundary_selection(
+    caplog, hour, minute, second, expected_mode
+):
+    """AC2: the entry instant selects the mode at the window boundaries.
+
+    Distinct per-mode budgets (1.5 s standard / 2.5 s low) make the selected
+    mode observable on the entry line's ``warm_queue_budget_s``.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = f"sess-boundary-{hour:02d}{minute:02d}{second:02d}"
+    _seed_measured_warm(session)
+    cfg = _config(
+        row,
+        **_WINDOW_01_10,
+        **{WARM_WAIT_KEY: 1.5, LOW_WARM_WAIT_KEY: 2.5},
+    )
+    expected_budget = 1.5 if expected_mode == MODE_STANDARD else 2.5
+
+    with support.frozen_window_clock(hour, minute, second):
+        result, calls, _request = await _issue_warm_wait_then_local(
+            row, session, cfg
+        )
+
+    assert result.status_code == 200 and calls == ["local"]
+    _assert_warm_attribution(
+        _warm_queue_entry_line(caplog),
+        mode=expected_mode,
+        budget_s=expected_budget,
+    )
+
+
+@pytest.mark.asyncio
+@_MODE_XFAIL
+@pytest.mark.parametrize(
+    (
+        "entry_time",
+        "cross_time",
+        "entry_mode",
+        "entry_budget",
+        "budgets",
+    ),
+    [
+        # Standard entry crosses *into* the window: the 0.5 s standard budget
+        # must expire, never extend to the 300 s low budget.
+        (
+            (0, 59, 30),
+            (1, 0, 30),
+            MODE_STANDARD,
+            0.5,
+            {WARM_WAIT_KEY: 0.5, LOW_WARM_WAIT_KEY: 300.0},
+        ),
+        # Low entry crosses *out of* the window: the 0.5 s low budget must
+        # expire, never extend to the 300 s standard budget.
+        (
+            (9, 59, 30),
+            (10, 0, 30),
+            MODE_LOW,
+            0.5,
+            {WARM_WAIT_KEY: 300.0, LOW_WARM_WAIT_KEY: 0.5},
+        ),
+    ],
+)
+async def test_warm_queue_wait_crossing_a_window_boundary_keeps_the_entry_budget(
+    caplog, entry_time, cross_time, entry_mode, entry_budget, budgets
+):
+    """AC2: the mode/budget are fixed at first entry, not re-chosen mid-wait."""
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = f"sess-cross-{entry_time[0]:02d}{entry_time[1]:02d}"
+    _seed_measured_warm(session)
+    cfg = _config(row, **_WINDOW_01_10, **budgets)
+
+    controller = support.matrix._MutableConcurrency(1, 1)
+    with support.frozen_window_clock(*entry_time) as clock, patch.object(
+        support.matrix, "_MutableConcurrency", lambda *a: controller
+    ):
+        task = asyncio.create_task(
+            support.issue(
+                row,
+                preference=REMOTE_OK,
+                session_id=session,
+                config=cfg,
+                priority="high",
+            )
+        )
+        for _ in range(200):
+            if contention_queue.queue_depth() > 0:
+                break
+            await asyncio.sleep(0.005)
+        assert contention_queue.queue_depth() == 1, "warm remote-ok must queue"
+        # The window changes *while* the request waits. A re-evaluating
+        # implementation would swap budgets here and this wait would hang;
+        # the entry-selected budget must expire instead.
+        clock.move_to(*cross_time)
+        result, calls, _request = await asyncio.wait_for(task, timeout=5)
+
+    assert result.status_code == 200
+    assert calls == ["remote"], (
+        "the entry-selected budget must expire to remote, not extend to the "
+        f"other mode's budget ({calls!r})"
+    )
+    _assert_warm_attribution(
+        _warm_queue_entry_line(caplog), mode=entry_mode, budget_s=entry_budget
+    )
+    resolved = _line_starting(caplog, "local_preference_resolved ")
+    _assert_warm_attribution(resolved, mode=entry_mode, budget_s=entry_budget)
+
+
+@pytest.mark.asyncio
+@_MODE_XFAIL
+async def test_low_mode_expiry_falls_remote_without_429(caplog):
+    """AC1/AC3: low-mode expiry falls through remote as remote-ok, never 429."""
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = "sess-low-expiry"
+    _seed_measured_warm(session)
+    cfg = _config(
+        row,
+        **_WINDOW_01_10,
+        **{WARM_WAIT_KEY: 0.05, LOW_WARM_WAIT_KEY: 0.06},
+    )
+
+    with support.frozen_window_clock(5, 0):
+        result, calls, _request = await support.issue(
+            row,
+            preference=REMOTE_OK,
+            session_id=session,
+            config=cfg,
+            priority="high",
+        )
+
+    assert result.status_code == 200, (
+        "a low-mode expiry must fall through remote, never return a 429; "
+        f"got {result.status_code}"
+    )
+    assert calls == ["remote"]
+    assert support.route_of(result) == "remote"
+    _assert_warm_attribution(
+        _warm_queue_entry_line(caplog), mode=MODE_LOW, budget_s=0.06
+    )
+    resolved = _line_starting(caplog, "local_preference_resolved ")
+    assert resolved.get("queued") == "true"
+    assert _queue_fallback_line(caplog)
+
+
+@pytest.mark.asyncio
+@_MODE_XFAIL
+async def test_low_mode_zero_disables_the_warm_queue_in_low_mode_only(caplog):
+    """AC3: ``0`` in the active mode disables the warm queue there only."""
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = "sess-low-zero"
+    _seed_measured_warm(session)
+    cfg = _config(
+        row,
+        **_WINDOW_01_10,
+        **{WARM_WAIT_KEY: 0.05, LOW_WARM_WAIT_KEY: 0},
+    )
+
+    # Inside the window the low budget is 0: no warm queue entry at all.
+    with support.frozen_window_clock(5, 0):
+        caplog.clear()
+        result, calls, _request = await support.issue(
+            row,
+            preference=REMOTE_OK,
+            session_id=session,
+            config=cfg,
+            priority="high",
+        )
+    assert result.status_code == 200 and calls == ["remote"]
+    assert not any(
+        m.startswith("contention_queue_wait ") for m in _messages(caplog)
+    ), "a low-mode 0 budget must not enter the warm queue"
+    assert "queued" not in _line_starting(caplog, "local_preference_resolved ")
+
+    # Outside the window the same config still uses the standard budget.
+    caplog.clear()
+    with support.frozen_window_clock(12, 0):
+        result, calls, _request = await support.issue(
+            row,
+            preference=REMOTE_OK,
+            session_id=session,
+            config=cfg,
+            priority="high",
+        )
+    assert result.status_code == 200 and calls == ["remote"]
+    assert (
+        _line_starting(caplog, "local_preference_resolved ").get("queued")
+        == "true"
+    )
+
+
+# ── Regression controls (parent AC6): unchanged by the mode children ────────
+
+
+@pytest.mark.asyncio
+async def test_warm_remote_ok_free_slot_serves_local_without_queue(caplog):
+    """AC6: a free local slot serves the warm request directly, unqueued."""
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = "sess-warm-free-slot"
+    _seed_measured_warm(session)
+    cfg = _config(row, **{WARM_WAIT_KEY: 1.0})
+
+    with patch.object(
+        support.matrix, "_MutableConcurrency", lambda *a: _FreeSlots()
+    ):
+        result, calls, _request = await support.issue(
+            row,
+            preference=REMOTE_OK,
+            session_id=session,
+            config=cfg,
+            priority="high",
+        )
+
+    assert result.status_code == 200
+    assert calls == ["local"]
+    assert support.route_of(result) == "local"
+    assert not any(
+        m.startswith("contention_queue_wait ") for m in _messages(caplog)
+    ), "a free slot must not pull the request through the contention queue"
+    assert "queued" not in _line_starting(caplog, "local_preference_resolved ")
+
+
+@pytest.mark.asyncio
+async def test_local_preferred_warm_request_never_claims_remote_ok_attribution(caplog):
+    """AC6: the warm remote-ok attribution never leaks to pin-local clients.
+
+    A ``local-preferred`` request with measured warmth follows the ordinary
+    pin/deferral rules (pinned in their own suites — the own-record exclusion
+    lives in ``test_own_record_non_occupancy_predicate.py`` and the
+    ``test_local_concurrency_own_record_guards.py`` family); the remote-ok
+    queued attribution must stay exclusive to ``remote-ok`` requests.
+    """
+    caplog.set_level(logging.INFO, logger="llama-proxy.provider")
+    row = _busy_row()
+    session = "sess-local-preferred-warm"
+    _seed_measured_warm(session)
+    cfg = _config(row, **{WARM_WAIT_KEY: 0.05})
+
+    result, calls, _request = await support.issue(
+        row,
+        preference=LOCAL_PREFERRED,
+        session_id=session,
+        config=cfg,
+        priority="medium",
+    )
+
+    assert result.status_code in (200, 429), (
+        f"unexpected status {result.status_code}; a pin-local client is "
+        "served locally or deferred, never an error"
+    )
+    resolved = _line_starting(caplog, "local_preference_resolved ")
+    assert resolved.get("preference") == LOCAL_PREFERRED
+    assert "queued" not in resolved, (
+        "the remote-ok queued attribution must never appear on a "
+        "local-preferred request"
+    )
+    assert "queued_duration_s" not in resolved

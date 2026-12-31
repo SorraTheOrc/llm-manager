@@ -65,8 +65,9 @@ from unittest.mock import AsyncMock, patch
 import proxy.provider as provider
 import pytest
 from fastapi import Response
+from local_preference_v2_support import frozen_window_clock
 
-from proxy import contention_queue, prefill_eta
+from proxy import contention_queue, measured_prefill, prefill_eta
 
 #: Prompt size priced by the rows that need a known measurement.
 PROMPT_TOKENS = 20_000
@@ -1965,3 +1966,297 @@ async def test_remote_only_cycle_refuses_a_pin_local_client_before_the_ceiling(c
         f"the refusal names itself once; got {refusal_lines!r}"
     )
     assert _parse_kv(refusal_lines[0]).get("preference") == LOCAL_PREFERRED
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Warm-queue mode/budget attribution — LP-0MXZASPYG003QBNC (parent AC5)
+#
+# A warm-cache ``remote-ok`` wait budget is mode-dependent (parent
+# LP-0MXW1GQPZ004MCRN): standard outside the cheap window, low inside it. The
+# queued/entry lines must record which mode and budget applied so the effect
+# is measurable, and a remote-ok remote move that never queued must claim
+# none of those fields.
+#
+# Red-first: the lines that add ``warm_queue_mode`` / ``warm_queue_budget_s``
+# are ``xfail(strict=True)`` until LP-0MXZASXZQ003I6QM lands the attribution;
+# the non-queued and ordinary-waiter controls already hold and stay green.
+# ═════════════════════════════════════════════════════════════════════════════
+
+#: Model the warm-queue seeding records measured-prefill evidence against.
+_WARM_MODEL = "Qwen3"
+WARM_WAIT_KEY = "remote_ok_warm_queue_max_wait_seconds"
+LOW_WARM_WAIT_KEY = "remote_ok_warm_queue_max_wait_seconds_low"
+MODE_STANDARD = "standard"
+MODE_LOW = "low"
+
+#: The two additive attribution fields this contract adds.
+_WARM_ATTR_KEYS = ("warm_queue_mode", "warm_queue_budget_s")
+
+_WARM_ATTR_XFAIL = pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "mode-dependent warm-queue log attribution is not implemented yet "
+        "(LP-0MXZASXZQ003I6QM)"
+    ),
+)
+
+_WARM_WINDOW = {"priority_window": {"start": "01:00", "end": "10:00"}}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_measured_prefill_store():
+    """Isolate the measured-prefill evidence store for every test here."""
+    saved = dict(measured_prefill._measured_prefill)
+    try:
+        yield
+    finally:
+        measured_prefill._measured_prefill.clear()
+        measured_prefill._measured_prefill.update(saved)
+
+
+def _seed_measured_warm_log(session_id: str) -> None:
+    """Record measured warm local-cache evidence for *session_id*."""
+    from proxy.measured_prefill import MeasuredPrefill
+
+    measured_prefill.set_measured_prefill(
+        _WARM_MODEL,
+        session_id,
+        MeasuredPrefill(total=37_987, cache=35_788, processed=2_199, time_ms=1200.0),
+    )
+
+
+async def _issue_logged_request(
+    *,
+    headers: dict,
+    server_overrides: dict,
+    priority: str = "high",
+    concurrency: tuple[int, int] = (1, 1),
+):
+    """Issue one request through the real dispatch path with *headers*.
+
+    Same fake upstreams and patches as :func:`_issue`, but with the server
+    knobs (queue budget/window) the warm-queue contract turns and the local
+    slot occupancy the case needs.
+    """
+    async def _local(_req, _path):
+        return _ok_response()
+
+    async def _remote(_req, _path, _pc):
+        return _ok_response()
+
+    server = {
+        "session_slot_pool_size": 1,
+        "contention_queue_policy": "queue",
+        "contention_queue_max_wait_seconds": 0.05,
+        "contention_queue_max_depth": 4,
+        "local_model_ctx_size": 0,
+        "local_prefill_deadline_seconds": 0,
+        **_WARM_WINDOW,
+        **server_overrides,
+    }
+    config = {"provider_cooldown_seconds": 60, "server": server}
+    request = _DummyRequest(headers=headers)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch("proxy.router.proxy_to_local", _local))
+        stack.enter_context(patch("proxy.server.proxy_to_remote", _remote))
+        stack.enter_context(
+            patch(
+                "proxy.provider._get_local_concurrency_info",
+                _MutableConcurrency(*concurrency),
+            )
+        )
+        stack.enter_context(
+            patch("proxy.provider.request_priority", return_value=priority)
+        )
+        stack.enter_context(
+            patch(
+                "proxy.router_helpers.evaluate_and_apply_compaction",
+                _no_compaction,
+            )
+        )
+        return await provider.proxy_with_fallback(
+            request, "v1/chat/completions", _model_config(), config
+        )
+
+
+def _warm_headers(session_id: str) -> dict:
+    return {"X-Local-Preference": REMOTE_OK, "X-Session-ID": session_id}
+
+
+def _single_line(caplog, prefix: str) -> str:
+    lines = [m for m in _messages(caplog) if m.startswith(prefix)]
+    assert len(lines) == 1, f"expected exactly one {prefix!r} line, got {lines!r}"
+    return lines[0]
+
+
+#: Both per-mode budgets are kept small and distinct (0.05 s standard, 0.06 s
+#: low) so the walk stays instant in both the red phase (only the standard key
+#: exists yet) and the green phase (the low key selects the 0.06 s budget).
+_WARM_MODE_CASES = (
+    pytest.param(
+        (12, 0),
+        MODE_STANDARD,
+        {WARM_WAIT_KEY: 0.05},
+        0.05,
+        id="standard-mode",
+    ),
+    pytest.param(
+        (5, 0),
+        MODE_LOW,
+        {WARM_WAIT_KEY: 0.05, LOW_WARM_WAIT_KEY: 0.06},
+        0.06,
+        id="low-mode",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock_at", "expected_mode", "budget_overrides", "budget"), _WARM_MODE_CASES
+)
+@_WARM_ATTR_XFAIL
+async def test_warm_queue_entry_line_carries_mode_and_budget(
+    caplog, clock_at, expected_mode, budget_overrides, budget
+):
+    """AC1: the warm-queue entry line records the selected mode and budget."""
+    session = f"sess-log-entry-{expected_mode}"
+    _seed_measured_warm_log(session)
+
+    with frozen_window_clock(*clock_at):
+        result = await _issue_logged_request(
+            headers=_warm_headers(session),
+            server_overrides=dict(budget_overrides),
+        )
+
+    assert result.status_code == 200
+    line = _single_line(caplog, "contention_queue_wait ")
+    kv = _parse_kv(line)
+    assert kv.get("warm_queue_mode") == expected_mode, (
+        f"the entry line must name warm_queue_mode={expected_mode}: {line!r}"
+    )
+    assert abs(float(kv["warm_queue_budget_s"]) - budget) < 0.011, (
+        f"the entry line must name warm_queue_budget_s≈{budget}: {line!r}"
+    )
+    # Additive: the pre-existing entry-line keys all survive.
+    for key in (
+        "max_wait",
+        "max_depth",
+        "saturation",
+        "session",
+        "trigger",
+        "spent_wait",
+        "budget",
+    ):
+        assert key in kv, f"pre-existing entry key {key!r} lost: {line!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock_at", "expected_mode", "budget_overrides", "budget"), _WARM_MODE_CASES
+)
+@_WARM_ATTR_XFAIL
+async def test_queued_remote_move_line_carries_mode_and_budget(
+    caplog, clock_at, expected_mode, budget_overrides, budget
+):
+    """AC1: the queued remote-move line repeats the entry mode and budget."""
+    session = f"sess-log-move-{expected_mode}"
+    _seed_measured_warm_log(session)
+
+    with frozen_window_clock(*clock_at):
+        result = await _issue_logged_request(
+            headers=_warm_headers(session),
+            server_overrides=dict(budget_overrides),
+        )
+
+    assert result.status_code == 200
+    line = _single_line(caplog, "local_preference_resolved ")
+    kv = _parse_kv(line)
+    assert kv.get("preference") == REMOTE_OK
+    assert kv.get("outcome") == "remote"
+    assert kv.get("queued") == "true"
+    assert "queued_duration_s" in kv
+    assert kv.get("warm_queue_mode") == expected_mode, (
+        f"the queued move line must name warm_queue_mode={expected_mode}: {line!r}"
+    )
+    assert abs(float(kv["warm_queue_budget_s"]) - budget) < 0.011, (
+        f"the queued move line must name warm_queue_budget_s≈{budget}: {line!r}"
+    )
+    # Additive: the pre-existing resolved-line keys all survive.
+    for key in ("preference", "outcome", "reason", "session", "model"):
+        assert key in kv, f"pre-existing resolved key {key!r} lost: {line!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("clock_at", "expected_mode", "budget_overrides", "budget"), _WARM_MODE_CASES
+)
+async def test_non_queued_remote_ok_move_claims_no_queue_fields(
+    caplog, clock_at, expected_mode, budget_overrides, budget
+):
+    """AC2: a non-queued remote-ok move claims no queue/warm-queue field.
+
+    Cold (unmeasured) session on a busy local slot: ``remote-ok`` steps
+    straight to remote. The resolved line must stay free of ``queued=true``,
+    ``queued_duration_s`` and the warm-queue mode/budget fields.
+    """
+    session = f"sess-log-cold-{expected_mode}"
+
+    with frozen_window_clock(*clock_at):
+        result = await _issue_logged_request(
+            headers=_warm_headers(session),
+            server_overrides=dict(budget_overrides),
+        )
+
+    assert result.status_code == 200
+    assert not any(
+        m.startswith("contention_queue_wait ") for m in _messages(caplog)
+    ), "a cold remote-ok must not enter the contention queue"
+    kv = _parse_kv(_single_line(caplog, "local_preference_resolved "))
+    assert kv.get("outcome") == "remote"
+    for key in ("queued", "queued_duration_s", *_WARM_ATTR_KEYS):
+        assert key not in kv, (
+            f"a non-queued remote-ok move must not claim {key!r}: {kv!r}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_ordinary_queue_waiter_entry_line_carries_no_warm_fields(caplog):
+    """AC1: an ordinary (non-warm-exception) waiter's lines stay unchanged.
+
+    A low-priority ``local-preferred`` client queues through the normal
+    contention-queue path (an absent header defaults to ``remote-ok``, which
+    does not queue when cold). Its ``contention_queue_wait`` line must keep
+    its pre-existing keys and carry neither warm-queue attribution field.
+    """
+    session = "sess-log-ordinary-waiter"
+
+    result = await _issue_logged_request(
+        headers={
+            "X-Local-Preference": LOCAL_PREFERRED,
+            "X-Session-ID": session,
+        },
+        server_overrides={},
+        priority="low",
+    )
+
+    assert result.status_code in (200, 429), (
+        f"a pin-local waiter is served or deferred, never an error: "
+        f"got {result.status_code}"
+    )
+    line = _single_line(caplog, "contention_queue_wait ")
+    kv = _parse_kv(line)
+    for key in _WARM_ATTR_KEYS:
+        assert key not in kv, (
+            f"an ordinary contention-queue waiter must not log {key!r}: {line!r}"
+        )
+    for key in (
+        "max_wait",
+        "max_depth",
+        "saturation",
+        "session",
+        "trigger",
+        "spent_wait",
+        "budget",
+    ):
+        assert key in kv, f"pre-existing entry key {key!r} lost: {line!r}"

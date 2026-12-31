@@ -432,6 +432,72 @@ class _Clock:
         return self.now
 
 
+class WindowClockHandle:
+    """Mutable wall-clock handle yielded by :func:`frozen_window_clock`.
+
+    ``move_to`` jumps to an explicit wall-clock time and ``advance`` shifts
+    the frozen clock forward, so a wait-can-cross-a-boundary case can move
+    time mid-flight without any real sleeping.
+    """
+
+    def __init__(self, holder: dict):
+        self._holder = holder
+
+    @property
+    def now(self):
+        """The frozen wall-clock instant currently in effect."""
+        return self._holder["now"]
+
+    def move_to(self, hour: int, minute: int = 0, second: int = 0) -> None:
+        self._holder["now"] = self._holder["now"].replace(
+            hour=hour, minute=minute, second=second
+        )
+
+    def advance(self, seconds: float) -> None:
+        from datetime import timedelta
+
+        self._holder["now"] = self._holder["now"] + timedelta(seconds=seconds)
+
+
+@contextmanager
+def frozen_window_clock(
+    hour: int, minute: int = 0, second: int = 0
+) -> Iterator[WindowClockHandle]:
+    """Freeze the wall clock :mod:`proxy.priority` reads (LP-0MXZASPYG003QBNC).
+
+    The mode-dependent warm-queue budget is selected from
+    ``proxy.priority.in_cheap_window(server_config)``, which reads
+    ``datetime.now()`` from the ``proxy.priority`` namespace. Patching that
+    one name makes every window-boundary case deterministic and instant — no
+    real sleeping and no dependence on when the suite runs. The window
+    semantics themselves (half-open ``[start, end)``, overnight wrap) are the
+    existing ``in_cheap_window`` behaviour this suite pins as controls; only
+    the clock is frozen here.
+
+    Usage::
+
+        with frozen_window_clock(5, 30) as clock:
+            ...
+            clock.move_to(10, 0)   # cross the window end while waiting
+    """
+    import datetime as _datetime_module
+
+    import proxy.priority as priority
+
+    fixed = _datetime_module.datetime(2026, 6, 1, hour, minute, second)
+    holder = {"now": fixed}
+
+    class _FrozenDatetime:
+        """Stand-in for the ``datetime`` class imported by ``proxy.priority``."""
+
+        @staticmethod
+        def now(tz=None):
+            return holder["now"]
+
+    with patch.object(priority, "datetime", _FrozenDatetime):
+        yield WindowClockHandle(holder)
+
+
 @contextmanager
 def frozen_clock(start: float = 1_000_000.0) -> Iterator[_Clock]:
     """Freeze the refusal counter's clock so TTL expiry is deterministic.
