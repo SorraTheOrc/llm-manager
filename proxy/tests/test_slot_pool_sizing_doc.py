@@ -213,7 +213,7 @@ class TestCitationsStillResolve:
     CITATIONS: tuple[tuple[str, int, str], ...] = (
         # 1 — pool size exported as --parallel
         ("proxy/config.yaml", 2118, "session_slot_pool_size: 4"),
-        ("proxy/proxy/lifecycle.py", 2071, "LLAMA_PARALLEL"),
+        ("proxy/proxy/lifecycle.py", 2387, "LLAMA_PARALLEL"),
         ("start-llama.sh", 259, "Launch-authority guard (router branch)"),
         ("start-llama.sh", 252, "--parallel"),
         ("start-llama.sh", 514, "Launch-authority guard (single-model branch)"),

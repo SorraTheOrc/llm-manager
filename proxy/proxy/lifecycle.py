@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -251,6 +252,14 @@ async def _try_adopt_running_llama_server(
         # restart (AC5: preserve the warm prompt cache).
         try:
             _verify_adopted_log_relay(srv)
+        except Exception:
+            pass
+        # LP-0MW3EEBX5008YA82: prove the adopted backend's log source is
+        # actually receiving fresh output (container-aware). Bounded by the
+        # configured window; a frozen log is a visible ERROR + /health
+        # verdict, never a silent "no samples". Never restarts the backend.
+        try:
+            await ensure_log_liveness(srv)
         except Exception:
             pass
         # LP-0MVZ810NG008A3EW AC1: an adopted backend may predate this proxy and
@@ -548,6 +557,292 @@ def _llama_log_age_seconds(srv) -> float | None:
         return time.time() - log_path.stat().st_mtime
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Log-path liveness check with container-aware resolution
+# (LP-0MW3EEBX5008YA82, phase 5 of LP-0MW1VDZTC00034S7)
+# ---------------------------------------------------------------------------
+#
+# After the 2026-11-04 00:26 kill the containerised llama-server wrote its
+# log *inside* the container, so the host's watched
+# /var/log/llama-proxy/llama-server.log froze and the 24 h report silently
+# rendered "no samples" for eight hours. ``ensure_log_liveness`` proves the
+# watched path is actually receiving fresh output (growth within a bounded
+# window, or a live writable holder), resolves a container backend's real
+# output target via ``podman exec ... readlink /proc/<pid>/fd/1`` and fails
+# loudly — one ERROR plus a ``/health``-visible verdict — never silently.
+
+DEFAULT_LOG_LIVENESS_WINDOW_SECONDS = 90.0
+_LOG_LIVENESS_POLL_STEP_SECONDS = 5.0
+# scripts/podman_start_llama.sh mounts the host repo at /work
+# (``-v "$host_repo":/work:rw``), so the in-container fallback log path is
+# exposed on the host at <host repo>/llama-server.log.
+CONTAINER_MOUNT_POINT = "/work"
+CONTAINER_FALLBACK_LOG_PATH = "/work/llama-server.log"
+
+
+def _log_liveness_window_seconds(srv, window_seconds: float | None) -> float:
+    """Resolve the bounded liveness window (argument > config > default)."""
+    if window_seconds is not None:
+        try:
+            return max(0.0, float(window_seconds))
+        except (TypeError, ValueError):
+            pass
+    try:
+        server_cfg = (
+            srv.config.get("server", {})
+            if isinstance(srv.config, dict)
+            else {}
+        )
+        return max(
+            0.0,
+            float(
+                server_cfg.get(
+                    "llama_log_liveness_window_seconds",
+                    DEFAULT_LOG_LIVENESS_WINDOW_SECONDS,
+                )
+            ),
+        )
+    except Exception:
+        return DEFAULT_LOG_LIVENESS_WINDOW_SECONDS
+
+
+def _log_file_size(log_path: Path) -> int | None:
+    """Current size of *log_path*, or None when absent/unreadable."""
+    try:
+        return log_path.stat().st_size
+    except OSError:
+        return None
+
+
+async def _log_grew_within_window(log_path: Path, window_seconds: float) -> bool:
+    """True when *log_path* grows within a bounded window.
+
+    Captures the baseline size, then polls until the deadline (poll step
+    capped so a long window still re-checks periodically and growth is
+    noticed early). Success on growth alone — the direct-redirection design
+    may open, write and close per line, so a live writer is not required.
+    """
+    baseline = _log_file_size(log_path)
+    deadline = time.monotonic() + window_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(remaining, _LOG_LIVENESS_POLL_STEP_SECONDS))
+        current = _log_file_size(log_path)
+        if current is not None and (baseline is None or current > baseline):
+            return True
+    current = _log_file_size(log_path)
+    return current is not None and (baseline is None or current > baseline)
+
+
+def _podman_readlink_container_fd1(container: str, pid: int) -> str | None:
+    """``podman exec <container> readlink /proc/<pid>/fd/1`` — isolated so
+    tests can mock ``subprocess.run``/``shutil.which``.
+
+    Returns the fd/1 target when the call succeeds and names an absolute
+    path, else None (podman missing, container not running, exec failure,
+    timeout or a non-path answer).
+    """
+    podman = shutil.which("podman")
+    if not podman:
+        return None
+    try:
+        proc = subprocess.run(
+            [podman, "exec", container, "readlink", f"/proc/{pid}/fd/1"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError, TypeError):
+        return None
+    if proc.returncode != 0:
+        return None
+    target = (proc.stdout or "").strip()
+    return target if target.startswith("/") else None
+
+
+def _container_backend_pids(srv, container: str) -> list[int]:
+    """Candidate pids for the container backend's fd/1 resolution.
+
+    The proxy's own process handle first (a fresh spawn), then the
+    container init pid via ``podman inspect``. Inside a container's pid
+    namespace these host pids may not resolve — the caller falls back to
+    the repo-mount log path in that case.
+    """
+    pids: list[int] = []
+    proc_pid = getattr(getattr(srv, "llama_process", None), "pid", None)
+    if isinstance(proc_pid, int) and proc_pid > 0:
+        pids.append(proc_pid)
+    try:
+        from proxy.backend_rss import container_init_pid
+
+        init_pid = container_init_pid(container)
+        if isinstance(init_pid, int) and init_pid > 0 and init_pid not in pids:
+            pids.append(init_pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _resolve_container_log_target(srv, container: str) -> tuple[str, int | None, bool]:
+    """Resolve a container backend's real log output target.
+
+    Returns ``(path, pid, resolved_via_podman)``: the in-container path the
+    backend's fd/1 points at when ``podman exec ... readlink`` succeeds for
+    any candidate pid, else the repo-mount fallback ``/work/llama-server.log``
+    (which the host repo mount exposes at the project root). ``pid`` is the
+    candidate that resolved (or None on the fallback).
+    """
+    for pid in _container_backend_pids(srv, container):
+        target = _podman_readlink_container_fd1(container, pid)
+        if target:
+            return target, pid, True
+    return CONTAINER_FALLBACK_LOG_PATH, None, False
+
+
+def _container_host_watch_path(srv, resolved: str) -> Path | None:
+    """Map an in-container log path to its host-visible counterpart.
+
+    The container mounts the host repo at ``/work``
+    (``scripts/podman_start_llama.sh``). The host repo is resolved from the
+    ``server.llama_container_host_repo`` config key, then the
+    ``LLAMA_HOST_REPO`` environment variable (the same contract the start
+    script uses). None when neither is set or the resolved path is outside
+    ``/work`` — the caller then watches the resolved path directly, which is
+    not host-visible and reports unhealthy rather than silently passing.
+    """
+    host_repo = None
+    try:
+        server_cfg = (
+            srv.config.get("server", {})
+            if isinstance(srv.config, dict)
+            else {}
+        )
+        host_repo = str(server_cfg.get("llama_container_host_repo") or "").strip()
+    except Exception:
+        pass
+    if not host_repo:
+        host_repo = str(os.environ.get("LLAMA_HOST_REPO") or "").strip()
+    if not host_repo:
+        return None
+    prefix = CONTAINER_MOUNT_POINT + "/"
+    if resolved.startswith(prefix):
+        return Path(host_repo) / resolved[len(prefix):]
+    if resolved == CONTAINER_MOUNT_POINT:
+        return Path(host_repo)
+    return None
+
+
+def _set_llama_log_source_verdict(
+    srv, *, unhealthy: bool, error: str = ""
+) -> None:
+    """Record the llama log source verdict for ``/health`` (best-effort)."""
+    try:
+        srv.llama_log_source_unhealthy = unhealthy
+        srv.llama_log_source_error = error
+    except Exception:
+        pass
+
+
+async def ensure_log_liveness(srv, window_seconds: float | None = None) -> None:
+    """Prove the watched llama-server log is actually receiving fresh output.
+
+    LP-0MW3EEBX5008YA82 (phase 5): a log that stops growing is a visible
+    ERROR — one line naming the watched path, the resolved actual-writer
+    path, the container name (when containerised) and the backend pid —
+    plus the ``llama_log_source_unhealthy`` / ``llama_log_source_error``
+    verdict surfaced by ``/health``. The condition is never allowed to
+    degrade into the silent "no samples" report sections.
+
+    Bounded by *window_seconds* (argument, else
+    ``server.llama_log_liveness_window_seconds``, default 90 s): it never
+    blocks longer than the window and never restarts llama-server (the warm
+    prompt cache is deliberate). Success requires *growth* of the watched
+    path within the window, or a live writable holder other than the proxy
+    itself. When ``backend_rss.container_name(srv)`` is set, the backend's
+    real output target is resolved via ``podman exec ... readlink
+    /proc/<pid>/fd/1`` (falling back to the repo-mount ``/work/llama-server.log``)
+    and watched instead of the unmounted host path.
+    """
+    window = _log_liveness_window_seconds(srv, window_seconds)
+
+    container = None
+    try:
+        from proxy.backend_rss import container_name
+
+        container = container_name(srv)
+    except Exception:
+        container = None
+
+    if container:
+        await _ensure_container_log_liveness(srv, container, window)
+        return
+
+    log_path = _resolve_llama_log_path(srv)
+    grew = await _log_grew_within_window(log_path, window)
+    if not grew:
+        grew = _log_has_live_writer(log_path, exclude_pid=os.getpid())
+    if grew:
+        _set_llama_log_source_verdict(srv, unhealthy=False)
+        return
+
+    actual = _resolve_live_backend_log_path(srv)
+    error = (
+        f"llama log source unhealthy: watched log {log_path} showed no "
+        f"growth within the {window:g}s liveness window and no live writer "
+        f"holds it; the backend's output is actually going to "
+        f"{actual or 'an unresolved target'} — parse reports from the "
+        f"watched path would be missing or stale"
+    )
+    _set_llama_log_source_verdict(srv, unhealthy=True, error=error)
+    try:
+        srv.logger.error("%s", error)
+    except Exception:
+        pass
+
+
+async def _ensure_container_log_liveness(
+    srv, container: str, window: float
+) -> None:
+    """Container-aware branch of :func:`ensure_log_liveness`.
+
+    Watches the resolved in-container target (mapped to its host-visible
+    counterpart when the ``/work`` mount source is known) instead of the
+    unmounted host path. On failure the verdict names the container, the
+    backend pid and the resolved actual-writer path — never the unmounted
+    host path, which is not the log source.
+    """
+    resolved, pid, via_podman = _resolve_container_log_target(srv, container)
+    watch_path = _container_host_watch_path(srv, resolved) or Path(resolved)
+
+    grew = await _log_grew_within_window(watch_path, window)
+    if not grew:
+        grew = _log_has_live_writer(watch_path, exclude_pid=os.getpid())
+    if grew:
+        _set_llama_log_source_verdict(srv, unhealthy=False)
+        return
+
+    resolution_detail = (
+        f"resolved via podman exec readlink /proc/{pid}/fd/1"
+        if via_podman
+        else "repo-mount fallback; podman exec readlink resolution failed"
+    )
+    error = (
+        f"llama log source unhealthy: llama-server runs in container "
+        f"'{container}' (backend pid {pid if pid is not None else 'unknown'}); "
+        f"its log output goes to {resolved} ({resolution_detail}); the "
+        f"watched path {watch_path} showed no growth within the {window:g}s "
+        f"liveness window — the in-container path is watched instead of the "
+        f"unmounted host path"
+    )
+    _set_llama_log_source_verdict(srv, unhealthy=True, error=error)
+    try:
+        srv.logger.error("%s", error)
+    except Exception:
+        pass
 
 
 def _note_model_loaded_cold_start() -> None:

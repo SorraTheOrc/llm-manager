@@ -106,3 +106,50 @@ over the 4 physical ones and `--parallel` encodes only the physical pool, so
 the only launch authority and exits non-zero (router and single-model
 branches). `LLAMA_PARALLEL_DEFAULT_OK=1` is the documented escape hatch for
 deliberate manual debugging.
+
+## Log-path liveness check with container-aware resolution (LP-0MW3EEBX5008YA82)
+
+After the 2026-11-04 00:26 kill the containerised llama-server wrote its log
+*inside* the container, so the host's watched
+`/var/log/llama-proxy/llama-server.log` froze and the 24 h report's Decode
+speed / Prompt eval speed / Engine cross-check sections silently rendered
+"no samples" for eight hours. `lifecycle.ensure_log_liveness(srv,
+window_seconds=...)` now proves the watched path is actually receiving fresh
+output.
+
+- **Success requires growth or a live writer.** The watched log's size is
+  captured, the check waits up to the configured window (polled in ≤5 s
+  steps, early-exiting on growth), and re-checks. Growth alone passes — the
+  direct-redirection design may open, write and close per line — or a live
+  writable holder other than the proxy itself (`_log_has_live_writer`).
+- **Bounded and non-destructive.** `server.llama_log_liveness_window_seconds`
+  (default 90) caps the wait: the check never blocks longer than the window
+  and never restarts llama-server (the warm prompt cache is deliberate).
+- **Fail loudly, never silently.** A frozen log logs one ERROR and sets
+  `llama_log_source_unhealthy = True` plus `llama_log_source_error` (a
+  self-explaining string naming the watched path, the resolved actual-writer
+  path from the backend's `/proc/<pid>/fd/1`, the container name when
+  containerised, and the backend pid). `/health` returns both
+  `llama_log_source_healthy` and `llama_log_source_error`.
+- **Container-aware resolution.** When `backend_rss.container_name(srv)` is
+  set, `_resolve_container_log_target` resolves the backend's real output
+  target via `podman exec <container> readlink /proc/<pid>/fd/1` (isolated in
+  `_podman_readlink_container_fd1` so tests can mock it), falling back to the
+  repo-mount path `/work/llama-server.log`. The watched path is that resolved
+  in-container path — mapped to its host-visible counterpart when the mount
+  source is known — instead of the unmounted host path. The failure verdict
+  names the container path and never the unmounted host path.
+
+**Container mount topology.** `scripts/podman_start_llama.sh` creates the
+container with `-v "$host_repo":/work:rw` (`host_repo` =
+`${LLAMA_HOST_REPO:-/home/rgardler/projects/llm}`, container name
+`${PODMAN_LC_CONTAINER:-llama}`). The in-container `/work/<file>` is therefore
+the host's `<host_repo>/<file>`. The proxy maps `/work/...` to the host repo
+from `server.llama_container_host_repo`, then the `LLAMA_HOST_REPO` env var;
+when neither is set the resolved in-container path is watched directly and
+reported unhealthy if it is not host-visible (fail loudly rather than pass
+silently).
+
+**Wiring.** The check runs at startup after the backend is ready (both the
+router and default-model paths of `_load_default_model`) and after adoption
+(`_try_adopt_running_llama_server`, after `_verify_adopted_log_relay`).

@@ -4038,6 +4038,18 @@ server:
   # Leave llama_container_name unset for host-direct; it is auto-detected when
   # llama_start_script is a podman wrapper (scripts/podman_start_llama.sh).
   # llama_container_name: llama
+  # LP-0MW3EEBX5008YA82: bounded window (seconds) for the startup/adoption
+  # log-liveness check — the watched llama log must grow (or a live writer
+  # must hold it) within this window, or the failure is logged as one ERROR
+  # and surfaced on /health (llama_log_source_error). Never restarts the
+  # backend. See docs/dev/llama-launch-authority.md.
+  llama_log_liveness_window_seconds: 90
+  # Host directory the container mounts at /work (podman_start_llama.sh
+  # ``-v "$host_repo":/work``), used to watch the in-container log from the
+  # host. Falls back to the LLAMA_HOST_REPO environment variable; when
+  # neither is set the resolved in-container path is watched directly (and
+  # reported unhealthy when it is not host-visible).
+  llama_container_host_repo: ""
   # Max age (seconds) of a resolved RSS value before a scrape re-resolves it.
   llama_rss_refresh_seconds: 5
   # Max age (seconds) of the cached loaded-model list used for per-model split.

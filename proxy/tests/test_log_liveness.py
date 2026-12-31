@@ -30,12 +30,14 @@ module ``proxy/tests/test_slot_persistence_policy.py`` (LP-0MW3EE2ET001CJBK)
 and is deliberately not duplicated here.
 
 All tests are hermetic: tmp_path fixtures only, no real llama-server, no real
-podman call (``subprocess.run`` mocked), no network. Red-phase expectations
-are marked ``xfail(strict=True)`` so the suite stays green until the
-implementation children land; the strict marker then flips to a failure,
-prompting the implementer to remove it. The healthy-source control test is
-expected to pass against current code and must keep passing (it pins that
-phase 7 adds no noise to a healthy source).
+podman call (``subprocess.run`` mocked), no network. The phase 5 contract
+(LP-0MW3EEBX5008YA82) is implemented: the strict xfail markers for the
+liveness and container-resolution tests were removed once
+``lifecycle.ensure_log_liveness`` landed. The remaining red-phase
+expectation (phase 7 report wording, LP-0MW3EED6R007NQUW) stays marked
+``xfail(strict=True)`` until that child lands. The healthy-source control
+test is expected to pass against current code and must keep passing (it
+pins that phase 7 adds no noise to a healthy source).
 """
 
 from __future__ import annotations
@@ -54,10 +56,6 @@ import proxy.backend_rss as backend_rss
 import proxy.lifecycle as lifecycle
 import pytest
 
-RED_LOG_LIVENESS = "red phase: ensure_log_liveness lands in LP-0MW3EEBX5008YA82"
-RED_CONTAINER_RESOLUTION = (
-    "red phase: container-aware log resolution lands in LP-0MW3EEBX5008YA82"
-)
 RED_REPORT_LOG_SOURCE = (
     "red phase: report log-source naming lands in LP-0MW3EED6R007NQUW"
 )
@@ -144,7 +142,6 @@ async def _call_liveness(srv, window_seconds: float = 0.05):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_LOG_LIVENESS)
 async def test_frozen_log_fails_liveness_check_and_health_exposes_error(
     tmp_path, monkeypatch, caplog
 ):
@@ -256,7 +253,6 @@ async def test_frozen_log_fails_liveness_check_and_health_exposes_error(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_LOG_LIVENESS)
 async def test_log_growing_during_window_passes_on_growth_alone(
     tmp_path, monkeypatch, caplog
 ):
@@ -372,7 +368,6 @@ def _install_container_backend(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_CONTAINER_RESOLUTION)
 async def test_container_backend_resolves_in_container_log_via_podman_exec(
     tmp_path, monkeypatch, caplog
 ):
@@ -404,7 +399,6 @@ async def test_container_backend_resolves_in_container_log_via_podman_exec(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_CONTAINER_RESOLUTION)
 async def test_container_backend_falls_back_to_repo_mount_log_path(
     tmp_path, monkeypatch, caplog
 ):

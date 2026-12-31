@@ -33,10 +33,8 @@ Covered contract (phases 2, 3 and 5 of LP-0MW1VDZTC00034S7):
 
 All tests are hermetic: no test spawns or kills a real OS process, no real
 podman call is made, and no network is touched (``subprocess.Popen``, podman
-and the reachability probe are mocked). Red-phase expectations are marked
-``xfail(strict=True)`` so the suite stays green until the implementation
-children land; the strict marker then flips to a failure, prompting the
-implementer to remove the marker.
+and the reachability probe are mocked). The log-liveness fixture (7) landed
+with LP-0MW3EEBX5008YA82, so its strict xfail marker was removed.
 """
 
 from __future__ import annotations
@@ -55,7 +53,6 @@ import proxy.lifecycle as lifecycle
 import pytest
 
 RED_FOREIGN = "red phase: launch_authority lands in LP-0MW3EE9Y1001Q65O"
-RED_LOG_LIVENESS = "red phase: ensure_log_liveness lands in LP-0MW3EEBX5008YA82"
 
 SLOT_SAVE_PATH = "/tmp/llama-slots"
 
@@ -418,7 +415,6 @@ async def test_startup_spawns_nothing_when_port_is_held_by_foreign_backend(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=RED_LOG_LIVENESS)
 async def test_frozen_log_is_reported_by_liveness_check_and_exposed_in_health(
     tmp_path, monkeypatch, caplog
 ):

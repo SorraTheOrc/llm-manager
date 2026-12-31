@@ -28,6 +28,13 @@ from proxy.session_manager import DEFAULT_SESSION_TTL_SECONDS, SessionManager
 llama_process: subprocess.Popen | None = None
 tts_process: subprocess.Popen | None = None
 llama_log_file: Any | None = None
+# LP-0MW3EEBX5008YA82: llama log source liveness verdict, set by
+# lifecycle.ensure_log_liveness / _verify_adopted_log_relay and surfaced by
+# /health. ``llama_log_source_error`` names the watched path, the resolved
+# actual-writer path and the container (when containerised) — a frozen log
+# is never the silent "no samples".
+llama_log_source_unhealthy: bool = False
+llama_log_source_error: str = ""
 current_model: str | None = None
 last_start_failure: str | None = None
 model_switch_lock = asyncio.Lock()
@@ -1124,6 +1131,15 @@ def _startup_launch_default_model_loader() -> asyncio.Task:
                             cold_start.note_model_loaded()
                         except Exception:
                             pass
+                    # LP-0MW3EEBX5008YA82: prove the log source is live before
+                    # declaring startup complete (container-aware, bounded by
+                    # the configured window, never restarts the backend).
+                    try:
+                        import proxy.lifecycle as _lc
+
+                        await _lc.ensure_log_liveness(_srv_mod)
+                    except Exception:
+                        pass
 
                     resolved = []
                     if router_preload_list:
@@ -1141,6 +1157,16 @@ def _startup_launch_default_model_loader() -> asyncio.Task:
                     # startup — arm the cold window.
                     try:
                         cold_start.note_model_loaded()
+                    except Exception:
+                        pass
+                    # LP-0MW3EEBX5008YA82: prove the log source is live before
+                    # declaring startup complete (container-aware, bounded by
+                    # the configured window, never restarts the backend).
+                    try:
+                        import proxy.lifecycle as _lc
+                        import proxy.server as _srv_mod
+
+                        await _lc.ensure_log_liveness(_srv_mod)
                     except Exception:
                         pass
                     logger.info(f"Default model '{default_model}' loaded successfully")

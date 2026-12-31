@@ -2858,6 +2858,12 @@ async def health_check():
         # log staleness is observable without shell access (AC3).
         "llama_log_age_seconds": _llama_log_age_seconds_health(srv),
         "llama_log_source_healthy": _llama_log_source_healthy(srv),
+        # LP-0MW3EEBX5008YA82: the liveness verdict's self-explaining error
+        # string (empty when healthy) — names the watched path, the resolved
+        # actual-writer path and the container; never the silent "no samples".
+        "llama_log_source_error": str(
+            getattr(srv, "llama_log_source_error", "") or ""
+        ),
         # LP-0MW3K7YO1005C41X: process-group isolation between the GPU
         # backends. ``state`` is ``isolated`` / ``violation`` / ``unknown``; a
         # violation means a fault in one backend could signal the other (the
