@@ -180,7 +180,7 @@ artifact and the archival behaviour.
 
 ## Performance metrics scorecard (LP-0MW0FU5Z6006A4P3)
 
-The report opens with `## Performance metrics summary`: the ten metrics the
+The report opens with `## Performance metrics summary`: the fourteen metrics the
 proxy is held to, one row each, with the columns **Metric | Baseline |
 Target | Tolerance | Actual | Result**. It is the report's first section after
 the header bullets — before `## Performance metric details`, `## Summary by

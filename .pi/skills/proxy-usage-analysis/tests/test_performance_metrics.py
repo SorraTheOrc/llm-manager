@@ -118,6 +118,10 @@ TEN_METRICS = {
     "prompt_cache_hit_ratio": HIGHER,
     "contention_denials_per_hour": LOWER,
     "prefill_eta_accuracy": LOWER,
+    "local_tokens_input": HIGHER,
+    "local_tokens_output": HIGHER,
+    "sessions_started_local_ended_local": HIGHER,
+    "sessions_started_local_ended_remote": LOWER,
 }
 
 FP = "slots=2,ctx=131072"
@@ -178,11 +182,11 @@ metrics:
 # --- Registry ---------------------------------------------------------------
 
 
-def test_registry_exposes_exactly_the_ten_parent_metrics():
+def test_registry_exposes_exactly_the_registered_metrics():
     ids = [metric.id for metric in pm.METRIC_REGISTRY]
 
-    assert len(ids) == 10
-    assert len(set(ids)) == 10, "metric ids must be unique"
+    assert len(ids) == len(TEN_METRICS)
+    assert len(set(ids)) == len(ids), "metric ids must be unique"
     assert set(ids) == set(TEN_METRICS)
 
 

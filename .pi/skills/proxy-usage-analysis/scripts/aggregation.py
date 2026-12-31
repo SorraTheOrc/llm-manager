@@ -683,6 +683,10 @@ class SessionStats:
     # report names this count instead of leaving the figures unexplained.
     streams_with_usage: int = 0
     streams_without_usage: int = 0
+    # Provider of the session's chronologically last stream event (started,
+    # finished or buffered reply): the last turn's serving side, so locality
+    # of a session's start and end can be compared (LP-0MYBOODZ2001DZPK).
+    final_provider: str = ""
 
     @property
     def fell_back(self) -> bool:
@@ -1030,6 +1034,26 @@ class AnalysisResult:
             out = sum(p[1] for p in pairs)
             result[key] = (inp, out, inp + out)
         return result
+
+    @property
+    def local_tokens(self) -> tuple[int, int] | None:
+        """Local provider token totals as ``(input, output)``, or ``None``.
+
+        Only streams whose serving provider is ``local`` count. Returns
+        ``None`` when the window carries no local token evidence at all, so an
+        unmeasured window never reports a measured ``0``.
+        """
+        local_entries = [
+            pair
+            for (provider, _model), pair in self.token_by_model.items()
+            if provider == LOCAL_PROVIDER
+        ]
+        if not local_entries:
+            return None
+        return (
+            sum(pair[0] for pair in local_entries),
+            sum(pair[1] for pair in local_entries),
+        )
 
     @property
     def token_by_model(self) -> dict[tuple[str, str], tuple[int, int, int]]:
@@ -1708,6 +1732,14 @@ def _build_session(
     first_provider = first.provider if first is not None else ""
     first_model = first.model if first is not None else ""
 
+    # Last turn's provider (any stream event, including buffered replies), so
+    # a session's start and end locality can be compared.
+    all_stream_events = started + finished + list(builder.non_stream_finished)
+    last_stream = (
+        max(all_stream_events, key=lambda e: e.ts) if all_stream_events else None
+    )
+    final_provider = last_stream.provider if last_stream is not None else ""
+
     prompt_tokens = [e.prompt for e in usage_finished if e.prompt is not None]
     completion_tokens = [
         e.completion for e in usage_finished if e.completion is not None
@@ -1796,6 +1828,7 @@ def _build_session(
         max_response_size=max(completion_tokens) if completion_tokens else None,
         initial_provider=first_provider,
         initial_model=first_model,
+        final_provider=final_provider,
         remote_provider=first_remote.provider if first_remote else None,
         remote_model=first_remote.model if first_remote else None,
         remote_move_time=move_ts,
@@ -3503,6 +3536,51 @@ def context_pressure(
     )
 
 
+@dataclass(frozen=True)
+class SessionLocalityStats:
+    """Session start/end locality over sessions whose first turn was local.
+
+    A session "started locally" when its first turn's provider is ``local``;
+    it "ended locally" or "ended remote" according to its last turn's
+    provider. Shares are of the started-locally sessions and are ``None``
+    when no session started locally (never a fabricated ``0``).
+    """
+
+    started_local: int
+    ended_local: int
+    ended_remote: int
+    ended_local_share_pct: float | None
+    ended_remote_share_pct: float | None
+
+
+def session_locality(summary: AnalysisResult) -> SessionLocalityStats:
+    """Start/end locality classification over the window's sessions."""
+    started_local = [
+        session
+        for session in summary.sessions.values()
+        if session.initial_provider == LOCAL_PROVIDER
+    ]
+    ended_local = sum(
+        1 for session in started_local if session.final_provider == LOCAL_PROVIDER
+    )
+    ended_remote = sum(
+        1
+        for session in started_local
+        if session.final_provider
+        and session.final_provider != LOCAL_PROVIDER
+    )
+    total = len(started_local)
+    if total == 0:
+        return SessionLocalityStats(0, 0, 0, None, None)
+    return SessionLocalityStats(
+        started_local=total,
+        ended_local=ended_local,
+        ended_remote=ended_remote,
+        ended_local_share_pct=round(ended_local / total * 100.0, 1),
+        ended_remote_share_pct=round(ended_remote / total * 100.0, 1),
+    )
+
+
 def performance_metric_inputs(
     summary: AnalysisResult,
     config: Mapping | None = None,
@@ -3521,6 +3599,8 @@ def performance_metric_inputs(
     pressure = context_pressure(summary, config, mode_map)
     errors = stream_error_rate(summary)
     fallbacks = fallback_rate(summary)
+    local_tokens = summary.local_tokens
+    locality = session_locality(summary)
     return {
         "gpu_busy": gpu_busy_pct(summary.gpu_busy),
         "fallback_rate": fallbacks.share_pct if fallbacks is not None else None,
@@ -3534,4 +3614,12 @@ def performance_metric_inputs(
         ),
         "contention_denials_per_hour": contention_denials_per_hour(summary),
         "prefill_eta_accuracy": prefill_eta_accuracy(summary),
+        "local_tokens_input": (
+            float(local_tokens[0]) if local_tokens is not None else None
+        ),
+        "local_tokens_output": (
+            float(local_tokens[1]) if local_tokens is not None else None
+        ),
+        "sessions_started_local_ended_local": locality.ended_local_share_pct,
+        "sessions_started_local_ended_remote": locality.ended_remote_share_pct,
     }

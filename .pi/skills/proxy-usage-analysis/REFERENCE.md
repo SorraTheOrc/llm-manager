@@ -748,7 +748,7 @@ Discord only by injecting its own `poster`; the delivery contract is pinned in
 
 ## Performance metrics scorecard (LP-0MW0FU5Z6006A4P3)
 
-Every report opens with the scorecard: the ten metrics the proxy is held to,
+Every report opens with the scorecard: the fourteen metrics the proxy is held to,
 one row each, with a best recorded baseline, an evidence-based target, this
 window's actual value and a direction-aware result. It is the report's
 **first** `##` section after the header bullets — `## Summary by hour` and
@@ -792,7 +792,7 @@ exists.)
   `previous_target`).
 - **Tolerance** — the relative band around the target the verdict was judged
   against, rendered as `±10 %` for the default. It is a *relative* band
-  (`tolerance × target`) because the ten metrics carry different units, and a
+  (`tolerance × target`) because the metrics carry different units, and a
   relative band is the only unit-free reading of "within 10 % of the target".
   A metric may override it with `tolerance_pct` in the committed defaults
   file; an absent, non-numeric or negative value falls back to the 10 %
@@ -867,7 +867,7 @@ not reported as a regression. The band is relative and direction-aware
 
 ### Metric definitions
 
-All ten metrics, in the order the report renders them. `id` is the registry
+All fourteen metrics, in the order the report renders them. `id` is the registry
 key, the `--json` key and the detail-subsection prefix.
 
 | id | Label | Unit | Direction | Data source |
@@ -882,6 +882,10 @@ key, the `--json` key and the detail-subsection prefix.
 | `prompt_cache_hit_ratio` | Prompt cache hit ratio | ratio | higher is better | measured cached_ratio / window_cached_ratio and cache_state log fields |
 | `contention_denials_per_hour` | Contention denials per hour | denials/h | lower is better | `local_dispatch_denied` log events |
 | `prefill_eta_accuracy` | Prefill ETA error | % | lower is better | median absolute relative error between the admission guard's priced prefill ETA and the dispatch's observed first byte (local_admission_guard and dispatch first-byte pairs) |
+| `local_tokens_input` | Local tokens input | tokens | higher is better | Local Stream finished prompt token counts (tokens=prompt) |
+| `local_tokens_output` | Local tokens output | tokens | higher is better | Local Stream finished completion token counts (tokens=completion) |
+| `sessions_started_local_ended_local` | Sessions started and ended locally | % | higher is better | Per-session first-turn and last-turn provider locality (local start, local end) |
+| `sessions_started_local_ended_remote` | Sessions started locally, ended remote | % | lower is better | Per-session first-turn and last-turn provider locality (local start, remote end) |
 
 How each value is calculated (`aggregation.performance_metric_inputs` is the
 single roll-up that produces exactly these keys):
@@ -1104,6 +1108,16 @@ Live state file written: /tmp/metrics-seed-check/performance_metrics_state.yaml
 
 The rules behind those numbers:
 
+- **`local_tokens_input`** / **`local_tokens_output`** — prompt (input) and
+  completion (output) token totals from `Stream finished` lines whose serving
+  provider is `local`, summed over the window (`AnalysisResult.local_tokens`);
+  `n/a` when the window carries no local token evidence, never a measured `0`.
+- **`sessions_started_local_ended_local`** /
+  **`sessions_started_local_ended_remote`** — shares of the sessions whose
+  **first turn** was served locally (`initial_provider == local`) that ended
+  with a local or a remote last turn (`final_provider`, from the session's
+  chronologically last stream event). Shares sum to 100 % over started-locally
+  sessions; both are `n/a` when no session started locally.
 - **Idempotent per window.** A metric already recorded for a window is left
   untouched, so re-running the seed reports `Seeded 0 measurement(s)` and the
   same `already present` count. Several archive directories routinely share
@@ -1164,9 +1178,11 @@ parses Markdown:
 "performance_metrics_counts": {"Met": 0, "Unmet": 0, "Insufficient history": 10}
 ```
 
-The block is keyed by metric id (all ten, in registry order) and each entry
+The block is keyed by metric id (all fourteen, in registry order) and each entry
 carries `baseline` (`value` + `date`, `null` when nothing is recorded),
-`target` (`null` below three measurements), `tolerance_pct` (the additive
+`target` (`null` below three measurements in the rolling 28-day window),
+`target_trend` (`direction`, `delta`, `previous_target`, or `null`),
+`tolerance_pct` (the additive
 relative band the verdict was judged against, `10.0` by default), `actual`
 (`null`, never `0`, when unmeasurable) and `verdict`. It is produced by the same
 derivation as the rendered table, so the two views can never disagree, and it

@@ -34,7 +34,7 @@ proxy.log + llama-server.log
 ```
 
 - **Scorecard.** `report.md` opens with `## Performance metrics summary`: the
-  ten metrics the proxy is held to, each with its best rolling-window
+  fourteen metrics the proxy is held to, each with its best rolling-window
   baseline, an evidence-based target (the mean of the measurements in the
   rolling 28-day window, with a trend arrow against the previous day's
   calculation) and this window's `Met` / `Unmet` / `Insufficient history`

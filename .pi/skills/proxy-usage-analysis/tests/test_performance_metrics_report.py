@@ -358,7 +358,7 @@ class TestSummaryTable:
     def test_summary_table_has_the_five_required_columns(self):
         rows = _summary_rows(_report())
 
-        assert len(rows) == len(pm.METRIC_REGISTRY) == 10
+        assert len(rows) == len(pm.METRIC_REGISTRY) == 14
         for cells in rows:
             assert len(cells) == len(TABLE_COLUMNS)
             assert cells[5] in VERDICTS, f"{cells[0]}: unexpected result {cells[5]!r}"
@@ -366,7 +366,7 @@ class TestSummaryTable:
     def test_one_row_per_metric_in_registry_order(self):
         labels = _metric_labels()
 
-        assert len(labels) == len(set(labels)) == 10
+        assert len(labels) == len(set(labels)) == 14
         assert [cells[0] for cells in _summary_rows(_report())] == labels
 
     def test_every_row_renders_its_own_tolerance_band(self):

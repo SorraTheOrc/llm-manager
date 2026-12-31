@@ -1245,7 +1245,7 @@ def _ap_fallback_attribution(ap, summary: AnalysisResult) -> None:
 
 #: Decimal places per registered unit. A 0-1 ratio is logged to two decimals
 #: and its median keeps three; a per-hour rate is already computed to two.
-_METRIC_UNIT_DECIMALS = {"ratio": 3, "denials/h": 2}
+_METRIC_UNIT_DECIMALS = {"ratio": 3, "denials/h": 2, "tokens": 0}
 
 
 def _fmt_metric_value(value: float | None, unit: str) -> str:
@@ -1258,6 +1258,8 @@ def _fmt_metric_value(value: float | None, unit: str) -> str:
     if value is None:
         return performance_metrics.NOT_AVAILABLE
     decimals = _METRIC_UNIT_DECIMALS.get(unit, 1)
+    if unit == "tokens":
+        return f"{float(value):,.{decimals}f} {unit}".strip()
     return f"{float(value):.{decimals}f} {unit}".strip()
 
 

@@ -246,6 +246,40 @@ METRIC_REGISTRY: tuple[Metric, ...] = (
             "(local_admission_guard and dispatch first-byte pairs)"
         ),
     ),
+    Metric(
+        id="local_tokens_input",
+        label="Local tokens input",
+        unit="tokens",
+        direction=HIGHER,
+        source="Local Stream finished prompt token counts (tokens=prompt)",
+    ),
+    Metric(
+        id="local_tokens_output",
+        label="Local tokens output",
+        unit="tokens",
+        direction=HIGHER,
+        source="Local Stream finished completion token counts (tokens=completion)",
+    ),
+    Metric(
+        id="sessions_started_local_ended_local",
+        label="Sessions started and ended locally",
+        unit="%",
+        direction=HIGHER,
+        source=(
+            "Per-session first-turn and last-turn provider locality "
+            "(local start, local end)"
+        ),
+    ),
+    Metric(
+        id="sessions_started_local_ended_remote",
+        label="Sessions started locally, ended remote",
+        unit="%",
+        direction=LOWER,
+        source=(
+            "Per-session first-turn and last-turn provider locality "
+            "(local start, remote end)"
+        ),
+    ),
 )
 
 _METRICS_BY_ID = {metric.id: metric for metric in METRIC_REGISTRY}
@@ -949,6 +983,42 @@ def _parse_denials_per_hour(report_text: str) -> float | None:
     return None
 
 
+def _parse_local_tokens_by_column(report_text: str, column: str) -> float | None:
+    """Sum a local-provider token column from ``## Tokens — by model``.
+
+    Every row whose Provider cell is ``local`` contributes to the sum (a host
+    can serve more than one local model); a report without that section or
+    without a ``local`` row seeds nothing rather than reporting zero.
+    """
+    section = _section(report_text, "Tokens — by model")
+    if section is None:
+        return None
+    rows = _table_rows(section)
+    if not rows:
+        return None
+    header = rows[0]
+    provider_column = _column_index(header, "provider")
+    if provider_column is None:
+        provider_column = 0
+    value_column = _column_index(header, column)
+    if value_column is None:
+        return None
+    total = 0.0
+    found = False
+    for row in rows[1:]:
+        if provider_column >= len(row):
+            continue
+        if row[provider_column].strip().lower() != "local":
+            continue
+        if value_column >= len(row):
+            continue
+        value = _number(row[value_column])
+        if value is not None:
+            total += value
+            found = True
+    return total if found else None
+
+
 #: Metric id -> archived-report parser. Only metrics whose value is rendered
 #: directly in the archived report are parsed; a metric whose rendering is
 #: absent (or changed era) is skipped rather than guessed.
@@ -959,6 +1029,14 @@ _ARCHIVE_PARSERS = (
     ("time_to_first_token", _parse_time_to_first_token),
     ("gpu_busy", _parse_gpu_busy),
     ("contention_denials_per_hour", _parse_denials_per_hour),
+    (
+        "local_tokens_input",
+        lambda text: _parse_local_tokens_by_column(text, "input"),
+    ),
+    (
+        "local_tokens_output",
+        lambda text: _parse_local_tokens_by_column(text, "output"),
+    ),
 )
 
 

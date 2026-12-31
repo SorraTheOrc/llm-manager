@@ -126,3 +126,39 @@ metrics:
     levers: "ETA calibration and cache-cold reference costs in the admission guard, the prefill deadline budget, and cache-warm dispatch behaviour."
     trade_offs: "A conservative ETA protects first-byte latency but refuses more servable work; a tighter ETA admits more load at the risk of long prefills and queue growth."
     data_section_anchor: "## Local contention prediction vs reality"
+
+  local_tokens_input:
+    tolerance_pct: 10
+    measurements: []
+    why: "Local input tokens measure how much prompt work the local model actually served, so a falling figure shows work drifting to paid remote providers."
+    calculation: "Sum of prompt tokens from local Stream finished prompt token counts (tokens=prompt) in the window."
+    levers: "Local capacity and slot geometry, admission thresholds, caching and prefix reuse, and client traffic volume."
+    trade_offs: "Serving more prompt tokens locally raises utilisation but spends GPU prefill time and can lengthen first-byte latency."
+    data_section_anchor: "## Total tokens"
+
+  local_tokens_output:
+    tolerance_pct: 10
+    measurements: []
+    why: "Local output tokens measure how much generated answer text the local model delivered, the decode-side companion to the input figure."
+    calculation: "Sum of completion tokens from local Stream finished completion token counts (tokens=completion) in the window."
+    levers: "Local capacity, decode speed, concurrency and the share of requests routed locally."
+    trade_offs: "More local output improves cost savings and privacy but extends GPU occupancy and can increase queueing."
+    data_section_anchor: "## Total tokens"
+
+  sessions_started_local_ended_local:
+    tolerance_pct: 10
+    measurements: []
+    why: "Sessions that start and end locally show the local model serving a whole conversation without handing off to a remote provider."
+    calculation: "Share of sessions whose first turn was served locally that also ended with a local turn, from per-session first-turn and last-turn provider locality (local start, local end)."
+    levers: "Admission thresholds, cache warmth and retention, context-size limits and contention queue policy."
+    trade_offs: "Keeping more sessions local improves privacy and cost but can raise contention denials and first-byte latency."
+    data_section_anchor: "## Local model usage by session"
+
+  sessions_started_local_ended_remote:
+    tolerance_pct: 10
+    measurements: []
+    why: "Sessions that start locally but end remote reveal where local service is lost mid-conversation, the clearest cost and privacy leak."
+    calculation: "Share of sessions whose first turn was served locally that ended with a remote turn, from per-session first-turn and last-turn provider locality (local start, remote end)."
+    levers: "Context-size thresholds, prefix cache retention, admission guard thresholds and contention queue policy."
+    trade_offs: "Retaining more of these sessions locally raises GPU load; letting them move remote earlier protects latency but increases remote spend."
+    data_section_anchor: "## Local model usage by session"
