@@ -130,6 +130,68 @@ def test_session_locality_is_none_when_no_session_started_locally():
     assert locality.ended_remote_share_pct is None
 
 
+def test_local_tokens_exclude_unanswered_turns():
+    # An errored local turn is answered with no usage, and a started-only local
+    # turn never finishes: neither contributes token evidence, so a window with
+    # only unanswered local turns reports None rather than a fabricated 0.
+    lines = [
+        _event_line("started", "14:00:01,000", "s-unanswered", "local"),
+    ]
+    result = _summarise(lines)
+    assert result.local_tokens is None
+
+    lines += [
+        _event_line("started", "14:00:03,000", "s-errored", "local"),
+        (
+            "2026-08-02 14:00:04,000 - INFO - Stream finished: reason=error "
+            "session=s-errored provider=local model=Qwen3 "
+            "request=[{'type': 'text', 'text': 'hi'}]"
+        ),
+    ]
+    result = _summarise(lines)
+    assert result.local_tokens is None
+
+    # One answered local turn plus an unanswered local turn counts only the
+    # answered turn's tokens.
+    result = _summarise(
+        lines + _session_lines("s-answered", [("local", 120, 30)])
+    )
+    assert result.local_tokens == (120, 30)
+
+
+def test_session_locality_includes_sessions_with_unanswered_turns():
+    lines = (
+        # Started locally, never finished: last stream event is local.
+        [_event_line("started", "14:00:01,000", "s-local-only", "local")]
+        # Started locally, answered locally, then a remote turn started but
+        # left unanswered: the last stream event is the remote start.
+        + _session_lines("s-local-remote-open", [("local", 100, 20)])
+        + [
+            _event_line(
+                "started", "14:00:10,000", "s-local-remote-open", "opencode-go"
+            )
+        ]
+        # Started locally, errored without a finished stream event.
+        + [
+            _event_line("started", "14:00:20,000", "s-local-errored", "local"),
+            (
+                "2026-08-02 14:00:21,000 - INFO - Stream finished: reason=error "
+                "session=s-local-errored provider=local model=Qwen3 "
+                "request=[{'type': 'text', 'text': 'hi'}]"
+            ),
+        ]
+    )
+    result = _summarise(lines)
+
+    locality = aggregation.session_locality(result)
+
+    assert locality.started_local == 3
+    assert locality.ended_local == 2
+    assert locality.ended_remote == 1
+    assert locality.ended_local_share_pct == pytest.approx(66.7)
+    assert locality.ended_remote_share_pct == pytest.approx(33.3)
+
+
 def test_performance_metric_inputs_expose_the_new_metrics():
     lines = _session_lines("s-ll", [("local", 100, 10), ("local", 110, 11)]) + (
         _session_lines("s-lr", [("local", 100, 10), ("opencode-go", 50, 5)])

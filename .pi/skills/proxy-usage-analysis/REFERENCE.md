@@ -1116,8 +1116,10 @@ The rules behind those numbers:
   **`sessions_started_local_ended_remote`** — shares of the sessions whose
   **first turn** was served locally (`initial_provider == local`) that ended
   with a local or a remote last turn (`final_provider`, from the session's
-  chronologically last stream event). Shares sum to 100 % over started-locally
-  sessions; both are `n/a` when no session started locally.
+  chronologically last stream event, including `Stream started` lines and
+  buffered replies, so an unanswered last turn is classified by its started
+  provider rather than an intermediate turn). Shares sum to 100 % over
+  started-locally sessions; both are `n/a` when no session started locally.
 - **Idempotent per window.** A metric already recorded for a window is left
   untouched, so re-running the seed reports `Seeded 0 measurement(s)` and the
   same `already present` count. Several archive directories routinely share
@@ -1126,7 +1128,9 @@ The rules behind those numbers:
 - **Extraction is never guessed.** Only metrics whose figure is actually
   rendered in the archived report are parsed (`fallback_rate`, `decode_speed`,
   `prompt_eval_speed`, `time_to_first_token`, `gpu_busy`,
-  `contention_denials_per_hour`). A metric with no rendered figure — or whose
+  `contention_denials_per_hour`, `local_tokens_input`, `local_tokens_output`).
+  The two locality shares are not derivable from the archived report and are
+  always seeded as skipped. A metric with no rendered figure — or whose
   section did not exist in that report era — is reported as skipped and
   accrues history from the first post-ship run.
 - **`time_to_first_token` seeds the local-only p90, never the combined one.**
