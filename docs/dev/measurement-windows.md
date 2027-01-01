@@ -978,3 +978,22 @@ Measured on a fresh restart-free 24 h window (starting ≥ 24 h after the 2→4 
 `docs/dev/within-budget-refusals-window-2026-12-23-to-24.md`.
 
 | **LP-0MWM0CT2J006H0RX** (conservative unmeasured-residency pricing validation restart) | `2026-12-26T14:22:12Z` restart, build `0bd1cb460` (includes conservative pricing commit `5233dab02` batched at the 2026-12-19T22:05:00Z restart with the five warm-prompt admission-guard commits) | **Recorded** — deploy child `LP-0MXU99WT60079XBW` and validation child `LP-0MXU9A2RY006CGQS` closed; fresh window local share 39.1 % (4,172/10,679) vs 16.88 % floor; `resident_prefix_insufficient` 1,174, `local_concurrency_limit` 4,638 | → `LP-0MXU9A2RY006CGQS` closed |
+
+
+## Window result — LP-0MX92P9SU004RBO7 (2026-12-31 14:54 → 2027-01-01 14:54 UTC)
+
+Measured on a restart-free 24 h window: the never-started `slot_id=unknown`
+share fell from the committed W4 baseline **68 of 78 (87.2 %)** to **1 of 14
+(7.1 %)**, with 13 resolved, 1 countably unattributable
+(`ambiguous_processing_slots`) and **0 blind** (was 68). Full record:
+`docs/dev/never-started-mechanism-postdeploy-24h.json` and
+`docs/dev/never-started-mechanism-w4-24h.md` § 9.
+
+- Window: `2026-12-31 14:54:00` → `2027-01-01 14:54:00` UTC (24.0 h), zero
+  `Starting LLama Proxy Server` markers inside it (restart-free).
+- Anchor restart: `2026-12-31 14:53:36.645`, pid `3298611`, loaded build
+  `20102d822` (`LP-0MW3EECKY0083S7L`), which includes the slot-attribution
+  commits (`7e4739827`, `6816f4fcb`, `77a878e01`, `32b10d07d`, `2acae3b54`).
+- **Attribution: `source=manual actor=unknown reason=manual (no reason
+  provided)` — an unattributed, batched restart**, not a dedicated
+  one-change-per-restart arm; recorded as a caveat in the measurement doc § 9.4.

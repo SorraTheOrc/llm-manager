@@ -513,12 +513,20 @@ jq '{window:              .window,
    docs/dev/never-started-mechanism-postdeploy-24h.json
 ```
 
-| AC3 comparison | before (committed W4) | after (post-deploy run) |
+| AC3 comparison | before (committed W4) | after (post-deploy window, `2026-12-31 14:54:00 → 2027-01-01 14:54:00` UTC) |
 |---|---|---|
-| `population.unattributable_never_started` — **the AC3 headline** | 68 of 78 (87.2 %) | *(filled from the post-deploy dataset)* |
-| `slot_id_resolution.resolved_slot_id` | 10 (derived, § 9.2) | |
-| `slot_id_resolution.countably_unattributable` | 0 (derived) | |
-| `slot_id_resolution.blind_no_reason_emitted` | 68 (derived) | expected **0** in a post-change window |
+| `population.unattributable_never_started` — **the AC3 headline** | 68 of 78 (87.2 %) | **1 of 14 (7.1 %)** |
+| `slot_id_resolution.resolved_slot_id` | 10 (derived, § 9.2) | 13 |
+| `slot_id_resolution.countably_unattributable` | 0 (derived) | 1 (`ambiguous_processing_slots`) |
+| `slot_id_resolution.blind_no_reason_emitted` | 68 (derived) | **0** (expected 0 — achieved) |
+
+The after column is the committed post-deploy run
+[`never-started-mechanism-postdeploy-24h.json`](never-started-mechanism-postdeploy-24h.json):
+window `2026-12-31 14:54:00 → 2027-01-01 14:54:00` UTC (24.000 h, restart-free),
+46 log files, 262 557 in-window lines, 33 duplicate lines dropped, 0 unreadable
+files; 180 post-acceptance aborts, 14 never-started, 13 resolved,
+1 countably unattributable (`ambiguous_processing_slots`), 0 blind — the
+resolution split sums exactly to the never-started total (13 + 1 + 0 = 14).
 
 Two honesty notes bound what the headline can claim:
 
@@ -537,28 +545,41 @@ Two honesty notes bound what the headline can claim:
    budget-ordering check, § 6.2), so a post-deploy run cannot silently mix
    pre-change and post-change lines.
 
-### 9.4 What only the post-deploy window can prove
+### 9.4 What the post-deploy window proves (and its caveats)
 
 **No after figure is claimed from the pre-change corpus, and none can be.** The
-after figure requires this change's own restart (parent AC2) and belongs to the
-epic's never-started validation window **`LP-0MWM0CRPQ000E2LJ`** — the natural
-host, being a restart-free window whose anchor names the deploy. Until such a
-window closes restart-free and the analyser is run over it, the honest statement
-is:
+before baseline is the committed W4 corpus (§ 9.2); the after figure is the
+committed post-deploy run over `2026-12-31 14:54:00 → 2027-01-01 14:54:00` UTC
+(§ 9.3):
 
 > The before baseline is **68 of 78 never-started events (87.2 %) carrying
-> `slot_id=unknown`**. The post-deploy improvement is **unmeasured** — neither
-> zero nor proven. § 8 guarantees that a post-change unattributable line now
-> states *why* it could not be attributed; whether the count itself falls
-> materially is a question only a post-restart window can answer.
+> `slot_id=unknown`**. In the post-deploy 24 h window the count is **1 of 14
+> (7.1 %)**: 13 resolved from a live registry assignment or the unambiguous
+> single-processing-slot snapshot, and the 1 remaining absence is countable
+> (`slot_id_unavailable_reason=ambiguous_processing_slots`), with **0 blind**
+> events (was 68). The resolution split sums exactly to the never-started total.
 
-`LP-0MWM0CRPQ000E2LJ`'s declared 7-day arm is already **void** (truncated at
+The window's anchor is the `2026-12-31 14:53:36` UTC proxy start (the first
+whole minute after it is the window start, per § 9.3), which loaded build
+`20102d822` — a tree that carries this change (commits `6816f4fcb`, `77a878e01`,
+`32b10d07d`). Two honesty caveats bound the claim:
+
+1. **The anchor restart was unattributed and batched.** Its attribution line
+   records `source=manual actor=unknown reason=manual (no reason provided)`,
+   and the loaded tree also carried other merged changes, so this is not the
+   isolated one-change-per-restart arm § 9.3 prescribes. The measurement is a
+   valid post-change, restart-free 24 h observation of the eviction-line
+   attribution it exercises, but a strict isolated arm would need a fresh
+   attributed restart (`start-proxy.sh --restart --reason "…"`) and a new
+   restart-free window.
+2. **Volume differs from W4.** The after window has 14 never-started events
+   (of 180 post-acceptance aborts) against W4's 78 (of 94), so the comparison is
+   on the share and the resolution split rather than the absolute count.
+
+`LP-0MWM0CRPQ000E2LJ`'s declared 7-day arm remains **void** (truncated at
 23 h 01 m by unattributed restarts — `docs/dev/abort-class-closure-verdict.md`
-§ 0.1), so the after figure needs a **new arm** opened by this change's own
-attributed restart
-(`start-proxy.sh --restart --reason "LP-0MXAZMGV3008GBQ7: slot attribution on
-the eviction line"`, per `docs/dev/measurement-windows.md` § 1) before any after
-figure exists.
+§ 0.1) and is not re-opened here; this measurement is recorded for the parent
+ACs and in `docs/dev/measurement-windows.md`.
 
 ### 9.5 Observability-only (parent AC2)
 
@@ -576,8 +597,10 @@ not what the proxy *decides*.
   `proxy/proxy/admission_events.py`, `proxy/proxy/observability.py`,
   `proxy/scripts/analyse_never_started_mechanism.py`, their tests and this
   document — no `proxy/config.yaml` edit.
-- **One change per restart.** The change deploys alone, in its own attributed
-  restart, so its own measurement window can be opened — which is precisely why
-  § 9.3 cannot reuse the W4 corpus and why § 9.1's prospective reading is not a
-  shortcut but the only available one.
+- **One change per restart.** The change is an isolated observability-only
+  commit chain, which is why § 9.3 cannot reuse the W4 corpus and why § 9.1's
+  prospective reading is not a shortcut but the only available one. The window
+  used for the after figure was anchored on the 2026-12-31 14:53:36 restart;
+  § 9.4 records that its anchor was unattributed and batched rather than a
+  dedicated per-item arm.
 
