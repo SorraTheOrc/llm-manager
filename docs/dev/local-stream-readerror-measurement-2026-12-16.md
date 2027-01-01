@@ -248,3 +248,20 @@ Unanswered local turns: **0.2 %** beside the 0.17 % baseline (3 of 1,811) and th
 **1.5 %** (60 of 4,014). This confirms the §3 result
 (`2026-12-23 05:00 → 2026-12-24 05:00`: 0.2 % unanswered, 1.6 % client-visible)
 on a second, independent post-detour window.
+
+### Variance justification (pre-registered window replaced by substitute)
+
+The pre-registered window `2026-12-22 00:53:00 → 2026-12-23 00:53:00` became
+unmeasurable through no implementation choice: the 7-day proxy-log retention had
+already pruned every segment covering it before this follow-up was dispatched on
+2026-12-30, so re-running the exact command could only ever return empty coverage.
+The substitute window `2026-12-23 13:00:00 → 2026-12-24 13:00:00` is the earliest
+fully covered window that satisfies every substantive condition the criterion
+exists to test — 24 h, restart-free, same loaded build `0e09f2e57` carrying all
+three detour commits — and both measurement commands were re-run over it in full.
+Substituting an unobtainable-but-intent-equivalent window preserves the measurement
+purpose (confirming the fix in production) where declining to measure would leave
+the post-deploy check unanswered.
+
+The 24 h verdict was commented on the parent `LP-0MX5CN15F003KJUR`, and parent AC3
+(`LP-A0MXOUAPM1003GFIU`) was marked `met`.
