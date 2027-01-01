@@ -14,7 +14,7 @@ proxy.log + llama-server.log
         │  streaming parse (log_parser.py / llama_log_parser.py, window-filtered)
         ▼
    aggregation.py      sessions, fallbacks, busy time, TTFT, cache, denials, ETA
-        │              error — the ten scorecard inputs
+        │              error — the fourteen scorecard inputs
         ▼
   performance_metrics.py   metric registry, best-3 history, targets, verdicts
         │
@@ -45,7 +45,15 @@ proxy.log + llama-server.log
   below target), `context_pressure` is the share of sessions at or above
   **80 % of the effective per-slot context**, and `prefill_eta_accuracy` is the
   raw **median absolute relative error** of the admission guard's ETA
-  (lower-is-better, above 100 % where the error is).
+  (lower-is-better, above 100 % where the error is). Four local-service
+  metrics track token volume and session locality: `local_tokens_input` and
+  `local_tokens_output` (both higher-is-better) sum prompt and completion
+  tokens from local `Stream finished` lines in the window, reporting `n/a`
+  without local token evidence rather than a fabricated `0`;
+  `sessions_started_local_ended_local` (higher-is-better) and
+  `sessions_started_local_ended_remote` (lower-is-better) are the shares of
+  sessions whose first turn was served locally that ended on a local or a
+  remote last turn (both `n/a` when no session started locally).
 - **State file.** The committed `metrics/performance_metrics.yaml` holds the
   metric definitions and detail copy and is **never** written at runtime; the
   mutable history lives in `<output-dir>/performance_metrics_state.yaml`, so

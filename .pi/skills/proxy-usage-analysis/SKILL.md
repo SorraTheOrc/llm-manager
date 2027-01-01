@@ -20,7 +20,7 @@ compute burned on work no client received, and its cause, are tracked
 rather than hand-scanned. See [Wasted GPU
 compute](#wasted-gpu-compute-lp-0mw2sqnhj0044pv6).
 
-The report also opens with a **performance metrics scorecard**: the ten
+The report also opens with a **performance metrics scorecard**: the fourteen
 metrics the proxy is held to, each with its best recorded baseline, an
 evidence-based target, this window's actual value and a direction-aware
 result, followed by a per-metric detail block (importance, calculation,
@@ -260,6 +260,25 @@ trade-offs of trying to improve it. The prose comes from the committed
 defaults file rather than the renderer, so a wording change is a defaults-file
 change; each subsection links to the data section reporting its figures
 instead of repeating those tables.
+
+### Local token and session-locality metrics (LP-0MYBOODZ2001DZPK)
+
+Four metrics measure how much work the local model served and whether
+locally-started conversations stayed local:
+
+| Metric | Direction | Calculation |
+|---|---|---|
+| `local_tokens_input` | higher is better | Prompt (input) token total from local `Stream finished` lines (`tokens=prompt`), summed over the window; `n/a` when the window has no local token evidence, never a fabricated `0`. |
+| `local_tokens_output` | higher is better | Completion (output) token total from local `Stream finished` lines (`tokens=completion`), summed over the window; `n/a` when the window has no local token evidence, never a fabricated `0`. |
+| `sessions_started_local_ended_local` | higher is better | Share of sessions whose first turn was served locally that ended on a local last turn. |
+| `sessions_started_local_ended_remote` | lower is better | Share of sessions whose first turn was served locally that ended on a remote last turn. |
+
+A session "started locally" when its first turn was served locally
+(`initial_provider == local`); the last turn comes from the session's
+chronologically last stream event, including `Stream started` lines and
+buffered replies, so an unanswered last turn is classified by its started
+provider rather than an intermediate turn. The two shares sum to 100 % over
+started-locally sessions and are both `n/a` when no session started locally.
 
 ### Metric semantics to read carefully (LP-0MWJOV2S7001CVS5)
 
