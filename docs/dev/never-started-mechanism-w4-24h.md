@@ -566,12 +566,15 @@ whole minute after it is the window start, per § 9.3), which loaded build
 
 1. **The anchor restart was unattributed and batched.** Its attribution line
    records `source=manual actor=unknown reason=manual (no reason provided)`,
-   and the loaded tree also carried other merged changes, so this is not the
-   isolated one-change-per-restart arm § 9.3 prescribes. The measurement is a
-   valid post-change, restart-free 24 h observation of the eviction-line
-   attribution it exercises, but a strict isolated arm would need a fresh
-   attributed restart (`start-proxy.sh --restart --reason "…"`) and a new
-   restart-free window.
+   and the loaded tree also carried other merged changes. Because this change
+   is **observability-only** (no behaviour change — parent AC2), the epic's
+   one-behaviour-change-per-restart rule does not require it to own a dedicated
+   restart; the batched restart is a caveat on the *window's isolation* rather
+   than a behaviour change introduced by this item. The measurement is a valid
+   post-change, restart-free 24 h observation of the eviction-line attribution
+   it exercises, and a strict isolated arm would need a fresh attributed
+   restart (`start-proxy.sh --restart --reason "…"`) and a new restart-free
+   window.
 2. **Volume differs from W4.** The after window has 14 never-started events
    (of 180 post-acceptance aborts) against W4's 78 (of 94), so the comparison is
    on the share and the resolution split rather than the absolute count.
@@ -597,10 +600,15 @@ not what the proxy *decides*.
   `proxy/proxy/admission_events.py`, `proxy/proxy/observability.py`,
   `proxy/scripts/analyse_never_started_mechanism.py`, their tests and this
   document — no `proxy/config.yaml` edit.
-- **One change per restart.** The change is an isolated observability-only
-  commit chain, which is why § 9.3 cannot reuse the W4 corpus and why § 9.1's
-  prospective reading is not a shortcut but the only available one. The window
-  used for the after figure was anchored on the 2026-12-31 14:53:36 restart;
-  § 9.4 records that its anchor was unattributed and batched rather than a
-  dedicated per-item arm.
+- **One change per restart (parent AC2).** The epic's rule budgets
+  **behaviour changes** one per restart so each can be measured in isolation.
+  This change carries **no behaviour change** — it is observability-only
+  (above), so it neither needs nor claims a dedicated behaviour-change restart.
+  It is also an isolated observability-only commit chain (`6816f4fcb`,
+  `77a878e01`, `32b10d07d`, `2acae3b54`), which is why § 9.3 cannot reuse the W4
+  corpus and why § 9.1's prospective reading is not a shortcut but the only
+  available one. The window used for the after figure was anchored on the
+  2026-12-31 14:53:36 restart; § 9.4 records that its anchor was unattributed
+  and batched — a caveat on window isolation, not a behaviour change from this
+  item.
 
