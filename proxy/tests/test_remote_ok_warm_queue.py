@@ -135,6 +135,20 @@ def _config(row, **server_overrides):
     return support.config_for(row, server_overrides=server_overrides)
 
 
+@pytest.fixture(autouse=True)
+def _standard_mode_clock():
+    """Freeze the cheap-window clock at 12:00 (standard mode) for every test.
+
+    The mode-dependent warm-queue budget reads ``proxy.priority``'s clock
+    (``in_cheap_window``, shipped window 01:00-10:00 local). Tests that assume
+    the standard 45 s key must not flip to the low-mode 300 s budget depending
+    on when the suite runs; the mode/window tests override this with their own
+    ``support.frozen_window_clock(...)`` (nested patches restore cleanly).
+    """
+    with support.frozen_window_clock(12, 0):
+        yield
+
+
 @pytest.mark.asyncio
 async def test_warm_remote_ok_wait_then_local_serves_locally(caplog):
     """AC1: a slot freed inside the budget serves the warm request locally."""
