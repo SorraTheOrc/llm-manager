@@ -6,9 +6,10 @@ LP-0MW1VDZTC00034S7 — the local llama-server startup guards epic). The parent
 requires *recorded live verification* after the guards landed: the live backend
 source and pid, the live ``--parallel`` agreeing with the configured physical
 pool ``server.session_slot_pool_size``, a working ``slot_save``, readable
-per-slot detail, and a llama-server log that is actually growing. Before this
-script that evidence was an ad-hoc ``podman ps`` / ``ls -l`` session nobody
-could reproduce or audit.
+per-slot detail, a llama-server log that is actually growing, and no defunct
+host-side ``llama-server`` processes left behind. Before this script that
+evidence was an ad-hoc ``podman ps`` / ``ls -l`` session nobody could reproduce
+or audit.
 
 Read-only by construction: it issues one plain HTTP GET, reads ``/proc`` and
 log files, and waits. It never changes proxy behaviour, backend state or the
@@ -229,6 +230,43 @@ def discover_backend(port: int | None, proc_root: str = "/proc") -> BackendFacts
     )
 
 
+def discover_defunct_llama_pids(proc_root: str = "/proc") -> list[int]:
+    """Pids of defunct (zombie) host-side ``llama-server`` processes.
+
+    A zombie's ``cmdline`` is empty, so the process name is read from the
+    ``(comm)`` field of ``/proc/<pid>/stat``. Any zombie ``llama-server`` is
+    residue of a doomed spawn against an occupied port (the 2026-11-04
+    incident left six of them); their presence fails the verification.
+    """
+    pids: list[int] = []
+    try:
+        entries = sorted(os.listdir(proc_root))
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(
+                os.path.join(proc_root, entry, "stat"),
+                encoding="utf-8",
+                errors="replace",
+            ) as handle:
+                stat = handle.read()
+        except OSError:
+            continue
+        open_paren = stat.find("(")
+        close_paren = stat.rfind(")")
+        if open_paren == -1 or close_paren <= open_paren:
+            continue
+        comm = stat[open_paren + 1 : close_paren]
+        rest = stat[close_paren + 1 :].split()
+        state = rest[0] if rest else ""
+        if state == "Z" and "llama-server" in comm:
+            pids.append(int(entry))
+    return pids
+
+
 def stat_log(path: str):
     """``(size_bytes, mtime)`` for *path*, or None when unreadable/missing."""
     try:
@@ -342,6 +380,7 @@ def verify(
     log_after: tuple[int, float] | None,
     log_path: str,
     config_error: str | None = None,
+    defunct_pids: list[int] | None = None,
 ) -> Report:
     """Evaluate every lifecycle check from already-fetched inputs.
 
@@ -514,6 +553,24 @@ def verify(
             Check("llama-server log growing", bool(grew), detail)
         )
 
+    # 6. No defunct (zombie) host-side llama-server processes.
+    defunct = list(defunct_pids or [])
+    report.facts["defunct_llama_pids"] = defunct
+    if defunct:
+        detail = (
+            "defunct (zombie) host-side llama-server processes still present: "
+            + ", ".join(str(p) for p in defunct)
+        )
+    else:
+        detail = "no defunct (zombie) host-side llama-server processes found"
+    report.checks.append(
+        Check(
+            "no defunct host-side llama-server processes",
+            not defunct,
+            detail,
+        )
+    )
+
     return report
 
 
@@ -601,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         slot_save_result = find_latest_slot_save_in_file(args.proxy_log)
 
+    defunct_pids = discover_defunct_llama_pids()
+
     report = verify(
         status=status,
         backend=backend,
@@ -610,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
         log_after=log_after,
         log_path=args.llama_log,
         config_error=config_error,
+        defunct_pids=defunct_pids,
     )
 
     if args.json:

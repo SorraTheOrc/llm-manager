@@ -23,9 +23,9 @@ Covered contract (phases 2, 3 and 5 of LP-0MW1VDZTC00034S7):
    ``session_slot_pool_size``: mismatch verdict — the backend is not adopted,
    a sticky ``local_backend_parallel_mismatch`` flag refuses local dispatch
    (LP-0MW3EEAJ9002HQMQ).
-6. Port pre-occupied by a foreign holder: the startup lifecycle never calls
-   ``subprocess.Popen`` (zero spawn attempts, no defunct children)
-   (LP-0MW3EE9Y1001Q65O).
+6. Port pre-occupied by a foreign holder (host listener or container): the
+   startup lifecycle never calls ``subprocess.Popen`` (zero spawn attempts,
+   no defunct children) (LP-0MW3EE9Y1001Q65O).
 7. Log-liveness fixture where the log stops growing:
    ``lifecycle.ensure_log_liveness`` records an error naming the watched and
    actual-writer paths and ``/health`` exposes it — never a silent
@@ -407,6 +407,64 @@ async def test_startup_spawns_nothing_when_port_is_held_by_foreign_backend(
     assert "4242" in errors, "the ERROR must name the foreign pid"
     assert "4" in errors, "the ERROR must name the resolved slot count"
     assert "2" in errors, "the ERROR must name the live --parallel value"
+
+
+@pytest.mark.asyncio
+async def test_startup_spawns_nothing_when_port_is_held_by_container(
+    sig_path, tmp_path, monkeypatch, caplog
+):
+    """The 2026-11-04 topology: a container holds the port.
+
+    Driving the lifecycle with a container-held port must produce zero host
+    spawn attempts (no defunct llama-server children) and report the holder
+    explicitly, naming the container, its pid, the port, the resolved physical
+    slot count and the live --parallel.
+    """
+    logger = logging.getLogger("llama-proxy")
+    caplog.set_level(logging.ERROR, logger="llama-proxy")
+    srv = _make_srv(
+        log_dir=tmp_path / "logs",
+        logger=logger,
+        get_local_model_name=lambda name: "Qwen3",
+        model_switch_lock=asyncio.Lock(),
+        background_loads={},
+        broadcast_status=AsyncMock(),
+        _inc_model_switch_refcount=MagicMock(),
+        _dec_model_switch_refcount=MagicMock(),
+        start_llama_server=MagicMock(),
+        stop_llama_server=MagicMock(),
+        wait_for_llama_server=AsyncMock(return_value=True),
+    )
+    srv.config["server"]["llama_container_name"] = "llama"
+    monkeypatch.setattr(lifecycle, "_srv", lambda: srv)
+    _install_container_listener(
+        monkeypatch,
+        name="llama",
+        pid=5150,
+        cmdline=(
+            "/usr/bin/llama-server --model Qwen3 --port 8080 --parallel 1 "
+            f"--slot-save-path {SLOT_SAVE_PATH}"
+        ),
+    )
+    popen = MagicMock()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+    ok = await lifecycle.ensure_model_loaded("Qwen3")
+
+    assert ok is False
+    assert popen.call_count == 0, "no host llama-server child may be spawned"
+    srv.start_llama_server.assert_not_called()
+    assert srv.local_backend_foreign is True
+
+    errors = "\n".join(
+        r.getMessage() for r in caplog.records if r.levelname == "ERROR"
+    )
+    assert errors, "the foreign container holder must be reported as an ERROR"
+    assert "container llama" in errors, "the ERROR must name the container"
+    assert "5150" in errors, "the ERROR must name the container pid"
+    assert "8080" in errors, "the ERROR must name the port"
+    assert "4" in errors, "the ERROR must name the resolved slot count"
+    assert "1" in errors, "the ERROR must name the live --parallel value"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

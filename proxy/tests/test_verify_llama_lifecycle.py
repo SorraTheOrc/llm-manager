@@ -9,10 +9,13 @@ stats — so they never touch the live proxy, ``/proc`` or
 criteria name:
 
 * exit 0 on a healthy stack (``--parallel`` agreeing with the configured
-  physical pool, a successful ``slot_save``, readable per-slot detail and a
-  growing llama-server log);
+  physical pool, a successful ``slot_save``, readable per-slot detail, a
+  growing llama-server log and no defunct host-side ``llama-server``
+  processes);
 * exit 1 on a ``--parallel`` / ``session_slot_pool_size`` mismatch;
 * exit 1 on a non-growing llama-server log;
+* exit 1 when a defunct (zombie) host-side ``llama-server`` process is
+  present;
 * the ``slot_save`` check reporting "not attempted" (and passing) when the
   backend was launched without ``--slot-save-path``;
 * exit 1 when the backend cannot be found at all or the status endpoint is
@@ -107,10 +110,12 @@ def _stub(
     proxy_log=HEALTHY_PROXY_LOG,
     stats=None,
     config_error=None,
+    defunct_pids=None,
 ):
     """Replace every collection boundary of ``main`` with a stub.
 
     ``stats`` is consumed one entry per ``stat_log`` call (before, after).
+    ``defunct_pids`` is the stubbed ``/proc`` zombie scan result (default []).
     """
     stats = list(stats if stats is not None else GROWING_STATS)
     status_payload = healthy_status() if status is None else status
@@ -143,6 +148,11 @@ def _stub(
     )
     monkeypatch.setattr(
         mod, "stat_log", lambda path: stats.pop(0) if stats else None
+    )
+    monkeypatch.setattr(
+        mod,
+        "discover_defunct_llama_pids",
+        lambda proc_root="/proc": list(defunct_pids or []),
     )
 
 
@@ -241,6 +251,9 @@ def test_unreachable_status_exits_nonzero(vl, monkeypatch, capsys):
         "find_latest_slot_save_in_file",
         lambda path, **kw: vl.find_latest_slot_save(""),
     )
+    monkeypatch.setattr(
+        vl, "discover_defunct_llama_pids", lambda proc_root="/proc": []
+    )
     stats = iter(GROWING_STATS)
     monkeypatch.setattr(vl, "stat_log", lambda path: next(stats))
     assert vl.main(_argv()) == 1
@@ -260,6 +273,7 @@ def _pure_verify(mod, **overrides):
         log_before=(1000, 100.0),
         log_after=(1500, 105.0),
         log_path="/var/log/llama-proxy/llama-server.log",
+        defunct_pids=[],
     )
     kwargs.update(overrides)
     return mod.verify(**kwargs)
@@ -268,7 +282,7 @@ def _pure_verify(mod, **overrides):
 def test_verify_all_checks_pass(vl):
     report = _pure_verify(vl)
     assert report.ok
-    assert len(report.checks) == 5
+    assert len(report.checks) == 6
 
 
 def test_verify_flags_parallel_mismatch(vl):
@@ -320,6 +334,58 @@ def test_verify_flags_absent_backend_source(vl):
     assert not report.ok
     failed = {c.name for c in report.checks if not c.ok}
     assert any("backend" in name for name in failed)
+
+
+def test_verify_flags_defunct_llama_server_processes(vl):
+    report = _pure_verify(vl, defunct_pids=[4321, 4322])
+    assert not report.ok
+    failed = {c.name: c.detail for c in report.checks if not c.ok}
+    assert "no defunct host-side llama-server processes" in failed
+    assert "4321" in failed["no defunct host-side llama-server processes"]
+    assert report.facts["defunct_llama_pids"] == [4321, 4322]
+
+
+def test_healthy_stack_reports_no_defunct_processes(vl, monkeypatch, capsys):
+    _stub(vl, monkeypatch)
+    assert vl.main(_argv()) == 0
+    report = json.loads(capsys.readouterr().out)
+    check = next(
+        c
+        for c in report["checks"]
+        if c["name"] == "no defunct host-side llama-server processes"
+    )
+    assert check["ok"] is True
+    assert "no defunct" in check["detail"]
+    assert report["facts"]["defunct_llama_pids"] == []
+
+
+def test_defunct_llama_server_exits_nonzero(vl, monkeypatch, capsys):
+    _stub(vl, monkeypatch, defunct_pids=[4321])
+    assert vl.main(_argv()) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    failed = [c["name"] for c in report["checks"] if not c["ok"]]
+    assert "no defunct host-side llama-server processes" in failed
+
+
+def test_discover_defunct_llama_pids_from_proc_tree(vl, tmp_path):
+    proc = tmp_path / "proc"
+
+    def _stat(pid, comm, state):
+        entry = proc / str(pid)
+        entry.mkdir(parents=True)
+        (entry / "stat").write_text(
+            f"{pid} ({comm}) {state} 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0\n",
+            encoding="utf-8",
+        )
+
+    _stat(4321, "llama-server", "Z")   # defunct llama-server -> reported
+    _stat(4322, "llama-server", "S")   # live llama-server -> not defunct
+    _stat(4323, "bash", "Z")           # defunct non-llama -> ignored
+    (proc / "4324").mkdir()              # no stat file -> skipped
+    (proc / "notapid").mkdir()           # non-numeric entry -> skipped
+
+    assert vl.discover_defunct_llama_pids(proc_root=str(proc)) == [4321]
 
 
 # ---------------------------------------------------------------------------

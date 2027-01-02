@@ -185,3 +185,22 @@ an explicit, one-shot, visible condition rather than a per-request warning.
   `LLAMA_SLOT_SAVE_PATH` stays in `scripts/podman_start_llama.sh`'s
   forwarded `env_vars` set and that `start-llama.sh` still maps it to
   `--slot-save-path`, so a future edit cannot silently drop the flag.
+
+## Live lifecycle verification (`scripts/verify_llama_lifecycle.py`)
+
+The live-evidence verifier (LP-0MW3EEDSQ007ILTP) prints one verifiable block —
+the live backend source and pid, live `--parallel` against the configured
+physical pool, the `slot_save` result, readable per-slot detail, llama-server
+log growth over a short wait, and the host-side defunct-process check — and
+exits non-zero when any check fails.
+
+- **Defunct-process check.** `discover_defunct_llama_pids()` scans
+  `/proc/<pid>/stat` for zombie (`state == Z`) processes whose `(comm)` is
+  `llama-server`; any match fails the run and is listed by pid. This is the
+  residue the 2026-11-04 topology left (six defunct host-side spawns against a
+  container-held port), and it is the evidence the parent AC's "no defunct
+  host-side processes" clause requires. The fixture test
+  `test_discover_defunct_llama_pids_from_proc_tree` drives it from a fake
+  `/proc` tree; the pre-occupied-port lifecycle tests (host and container
+  holders) in `proxy/tests/test_launch_authority.py` pin the zero-spawn
+  guarantee itself.
